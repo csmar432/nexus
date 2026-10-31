@@ -293,7 +293,7 @@ fn is_api_key(auth_method: Option<&str>) -> bool {
     })
 }
 
-fn is_social(auth_method: Option<&str>) -> bool {
+pub fn is_social(auth_method: Option<&str>) -> bool {
     auth_method.is_some_and(|m| {
         let m = m.trim();
         m.eq_ignore_ascii_case("social")

@@ -83,6 +83,7 @@ pub enum LoginState {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Imported {
+    pub email: Option<String>,
     pub access_token: Option<String>,
     pub refresh_token: Option<String>,
     pub client_id: Option<String>,
@@ -250,6 +251,9 @@ fn object_field(v: &serde_json::Value, key: &str) -> Option<serde_json::Value> {
 }
 
 fn fill_imported(into: &mut Imported, from: Imported) {
+    if into.email.is_none() {
+        into.email = from.email;
+    }
     if into.access_token.is_none() {
         into.access_token = from.access_token;
     }
@@ -284,6 +288,7 @@ fn tokens_from_obj(obj: &serde_json::Value) -> Imported {
         )
     });
     Imported {
+        email: pick_str(obj, &["email", "mail", "user", "account"]),
         access_token: pick_str(obj, &["accessToken", "access_token"]),
         refresh_token: pick_str(obj, &["refreshToken", "refresh_token"]),
         client_id: pick_str(obj, &["clientId", "client_id"]),
@@ -570,7 +575,7 @@ impl KiroService {
                 Ok(Some(tokens)) => {
                     self.logins.lock().expect("logins").remove(session_id);
                     match self
-                        .add_tokens(tokens, note.as_deref(), Some("builder-id"), None)
+                        .add_tokens(tokens, note.as_deref(), Some("builder-id"), None, None)
                         .await
                     {
                         Ok(up) => {
@@ -757,6 +762,7 @@ impl KiroService {
             session.note.as_deref(),
             Some(auth_method),
             fallback_profile.as_deref(),
+            None,
         )
         .await
     }
@@ -781,10 +787,14 @@ impl KiroService {
         note: Option<&str>,
         auth_method: Option<&str>,
         fallback_ref: Option<&str>,
+        imported_email: Option<&str>,
     ) -> Result<Upserted> {
         let mut identity = identity_from_tokens(&tokens, fallback_ref);
         if identity.auth_method.is_none() {
             identity.auth_method = auth_method.map(str::to_string);
+        }
+        if identity.email.is_none() {
+            identity.email = imported_email.map(str::to_ascii_lowercase);
         }
         // 旧行存的是导进来的这把 refresh token；whoami 换 access token 时上游可能顺带换掉它。
         let imported_refresh = tokens.refresh_token.clone();
@@ -807,6 +817,11 @@ impl KiroService {
             }
             if identity.email.is_none() {
                 identity.email = u.email.clone();
+            }
+        }
+        if identity.subject.is_empty() {
+            if let Some(em) = &identity.email {
+                identity.subject = em.clone();
             }
         }
         if identity.subject.is_empty() {
@@ -850,7 +865,14 @@ impl KiroService {
             .usage_limits(tokens.access_token.expose(), token_type, profile_arn)
             .await;
         match first {
-            Err(err) if err.code == ErrorCode::Unauthorized && !refreshed => {
+            Err(err)
+                if (err.code == ErrorCode::Unauthorized
+                    || err.message.contains("401")
+                    || err.message.contains("403")
+                    || err.message.contains("invalid")
+                    || err.message.contains("AccessDeniedException"))
+                    && !refreshed =>
+            {
                 if self.refresh_for_import(tokens).await {
                     self.tokens
                         .usage_limits(tokens.access_token.expose(), token_type, profile_arn)
@@ -1105,11 +1127,12 @@ impl KiroService {
             } else {
                 Some("social")
             });
-        let fallback_arn = imported
-            .profile_arn
-            .as_deref()
-            .or_else(|| (method == Some("social")).then_some(crate::protocol::SOCIAL_PROFILE_ARN));
-        self.add_tokens(tokens, note, method, fallback_arn).await
+        let fallback_arn = imported.profile_arn.as_deref().or_else(|| {
+            crate::protocol::is_social(method).then_some(crate::protocol::SOCIAL_PROFILE_ARN)
+        });
+        let imported_email = imported.email.as_deref();
+        self.add_tokens(tokens, note, method, fallback_arn, imported_email)
+            .await
     }
 
     async fn refresh_imported(

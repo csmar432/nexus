@@ -107,9 +107,15 @@ impl Probe {
                 };
                 let method = std::env::var("KIRO_AUTH_METHOD").ok();
                 let arn = std::env::var("KIRO_PROFILE_ARN").ok();
-                svc.add_tokens(tokens, Some("探针"), method.as_deref(), arn.as_deref())
-                    .await
-                    .expect("KIRO_ACCESS_TOKEN 入库")
+                svc.add_tokens(
+                    tokens,
+                    Some("探针"),
+                    method.as_deref(),
+                    arn.as_deref(),
+                    None,
+                )
+                .await
+                .expect("KIRO_ACCESS_TOKEN 入库")
             }
             _ => {
                 let path = token_file();
