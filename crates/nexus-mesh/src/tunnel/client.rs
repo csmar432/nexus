@@ -9,7 +9,7 @@ use crate::policy::ConcurrencyLimiter;
 use crate::protocol::{read_frame, StreamId, TunnelFrame};
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
@@ -34,6 +34,13 @@ const MAX_INBOUND_STREAMS: usize = 32;
 const MAX_INBOUND_BYTES: usize = e2e::MAX_BODY + 4 * 1024 * 1024;
 /// 等 Broker 确认配对码登记的最长时间。
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(8);
+/// 隧道上这么久没收到 Broker 的任何帧，就判定链路已死、结束会话让上层重连。
+///
+/// Broker 对每个 Ping 都回 Pong，客户端每 15 秒发一次，所以健康的链路至少每 15 秒有一帧。
+/// 链路常常不是「断」而是「悄悄没了」（代理换了出口、路由器丢了连接状态）：这时往 socket 里写照样成功，
+/// 要等操作系统几分钟甚至二十几分钟才报错。期间界面一直显示「已连接」，Broker 却早在 45 秒后把这个节点
+/// 当离线了，别人就调不到它。所以客户端也要自己判。
+const LINK_IDLE: Duration = Duration::from_secs(60);
 
 type PendingRegister = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
 type Inbound = Arc<Mutex<HashMap<StreamId, Vec<u8>>>>;
@@ -71,6 +78,8 @@ pub struct TunnelClient {
     last_error: Arc<Mutex<Option<String>>>,
     pending_register: PendingRegister,
     is_running: Arc<AtomicBool>,
+    /// 链路静默多久判死（毫秒）。默认 [`LINK_IDLE`]，测试里调小。
+    link_idle_ms: Arc<AtomicU64>,
 }
 
 impl TunnelClient {
@@ -86,7 +95,15 @@ impl TunnelClient {
             last_error: Arc::new(Mutex::new(None)),
             pending_register: Arc::new(Mutex::new(HashMap::new())),
             is_running: Arc::new(AtomicBool::new(false)),
+            link_idle_ms: Arc::new(AtomicU64::new(LINK_IDLE.as_millis() as u64)),
         }
+    }
+
+    /// 调整链路静默多久判死。只给测试用：线上就是 [`LINK_IDLE`]。
+    #[doc(hidden)]
+    pub fn set_link_idle(&self, idle: Duration) {
+        self.link_idle_ms
+            .store(idle.as_millis().max(1) as u64, Ordering::Relaxed);
     }
 
     pub fn is_running(&self) -> bool {
@@ -225,20 +242,31 @@ impl TunnelClient {
         let tasks = Arc::clone(&ctx.tasks);
         let is_running = Arc::clone(&self.is_running);
         let outbound_tx_clone = outbound_tx.clone();
+        let link_idle = Duration::from_millis(self.link_idle_ms.load(Ordering::Relaxed));
 
         let reader_task = async move {
             let mut read_buf = bytes::BytesMut::with_capacity(16 * 1024);
             while is_running.load(Ordering::Relaxed) {
-                match read_frame(&mut reader, &mut read_buf).await {
-                    Ok(Some(frame)) => {
+                // read_frame 只在 read_buf 里攒字节、整帧到齐才返回，超时丢掉这次等待不会丢数据。
+                match tokio::time::timeout(link_idle, read_frame(&mut reader, &mut read_buf)).await
+                {
+                    Ok(Ok(Some(frame))) => {
                         Self::handle_incoming_frame(frame, &ctx, &outbound_tx_clone).await
                     }
-                    Ok(None) => {
+                    Ok(Ok(None)) => {
                         info!("反向隧道远端已关闭连接");
                         break;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         warn!("反向隧道读取错误: {e}");
+                        break;
+                    }
+                    Err(_) => {
+                        let secs = link_idle.as_secs().max(1);
+                        warn!("反向隧道 {secs} 秒没有收到 Broker 的任何帧，判定链路已死，结束会话以便重连");
+                        *lock(&ctx.last_error) = Some(format!(
+                            "与协调服务器的连接悄悄中断了（{secs} 秒没有收到任何回应），正在重连"
+                        ));
                         break;
                     }
                 }
@@ -747,6 +775,64 @@ mod tests {
         let client = Arc::clone(&rig.client);
         rig.finish().await;
         assert!(!client.is_registered(), "断线后不能再显示已连接");
+    }
+
+    #[tokio::test]
+    async fn a_link_that_goes_silent_is_declared_dead_instead_of_showing_connected_forever() {
+        let host = TestHost::new();
+        let c = client(2, &host);
+        c.set_link_idle(Duration::from_millis(300));
+        let (client_end, mut server) = tokio::io::duplex(1 << 20);
+        let c2 = Arc::clone(&c);
+        let session = tokio::spawn(async move { c2.run_session(client_end).await });
+        send(
+            &mut server,
+            &TunnelFrame::HandshakeAck {
+                success: true,
+                node_id: "node_a".into(),
+                error: None,
+            },
+        )
+        .await;
+        for _ in 0..200 {
+            if c.is_registered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(c.is_registered(), "握手回执之后应当显示已连接");
+
+        // Broker 之后一声不吭，连接本身却没断（server 端还握着）。会话必须自己结束，
+        // 而不是干等操作系统几分钟以后才发现。
+        let ended = tokio::time::timeout(Duration::from_secs(5), session).await;
+        assert!(ended.is_ok(), "静默的链路必须被判死，会话得自己结束");
+        assert!(!c.is_registered(), "判死以后不能再显示已连接");
+        let why = c.last_error().unwrap_or_default();
+        assert!(
+            why.contains("没有收到任何回应"),
+            "界面要能说清为什么重连：{why}"
+        );
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn any_frame_from_the_broker_counts_as_the_link_being_alive() {
+        let host = TestHost::new();
+        let c = client(2, &host);
+        c.set_link_idle(Duration::from_millis(400));
+        let (client_end, mut server) = tokio::io::duplex(1 << 20);
+        let c2 = Arc::clone(&c);
+        let session = tokio::spawn(async move { c2.run_session(client_end).await });
+        // 每 100ms 一个 Pong，持续 1.5 秒（是静默时限的近 4 倍）：会话一直都该在。
+        for i in 0..15u64 {
+            send(&mut server, &TunnelFrame::Pong { timestamp: i }).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!session.is_finished(), "第 {i} 个心跳之后会话不该结束");
+        }
+        // 对端干净地关掉，会话随之结束。
+        drop(server);
+        let ended = tokio::time::timeout(Duration::from_secs(3), session).await;
+        assert!(ended.is_ok());
     }
 
     #[tokio::test]
