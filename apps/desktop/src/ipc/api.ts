@@ -13,6 +13,8 @@ import type {
   AccountUsage,
   ActiveSession,
   ActivityEntry,
+  AntigravityActiveInfo,
+  AntigravitySwitchOutcome,
   AppError,
   AppStatus,
   AuthBackup,
@@ -551,6 +553,10 @@ export const antigravity = {
   probeLocal: () => call<{ present: boolean; path: string; also?: string | null }>("antigravity_probe_local"),
   importLocal: (note?: string) => call<DeviceAccount>("antigravity_import_local", { note }),
   refreshQuota: (id: string) => call<DeviceAccount>("antigravity_refresh_quota", { id }),
+  /** 切号到本机反重力客户端。 */
+  switchToClient: (id: string) => call<AntigravitySwitchOutcome>("antigravity_switch_to_client", { id }),
+  /** 获取本机反重力客户端当前激活账号信息。 */
+  activeClient: () => call<AntigravityActiveInfo | null>("antigravity_active_client"),
   remove: (id: string) => call<void>("antigravity_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("antigravity_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("antigravity_set_note", { id, note }),

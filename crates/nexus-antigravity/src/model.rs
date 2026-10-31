@@ -244,3 +244,22 @@ pub struct ImportReport {
     pub skipped: usize,
     pub errors: Vec<String>,
 }
+
+/// 切号到反重力客户端的执行结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravitySwitchOutcome {
+    pub account_id: String,
+    pub label: String,
+    pub hot_switched: bool,
+    pub message: String,
+}
+
+/// 本机反重力客户端当前激活账号信息。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityActiveInfo {
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub client_name: String,
+}

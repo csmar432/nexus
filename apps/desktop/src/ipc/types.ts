@@ -1409,6 +1409,21 @@ export interface AntigravityUsage {
   checkedAt?: string | null;
 }
 
+/** 本机反重力客户端当前激活账号信息 */
+export interface AntigravityActiveInfo {
+  accountId: string | null;
+  email: string | null;
+  clientName: string;
+}
+
+/** 切换反重力客户端账号的结果 */
+export interface AntigravitySwitchOutcome {
+  accountId: string;
+  label: string;
+  hotSwitched: boolean;
+  message: string;
+}
+
 /** Grok 上游拉到的一条模型。 */
 export interface GrokManifestModel {
   id: string;

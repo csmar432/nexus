@@ -488,6 +488,8 @@ pub fn run() {
             commands::antigravity::antigravity_remove,
             commands::antigravity::antigravity_set_enabled,
             commands::antigravity::antigravity_set_note,
+            commands::antigravity::antigravity_active_client,
+            commands::antigravity::antigravity_switch_to_client,
             commands::gemini_web::gemini_web_list,
             commands::gemini_web::gemini_web_import,
             commands::gemini_web::gemini_web_remove,

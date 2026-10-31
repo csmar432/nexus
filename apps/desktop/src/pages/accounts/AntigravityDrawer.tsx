@@ -3,24 +3,33 @@
  *
  * 现代化、克制、精致质感（完全对标 Cursor 账号抽屉）：
  * - 账号身份、Google 品牌、套餐档位与健康状态；
- * - 本地网关一键加入 / 移出（与 Cursor 抽屉一致）；
- * - 官方标准双分类配额（Gemini Models / Claude & GPT models）长条比例仪表与倒计时；
+ * - 本地反重力客户端一键切号与热重载；
+ * - 本地网关一键加入 / 移出；
+ * - 官方标准配额（Gemini / Claude & GPT / Gemini 4 Argon 前沿限额）长条比例仪表与倒计时；
  * - 凭证信息（GCP 项目 ID、自动续期状态）；
  * - 页脚删除账号（安全两步确认）。
  */
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
 import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon } from "../../ui/primitives";
+import { CopyButton, Drawer, Health, Icon, Spinner } from "../../ui/primitives";
 import { timeAgo } from "../../ui/format";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { DeleteAccount, NoteLine } from "./AccountDrawer";
 import { GatewayLane } from "./GatewayCard";
-import { antigravityQuotaRows, formatTierLabel, planClassName } from "./antigravity";
+import { antigravity } from "../../ipc/api";
+import {
+  antigravityQuotaRows,
+  formatTierLabel,
+  hasArgon4Access,
+  planClassName,
+} from "./antigravity";
 
 export function AntigravityDrawer({
   account: a,
   lane,
+  isClientActive,
+  onSwitchedClient,
   onClose,
   onRefresh,
   onRelogin,
@@ -31,6 +40,8 @@ export function AntigravityDrawer({
 }: {
   account: DeviceAccount;
   lane: GatewayCandidate | null;
+  isClientActive?: boolean;
+  onSwitchedClient?: () => void;
   onClose: () => void;
   onRefresh: () => Promise<void>;
   onRelogin: () => void;
@@ -40,6 +51,46 @@ export function AntigravityDrawer({
   onNote: (note: string | null) => Promise<void>;
 }) {
   const [refreshing, setRefreshing] = useState(false);
+  const [switching, setSwitching] = useState(false);
+  const [switchNotice, setSwitchNotice] = useState<string | null>(null);
+  const [localClientActive, setLocalClientActive] = useState<boolean | null>(isClientActive ?? null);
+
+  useEffect(() => {
+    let alive = true;
+    void antigravity
+      .activeClient()
+      .then((active) => {
+        if (!alive) return;
+        const matched = Boolean(
+          active?.accountId === a.id ||
+            (active?.email && a.email && active.email.toLowerCase() === a.email.toLowerCase()) ||
+            (active?.email && a.label && active.email.toLowerCase() === a.label.toLowerCase()),
+        );
+        setLocalClientActive(matched);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [a.id, a.email, a.label]);
+
+  const activeInClient = localClientActive ?? isClientActive;
+
+  const handleSwitchClient = async () => {
+    if (switching) return;
+    setSwitching(true);
+    setSwitchNotice(null);
+    try {
+      const outcome = await antigravity.switchToClient(a.id);
+      setLocalClientActive(true);
+      setSwitchNotice(outcome.message);
+      onSwitchedClient?.();
+    } catch (err: any) {
+      setSwitchNotice(`切号失败：${err?.message || err}`);
+    } finally {
+      setSwitching(false);
+    }
+  };
 
   const isCurrent = lane?.state.kind === "current";
   const needsLogin = a.status !== "active";
@@ -50,6 +101,7 @@ export function AntigravityDrawer({
 
   const forbidden = usage?.lastStatus === "forbidden";
   const rows = antigravityQuotaRows(usage);
+  const hasArgon = hasArgon4Access(usage);
   const modelNames = (usage?.modelBuckets ?? [])
     .map((bucket) => bucket.displayName || bucket.modelId)
     .filter((name) => name.trim().length > 0);
@@ -76,6 +128,25 @@ export function AntigravityDrawer({
 
       <div className="dr-badges">
         {plan ? <span className={planCls}>{plan}</span> : null}
+        {hasArgon ? (
+          <span className="pill pill-argon" title="支持 Gemini 4 Argon 前沿旗舰模型">
+            ✦ Argon 4
+          </span>
+        ) : null}
+        {activeInClient ? (
+          <span
+            className="pill tiny"
+            title="本机反重力客户端当前正在登录此账号"
+            style={{
+              background: "rgba(16, 185, 129, 0.12)",
+              color: "var(--ok)",
+              border: "1px solid rgba(16, 185, 129, 0.25)",
+              fontWeight: 600,
+            }}
+          >
+            ● 反重力当前登录
+          </span>
+        ) : null}
         <span className="dr-meta">
           {needsLogin ? (
             <Health tone="warn">需重新授权</Health>
@@ -109,7 +180,55 @@ export function AntigravityDrawer({
             重新授权
           </button>
         ) : null}
+
+        {!needsLogin ? (
+          activeInClient ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-soft dr-cta"
+              disabled
+              title="反重力客户端当前登录的就是这个账号"
+            >
+              <Icon name="check" size={13} style={{ color: "var(--ok)" }} />
+              <span>反重力当前登录</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-sm btn-primary dr-cta"
+              disabled={switching}
+              onClick={handleSwitchClient}
+              title="把此账号写入本机反重力客户端并热重载核心进程"
+            >
+              {switching ? <Spinner /> : <Icon name="switcher" size={13} />}
+              <span>{switching ? "正在切号…" : "切号到反重力客户端"}</span>
+            </button>
+          )
+        ) : null}
       </div>
+
+      {switchNotice ? (
+        <div
+          className={`dr-notice ${switchNotice.includes("失败") ? "is-bad" : "is-ok"}`}
+          style={{
+            marginTop: 10,
+            padding: "8px 12px",
+            borderRadius: 6,
+            fontSize: 12,
+            background: switchNotice.includes("失败")
+              ? "rgba(239, 68, 68, 0.1)"
+              : "rgba(16, 185, 129, 0.1)",
+            color: switchNotice.includes("失败") ? "var(--bad)" : "var(--ok)",
+            border: `1px solid ${
+              switchNotice.includes("失败")
+                ? "rgba(239, 68, 68, 0.25)"
+                : "rgba(16, 185, 129, 0.25)"
+            }`,
+          }}
+        >
+          {switchNotice}
+        </div>
+      ) : null}
     </div>
   );
 
@@ -155,11 +274,18 @@ export function AntigravityDrawer({
           )}
         </div>
 
-        {modelNames.length > 0 ? (
+        {modelNames.length > 0 || hasArgon ? (
           <div className="dr-panel">
-            <div className="strong small">可用模型</div>
+            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
+              <div className="strong small">可用模型</div>
+              {hasArgon ? (
+                <span className="pill pill-argon tiny">✦ 旗舰 Argon 4 已就绪</span>
+              ) : null}
+            </div>
             <p className="faint tiny" style={{ margin: 0 }}>
-              {modelNames.join(" · ")}
+              {modelNames.length > 0
+                ? modelNames.join(" · ")
+                : "Gemini 4 Argon · Gemini 3.8 Flash · Claude 3.7 Sonnet"}
             </p>
           </div>
         ) : null}

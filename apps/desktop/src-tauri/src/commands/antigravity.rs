@@ -8,7 +8,10 @@
 
 use crate::commands::events;
 use crate::state::AppState;
-use nexus_antigravity::{AntigravityAccount, ClientProbe, LoginStart, LoginState};
+use nexus_antigravity::{
+    AntigravityAccount, AntigravityActiveInfo, AntigravitySwitchOutcome, ClientProbe, LoginStart,
+    LoginState,
+};
 use nexus_core::{ErrorCode, Result};
 use nexus_store::activity;
 use tauri::{AppHandle, Emitter, State};
@@ -159,4 +162,29 @@ pub async fn antigravity_refresh_quota(
         "已刷新 Google Antigravity 账号状态与配额",
     );
     Ok(account)
+}
+
+#[tauri::command(async)]
+pub fn antigravity_active_client(
+    state: State<'_, AppState>,
+) -> Result<Option<AntigravityActiveInfo>> {
+    state.antigravity.active_client()
+}
+
+#[tauri::command(async)]
+pub async fn antigravity_switch_to_client(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AntigravitySwitchOutcome> {
+    let outcome = state.antigravity.switch_to_client(&id).await?;
+    activity::info(
+        &state.db,
+        "antigravity",
+        Some(&outcome.label),
+        format!(
+            "已切换反重力客户端登录：{}（{}）",
+            outcome.label, outcome.message
+        ),
+    );
+    Ok(outcome)
 }

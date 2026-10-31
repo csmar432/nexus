@@ -308,74 +308,102 @@ impl AntigravityService {
             }
         }
 
-        // 2. 如果贴的是 JSON（例如 CLIProxyAPI、opencode、或 Antigravity 本机 Keychain 保存的凭证）
-        if candidate_text.starts_with('{') && candidate_text.ends_with('}') {
-            if let Ok(val) = serde_json::from_str::<Value>(candidate_text) {
-                let token_node = val.get("token");
-                let refresh_token = val
-                    .get("refresh_token")
-                    .or_else(|| val.get("refreshToken"))
-                    .or_else(|| token_node.and_then(|t| t.get("refresh_token")))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let access_token = val
-                    .get("access_token")
-                    .or_else(|| val.get("accessToken"))
-                    .or_else(|| token_node.and_then(|t| t.get("access_token")))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let id_token = val
-                    .get("id_token")
-                    .or_else(|| token_node.and_then(|t| t.get("id_token")))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let email = val
-                    .get("email")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                    .or_else(|| {
-                        val.get("account")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.to_string())
-                    })
-                    .or_else(|| id_token.as_deref().and_then(oauth::email_from_jwt));
+        // 2. 如果贴的是 JSON（例如 CLIProxyAPI、opencode、或 Antigravity 本机 Keychain 保存的凭证，亦支持数组形态）
+        let json_val = if (candidate_text.starts_with('{') && candidate_text.ends_with('}'))
+            || (candidate_text.starts_with('[') && candidate_text.ends_with(']'))
+        {
+            serde_json::from_str::<Value>(candidate_text)
+                .ok()
+                .map(|v| match v {
+                    Value::Array(mut arr) if !arr.is_empty() => arr.remove(0),
+                    other => other,
+                })
+        } else {
+            None
+        };
 
-                if let Some(rt) = refresh_token {
-                    let tokens = oauth::refresh(&rt).await?;
-                    let em = email
-                        .or(tokens.email.clone())
-                        .unwrap_or_else(|| "antigravity_user".to_string());
-                    let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
-                    if let Ok((pid, tier, usage)) = self.probe_metadata(&tokens.access_token).await
-                    {
-                        if let Some(u) = usage.as_ref() {
-                            let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
-                        } else {
-                            let _ = self.accounts.update_metadata(
-                                &account.id,
-                                tier.as_deref(),
-                                pid.as_deref(),
-                            );
-                        }
+        if let Some(val) = json_val {
+            // 友善拦截：如果是 Kiro (Amazon Q) 凭证，明确提示用户去 Kiro 页面导入
+            let is_kiro_token = val
+                .get("accessToken")
+                .or_else(|| val.get("access_token"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| s.starts_with("aoa"))
+                || val
+                    .get("refreshToken")
+                    .or_else(|| val.get("refresh_token"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.starts_with("aor"));
+            if is_kiro_token {
+                return Err(AppError::new(
+                    ErrorCode::InvalidInput,
+                    "检测到此凭证为 Kiro (Amazon Q Developer) 账号，请在左侧切换至「Kiro」页面进行导入。",
+                ));
+            }
+
+            let token_node = val.get("token");
+            let refresh_token = val
+                .get("refresh_token")
+                .or_else(|| val.get("refreshToken"))
+                .or_else(|| token_node.and_then(|t| t.get("refresh_token")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let access_token = val
+                .get("access_token")
+                .or_else(|| val.get("accessToken"))
+                .or_else(|| token_node.and_then(|t| t.get("access_token")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let id_token = val
+                .get("id_token")
+                .or_else(|| token_node.and_then(|t| t.get("id_token")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let email = val
+                .get("email")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    val.get("account")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .or_else(|| id_token.as_deref().and_then(oauth::email_from_jwt));
+
+            if let Some(rt) = refresh_token {
+                let tokens = oauth::refresh(&rt).await?;
+                let em = email
+                    .or(tokens.email.clone())
+                    .unwrap_or_else(|| "antigravity_user".to_string());
+                let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
+                if let Ok((pid, tier, usage)) = self.probe_metadata(&tokens.access_token).await {
+                    if let Some(u) = usage.as_ref() {
+                        let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
+                    } else {
+                        let _ = self.accounts.update_metadata(
+                            &account.id,
+                            tier.as_deref(),
+                            pid.as_deref(),
+                        );
                     }
-                    return self
-                        .accounts
-                        .get(&account.id)?
-                        .ok_or_else(|| AppError::new(ErrorCode::Database, "读取刚写入的账号失败"));
-                } else if let Some(at) = access_token {
-                    let em = email
-                        .or_else(|| oauth::email_from_jwt(&at))
-                        .unwrap_or_else(|| "antigravity_token_user".to_string());
-                    let tokens = TokenSet {
-                        access_token: at.clone(),
-                        refresh_token: None,
-                        expires_in: 3600,
-                        id_token,
-                        email: Some(em.clone()),
-                    };
-                    let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
-                    return Ok(account);
                 }
+                return self
+                    .accounts
+                    .get(&account.id)?
+                    .ok_or_else(|| AppError::new(ErrorCode::Database, "读取刚写入的账号失败"));
+            } else if let Some(at) = access_token {
+                let em = email
+                    .or_else(|| oauth::email_from_jwt(&at))
+                    .unwrap_or_else(|| "antigravity_token_user".to_string());
+                let tokens = TokenSet {
+                    access_token: at.clone(),
+                    refresh_token: None,
+                    expires_in: 3600,
+                    id_token,
+                    email: Some(em.clone()),
+                };
+                let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
+                return Ok(account);
             }
         }
 
@@ -859,6 +887,34 @@ impl AntigravityService {
     pub fn remove(&self, id: &str) -> Result<()> {
         let aid = AntigravityAccountId::from_raw(id);
         self.accounts.remove(&aid)
+    }
+
+    /// 获取本机反重力客户端当前激活账号
+    pub fn active_client(&self) -> Result<Option<crate::model::AntigravityActiveInfo>> {
+        let accounts = self.accounts.list()?;
+        Ok(crate::client::detect_active_client(&accounts))
+    }
+
+    /// 将指定账号凭证切入反重力客户端并执行热重载/唤起
+    pub async fn switch_to_client(
+        &self,
+        id: &str,
+    ) -> Result<crate::model::AntigravitySwitchOutcome> {
+        let aid = AntigravityAccountId::from_raw(id);
+        let account = self.accounts.get(&aid)?.ok_or_else(|| {
+            AppError::new(ErrorCode::AccountNotFound, "未找到该 Antigravity 账号")
+        })?;
+
+        let access_token = self.access_token(id).await?;
+        let refresh_token = self.accounts.get_refresh_token(&aid)?.ok_or_else(|| {
+            AppError::new(
+                ErrorCode::SecretMissing,
+                "该 Antigravity 账号没有 Refresh Token，无法切号到客户端。",
+            )
+            .with_hint("请在抽屉中点击「重新授权」一次。")
+        })?;
+
+        crate::client::switch_to_client(&account, access_token.expose(), refresh_token.expose())
     }
 }
 

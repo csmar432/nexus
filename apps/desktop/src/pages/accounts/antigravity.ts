@@ -1,9 +1,10 @@
 /**
  * Google 反重力 (Antigravity) 纯函数与用量模型转换。
  *
- * 官方标准：Google 反重力在客户端总共划分为两类核心模型配额：
- * 1. Gemini 限额 (所有 Gemini 2.5/3 系列共享)
- * 2. Claude & GPT 限额 (所有 Claude 3.7/Sonnet/Opus 及 GPT 模型共享)
+ * 官方标准：Google 反重力在客户端按模型族系分配独立配额：
+ * 1. Gemini 限额 (Gemini 2.5/3 系列共享)
+ * 2. Claude & GPT 限额 (Claude 3.7/Sonnet/Opus 及 GPT 模型共享)
+ * 3. Gemini 4 Argon 前沿限额 (部分旗舰/内测账号独立拥有专属 Argon 4 用量桶)
  */
 import type { AntigravityUsage } from "../../ipc/types";
 
@@ -15,7 +16,7 @@ export interface QuotaLimitItem {
 }
 
 export interface AntigravityCategoryQuota {
-  category: "gemini" | "claude_gpt";
+  category: "argon" | "gemini" | "claude_gpt";
   title: string;
   items: QuotaLimitItem[];
 }
@@ -27,10 +28,19 @@ export function parseAntigravityCategories(
   if (groups.length > 0) {
     return groups.flatMap((group) => {
       const name = group.displayName.toLowerCase();
-      const category: AntigravityCategoryQuota["category"] = name.includes("gemini")
-        ? "gemini"
-        : "claude_gpt";
-      const title = category === "gemini" ? "Gemini" : "Others";
+      let category: AntigravityCategoryQuota["category"];
+      let title: string;
+      if (name.includes("argon")) {
+        category = "argon";
+        title = "Gemini 4 Argon";
+      } else if (name.includes("gemini")) {
+        category = "gemini";
+        title = "Gemini";
+      } else {
+        category = "claude_gpt";
+        title = "Claude & GPT";
+      }
+
       const items = group.buckets.flatMap((bucket) => {
         const window = bucket.window.toLowerCase();
         const weekly = window.includes("week") || window.includes("7d");
@@ -53,8 +63,17 @@ export function parseAntigravityCategories(
 
   const buckets = usage?.modelBuckets ?? [];
 
-  // 1. Gemini Models: 匹配所有以 gemini- 开头的模型桶
-  const geminiBuckets = buckets.filter((b) => b.modelId.toLowerCase().startsWith("gemini-"));
+  // 1. Argon 4 Models: 匹配以 gemini-4-argon 开头的模型桶
+  const argonBuckets = buckets.filter((b) => b.modelId.toLowerCase().includes("argon"));
+  const argonActive = argonBuckets.length > 0
+    ? argonBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
+    : null;
+
+  // 2. Gemini Models: 匹配所有以 gemini- 开头但不含 argon 的模型桶
+  const geminiBuckets = buckets.filter((b) => {
+    const id = b.modelId.toLowerCase();
+    return id.startsWith("gemini-") && !id.includes("argon");
+  });
   const geminiActive = geminiBuckets.length > 0
     ? geminiBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
     : null;
@@ -67,7 +86,7 @@ export function parseAntigravityCategories(
     ? formatTimeUntilShort(geminiActive.resetTime)
     : formatTimeUntilShort(usage?.resetsAt);
 
-  // 2. Claude & GPT models: 匹配 claude- 或 gpt- 开头的模型桶
+  // 3. Claude & GPT models: 匹配 claude- 或 gpt- 开头的模型桶
   const claudeGptBuckets = buckets.filter((b) => {
     const id = b.modelId.toLowerCase();
     return id.startsWith("claude-") || id.startsWith("gpt-");
@@ -103,13 +122,28 @@ export function parseAntigravityCategories(
   if (claudeGptActive) {
     out.push({
       category: "claude_gpt",
-      title: "Others",
+      title: "Claude & GPT",
       items: [
         {
           name: "5h",
           percentRemaining: Math.max(0, Math.min(100, claudeGpt5hPct)),
           resetsInText: claudeGpt5hReset,
           tone: toneOf(claudeGpt5hPct),
+        },
+      ],
+    });
+  }
+  if (argonActive) {
+    const argonPct = Math.round(argonActive.remainingFraction * 100);
+    out.push({
+      category: "argon",
+      title: "Gemini 4 Argon",
+      items: [
+        {
+          name: "5h",
+          percentRemaining: Math.max(0, Math.min(100, argonPct)),
+          resetsInText: formatTimeUntilShort(argonActive.resetTime),
+          tone: toneOf(argonPct),
         },
       ],
     });
@@ -128,12 +162,24 @@ export function formatTimeUntilShort(resetTimeIso?: string | null): string | nul
   const ts = Date.parse(resetTimeIso);
   if (!Number.isFinite(ts)) return null;
   const diffMs = ts - Date.now();
-  if (diffMs <= 0) return "已重置";
+  if (diffMs <= 0) return "已就绪";
   const mins = Math.floor(diffMs / 60_000);
   if (mins < 60) return `${Math.max(1, mins)} 分钟后重置`;
   const hours = Math.floor(mins / 60);
   if (hours < 48) return `${hours} 小时后重置`;
   return `${Math.floor(hours / 24)} 天后重置`;
+}
+
+/** 账号是否具备 Gemini 4 Argon 前沿模型权限。 */
+export function hasArgon4Access(usage: AntigravityUsage | null | undefined): boolean {
+  if (!usage) return false;
+  if (usage.quotaGroups?.some((g) => g.displayName.toLowerCase().includes("argon"))) {
+    return true;
+  }
+  if (usage.modelBuckets?.some((b) => b.modelId.toLowerCase().includes("argon"))) {
+    return true;
+  }
+  return false;
 }
 
 export function formatTierLabel(tier?: string | null): string {
@@ -147,13 +193,13 @@ export function formatTierLabel(tier?: string | null): string {
   return tier;
 }
 
-/** 卡片和抽屉共用的用量行。按 Gemini 与 Others 自动分组展示。百分比是已用，不是剩余。 */
+/** 卡片和抽屉共用的用量行。按 Gemini、Claude & GPT、Gemini 4 Argon 自动分组展示。百分比是已用，不是剩余。 */
 export function antigravityQuotaRows(usage: AntigravityUsage | null | undefined) {
-  return parseAntigravityCategories(usage).flatMap((group) =>
+  return parseAntigravityCategories(usage).flatMap((group, gIdx) =>
     group.items.map((item) => {
       const windowLabel = item.name === "Weekly" ? "Weekly" : "5h";
       return {
-        key: `${group.category}-${item.name}`,
+        key: `${group.category}-${gIdx}-${item.name}`,
         group: group.title,
         label: windowLabel,
         hint: item.resetsInText ? `${group.title} · ${windowLabel} · ${item.resetsInText}` : `${group.title} · ${windowLabel}`,

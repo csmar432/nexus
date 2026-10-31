@@ -9,6 +9,7 @@
 //! - 满足生产级网关调度与故障自动接力的账号池模型。
 
 pub mod callback;
+pub mod client;
 pub mod model;
 pub mod oauth;
 pub mod protocol;
@@ -17,9 +18,10 @@ pub mod service;
 pub mod signatures;
 pub mod usage;
 
+pub use client::{detect_active_client, switch_to_client};
 pub use model::{
-    AntigravityAccount, AntigravityStatus, AntigravityUsage, ClientProbe, ImportReport, LoginStart,
-    LoginState,
+    AntigravityAccount, AntigravityActiveInfo, AntigravityStatus, AntigravitySwitchOutcome,
+    AntigravityUsage, ClientProbe, ImportReport, LoginStart, LoginState,
 };
 pub use oauth::{TokenSet, OAUTH_CLIENT_ID, OAUTH_SCOPES};
 pub use protocol::{

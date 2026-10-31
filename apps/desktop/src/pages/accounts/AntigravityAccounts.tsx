@@ -11,9 +11,14 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { laneOf } from "../../gateway/channels";
 import { antigravity, gateway } from "../../ipc/api";
-import type { DeviceAccount, GatewayCandidate, GatewayStatus } from "../../ipc/types";
+import type {
+  AntigravityActiveInfo,
+  DeviceAccount,
+  GatewayCandidate,
+  GatewayStatus,
+} from "../../ipc/types";
 import type { Route } from "../../shell/nav";
-import { Empty, ErrorNote, Icon } from "../../ui/primitives";
+import { Banner, Empty, ErrorNote, Icon } from "../../ui/primitives";
 import { AntigravityAccountCard } from "./AntigravityAccountCard";
 import { AntigravityDrawer } from "./AntigravityDrawer";
 import { AddModal, ANTIGRAVITY } from "./DeviceAccounts";
@@ -32,21 +37,38 @@ export function AntigravityAccounts({
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [error, setError] = useState<unknown>(null);
   const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const [activeClient, setActiveClient] = useState<AntigravityActiveInfo | null>(null);
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
 
   const [filter, setFilter] = useState<FilterTab>("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  /** 这次弹窗是不是从「重新授权」打开的。 */
+  const [reauth, setReauth] = useState(false);
+  /** 刚加完 / 授权完的那一句，几秒后自己收起。 */
+  const [notice, setNotice] = useState<string | null>(null);
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+  const openAdd = (again: boolean) => {
+    setReauth(again);
+    setAdding(true);
+  };
   const [refreshingIds, setRefreshingIds] = useState<Set<string>>(new Set());
 
   const reload = useCallback(async () => {
     try {
-      const [accounts, gwStatus] = await Promise.all([
+      const [accounts, gwStatus, active] = await Promise.all([
         antigravity.list(),
         gateway.status().catch(() => null),
+        antigravity.activeClient().catch(() => null),
       ]);
       setList(accounts);
       setStatus(gwStatus);
+      setActiveClient(active);
       setError(null);
     } catch (e) {
       setError(e);
@@ -54,6 +76,31 @@ export function AntigravityAccounts({
       setLoading(false);
     }
   }, []);
+
+  const isAccountActiveInClient = useCallback(
+    (a: DeviceAccount) => {
+      if (!activeClient) return false;
+      if (activeClient.accountId && activeClient.accountId === a.id) return true;
+      if (activeClient.email && a.email && activeClient.email.toLowerCase() === a.email.toLowerCase()) return true;
+      if (activeClient.email && a.label && activeClient.email.toLowerCase() === a.label.toLowerCase()) return true;
+      return false;
+    },
+    [activeClient],
+  );
+
+  const handleSwitchClient = async (id: string) => {
+    if (switchingId) return;
+    setSwitchingId(id);
+    try {
+      const outcome = await antigravity.switchToClient(id);
+      setNotice(outcome.message);
+      await reload();
+    } catch (err: any) {
+      setError(err);
+    } finally {
+      setSwitchingId(null);
+    }
+  };
 
   useEffect(() => {
     void reload();
@@ -160,7 +207,7 @@ export function AntigravityAccounts({
           >
             <Icon name="refresh" size={15} className={refreshingAll ? "is-spinning" : undefined} />
           </button>
-          <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
+          <button type="button" className="btn btn-primary" onClick={() => openAdd(false)}>
             <Icon name="plus" size={14} />
             添加账号
           </button>
@@ -168,6 +215,19 @@ export function AntigravityAccounts({
       </div>
 
       <ErrorNote error={error} onRetry={() => void reload()} />
+      {notice ? (
+        <div style={{ marginBottom: 12 }}>
+          <Banner
+            tone="ok"
+            title={notice}
+            action={
+              <button type="button" className="btn btn-sm btn-quiet" onClick={() => setNotice(null)}>
+                知道了
+              </button>
+            }
+          />
+        </div>
+      ) : null}
 
       {list.length > 0 ? (
         <div className="unified-toolbar">
@@ -240,7 +300,7 @@ export function AntigravityAccounts({
         <Empty
           title="还没有 Google 反重力 (Antigravity) 账号"
           action={
-            <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
+            <button type="button" className="btn btn-primary" onClick={() => openAdd(false)}>
               <Icon name="plus" size={14} />
               添加第一个反重力账号
             </button>
@@ -264,11 +324,14 @@ export function AntigravityAccounts({
                 prefix="agy"
                 lane={lane}
                 disabled={refreshingAll}
+                isClientActive={isAccountActiveInClient(a)}
+                switchingClient={switchingId === a.id}
                 refreshing={refreshingIds.has(a.id) || refreshingAll}
                 onOpen={() => setSelectedId(a.id)}
                 onToggle={(on) => void handleToggle(a.id, on)}
                 onUse={() => void handleUse(a.label || a.email || a.accountRef)}
-                onRelogin={() => setAdding(true)}
+                onSwitchClient={() => void handleSwitchClient(a.id)}
+                onRelogin={() => openAdd(true)}
                 onRemove={() => void handleRemove(a.id)}
                 onRefresh={() => handleRefreshOne(a.id)}
                 onNote={(note) => handleNote(a.id, note)}
@@ -283,13 +346,15 @@ export function AntigravityAccounts({
         <AntigravityDrawer
           account={selectedAccount}
           lane={laneByLabel.get((selectedAccount.label || selectedAccount.email || selectedAccount.accountRef).toLowerCase()) ?? null}
+          isClientActive={isAccountActiveInClient(selectedAccount)}
+          onSwitchedClient={() => void reload()}
           onClose={() => setSelectedId(null)}
           onRefresh={async () => {
             await handleRefreshOne(selectedAccount.id);
           }}
           onRelogin={() => {
             setSelectedId(null);
-            setAdding(true);
+            openAdd(true);
           }}
           onRemove={async () => {
             await handleRemove(selectedAccount.id);
@@ -310,9 +375,11 @@ export function AntigravityAccounts({
       {adding ? (
         <AddModal
           spec={ANTIGRAVITY}
+          reauth={reauth}
           onClose={() => setAdding(false)}
           onAdded={async () => {
             setAdding(false);
+            setNotice(reauth ? "Antigravity 账号已重新授权。" : "Antigravity 账号已添加。");
             setLoading(true);
             await reload();
             setLoading(false);

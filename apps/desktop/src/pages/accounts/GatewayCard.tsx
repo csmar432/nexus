@@ -49,6 +49,7 @@ export function GatewayCard({
   compact,
   channelPill,
   recentActivity,
+  extraActions,
   onOpen,
   onRefresh,
   onRelogin,
@@ -79,14 +80,14 @@ export function GatewayCard({
   compact?: boolean;
   channelPill?: ReactNode;
   recentActivity?: ReactNode;
+  extraActions?: ReactNode;
   onOpen?: () => void;
   onRefresh?: () => void;
   onRelogin?: () => void;
 }) {
   const showRefresh = Boolean(onRefresh) && !needsLogin;
-  const showRelogin = Boolean(needsLogin && onRelogin);
 
-  const planCls = planClass ?? (plan ? "plan" : undefined);
+  const planCls = planClass ?? (plan ? "plan plan-free" : undefined);
   const headerBadges = (
     <>
       {logo ? <span className="acct-brand-logo">{logo}</span> : null}
@@ -148,7 +149,7 @@ export function GatewayCard({
   return (
     <AccountLine
       tone={tone}
-      current={false}
+      current={_current ?? false}
       dimmed={dimmed}
       highlighted={highlighted}
       compact={compact ?? (!rows?.length && !customQuota)}
@@ -164,14 +165,11 @@ export function GatewayCard({
       resets={resets && resets.some((r) => r.at != null) ? <FootResets items={resets} /> : null}
       spend={spend}
       stamp={stamp}
+      // 掉登录时「重新授权」只在提示条里出现一次，页脚不再摆第二个。
       actions={
-        showRefresh || showRelogin ? (
-          <>
-            {showRelogin ? (
-              <button type="button" className="btn btn-sm btn-soft" onClick={onRelogin}>
-                {reloginLabel}
-              </button>
-            ) : null}
+        showRefresh || extraActions ? (
+          <div className="acct-actions" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+            {extraActions}
             {showRefresh ? (
               <button
                 type="button"
@@ -183,7 +181,7 @@ export function GatewayCard({
                 <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
               </button>
             ) : null}
-          </>
+          </div>
         ) : undefined
       }
     />

@@ -116,6 +116,9 @@ interface Spec {
   probeLocal?: () => Promise<{ present: boolean; path: string; also?: string | null }>;
   /** 授权渠道列表（例如 Kiro 支持 Google、GitHub、AWS Builder ID）。 */
   oauthProviders?: { id: string; label: string; desc?: string }[];
+  /** PKCE 回调落在本机哪个口、跳转后的地址长什么样。口被占时提示里要写对。 */
+  callbackPort?: number;
+  callbackExample?: string;
 }
 
 const GROK: Spec = {
@@ -264,27 +267,29 @@ const CLAUDE: Spec = {
   },
   prepareOauth: (note) => claude.loginStart(note),
   listenPkce: onClaudeLogin,
+  callbackPort: 54545,
+  callbackExample: "http://localhost:54545/callback?code=…&state=…",
   probeLocal: claude.probeLocal,
 };
 
 export const ANTIGRAVITY: Spec = {
   id: "antigravity",
   title: "Antigravity",
-  emptyTitle: "还没有 Google 反重力 (Antigravity) 账号",
+  emptyTitle: "还没有 Antigravity 账号",
   emptyBody:
-    "Google Antigravity 官方 OAuth 授权或 Refresh Token 凭证。支持 Gemini 3 / 2.5 系列与 Claude 3/4 模型家族。凭证保存在本地加密存储中，直连 Google 官方端点。",
+    "Google Antigravity 的号。加进来后，antigravity/… 走这条通道，直连 Google 的端点。凭证只在这台电脑上。",
   bannerHint:
-    "Google Antigravity 统一网关：支持 gemini-3.1-pro、gemini-3.8-flash 以及 claude-3-7-sonnet 等模型。内置确定性 Session ID 保持，保护上游 KV-Cache 命中率，额度耗尽自动接力。",
+    "Antigravity 的号只有一个用途：给本机网关跑 antigravity/…。一个号额度用完，自动换下一个。",
   usableHint: "个可接 · antigravity/… 走这里",
   addSubtitle:
-    "点击「登录授权」在浏览器中授权，或直接粘贴 Google 凭证（以 1// 开头的 Refresh Token、跳转 URL、或配置 JSON）。",
+    "在浏览器里用 Google 账号授权；也可以导入本机 Antigravity 的登录，或贴一段凭证。",
   oauthHint:
-    "使用 Google OAuth 2.0 PKCE 授权：在系统浏览器中同意，授权码自动回传到本机 51121 端口。若端口受限，也可直接复制授权跳转后的浏览器地址栏 URL 贴回。",
-  waitingHint: "浏览器已打开。在 Google 账号授权页点击同意后将自动完成登录。",
+    "系统浏览器里用 Google 账号同意，授权码会回到本机 51121。51121 被占时，把跳转后的地址栏整条贴回来。",
+  waitingHint: "浏览器已打开。同意之后会自动回到这里。",
   cliTab: "从本机 Antigravity",
   cliHint: (
     <>
-      探测系统钥匙串（macOS Keychain 中的 Google 凭证）或本地 <code className="mono">~/.gemini</code> 配置，直接导入已登录的 Google 反重力凭证。
+      读取本机 Antigravity 的登录（macOS 钥匙串，或 <code className="mono">~/.gemini</code> 下的配置）。原处不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
@@ -304,6 +309,8 @@ export const ANTIGRAVITY: Spec = {
   },
   prepareOauth: (note) => antigravity.loginStart(note),
   listenPkce: onAntigravityLogin,
+  callbackPort: 51121,
+  callbackExample: "http://localhost:51121/oauth-callback?code=…&state=…",
   probeLocal: antigravity.probeLocal,
 };
 
@@ -374,6 +381,10 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
   const [error, setError] = useState<unknown>(null);
   const [working, setWorking] = useState(false);
   const [adding, setAdding] = useState(false);
+  /** 这次弹窗是不是从「重新授权」打开的。 */
+  const [reauth, setReauth] = useState(false);
+  /** 刚加完 / 授权完的那一句，几秒后自己收起。 */
+  const [notice, setNotice] = useState<string | null>(null);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   /** 打开 Qoder 页时，缺快照或超过一刻钟的号静默问一次。每个挂载只问一轮。 */
   const usageWarmed = useRef(false);
@@ -414,6 +425,17 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const t = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [notice]);
+
+  function openAdd(again: boolean) {
+    setReauth(again);
+    setAdding(true);
+  }
 
   useEffect(() => {
     if (spec.id !== "qoder" || usageWarmed.current || accounts === null || !spec.api.refreshQuota) return;
@@ -540,7 +562,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
               <Icon name="refresh" size={15} className={working ? "is-spinning" : undefined} />
             </button>
           ) : null}
-          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => setAdding(true)}>
+          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => openAdd(false)}>
             <Icon name="plus" size={14} />
             添加账号
           </button>
@@ -548,6 +570,19 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
       </div>
 
       <ErrorNote error={error} onRetry={() => void reload()} />
+      {notice ? (
+        <div style={{ marginBottom: 12 }}>
+          <Banner
+            tone="ok"
+            title={notice}
+            action={
+              <button type="button" className="btn btn-sm btn-quiet" onClick={() => setNotice(null)}>
+                知道了
+              </button>
+            }
+          />
+        </div>
+      ) : null}
 
       {accounts === null ? (
         <div className="stack" style={{ gap: 10 }}>
@@ -558,7 +593,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
         <Empty
           title={spec.emptyTitle}
           action={
-            <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
+            <button type="button" className="btn btn-primary" onClick={() => openAdd(false)}>
               <Icon name="plus" size={14} />
               添加 {spec.title} 账号
             </button>
@@ -580,7 +615,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                 refreshing={working}
                 onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
                 onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => setAdding(true)}
+                onRelogin={() => openAdd(true)}
                 onRemove={() => void remove(a)}
                 onRefresh={
                   spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
@@ -610,7 +645,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                 onOpen={() => setSelectedId(a.id)}
                 onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
                 onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => setAdding(true)}
+                onRelogin={() => openAdd(true)}
                 onRemove={() => void remove(a)}
                 onRefresh={
                   spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
@@ -661,7 +696,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                 refreshing={working}
                 onOpen={() => setSelectedId(a.id)}
                 onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onRelogin={() => setAdding(true)}
+                onRelogin={() => openAdd(true)}
                 onRemove={() => void remove(a)}
                 onRefresh={
                   spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
@@ -686,7 +721,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                   lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
                   refreshing={working}
                   onOpen={() => setSelectedId(a.id)}
-                  onRelogin={() => setAdding(true)}
+                  onRelogin={() => openAdd(true)}
                   onRefresh={spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined}
                 />
               ) : (
@@ -697,7 +732,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                   lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
                   refreshing={working}
                   onOpen={() => setSelectedId(a.id)}
-                  onRelogin={() => setAdding(true)}
+                  onRelogin={() => openAdd(true)}
                   onRefresh={spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined}
                 />
               ),
@@ -717,7 +752,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
                 disabled={disabled}
                 onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
                 onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => setAdding(true)}
+                onRelogin={() => openAdd(true)}
                 onRemove={() => void remove(a)}
                 onRefreshQuota={spec.api.refreshQuota ? () => void run(() => spec.api.refreshQuota!(a.id)) : undefined}
                 onMediaOverride={
@@ -743,7 +778,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
           }}
           onRelogin={() => {
             setSelectedId(null);
-            setAdding(true);
+            openAdd(true);
           }}
           onRemove={async () => {
             await remove(selectedAccount);
@@ -774,7 +809,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
           }}
           onRelogin={() => {
             setSelectedId(null);
-            setAdding(true);
+            openAdd(true);
           }}
           onRemove={async () => {
             await remove(selectedAccount);
@@ -804,7 +839,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
             }}
             onRelogin={() => {
               setSelectedId(null);
-              setAdding(true);
+              openAdd(true);
             }}
             onRemove={async () => {
               await remove(selectedAccount);
@@ -829,7 +864,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
             }}
             onRelogin={() => {
               setSelectedId(null);
-              setAdding(true);
+              openAdd(true);
             }}
             onRemove={async () => {
               await remove(selectedAccount);
@@ -876,9 +911,11 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
       {adding ? (
         <AddModal
           spec={spec}
+          reauth={reauth}
           onClose={() => setAdding(false)}
           onAdded={async () => {
             setAdding(false);
+            setNotice(reauth ? `${spec.title} 账号已重新授权。` : `${spec.title} 账号已添加。`);
             await reload();
           }}
         />
@@ -1041,7 +1078,18 @@ function AccountRow({
 
 type Mode = "oauth" | "cli" | "paste" | "apikey";
 
-export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () => void; onAdded: () => Promise<void> }) {
+export function AddModal({
+  spec,
+  onClose,
+  onAdded,
+  reauth,
+}: {
+  spec: Spec;
+  onClose: () => void;
+  onAdded: () => Promise<void>;
+  /** 从卡片上的「重新授权」打开：标题照实说，流程和添加一样（凭证按账号合并）。 */
+  reauth?: boolean;
+}) {
   const canOauth = (!!spec.api.loginStart && !!spec.listen) || !!spec.prepareOauth;
   const canCli = !!spec.api.importLocal;
   const [mode, setMode] = useState<Mode>(canOauth ? "oauth" : canCli ? "cli" : "paste");
@@ -1175,7 +1223,7 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
 
   return (
     <Modal
-      title={`添加 ${spec.title} 账号`}
+      title={reauth ? `重新授权 ${spec.title} 账号` : `添加 ${spec.title} 账号`}
       subtitle={spec.addSubtitle}
       onClose={onClose}
       footer={
@@ -1280,7 +1328,7 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
               }
             >
               {working ? <Spinner /> : <Icon name="download" size={13} />}
-              {working ? "正在导入并同步用量…" : spec.cliTab.replace("从本机 ", "从本机导入")}
+              {working ? "正在导入并同步用量…" : "导入"}
             </button>
           ) : null}
           {mode === "paste" ? (
@@ -1311,7 +1359,8 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
                 })
               }
             >
-              添加 API Key
+              {working ? <Spinner /> : null}
+              {working ? "正在校验…" : "添加 API Key"}
             </button>
           ) : null}
         </>
@@ -1323,7 +1372,7 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
             [
               ...(canOauth ? [["oauth", "授权登录"] as [Mode, string]] : []),
               ...(canCli ? [["cli", spec.cliTab] as [Mode, string]] : []),
-              ["paste", "粘贴 token"],
+              ["paste", "粘贴凭证"],
               ...(spec.apiKeyHint && spec.api.addApiKey ? [["apikey", "API Key"] as [Mode, string]] : []),
             ] as Array<[Mode, string]>
           ).map(([id, label]) => (
@@ -1368,12 +1417,13 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
               ) : (
               <>
                 <p className="muted" style={{ margin: 0 }}>
-                  本机 54545 端口被占着，没法自动收回调。浏览器跳到打不开的 localhost:54545 之后，把地址栏整条复制过来。
+                  本机 {spec.callbackPort ?? 54545} 端口被占着，没法自动收回调。浏览器跳到打不开的 localhost:
+                  {spec.callbackPort ?? 54545} 之后，把地址栏整条复制过来。
                 </p>
                 <textarea
                   className="textarea mono"
                   rows={3}
-                  placeholder="http://localhost:54545/callback?code=…&state=…"
+                  placeholder={spec.callbackExample ?? "http://localhost:54545/callback?code=…&state=…"}
                   value={callback}
                   onChange={(e) => setCallback(e.target.value)}
                   spellCheck={false}
@@ -1416,7 +1466,7 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
                     正在等待浏览器完成 {oauthProvider === "Github" ? "GitHub" : "Google"} 授权…
                   </p>
                   <p className="faint tiny" style={{ margin: "2px 0 0" }}>
-                    授权成功后浏览器提示“打开 Nexus”时点击确认，系统将全自动完成绑定。
+                    浏览器问「要打开 Nexus 吗」时点「打开」，回到这里就完成了。
                   </p>
                 </div>
               </div>
@@ -1429,8 +1479,7 @@ export function AddModal({ spec, onClose, onAdded }: { spec: Spec; onClose: () =
                 }}
               >
                 <p className="muted tiny" style={{ margin: 0, lineHeight: 1.5 }}>
-                  <strong>自动授权：</strong>浏览器登录后若弹出“要打开 Nexus 吗？”，请点击<strong>「打开 Nexus」</strong>。<br />
-                  <strong>备用方式：</strong>若未自动打开，可复制浏览器跳转后地址栏中的链接粘贴到下方：
+                  没弹出来的话，把跳转后地址栏里的链接贴到下面。
                 </p>
               </div>
               <textarea
