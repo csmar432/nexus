@@ -10,7 +10,7 @@ use crate::model::{AntigravityAccount, AntigravityActiveInfo, AntigravitySwitchO
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use nexus_core::{AppError, Result};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -357,11 +357,11 @@ fn restart_antigravity_app() {
 fn launch_antigravity_app() {
     #[cfg(target_os = "macos")]
     {
-        if Path::new("/Applications/Antigravity.app").exists() {
+        if std::path::Path::new("/Applications/Antigravity.app").exists() {
             let _ = std::process::Command::new("open")
                 .args(["-a", "/Applications/Antigravity.app"])
                 .spawn();
-        } else if Path::new("/Applications/Antigravity IDE.app").exists() {
+        } else if std::path::Path::new("/Applications/Antigravity IDE.app").exists() {
             let _ = std::process::Command::new("open")
                 .args(["-a", "/Applications/Antigravity IDE.app"])
                 .spawn();
