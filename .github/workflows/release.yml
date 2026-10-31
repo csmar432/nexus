@@ -1,8 +1,8 @@
 name: release
 
 # 推一个 `v*` 标签就发一版：两平台构建、签名（有证书时）、生成清单，全部上传到 GitHub Release。
-# 两平台代码签名齐全才是 stable，并生成应用内更新器读取的 `latest.json`；缺任一证书时发布为
-# GitHub prerelease，只有手工安装包，没有 `latest.json`，不会污染 `/releases/latest`。
+# 应用内更新器读的 `latest.json` 也在同一个 Release 里，通过
+# `https://github.com/<owner>/<repo>/releases/latest/download/latest.json` 拿到最新一版。
 on:
   push:
     tags: ["v*"]
@@ -325,25 +325,29 @@ jobs:
       - name: 创建或更新 GitHub Release
         shell: bash
         run: |
+          is_prerelease=false
+          if [[ "$RELEASE_VERSION" =~ - ]]; then
+            is_prerelease=true
+          fi
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" release-output/* --clobber
-            if [[ "$SIGNED" == "true" ]]; then
-              gh release edit "$RELEASE_TAG" --prerelease=false --latest
-            else
+            if [[ "$is_prerelease" == "true" ]]; then
               gh release edit "$RELEASE_TAG" --prerelease --latest=false
+            else
+              gh release edit "$RELEASE_TAG" --prerelease=false --latest
             fi
-          elif [[ "$SIGNED" == "true" ]]; then
-            gh release create "$RELEASE_TAG" \
-              release-output/* \
-              --target "$GITHUB_SHA" \
-              --title "Nexus v${RELEASE_VERSION}" \
-              --notes-file release-notes.md \
-              --latest
-          else
+          elif [[ "$is_prerelease" == "true" ]]; then
             gh release create "$RELEASE_TAG" \
               release-output/* \
               --target "$GITHUB_SHA" \
               --title "Nexus v${RELEASE_VERSION}" \
               --notes-file release-notes.md \
               --prerelease
+          else
+            gh release create "$RELEASE_TAG" \
+              release-output/* \
+              --target "$GITHUB_SHA" \
+              --title "Nexus v${RELEASE_VERSION}" \
+              --notes-file release-notes.md \
+              --latest
           fi
