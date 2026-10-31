@@ -1,2 +1,1 @@
-[build]
-build-dir = "target"
+# 构建缓存统一由 ~/.cargo/config.toml 指到 Vault，这里不再覆盖。
