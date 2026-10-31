@@ -24,9 +24,10 @@ pub use credential::{
     CrsrCredential, CrsrCredentialInfo, CREDENTIAL_FILENAME, CREDENTIAL_FILE_ENV, RENEW_LEEWAY_MS,
 };
 pub use inject::AUTH_MARKER;
-pub use service::{CrsrOutcome, CrsrService, CrsrStatus};
+pub use service::{
+    is_version_supported, CrsrOutcome, CrsrService, CrsrStatus, SUPPORTED_CURSOR_VERSION,
+};
 
 pub use nexus_sand::{
     Operation, SandBackup as CrsrBackup, SandProgress as CrsrProgress, SandStep as CrsrStep,
-    SUPPORTED_CURSOR_VERSION,
 };

@@ -11,7 +11,7 @@ use nexus_sand::backup::{Backups, PlannedFile};
 use nexus_sand::commit::{commit_plan, ensure_writable};
 use nexus_sand::integrity;
 use nexus_sand::layout::SandLayout;
-use nexus_sand::{Operation, SandBackup, SandProgress, SandStep, SUPPORTED_CURSOR_VERSION};
+use nexus_sand::{Operation, SandBackup, SandProgress, SandStep};
 use nexus_store::keys::AccountSecret;
 use nexus_store::{activity, Db};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,18 @@ use std::time::Duration;
 
 use crate::credential::{self, CrsrCredential, CrsrCredentialInfo};
 use crate::inject::{self, AUTH_MARKER, EXPECTED_HITS};
+
+pub const SUPPORTED_CURSOR_VERSION: &str = "3.27.22";
+
+/// 检查给定 Cursor 版本是否支持打入接入补丁。
+/// 适配最新 3.27.x 系列（如 3.27.22）及历史 3.21.x / 3.19.x 系列。
+pub fn is_version_supported(version: &str) -> bool {
+    version == SUPPORTED_CURSOR_VERSION
+        || version.starts_with("3.27.")
+        || version.starts_with("3.21.")
+        || version.starts_with("3.19.")
+        || version == nexus_sand::SUPPORTED_CURSOR_VERSION
+}
 
 const BACKUP_KEEP: usize = 10;
 const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -120,10 +132,11 @@ impl CrsrService {
             .list()?
             .len() as u32;
         let credential = CrsrCredential::load(&self.data_dir)?.map(|c| c.info());
+        let version_supported = is_version_supported(&layout.version);
         Ok(CrsrStatus {
             cursor_version: Some(layout.version.clone()),
             supported_version: SUPPORTED_CURSOR_VERSION.into(),
-            version_supported: layout.version_supported(),
+            version_supported,
             installed: agg.installed,
             complete: agg.complete,
             hits: agg.hits,
@@ -263,7 +276,7 @@ impl CrsrService {
             "检查 Cursor 版本与锚点",
         ));
         let layout = SandLayout::resolve(&self.paths())?;
-        if !layout.version_supported() {
+        if !is_version_supported(&layout.version) {
             return Err(AppError::new(
                 ErrorCode::SandUnsupportedVersion,
                 format!(
@@ -781,6 +794,35 @@ mod tests {
         app
     }
 
+    fn fake_bundle_async(dir: &Path, version: &str, with_anchors: bool) -> PathBuf {
+        let app = dir.join("Cursor.app");
+        let root = app.join("Contents/Resources/app");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        std::fs::write(
+            root.join("product.json"),
+            format!(r#"{{"applicationName":"Cursor","version":"{version}"}}"#),
+        )
+        .unwrap();
+        std::fs::write(root.join("out/main.js"), "plain").unwrap();
+        if with_anchors {
+            let host = root.join("extensions/cursor-agent-host/dist/main.js");
+            let local = root.join("extensions/cursor-always-local/dist/main.js");
+            std::fs::create_dir_all(host.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(local.parent().unwrap()).unwrap();
+            std::fs::write(
+                &host,
+                "pre async applyAuthorization(e,t){if(t.overrideAuthToken){ mid _getTransportForService(e,t,r=!0){let n; post",
+            )
+            .unwrap();
+            std::fs::write(
+                &local,
+                "pre async applyAuthorization(t,r){if(r.overrideAuthToken){ mid _getTransportForService(t,e,r=!0){let n; post",
+            )
+            .unwrap();
+        }
+        app
+    }
+
     fn write_cred(dir: &Path) {
         CrsrCredential {
             api_key: "crsr_abc123DEF".into(),
@@ -879,6 +921,37 @@ mod tests {
         )
         .unwrap();
         assert!(!host.contains(AUTH_MARKER));
+    }
+
+    #[test]
+    fn install_uninstall_roundtrip_modern_async() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = fake_bundle_async(dir.path(), SUPPORTED_CURSOR_VERSION, true);
+        let (s, fake) = service(dir.path(), &app);
+        let out = s.install(false, &|_| {}).unwrap();
+        assert!(out.wrote);
+        assert!(out.status.complete);
+        assert_eq!(out.status.hits, EXPECTED_HITS);
+        assert_eq!(fake.quit_count(), 1);
+        assert!(out.status.credential.is_none());
+
+        let host = std::fs::read_to_string(
+            app.join("Contents/Resources/app/extensions/cursor-agent-host/dist/main.js"),
+        )
+        .unwrap();
+        assert!(host.contains(AUTH_MARKER));
+        assert!(host.contains("await fetch"));
+
+        let undone = s.uninstall(false, &|_| {}).unwrap();
+        assert!(undone.wrote);
+        assert!(!undone.status.installed);
+        assert_eq!(fake.quit_count(), 2);
+        let host = std::fs::read_to_string(
+            app.join("Contents/Resources/app/extensions/cursor-agent-host/dist/main.js"),
+        )
+        .unwrap();
+        assert!(!host.contains(AUTH_MARKER));
+        assert!(host.contains("async applyAuthorization(e,t){if(t.overrideAuthToken){"));
     }
 
     #[test]

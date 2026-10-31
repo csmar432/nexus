@@ -25,21 +25,27 @@ pub const VAR_DECLS: &[&str] = &[
     "var r,n,s,i,o,a,u,c,l,m,d,f;", // cursor-always-local/dist/main.js
 ];
 
-/// 匹配未打补丁的 applyAuthorization 函数头与变量声明。
+/// 匹配未打补丁的 applyAuthorization 函数头与后续判断（现代 async 风格，如 Cursor 3.27.x+）。
+static UNPATCHED_ASYNC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"async applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
+});
+
+/// 匹配已打补丁的 applyAuthorization（现代 async 风格）。
+static PATCHED_ASYNC_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"async applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?return\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
+});
+
+/// 匹配未打补丁的 applyAuthorization 函数头与变量声明（传统 generator 风格，如 Cursor 3.19.x - 3.21.x）。
 /// Capture 1: req param (如 `e` 或 `t`)
 /// Capture 2: opts param (如 `t` 或 `e`)
 /// Capture 3: 变量声明 (如 `var ...;`，若混淆变动则可能为空)
 /// Capture 4: 后续判断 `if(<opts>.overrideAuthToken){`
-static UNPATCHED_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+static UNPATCHED_GEN_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{return a\(this,void 0,void 0,function\*\(\)\{((?:var [^;]+;)?)(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
 });
 
-/// 匹配已打补丁的 applyAuthorization。
-/// Capture 1: req param
-/// Capture 2: opts param
-/// Capture 3: 变量声明
-/// Capture 4: 后续判断 `if(<opts>.overrideAuthToken){`
-static PATCHED_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
+/// 匹配已打补丁的 applyAuthorization（传统 generator 风格）。
+static PATCHED_GEN_AUTH_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"applyAuthorization\(([a-zA-Z0-9_$]+),([a-zA-Z0-9_$]+)\)\{return a\(this,void 0,void 0,function\*\(\)\{((?:var [^;]+;)?)/\*(?:CRSR|NEXUS)_AUTH_V1\*/[\s\S]*?return\}(if\([a-zA-Z0-9_$]+\.overrideAuthToken\)\{)").unwrap()
 });
 
@@ -70,6 +76,17 @@ pub fn patched(vars: &str) -> String {
     )
 }
 
+pub fn original_async() -> String {
+    "async applyAuthorization(e,t){if(t.overrideAuthToken){".to_string()
+}
+
+pub fn patched_async() -> String {
+    format!(
+        "async applyAuthorization(e,t){{{}if(t.overrideAuthToken){{",
+        auth_block_with_mode("e", true)
+    )
+}
+
 /// 这些 marker 出现 = Agent 面板已经不走原生 `agent.v1 Run`，或挂点已被占用。
 pub fn sand_conflict_reason(content: &str) -> Option<&'static str> {
     if content.contains("/*SAND_GROK_BOX_RELAY_AUTH_V1*/")
@@ -88,9 +105,11 @@ pub fn sand_conflict_reason(content: &str) -> Option<&'static str> {
 }
 
 /// 写入 applyAuthorization 的鉴权 JS 块。
+/// 支持 `is_async`: true 时生成 `await fetch`，false 时生成 `yield fetch`。
 /// 注意：绝不直接改写 __crsrReq.url，以防止 Connect-ES HTTP/2 出现 origin mismatch 崩溃。
-pub fn auth_block(req_var: &str) -> String {
+pub fn auth_block_with_mode(req_var: &str, is_async: bool) -> String {
     let req = req_var;
+    let kw = if is_async { "await" } else { "yield" };
     format!(
         concat!(
             "/*CRSR_AUTH_V1*/",
@@ -109,9 +128,9 @@ pub fn auth_block(req_var: &str) -> String {
             r#""com.roviix.nexus","crsr-agent-credential.json"));"#,
             r#"let __crsrCred;try{{__crsrCred=JSON.parse(__crsrFs.readFileSync(__crsrFile,"utf8"))}}catch(__crsrReadErr){{__crsrCred=null}}"#,
             r#"if(__crsrCred?.apiKey&&(!__crsrCred.accessToken||!__crsrCred.expiresAtMs||Date.now()>__crsrCred.expiresAtMs-12e4)){{"#,
-            r#"try{{const __crsrResp=yield fetch("https://api2.cursor.sh/auth/exchange_user_api_key","#,
+            r#"try{{const __crsrResp={kw} fetch("https://api2.cursor.sh/auth/exchange_user_api_key","#,
             r#"{{method:"POST",headers:{{"content-type":"application/json","authorization":"Bearer "+__crsrCred.apiKey}},"#,
-            r#"body:"{{}}"}}),__crsrBody=yield __crsrResp.json(),"#,
+            r#"body:"{{}}"}}),__crsrBody={kw} __crsrResp.json(),"#,
             r#"__crsrTok=__crsrBody&&(__crsrBody.accessToken||__crsrBody.access_token);"#,
             r#"if(__crsrTok){{__crsrCred.accessToken=__crsrTok;try{{const __crsrP=__crsrTok.split(".")[1],"#,
             r#"__crsrJ=JSON.parse(Buffer.from(__crsrP.replace(/-/g,"+").replace(/_/g,"/"),"base64").toString("utf8"));"#,
@@ -129,8 +148,13 @@ pub fn auth_block(req_var: &str) -> String {
             r#"if(!__crsrCred.accessToken)throw new Error("[CRSR_AUTH_TOKEN_MISSING] exchange failed");"#,
             r#"__crsrReq.header.set("Authorization",`Bearer ${{__crsrCred.accessToken}}`);return}}"#,
         ),
-        req = req
+        req = req,
+        kw = kw,
     )
+}
+
+pub fn auth_block(req_var: &str) -> String {
+    auth_block_with_mode(req_var, false)
 }
 
 /// 写入 _getTransportForService 的路由调度 JS 块。
@@ -163,44 +187,77 @@ pub fn transport_block(svc_var: &str) -> String {
 }
 
 pub fn count_hits(content: &str) -> u32 {
-    let auth = PATCHED_AUTH_RE.find_iter(content).count() as u32;
+    let auth_async = PATCHED_ASYNC_AUTH_RE.find_iter(content).count() as u32;
+    let auth_gen = PATCHED_GEN_AUTH_RE.find_iter(content).count() as u32;
     let transport = PATCHED_TRANSPORT_RE.find_iter(content).count() as u32;
-    auth + transport
+    auth_async + auth_gen + transport
 }
 
 pub fn count_anchors(content: &str) -> u32 {
-    let unpatched_auth = UNPATCHED_AUTH_RE.find_iter(content).count() as u32;
-    let patched_auth = PATCHED_AUTH_RE.find_iter(content).count() as u32;
+    let unpatched_auth_async = UNPATCHED_ASYNC_AUTH_RE.find_iter(content).count() as u32;
+    let patched_auth_async = PATCHED_ASYNC_AUTH_RE.find_iter(content).count() as u32;
+    let unpatched_auth_gen = UNPATCHED_GEN_AUTH_RE.find_iter(content).count() as u32;
+    let patched_auth_gen = PATCHED_GEN_AUTH_RE.find_iter(content).count() as u32;
     let unpatched_trans = UNPATCHED_TRANSPORT_RE.find_iter(content).count() as u32;
     let patched_trans = PATCHED_TRANSPORT_RE.find_iter(content).count() as u32;
-    unpatched_auth + patched_auth + unpatched_trans + patched_trans
+    unpatched_auth_async
+        + patched_auth_async
+        + unpatched_auth_gen
+        + patched_auth_gen
+        + unpatched_trans
+        + patched_trans
 }
 
 pub fn apply(content: &str) -> Option<String> {
     let mut hit = false;
     let mut text = content.to_string();
 
-    // 1. applyAuthorization
-    if UNPATCHED_AUTH_RE.is_match(&text) {
+    // 1. applyAuthorization: 优先匹配现代 async 形式，若无则匹配传统 generator 形式
+    if UNPATCHED_ASYNC_AUTH_RE.is_match(&text) {
         hit = true;
-        text = UNPATCHED_AUTH_RE
+        text = UNPATCHED_ASYNC_AUTH_RE
+            .replace_all(&text, |caps: &regex::Captures| {
+                let req = &caps[1];
+                let opts = &caps[2];
+                let suffix = &caps[3];
+                let block = auth_block_with_mode(req, true);
+                format!("async applyAuthorization({req},{opts}){{{block}{suffix}")
+            })
+            .into_owned();
+    } else if PATCHED_ASYNC_AUTH_RE.is_match(&text) {
+        let upgraded = PATCHED_ASYNC_AUTH_RE
+            .replace_all(&text, |caps: &regex::Captures| {
+                let req = &caps[1];
+                let opts = &caps[2];
+                let suffix = &caps[3];
+                let block = auth_block_with_mode(req, true);
+                format!("async applyAuthorization({req},{opts}){{{block}{suffix}")
+            })
+            .into_owned();
+        if upgraded != text {
+            hit = true;
+            text = upgraded;
+        }
+    } else if UNPATCHED_GEN_AUTH_RE.is_match(&text) {
+        hit = true;
+        text = UNPATCHED_GEN_AUTH_RE
             .replace_all(&text, |caps: &regex::Captures| {
                 let req = &caps[1];
                 let opts = &caps[2];
                 let vars = &caps[3];
                 let suffix = &caps[4];
-                let block = auth_block(req);
+                let block = auth_block_with_mode(req, false);
                 format!("applyAuthorization({req},{opts}){{return a(this,void 0,void 0,function*(){{{vars}{block}{suffix}")
             })
             .into_owned();
-    } else if PATCHED_AUTH_RE.is_match(&text) {
-        let upgraded = PATCHED_AUTH_RE
+    } else if PATCHED_GEN_AUTH_RE.is_match(&text) {
+        let upgraded = PATCHED_GEN_AUTH_RE
             .replace_all(&text, |caps: &regex::Captures| {
                 let req = &caps[1];
                 let opts = &caps[2];
                 let vars = &caps[3];
                 let suffix = &caps[4];
-                let block = auth_block(req);
+                let block = auth_block_with_mode(req, false);
                 format!("applyAuthorization({req},{opts}){{return a(this,void 0,void 0,function*(){{{vars}{block}{suffix}")
             })
             .into_owned();
@@ -252,9 +309,21 @@ pub fn remove(content: &str) -> Option<String> {
     let mut hit = false;
     let mut text = content.to_string();
 
-    if PATCHED_AUTH_RE.is_match(&text) {
+    if PATCHED_ASYNC_AUTH_RE.is_match(&text) {
         hit = true;
-        text = PATCHED_AUTH_RE
+        text = PATCHED_ASYNC_AUTH_RE
+            .replace_all(&text, |caps: &regex::Captures| {
+                let req = &caps[1];
+                let opts = &caps[2];
+                let suffix = &caps[3];
+                format!("async applyAuthorization({req},{opts}){{{suffix}")
+            })
+            .into_owned();
+    }
+
+    if PATCHED_GEN_AUTH_RE.is_match(&text) {
+        hit = true;
+        text = PATCHED_GEN_AUTH_RE
             .replace_all(&text, |caps: &regex::Captures| {
                 let req = &caps[1];
                 let opts = &caps[2];
@@ -326,6 +395,27 @@ mod tests {
     }
 
     #[test]
+    fn apply_remove_roundtrips_modern_async() {
+        let stock = format!(
+            "pre {} mid {} between _getTransportForService(t,e,r=!0){{let n; and _getTransportForService(e,t,r=!0){{let n; post",
+            original_async(),
+            "async applyAuthorization(t,r){if(r.overrideAuthToken){"
+        );
+        assert_eq!(count_anchors(&stock), 4);
+        assert_eq!(count_hits(&stock), 0);
+
+        let patched_all = apply(&stock).expect("should hit");
+        assert_eq!(count_hits(&patched_all), 4);
+        assert_eq!(count_anchors(&patched_all), 4);
+        assert!(sand_conflict_reason(&patched_all).is_none());
+
+        let back = remove(&patched_all).expect("should reverse");
+        assert_eq!(back, stock);
+        assert!(apply(&patched_all).is_none(), "idempotent");
+        assert!(remove(&stock).is_none());
+    }
+
+    #[test]
     fn sand_markers_are_a_conflict() {
         assert!(sand_conflict_reason("/*SAND_CLIENT_MODE_V1*/").is_some());
         assert!(sand_conflict_reason("/*SAND_GROK_BOX_RELAY_AUTH_V1*/").is_some());
@@ -342,16 +432,22 @@ mod tests {
             "function* g(e,t){{var n,r,o,s,i,a,l,c,u,d,m,p;{block}if(t.overrideAuthToken){{}}}}",
             block = auth_block("e")
         );
+        let src_auth_async = format!(
+            "async function g(e,t){{{block}if(t.overrideAuthToken){{}}}}",
+            block = auth_block_with_mode("e", true)
+        );
         let src_transport = format!(
             "class Dummy {{ _getTransportForService(t,e,r=!0){{{block}let n;}} }}",
             block = transport_block("t")
         );
         let dir = tempfile::tempdir().unwrap();
         let file_auth = dir.path().join("auth.js");
+        let file_auth_async = dir.path().join("auth_async.js");
         let file_trans = dir.path().join("transport.js");
         std::fs::write(&file_auth, src_auth).unwrap();
+        std::fs::write(&file_auth_async, src_auth_async).unwrap();
         std::fs::write(&file_trans, src_transport).unwrap();
-        for f in [&file_auth, &file_trans] {
+        for f in [&file_auth, &file_auth_async, &file_trans] {
             let out = std::process::Command::new(&node)
                 .args(["--check", f.to_str().unwrap()])
                 .output()

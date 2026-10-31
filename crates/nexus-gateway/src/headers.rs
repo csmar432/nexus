@@ -27,7 +27,7 @@ pub const SAND_BOX_NAMESPACE: &str = "prod";
 /// `ERROR_GPT_4_VISION_PREVIEW_RATE_LIMIT` + "Update Required: Your version of Cursor is
 /// no longer supported"——错误码和真实原因毫无关系，照着它排障会一路跑偏。停在 2.6.22 时
 /// `ide` 这条通道整条是死的，且和账号、模型、请求内容都无关。
-pub const IDE_CLIENT_VERSION: &str = "3.19.7";
+pub const IDE_CLIENT_VERSION: &str = "3.27.22";
 pub const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
 
 /// 一次请求要带的全部头。用 Vec 而不是 map，是为了迭代顺序可预测（日志、测试都省心）。

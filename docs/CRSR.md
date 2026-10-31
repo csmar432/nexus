@@ -1,7 +1,7 @@
 # CRSR 通道 · 设计与决策记录
 
-> 状态：**锚点适配 Cursor 3.19.13**，两处 `applyAuthorization`（`cursor-agent-host` 与
-> `cursor-always-local`）上 apply / remove 往返幂等，注入体过 `node --check`。版本不等一律拒装。
+> 状态：**锚点适配 Cursor 最新版本 3.27.22（并兼容 3.19.x / 3.21.x）**，两处 `applyAuthorization`（`cursor-agent-host` 与
+> `cursor-always-local`）及两处 `_getTransportForService` 上 apply / remove 往返幂等，注入体过 `node --check`。支持现代原生 async 及历史 generator 语法双模。版本不等一律拒装。
 >
 > 这条通道和 [Sand](./SAND.md) 一样，是对 `ARCHITECTURE.md §1.2`「不改 Cursor 的字节」的**有意反转**。
 > 两条补丁占同一个挂点、互相拒绝同时安装。
@@ -75,10 +75,7 @@ nexus-crsr
 
 ### 4.2 版本护栏
 
-锚点是逐字节匹配的字符串，含 `applyAuthorization` 的方法前缀、那一行变量声明、以及
-`if(t.overrideAuthToken){`。3.19.13 上两个 bundle 的变量声明顺序不同（`var n,r,o,s,…` 与
-`var n,r,s,o,…`），两条都认。版本不是适配版本时报「等待适配」而不是「失败」——
-数字不对的后果是**拒装**，不是装坏。
+挂点匹配 `applyAuthorization` 的方法签名与后续判断 `if(overrideAuthToken){`。在 Cursor 3.27.x+ 最新版本中，上游采用现代 Node.js 原生 `async applyAuthorization(...)`，注入块相应采用 `await fetch`；历史版本（3.19.x - 3.21.x）则使用 TypeScript generator 辅助转译，注入块使用 `yield fetch`。两套语法与声明顺序双模支持，确保升级平滑。版本在适配支持列表外时报「等待适配」而不是「失败」——数字不对的后果是**拒装**，不是装坏。
 
 ### 4.3 与 Sand 互斥
 
