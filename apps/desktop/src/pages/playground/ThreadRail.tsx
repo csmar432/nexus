@@ -2,17 +2,64 @@
  * 左栏：这一类的会话列表（新的在上），头上一个「新建」和一个搜索框。
  *
  * 种类不在这里切——对话 / 图片是侧栏里游乐场下面的两个子项，这一栏只管一种。
- * 列表行两行：标题（没有就按种类给占位）和相对时间在一行，第二行是最后一条消息的开头；
+ * 列表按天分段（今天 / 昨天 / 7 天内 / 30 天内 / 某月），段头吸顶；段里的时间只用一种写法：
+ * 今天和昨天是钟点，这一周是星期，再早是日期。以前「2 分钟前」「18 天前」「2026/9/16」
+ * 混在一列等宽字里，一眼扫下去全是噪音。
+ * 行两行：标题和时间一行，第二行是最后一条消息的开头；只有一条网关报错的会话，第二行写成
+ * 一行淡红的错因，不把「[网关错误] ERROR_…」原样摊出来。
  * 图片会话左边多一枚封面缩略图 —— 一排「画只猫」「画只狗」光靠文字认不出来。
  * 删除藏在 hover 里、两步确认：列表不该常驻一排红叉。
  */
 import { useMemo, useState } from "react";
 import { imageSrc, type Kind, type ThreadSummary } from "../../ipc/playground";
-import { timeAgo } from "../../ui/format";
 import { Icon, Spinner } from "../../ui/primitives";
 import { PgIcon } from "./PgIcon";
 import { useRun } from "./runs";
 import { plainPreview, threadTitle } from "./target";
+
+const DAY_MS = 86_400_000;
+const WEEKDAYS = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+/** 网关在流里报错时追加进正文的那一段的开头（见 nexus-gateway 的 `Serializer::error`）。 */
+const GATEWAY_ERROR = "[网关错误]";
+
+function startOfToday(now: number): number {
+  const d = new Date(now);
+  d.setHours(0, 0, 0, 0);
+  return d.getTime();
+}
+
+/** 这条会话落在哪一段。列表已经是新的在上，相邻的同段并成一组即可。 */
+function sectionOf(ms: number, today: number, now: number): { key: string; label: string } {
+  if (!Number.isFinite(ms) || ms >= today) return { key: "today", label: "今天" };
+  if (ms >= today - DAY_MS) return { key: "yesterday", label: "昨天" };
+  if (ms >= today - 6 * DAY_MS) return { key: "week", label: "7 天内" };
+  if (ms >= today - 29 * DAY_MS) return { key: "month", label: "30 天内" };
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = d.getMonth() + 1;
+  return { key: `${y}-${m}`, label: y === new Date(now).getFullYear() ? `${m} 月` : `${y} 年 ${m} 月` };
+}
+
+/** 行尾的时间：今天、昨天写钟点，这一周写星期，再早写日期（跨年带年份）。 */
+function rowTime(ms: number, today: number, now: number): string {
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  if (ms >= today - DAY_MS) {
+    return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  }
+  if (ms >= today - 6 * DAY_MS) return WEEKDAYS[d.getDay()] ?? "";
+  const md = `${d.getMonth() + 1}/${d.getDate()}`;
+  return d.getFullYear() === new Date(now).getFullYear() ? md : `${d.getFullYear()}/${md}`;
+}
+
+/** 第二行：正文开头；只剩网关报错时给出错因，让行自己说「这次没成」。 */
+function previewOf(preview: string | null | undefined): { text: string; error: string | null } {
+  const p = preview ?? "";
+  const at = p.indexOf(GATEWAY_ERROR);
+  if (at < 0) return { text: p ? plainPreview(p) : "", error: null };
+  const error = p.slice(at + GATEWAY_ERROR.length).trim();
+  return { text: plainPreview(p.slice(0, at)), error: error || "请求失败" };
+}
 
 export function ThreadRail({
   kind,
@@ -35,6 +82,22 @@ export function ThreadRail({
     const kw = q.trim().toLowerCase();
     return (threads ?? []).filter((t) => !kw || threadTitle(t.title, t.kind).toLowerCase().includes(kw) || (t.preview ?? "").toLowerCase().includes(kw) || t.model.toLowerCase().includes(kw));
   }, [threads, q]);
+  const sections = useMemo(() => {
+    const now = Date.now();
+    const today = startOfToday(now);
+    const out: { key: string; label: string; items: { t: ThreadSummary; time: string }[] }[] = [];
+    for (const t of shown) {
+      const ms = Date.parse(t.updatedAt);
+      const s = sectionOf(ms, today, now);
+      let last = out[out.length - 1];
+      if (!last || last.key !== s.key) {
+        last = { ...s, items: [] };
+        out.push(last);
+      }
+      last.items.push({ t, time: rowTime(ms, today, now) });
+    }
+    return out;
+  }, [shown]);
 
   return (
     <aside className="pg-rail">
@@ -90,20 +153,51 @@ export function ThreadRail({
                   : "还没有出过图，右边描述一下画面。"}
           </p>
         ) : (
-          shown.map((t) => <Row key={t.id} t={t} on={t.id === selectedId} onSelect={() => onSelect(t.id)} onDelete={() => onDelete(t.id)} />)
+          sections.map((s) => (
+            <div key={s.key} className="pg-rail-sect" role="group" aria-label={s.label}>
+              <div className="pg-rail-sect-head" aria-hidden>
+                {s.label}
+              </div>
+              {s.items.map(({ t, time }) => (
+                <Row key={t.id} t={t} time={time} on={t.id === selectedId} onSelect={() => onSelect(t.id)} onDelete={() => onDelete(t.id)} />
+              ))}
+            </div>
+          ))
         )}
       </div>
     </aside>
   );
 }
 
-function Row({ t, on, onSelect, onDelete }: { t: ThreadSummary; on: boolean; onSelect: () => void; onDelete: () => Promise<void> }) {
+function Row({
+  t,
+  time,
+  on,
+  onSelect,
+  onDelete,
+}: {
+  t: ThreadSummary;
+  time: string;
+  on: boolean;
+  onSelect: () => void;
+  onDelete: () => Promise<void>;
+}) {
   const [armed, setArmed] = useState(false);
   const [busy, setBusy] = useState(false);
   const run = useRun(t.id);
   const title = threadTitle(t.title, t.kind);
-  const live = run && !run.done;
-  const sub = live ? (t.kind === "chat" ? "生成中…" : t.kind === "video" ? "生成视频中…" : "出图中…") : t.kind === "chat" ? (t.preview ? plainPreview(t.preview) : `${t.messageCount} 条`) : t.model;
+  const live = Boolean(run && !run.done);
+  const preview = t.kind === "chat" ? previewOf(t.preview) : null;
+  const failed = !live && Boolean(preview && !preview.text && preview.error);
+  const sub = live
+    ? t.kind === "chat"
+      ? "生成中…"
+      : t.kind === "video"
+        ? "生成视频中…"
+        : "出图中…"
+    : preview
+      ? preview.text || preview.error || `${t.messageCount} 条消息`
+      : t.model;
 
   return (
     <div className={`pg-row${on ? " is-on" : ""}`} role="option" aria-selected={on}>
@@ -116,9 +210,9 @@ function Row({ t, on, onSelect, onDelete }: { t: ThreadSummary; on: boolean; onS
         <span className="pg-row-text">
           <span className="pg-row-line">
             <span className="pg-row-title truncate">{title}</span>
-            <span className="pg-row-time num">{timeAgo(t.updatedAt)}</span>
+            <span className="pg-row-time">{time}</span>
           </span>
-          <span className={`pg-row-sub truncate${live ? " is-live" : ""}`}>{sub}</span>
+          <span className={`pg-row-sub truncate${live ? " is-live" : failed ? " is-err" : ""}`}>{sub}</span>
         </span>
       </button>
       {armed ? (

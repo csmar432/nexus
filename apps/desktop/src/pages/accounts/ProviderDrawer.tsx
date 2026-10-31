@@ -155,7 +155,7 @@ export function ProviderDrawer({
             ping.ok ? (
               <div className="stack" style={{ gap: 6, padding: "8px 10px", borderRadius: 8, background: "var(--color-canvas)" }}>
                 <div className="row" style={{ justifyContent: "space-between", fontSize: 12 }}>
-                  <span className="strong" style={{ color: "var(--color-ok)" }}>
+                  <span className="strong" style={{ color: "var(--ok)" }}>
                     ✓ 连通正常 ({(ping.r.durationMs / 1000).toFixed(2)}s)
                   </span>
                   <span className="faint tiny mono">{ping.r.model}</span>

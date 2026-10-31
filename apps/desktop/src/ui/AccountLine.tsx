@@ -238,7 +238,10 @@ export function QuotaRows({
         <div key={g.groupName || gIdx} className="qc-group">
           {g.groupName ? (
             <div className="qc-group-head">
-              <span className="qc-group-title">{g.groupName}</span>
+              <span className={`qc-group-title${g.groupName.includes("Argon") ? " is-argon" : ""}`}>
+                {g.groupName.includes("Argon") ? <span className="qc-argon-star">✦</span> : null}
+                {g.groupName}
+              </span>
             </div>
           ) : null}
           <div className="qc-group-items">

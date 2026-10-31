@@ -103,7 +103,7 @@ export function KiroDrawer({
           ? "plan plan-team"
           : planLower.includes("free")
             ? "plan plan-free"
-            : "plan";
+            : "plan plan-free";
 
   const handleRefresh = async () => {
     if (refreshing) return;

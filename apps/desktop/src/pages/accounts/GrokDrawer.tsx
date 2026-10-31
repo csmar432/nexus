@@ -49,7 +49,7 @@ export function GrokDrawer({
         ? "plan plan-pro"
         : plan.toLowerCase().includes("free")
           ? "plan plan-free"
-          : "plan";
+          : "plan plan-free";
 
   const head = (
     <div className="dr-id">

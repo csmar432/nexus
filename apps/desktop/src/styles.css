@@ -614,6 +614,61 @@ h2 {
   font-size: 11.5px;
 }
 
+/* 组件里一直在用、样式表却没定义过的几个小工具类。缺一个，那一处就按浏览器默认样子渲染
+   （标题不加粗、行内控件不对齐、红字不红）。按设计系统补齐，放在 .row / .stack 之后，
+   `.row.gap-sm` 这类组合才压得过 .row 自己的间距。 */
+.strong {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.bold {
+  font-weight: 600;
+}
+
+.small,
+.text-sm {
+  font-size: 12px;
+}
+
+.text-bad {
+  color: var(--bad);
+}
+
+.text-faint {
+  color: var(--color-faint);
+}
+
+.font-mono {
+  font-family: var(--font-mono);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.items-center {
+  align-items: center;
+}
+
+.gap-sm {
+  gap: 6px;
+}
+
+/* 一个小小的运行状态：点 + 一个词。 */
+.live-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.live-pill.ok {
+  color: var(--ok);
+}
+
 .divider {
   height: 1px;
   background: var(--color-line);
@@ -771,6 +826,15 @@ h2 {
   border-radius: 7px;
 }
 
+/* 卡片角落、行内的小键：比 .btn-sm 再矮一档，和旁边的芯片同高。 */
+.btn-xs {
+  min-height: 24px;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 11.5px;
+  border-radius: 6px;
+}
+
 /* 纯图标按钮：正方形，边长等于同档的高度，跟旁边带字的键齐平。 */
 .btn-icon {
   padding: 0;
@@ -844,6 +908,17 @@ h2 {
 .select {
   height: var(--h-control);
   padding: 0 10px;
+}
+
+.select-fluid {
+  width: 100%;
+}
+
+/* 下拉菜单里那个筛选框：比常规控件矮一档。 */
+.input-sm {
+  height: var(--h-sm);
+  padding: 0 8px;
+  font-size: 12px;
 }
 
 .input:hover:not(:focus),
@@ -1145,6 +1220,12 @@ h2 {
   color: var(--info-text);
 }
 
+.tag-sm {
+  height: 18px;
+  padding: 0 5px;
+  font-size: 10.5px;
+}
+
 /* 健康度：有色圆点 + 一个词。比 .tag 轻，能领在一行元信息最前面。 */
 .health {
   display: inline-flex;
@@ -1200,8 +1281,9 @@ h2 {
   background: color-mix(in srgb, var(--warn) 14%, transparent);
 }
 
+/* 套餐色往墨色里调一点：亮色下变深、暗色下变浅，两边都读得清。 */
 .plan-premium {
-  color: #c084fc;
+  color: color-mix(in oklab, #a855f7 72%, var(--color-ink));
   border-color: color-mix(in srgb, #a855f7 40%, transparent);
   background: color-mix(in srgb, #a855f7 14%, transparent);
 }
@@ -1219,7 +1301,7 @@ h2 {
 }
 
 .plan-plus {
-  color: #38bdf8;
+  color: color-mix(in oklab, #0ea5e9 72%, var(--color-ink));
   border-color: color-mix(in srgb, #0ea5e9 40%, transparent);
   background: color-mix(in srgb, #0ea5e9 14%, transparent);
 }
@@ -1263,6 +1345,11 @@ h2 {
 .banner-ok {
   border-color: var(--accent-line);
   background: var(--accent-soft);
+}
+
+.banner-info {
+  border-color: color-mix(in srgb, var(--info) 28%, transparent);
+  background: color-mix(in srgb, var(--info) 8%, transparent);
 }
 
 .banner-dot {
@@ -1682,20 +1769,17 @@ h2 {
   color: var(--color-muted);
 }
 
-.agy-meter {
-  background: #10b981;
-}
-
+.agy-meter,
 .agy-meter.is-ok {
-  background: #10b981;
+  background: var(--ok);
 }
 
 .agy-meter.is-warn {
-  background: #f59e0b;
+  background: var(--warn);
 }
 
 .agy-meter.is-bad {
-  background: #ef4444;
+  background: var(--bad);
 }
 
 .qc-v.is-ok {
@@ -3005,6 +3089,12 @@ h2 {
   white-space: nowrap;
 }
 
+/* 最轻的一档：只有一圈发丝线，给地区、密钥尾号这种「顺带一提」的信息。 */
+.pill-quiet {
+  background: transparent;
+  color: var(--color-faint);
+}
+
 .pill-session {
   color: var(--info);
   border-color: rgba(99, 102, 241, 0.25);
@@ -3047,6 +3137,46 @@ h2 {
   background: var(--accent-soft);
 }
 
+.pill-argon {
+  color: #7c3aed;
+  border-color: rgba(139, 92, 246, 0.35);
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.12) 0%, rgba(99, 102, 241, 0.14) 100%);
+  font-weight: 650;
+  letter-spacing: 0.02em;
+  box-shadow: 0 1px 2px rgba(139, 92, 246, 0.08);
+}
+
+[data-theme="dark"] .pill-argon {
+  color: #c4b5fd;
+  border-color: rgba(167, 139, 250, 0.4);
+  background: linear-gradient(135deg, rgba(167, 139, 250, 0.2) 0%, rgba(129, 140, 248, 0.22) 100%);
+  box-shadow: 0 1px 4px rgba(139, 92, 246, 0.16);
+}
+
+.pill-client-active {
+  color: var(--ok);
+  border-color: rgba(16, 185, 129, 0.3);
+  background: rgba(16, 185, 129, 0.1);
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.ibtn-switch-client {
+  color: var(--color-ink-2);
+  transition: all 0.15s ease;
+}
+
+.ibtn-switch-client:hover {
+  color: var(--color-ink);
+  background: var(--wash-2);
+}
+
+.ibtn-switch-client.is-active {
+  color: var(--ok);
+}
+
 
 .qs {
   display: flex;
@@ -3056,13 +3186,19 @@ h2 {
 }
 
 .qs-grouped {
-  gap: 8px;
+  gap: 10px;
 }
 
 .qc-group {
   display: flex;
   flex-direction: column;
   gap: 4px;
+}
+
+.qc-group + .qc-group {
+  border-top: 1px dashed var(--color-hairline);
+  padding-top: 8px;
+  margin-top: 2px;
 }
 
 .qc-group-head {
@@ -3081,6 +3217,24 @@ h2 {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+.qc-group-title.is-argon {
+  color: #7c3aed;
+}
+
+[data-theme="dark"] .qc-group-title.is-argon {
+  color: #c4b5fd;
+}
+
+.qc-argon-star {
+  color: #8b5cf6;
+  font-size: 11px;
+  line-height: 1;
+}
+
+[data-theme="dark"] .qc-argon-star {
+  color: #a78bfa;
 }
 
 .qc-group-items {
@@ -3389,23 +3543,24 @@ h2 {
   margin-top: 4px;
 }
 
+/* 颜色全走语义 token：以前写死的 #ff8a96 / #ffc76b 是给暗底调的，亮色下浅粉、浅黄压在白卡上读不出来。 */
 .acct-alert.danger {
-  background: rgba(240, 72, 90, 0.12);
-  color: #ff8a96;
-  border: 1px solid rgba(240, 72, 90, 0.22);
+  background: var(--bad-soft);
+  color: var(--bad);
+  border: 1px solid color-mix(in srgb, var(--bad) 22%, transparent);
 }
 
 .acct-alert.warn {
-  background: rgba(245, 165, 36, 0.12);
-  color: #ffc76b;
-  border: 1px solid rgba(245, 165, 36, 0.22);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 22%, transparent);
 }
 
 .acct-alert .act {
   margin-left: auto;
   font-weight: 500;
   color: var(--color-ink);
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--wash-3);
   height: 22px;
   padding: 0 8px;
   border-radius: 4px;
@@ -3416,7 +3571,7 @@ h2 {
 }
 
 .acct-alert .act:hover {
-  background: rgba(255, 255, 255, 0.18);
+  background: color-mix(in srgb, var(--color-ink) 12%, transparent);
 }
 
 /* ── 统一账号控制栏（高内聚紧凑控制台） ────────────────────────────────── */
@@ -4629,6 +4784,18 @@ h2 {
   line-height: 1.55;
   white-space: pre-line;
   word-break: break-word;
+}
+
+/* 其它平台的抽屉把页脚包在 <footer class="dr-foot"> 里（删除键在前、脚注在后）：
+   排成和 Cursor 抽屉同一副样子 —— 左边脚注，右边删除。 */
+.dr-foot {
+  display: flex;
+  flex: 1;
+  flex-direction: row-reverse;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-width: 0;
 }
 
 /* 页脚左边那句「什么时候加的 · 来源」：脚注的亮度。 */
@@ -6009,6 +6176,11 @@ h2 {
 
 .modal-compact:has(.modal-foot) .modal-body {
   padding-bottom: 6px;
+}
+
+/* 脚和正文同一条右边线：按钮的右沿对齐上面一列控件。 */
+.modal-compact .modal-foot {
+  padding: 14px 24px 20px;
 }
 
 /* Mesh 对话框专用精致尺寸：440px，兼顾并发配置项与配对码视觉 */
@@ -7433,7 +7605,7 @@ h2 {
 }
 
 .chan-gw-sep {
-  color: var(--color-line-strong);
+  color: var(--line-strong);
   font-weight: 300;
 }
 
@@ -7473,7 +7645,7 @@ h2 {
 }
 
 .channel-card:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   box-shadow: var(--card-highlight), 0 8px 24px -10px rgba(0, 0, 0, 0.5);
   transform: translateY(-1.5px);
 }
@@ -7543,7 +7715,11 @@ h2 {
   border: 1px solid var(--color-line);
   line-height: 1.3;
   white-space: nowrap;
-  flex-shrink: 0;
+  /* 挤的时候先缩前缀、名字最后缩：Mesh 节点的前缀就是它的名字，名字被截成「家中台式机 (Ma…」最难认。 */
+  flex-shrink: 12;
+  min-width: 4ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .channel-prefix-pill {
@@ -7759,7 +7935,7 @@ h2 {
 
 .chan-share-btn:hover {
   color: var(--color-ink);
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   background: var(--color-surface);
 }
 
@@ -7886,13 +8062,13 @@ h2 {
   flex-direction: column;
   background: var(--color-surface);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   overflow: hidden;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
 }
 
 .gateway-stream-pod:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
 }
 
 .gsp-top-tier {
@@ -7953,23 +8129,24 @@ h2 {
   background: var(--color-canvas);
 }
 
+/* 只用变量：写死 #18181b 时，暗色下槽和侧栏一个颜色，开着的开关只剩一个白点。 */
 .gateway-pod-switch .switch::after {
   top: 1px;
   left: 1px;
   width: 12px;
   height: 12px;
-  background: #ffffff;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  background: var(--knob);
+  box-shadow: var(--knob-shadow);
 }
 
 .gateway-pod-switch .switch[aria-checked="true"] {
-  background: #18181b;
-  border-color: #18181b;
+  background: var(--color-ink);
+  border-color: transparent;
 }
 
 .gateway-pod-switch .switch[aria-checked="true"]::after {
   transform: translateX(12px);
-  background: #ffffff;
+  background: var(--color-paper);
 }
 
 .gsp-divider {
@@ -8010,8 +8187,8 @@ h2 {
   width: 4px;
   height: 4px;
   border-radius: 50%;
-  background: #10b981;
-  box-shadow: 0 0 0 2px color-mix(in srgb, #10b981 25%, transparent);
+  background: var(--ok);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--ok) 24%, transparent);
   animation: pulse-breathing 2s infinite ease-in-out;
 }
 
@@ -8056,152 +8233,46 @@ h2 {
   50% { opacity: 1; transform: scale(1.15); }
 }
 
-/* ============================================================
-   Nexus 2.0: 网关控制台弹窗 (Gateway Inspector Modal)
-   ============================================================ */
-.gateway-inspector {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  margin: -4px 0;
-}
-
-.ginsp-hero {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 14px;
-  border-radius: var(--radius-md);
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-}
-
-.ginsp-hero-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.ginsp-status-title {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--color-ink);
-}
-
-.ginsp-status-sub {
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
-.ginsp-section {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.ginsp-section-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.ginsp-section-title {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--color-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  margin: 0;
-}
-
-.ginsp-form-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 9px 12px;
-  border-radius: var(--radius-md);
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-}
-
-.ginsp-label {
-  font-size: 12px;
-  color: var(--color-ink);
-}
-
-.ginsp-control-group {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-}
-
-.ginsp-check-label {
+/* ── 本地网关弹窗 ─────────────────────────────────────────────────────────
+   compact 弹窗：标题下一行状态，正文三条设置（端口 / 随应用启动 / 口令），脚上取消 + 保存。
+   行样式就是设置页的 .opt，不另起一套。 */
+.gw-modal-state {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 11.5px;
-  color: var(--color-muted);
-  cursor: pointer;
-}
-
-.ginsp-key-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
-.ginsp-key-text {
-  font-size: 11.5px;
-  color: var(--color-ink);
-  letter-spacing: 0.04em;
-}
-
-.ginsp-notice {
-  font-size: 11.5px;
-  color: var(--accent);
-  padding: 3px 6px;
-}
-
-.ginsp-metrics-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 8px;
-}
-
-.ginsp-metric-box {
-  padding: 10px;
-  border-radius: var(--radius-md);
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  text-align: center;
-  gap: 2px;
-}
-
-.ginsp-metric-label {
-  font-size: 10.5px;
   color: var(--color-muted);
 }
 
-.ginsp-metric-val {
-  font-size: 16px;
-  font-weight: 600;
-  color: var(--color-ink);
-}
-
-.ginsp-metric-sub {
-  font-size: 9.5px;
+.gw-modal-state .mono {
   color: var(--color-faint);
 }
 
-.ginsp-loading, .ginsp-empty {
-  padding: 20px;
-  text-align: center;
-  color: var(--color-muted);
+.gw-modal-port {
+  width: 76px;
+}
+
+.gw-modal-port[aria-invalid="true"] {
+  border-color: var(--bad);
+}
+
+/* 亮出来的口令：一整行的井，长口令不截断，能直接选中。 */
+.gw-modal-key {
+  flex: 1;
+  min-width: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: var(--well-bg);
+  box-shadow: inset 0 0 0 1px var(--well-line);
   font-size: 12px;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.gw-modal-err {
+  margin-right: auto;
+  align-self: center;
+  font-size: 12px;
+  color: var(--bad);
 }
 
 /* ============================================================
@@ -8223,7 +8294,7 @@ h2 {
   max-width: 100vw;
   height: 100%;
   background: var(--color-surface);
-  border-left: 1px solid var(--color-line-strong);
+  border-left: 1px solid var(--line-strong);
   display: flex;
   flex-direction: column;
   box-shadow: -10px 0 30px rgba(0, 0, 0, 0.4);
@@ -8287,7 +8358,7 @@ h2 {
   padding: 10px 12px;
   background: var(--color-paper);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -8295,7 +8366,7 @@ h2 {
 }
 
 .act-card:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
 }
 
 .act-card.is-err {
@@ -8336,7 +8407,7 @@ h2 {
   padding: 10px 14px;
   background: var(--color-canvas);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
 }
 
 .cmd-search-icon {
@@ -8435,7 +8506,7 @@ h2 {
   gap: 8px;
   width: 100%;
   padding: 8px 14px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   border: 1px dashed var(--color-line);
   background: var(--color-surface);
   color: var(--color-muted);
@@ -8446,7 +8517,7 @@ h2 {
 }
 
 .undetected-toggle-btn:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   color: var(--color-ink);
   background: var(--color-paper);
 }
@@ -8549,7 +8620,7 @@ h2 {
 
 .share-intro-box {
   padding: 12px 14px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   background: var(--color-canvas);
   border: 1px solid var(--color-line);
   font-size: 13px;
@@ -8567,7 +8638,7 @@ h2 {
   align-items: center;
   justify-content: center;
   padding: 24px 16px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   background: var(--color-canvas);
   border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--color-line));
   margin: 12px 0;
@@ -8616,7 +8687,7 @@ h2 {
   align-items: flex-start;
   gap: 10px;
   padding: 10px 12px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   border: 1px solid var(--color-line);
   background: var(--color-canvas);
   cursor: pointer;
@@ -8624,7 +8695,7 @@ h2 {
 }
 
 .strategy-option:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   background: var(--color-surface);
 }
 
@@ -8649,7 +8720,7 @@ h2 {
   padding: 8px;
   background: var(--color-canvas);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
 }
 
 .composer-acc-item {
@@ -8723,7 +8794,7 @@ h2 {
 
 .pcf-pill:hover {
   color: var(--color-ink);
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   background: var(--color-surface);
 }
 
@@ -8854,7 +8925,7 @@ h2 {
 }
 
 .plaza-vendor-select:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
 }
 
 .p-unit {
@@ -8912,7 +8983,7 @@ h2 {
 }
 
 .model-card:hover {
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.04);
 }
 
@@ -9138,7 +9209,7 @@ h2 {
   align-items: center;
   justify-content: space-between;
   padding: 10px 14px;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   border: 1px solid var(--color-line);
   background: var(--color-canvas);
 }
@@ -9232,16 +9303,18 @@ h2 {
   background: rgba(0, 0, 0, 0.04);
 }
 
+/* 选中项和别处的分段控件一样用墨色。原来引的 --color-primary 没定义，落到兜底的蓝色上，
+   整个应用只有这里是蓝的。 */
 .pg-nav-pill.is-active {
   background: var(--color-surface, #ffffff);
-  color: var(--color-primary, #0969da);
+  color: var(--color-ink);
   font-weight: 600;
   border-color: rgba(0, 0, 0, 0.04);
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08), 0 1px 2px rgba(0, 0, 0, 0.04);
 }
 
 .pg-nav-pill.is-active svg {
-  stroke: var(--color-primary, #0969da);
+  stroke: currentColor;
 }
 
 :root[data-theme="dark"] .playground-nav-pill-wrap,
@@ -9265,14 +9338,14 @@ h2 {
 :root[data-theme="dark"] .pg-nav-pill.is-active,
 :root:not([data-theme="light"]) .pg-nav-pill.is-active {
   background: rgba(255, 255, 255, 0.15);
-  color: #38bdf8;
+  color: var(--color-ink);
   border-color: rgba(255, 255, 255, 0.1);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
 }
 
 :root[data-theme="dark"] .pg-nav-pill.is-active svg,
 :root:not([data-theme="light"]) .pg-nav-pill.is-active svg {
-  stroke: #38bdf8;
+  stroke: currentColor;
 }
 
 .pg-nav-pill-sep {
@@ -9319,7 +9392,7 @@ h2 {
   padding: 14px 18px;
   background: var(--color-surface);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   margin-bottom: 16px;
 }
 
@@ -9424,24 +9497,34 @@ h2 {
 .acct-channel-meta-row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  padding: 4px 0 2px;
+  min-width: 0;
+  padding: 2px 0 0;
   font-size: 11.5px;
+}
+.acct-channel-pill-box {
+  min-width: 0;
 }
 
 .acct-ch-capsule {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 2px 8px;
-  border-radius: 4px;
+  gap: 6px;
+  max-width: 100%;
+  min-width: 0;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
   background: var(--color-canvas);
   border: 1px solid var(--color-line);
 }
 
 .acct-ch-label {
+  flex: none;
   font-size: 11px;
   color: var(--color-muted);
+  white-space: nowrap;
 }
 
 .acct-ch-select {
@@ -9453,11 +9536,15 @@ h2 {
   outline: none;
   cursor: pointer;
   padding: 0;
+  min-width: 0;
+  text-overflow: ellipsis;
 }
 
 .acct-recent-activity {
+  flex: none;
   font-size: 11px;
-  color: var(--color-faint);
+  color: var(--ok);
+  white-space: nowrap;
 }
 
 /* ============================================================
@@ -9515,7 +9602,8 @@ h2 {
    ============================================================ */
 .ctiles {
   display: grid !important;
-  grid-template-columns: repeat(5, minmax(0, 1fr)) !important;
+  /* 七个客户端 + 「其他客户端」一共八张：两排四张，排满不留空位。 */
+  grid-template-columns: repeat(4, minmax(0, 1fr)) !important;
   gap: 12px !important;
   margin-bottom: 16px;
 }
@@ -9534,7 +9622,7 @@ h2 {
 }
 
 .ctile:hover:not(.is-active) {
-  border-color: var(--color-line-strong) !important;
+  border-color: var(--line-strong) !important;
   background: var(--color-paper) !important;
   transform: translateY(-1px) !important;
 }
@@ -9556,93 +9644,6 @@ h2 {
 .ctile.is-active .ctile-name {
   color: var(--color-ink) !important;
   font-weight: 650 !important;
-}
-
-.ctile-dot.is-ok {
-  background: #10b981 !important;
-  box-shadow: 0 0 0 2px color-mix(in srgb, #10b981 25%, transparent) !important;
-}
-
-.ctile-top {
-  display: flex !important;
-  align-items: center !important;
-  justify-content: space-between !important;
-  gap: 8px !important;
-  min-width: 0 !important;
-}
-
-.ctile-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  flex: 1;
-}
-
-.ctile-brand .toolcard-glyph {
-  flex: none;
-}
-
-.ctile-brand .ctile-name {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ctile-status-badge {
-  flex: none;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 999px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--color-ink-2);
-  line-height: 1.2;
-}
-
-.ctile-status-badge.is-ok {
-  background: color-mix(in srgb, #10b981 10%, transparent);
-  border-color: color-mix(in srgb, #10b981 25%, transparent);
-  color: #059669;
-}
-
-:root[data-theme="dark"] .ctile-status-badge.is-ok,
-:root:not([data-theme="light"]) .ctile-status-badge.is-ok {
-  color: #34d399;
-}
-
-.ctile-status-badge.is-warn {
-  background: color-mix(in srgb, #f59e0b 10%, transparent);
-  border-color: color-mix(in srgb, #f59e0b 25%, transparent);
-  color: #d97706;
-}
-
-:root[data-theme="dark"] .ctile-status-badge.is-warn,
-:root:not([data-theme="light"]) .ctile-status-badge.is-warn {
-  color: #fbbf24;
-}
-
-.ctile-status-badge.is-bad {
-  background: color-mix(in srgb, #ef4444 10%, transparent);
-  border-color: color-mix(in srgb, #ef4444 25%, transparent);
-  color: #dc2626;
-}
-
-:root[data-theme="dark"] .ctile-status-badge.is-bad,
-:root:not([data-theme="light"]) .ctile-status-badge.is-bad {
-  color: #f87171;
-}
-
-.ctile-status-badge.is-flat {
-  background: var(--color-surface);
-  border-color: var(--color-line);
-  color: var(--color-muted);
 }
 
 /* ============================================================
@@ -9675,6 +9676,11 @@ h2 {
   flex-direction: column;
   min-width: 0;
   gap: 12px;
+}
+
+/* 栏里已有 12px 的间距，标题下面别再叠一份：两栏的第一块离标题线一样远。 */
+.cpanel-inspector > .cpanel-section-title {
+  margin-bottom: 2px;
 }
 
 .cpanel-section-title {
@@ -9819,7 +9825,7 @@ h2 {
   padding: 14px;
   background: var(--color-surface);
   border: 1px solid var(--color-line);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius);
   margin-top: 10px;
   animation: page-in 0.15s ease;
 }
@@ -9906,17 +9912,18 @@ h2 {
   overflow-y: auto;
 }
 
+/* 反相主键（墨底纸字）：两套主题都成立，不写死 #18181b。 */
 .cfg-save-btn {
-  background: #18181b !important;
-  color: #ffffff !important;
-  border-color: #18181b !important;
+  background: var(--color-ink) !important;
+  color: var(--color-paper) !important;
+  border-color: var(--color-ink) !important;
   font-weight: 600;
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.12);
 }
 
 .cfg-save-btn:hover:not(:disabled) {
-  background: #27272a !important;
-  border-color: #27272a !important;
+  background: var(--color-ink-2) !important;
+  border-color: var(--color-ink-2) !important;
 }
 
 .cfg-dirty-badge {
@@ -9924,19 +9931,19 @@ h2 {
   align-items: center;
   gap: 6px;
   font-size: 11px;
-  color: #b45309;
+  color: var(--warn);
   font-weight: 500;
   padding: 2px 8px;
   border-radius: 999px;
-  background: color-mix(in srgb, #f59e0b 12%, transparent);
-  border: 1px solid color-mix(in srgb, #f59e0b 25%, transparent);
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in oklab, var(--warn) 25%, transparent);
 }
 
 .cfg-dirty-dot {
   width: 5px;
   height: 5px;
   border-radius: 50%;
-  background: #f59e0b;
+  background: var(--warn);
 }
 
 .cfg-synced-pill {
@@ -9948,16 +9955,18 @@ h2 {
   font-weight: 500;
 }
 
+/* 横幅里的主键反相：亮色里是墨色底白字，暗色里是近白底黑字。以前写死 #18181b，
+   暗色下是一块黑砖压在深底上。 */
 .banner .btn-primary {
-  background: #18181b !important;
-  color: #ffffff !important;
-  border-color: #18181b !important;
+  background: var(--color-ink) !important;
+  color: var(--color-paper) !important;
+  border-color: var(--color-ink) !important;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12) !important;
 }
 
 .banner .btn-primary:hover:not(:disabled) {
-  background: #27272a !important;
-  border-color: #27272a !important;
+  background: var(--color-ink-2) !important;
+  border-color: var(--color-ink-2) !important;
 }
 
 /* ============================================================
@@ -10008,16 +10017,16 @@ h2 {
 }
 
 .channels-new-btn {
-  background: #18181b !important;
-  color: #ffffff !important;
-  border-color: #18181b !important;
+  background: var(--color-ink) !important;
+  color: var(--color-paper) !important;
+  border-color: var(--color-ink) !important;
   font-weight: 600;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
 }
 
 .channels-new-btn:hover {
-  background: #27272a !important;
-  border-color: #27272a !important;
+  background: var(--color-ink-2) !important;
+  border-color: var(--color-ink-2) !important;
 }
 
 /* 卡片悬停设为默认胶囊 */
@@ -10042,7 +10051,7 @@ h2 {
 .pill-set-default-btn:hover {
   background: var(--color-surface);
   color: var(--color-ink);
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
 }
 
 /* 单行内联账号槽位 */
@@ -10078,16 +10087,16 @@ h2 {
   height: 6px;
   border-radius: 50%;
   flex: none;
-  background: #71717a;
+  background: var(--color-faint);
 }
 
 .chan-acc-dot.is-ok {
-  background: #10b981;
-  box-shadow: 0 0 0 2px color-mix(in srgb, #10b981 25%, transparent);
+  background: var(--ok);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--ok) 24%, transparent);
 }
 
 .chan-acc-dot.is-err {
-  background: #ef4444;
+  background: var(--bad);
 }
 
 .chan-acc-meter-wrap {
@@ -10108,7 +10117,7 @@ h2 {
 
 .chan-meter-fill {
   height: 100%;
-  background: #27272a;
+  background: var(--color-ink-2);
   border-radius: 99px;
 }
 
@@ -10173,7 +10182,7 @@ h2 {
   height: 100vh !important;
   max-height: 100vh !important;
   border-radius: 0 !important;
-  border-left: 1px solid var(--color-line-strong) !important;
+  border-left: 1px solid var(--line-strong) !important;
   box-shadow: -10px 0 32px rgba(15, 15, 25, 0.12) !important;
   animation: slideInRight 0.22s cubic-bezier(0.16, 1, 0.3, 1) !important;
   display: flex !important;
@@ -10293,7 +10302,7 @@ h2 {
   width: 12px;
   height: 12px;
   border-radius: 50%;
-  border: 1.5px solid var(--color-line-strong);
+  border: 1.5px solid var(--line-strong);
   flex: none;
 }
 
@@ -10357,7 +10366,7 @@ h2 {
   width: 15px;
   height: 15px;
   border-radius: 4px;
-  border: 1.5px solid var(--color-line-strong);
+  border: 1.5px solid var(--line-strong);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -10367,9 +10376,9 @@ h2 {
 }
 
 .composer-checkbox.is-on {
-  background: #18181b;
-  border-color: #18181b;
-  color: #ffffff;
+  background: var(--color-ink);
+  border-color: var(--color-ink);
+  color: var(--color-paper);
 }
 
 .composer-acc-email {
@@ -10385,7 +10394,7 @@ h2 {
 }
 
 .composer-del-btn {
-  color: #dc2626 !important;
+  color: var(--bad) !important;
   background: transparent !important;
   border: none !important;
   padding: 4px 8px !important;
@@ -10396,7 +10405,7 @@ h2 {
 }
 
 .composer-del-btn:hover {
-  background: #fff1f2 !important;
+  background: var(--bad-soft) !important;
 }
 
 /* ── 接入卡头部单行状态提示 (Inline Status Hint) ── */
@@ -10413,21 +10422,21 @@ h2 {
 }
 
 .cfg-inline-status-hint.is-bad {
-  background: rgba(220, 38, 38, 0.08);
-  color: #dc2626;
-  border: 1px solid rgba(220, 38, 38, 0.22);
+  background: var(--bad-soft);
+  color: var(--bad);
+  border: 1px solid color-mix(in oklab, var(--bad) 22%, transparent);
 }
 
 .cfg-inline-status-hint.is-warn {
-  background: rgba(217, 119, 6, 0.08);
-  color: #d97706;
-  border: 1px solid rgba(217, 119, 6, 0.22);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid color-mix(in oklab, var(--warn) 22%, transparent);
 }
 
 .cfg-inline-status-hint.is-ok {
-  background: rgba(16, 185, 129, 0.08);
-  color: #059669;
-  border: 1px solid rgba(16, 185, 129, 0.22);
+  background: color-mix(in oklab, var(--ok) 8%, transparent);
+  color: var(--ok);
+  border: 1px solid color-mix(in oklab, var(--ok) 22%, transparent);
 }
 
 .cfg-inline-status-hint.is-flat {
@@ -10512,15 +10521,15 @@ h2 {
 }
 
 .pill-tag.is-ok {
-  background: rgba(16, 185, 129, 0.1);
-  color: #059669;
-  border: 1px solid rgba(16, 185, 129, 0.2);
+  background: color-mix(in oklab, var(--ok) 10%, transparent);
+  color: var(--ok);
+  border: 1px solid color-mix(in oklab, var(--ok) 20%, transparent);
 }
 
 .pill-tag.is-warn {
-  background: rgba(245, 158, 11, 0.1);
-  color: #d97706;
-  border: 1px solid rgba(245, 158, 11, 0.2);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid color-mix(in oklab, var(--warn) 20%, transparent);
 }
 
 .chan-metric-sub {
@@ -10670,7 +10679,7 @@ h2 {
   padding: 16px 20px;
   border-radius: 10px;
   background: var(--color-surface);
-  border: 1px solid var(--color-line-strong);
+  border: 1px solid var(--line-strong);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
   cursor: pointer;
   user-select: all;
@@ -10684,9 +10693,10 @@ h2 {
 }
 
 .mesh-code-num {
-  font-size: 30px;
+  font-size: 21px;
   font-weight: 700;
-  letter-spacing: 0.18em;
+  letter-spacing: 0.08em;
+  white-space: nowrap;
   color: var(--color-ink);
   line-height: 1.1;
   font-variant-numeric: tabular-nums;
@@ -10853,11 +10863,11 @@ h2 {
 .mesh-code-input {
   width: 100%;
   height: 46px;
-  font-size: 22px;
+  font-size: 17px;
   font-weight: 700;
-  letter-spacing: 0.32em;
+  letter-spacing: 0.1em;
   text-align: center;
-  padding: 0 40px;
+  padding: 0 52px 0 14px;
   border-radius: 8px;
   border: 1.5px solid var(--line-strong);
   background: var(--color-surface);
@@ -10987,7 +10997,7 @@ h2 {
 
 .composer-input-field:focus {
   border-color: var(--accent) !important;
-  box-shadow: 0 0 0 2px var(--accent-wash) !important;
+  box-shadow: 0 0 0 2px var(--accent-soft) !important;
 }
 
 .composer-form-hint {
@@ -11086,7 +11096,7 @@ h2 {
 
 .try-model-trigger.is-open {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-wash);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .try-model-trigger-left {
@@ -11221,7 +11231,7 @@ h2 {
 }
 
 .try-model-item.is-selected {
-  background: var(--accent-wash);
+  background: var(--accent-soft);
 }
 
 .try-model-item.is-selected .try-model-item-name {
@@ -11279,7 +11289,7 @@ h2 {
 
 .try-prompt-card:focus-within {
   border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-wash);
+  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 .try-prompt-textarea {
@@ -11349,9 +11359,9 @@ h2 {
 .dialog-error {
   padding: 8px 12px;
   border-radius: 6px;
-  background: rgba(220, 38, 38, 0.08);
-  border: 1px solid rgba(220, 38, 38, 0.2);
-  color: #dc2626;
+  background: var(--bad-soft);
+  border: 1px solid color-mix(in oklab, var(--bad) 20%, transparent);
+  color: var(--bad);
   font-size: 12px;
 }
 
@@ -11470,7 +11480,7 @@ h2 {
 
 .rst-syslog-btn:hover {
   color: var(--color-ink);
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   background: var(--color-canvas);
 }
 
@@ -11563,15 +11573,15 @@ h2 {
 }
 
 .rst-status-badge.is-warn {
-  background: color-mix(in srgb, #f59e0b 12%, transparent);
-  color: #f59e0b;
-  border: 1px solid color-mix(in srgb, #f59e0b 28%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
 }
 
 .rst-status-badge.is-err {
-  background: color-mix(in srgb, #ef4444 12%, transparent);
-  color: #ef4444;
-  border: 1px solid color-mix(in srgb, #ef4444 28%, transparent);
+  background: var(--bad-soft);
+  color: var(--bad);
+  border: 1px solid color-mix(in srgb, var(--bad) 28%, transparent);
 }
 
 .rst-status-dot {
@@ -11583,15 +11593,14 @@ h2 {
 
 .rst-status-dot.is-ok {
   background: var(--accent);
-  box-shadow: 0 0 6px var(--accent);
 }
 
 .rst-status-dot.is-warn {
-  background: #f59e0b;
+  background: var(--warn);
 }
 
 .rst-status-dot.is-err {
-  background: #ef4444;
+  background: var(--bad);
 }
 
 .rst-model-row {
@@ -11854,7 +11863,7 @@ h2 {
 .ov-gw-settings-btn:hover {
   color: var(--color-ink);
   background: var(--color-canvas);
-  border-color: var(--color-line-strong);
+  border-color: var(--line-strong);
   box-shadow: 0 2px 5px rgba(0, 0, 0, 0.08);
   transform: translateY(-0.5px);
 }
@@ -11876,9 +11885,9 @@ h2 {
   font-size: 12px;
 }
 .cfg-notice-banner.is-warn {
-  background: rgba(245, 158, 11, 0.12);
-  border: 1px solid rgba(245, 158, 11, 0.3);
-  color: #fbbf24;
+  background: var(--warn-soft);
+  border: 1px solid color-mix(in oklab, var(--warn) 30%, transparent);
+  color: var(--warn);
 }
 
 /* ── 底座账号选择器 (BaseAccountPicker) ── */
@@ -11947,7 +11956,7 @@ h2 {
   max-width: 460px;
   z-index: 120;
   background: var(--color-paper);
-  border: 1px solid var(--color-line-strong);
+  border: 1px solid var(--line-strong);
   border-radius: 10px;
   box-shadow: 0 10px 32px rgba(0, 0, 0, 0.22);
   overflow: hidden;
@@ -12054,7 +12063,7 @@ h2 {
 .base-acc-current-badge {
   font-size: 11px;
   font-weight: 600;
-  color: var(--color-ok);
+  color: var(--ok);
   white-space: nowrap;
 }
 
@@ -12145,4 +12154,85 @@ h2 {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* ── Mesh 出借面板：隧道状态 + 已授权设备 ── */
+.mesh-lend-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 14px;
+  margin-bottom: 14px;
+}
+.mesh-lend-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.mesh-lend-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.mesh-lend-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+.mesh-lend-state.is-ok {
+  color: var(--ok);
+}
+.mesh-lend-state.is-bad {
+  color: var(--bad, #d14343);
+}
+.mesh-lend-fp {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--color-faint);
+  user-select: all;
+}
+.mesh-lend-err {
+  font-size: 11.5px;
+  color: var(--bad, #d14343);
+  line-height: 1.5;
+}
+.mesh-lend-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--color-line);
+}
+.mesh-lend-sub {
+  font-size: 11.5px;
+  color: var(--color-muted);
+  padding-top: 6px;
+}
+.mesh-lend-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.2fr) minmax(0, 1.6fr) auto;
+  align-items: center;
+  gap: 12px;
+  font-size: 12px;
+}
+.mesh-lend-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.mesh-lend-name {
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.mesh-lend-row-fp {
+  font-size: 10.5px;
+}
+.mesh-lend-row-meta {
+  font-size: 11.5px;
 }

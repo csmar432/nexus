@@ -192,6 +192,22 @@ if (!EMPTY) {
   msg(b, "user", "把下面这段话改写得更简洁：我们公司在过去的一年当中，一直都在持续不断地努力……");
   msg(b, "assistant", "过去一年，我们一直在努力。", { routed: "gpt-5.6-sol", usage: { promptTokens: 58, completionTokens: 12 }, durationMs: 1_930, ttftMs: 410 });
 
+  // 列表的分段与报错行：昨天 / 这周 / 30 天内 / 上个月各一条，两条只剩网关报错。
+  const e = thread("chat", "你是什么模型", "claude-sonnet-5", 26 * 3_600_000);
+  msg(e, "user", "你是什么模型？");
+  msg(e, "assistant", "我是 Claude Sonnet 5。有什么想让我帮忙的？");
+  const f = thread("chat", "绘制一个鹈鹕骑单车的 SVG 动画", "gemini-3.8-flash-high", 3 * 86_400_000);
+  msg(f, "user", "绘制一个鹈鹕骑单车的 SVG 动画");
+  msg(f, "assistant", "下面是一段可以直接运行的 **SVG** 动画代码，鹈鹕会一边蹬车一边眨眼。");
+  const g = thread("chat", "用一句话介绍你自己，并说明模型名", "gemini-4-argon", 19 * 86_400_000);
+  msg(g, "user", "用一句话介绍你自己，并说明模型名");
+  msg(g, "assistant", "\n\n[网关错误] Google Antigravity 上游返回 403：账号需要先在浏览器里完成验证", {
+    error: "Google Antigravity 上游返回 403：账号需要先在浏览器里完成验证",
+  });
+  const h = thread("chat", "Objective: build a visual explainer", "gpt-5.6-sol", 46 * 86_400_000);
+  msg(h, "user", "Objective: build a visual explainer of the Golden Gate Bridge.");
+  msg(h, "assistant", "\n\n[网关错误] 上游连接中断：error sending request", { error: "上游连接中断：error sending request" });
+
   const c = thread("image", "雨夜的东京街头，霓虹倒影", "gpt-image-1", 40 * 60_000);
   msg(c, "user", "雨夜的东京街头，霓虹倒影，电影感，35mm");
   const r1 = msg(c, "assistant", "", { durationMs: 18_400 });

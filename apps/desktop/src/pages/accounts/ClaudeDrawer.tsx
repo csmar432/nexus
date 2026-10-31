@@ -45,11 +45,11 @@ export function ClaudeDrawer({
     ? "plan pill-key"
     : plan.toLowerCase().includes("team")
       ? "plan plan-team"
-      : plan.toLowerCase().includes("pro")
-        ? "plan plan-pro"
-        : plan.toLowerCase().includes("free")
-          ? "plan plan-free"
-          : "plan";
+      : plan.toLowerCase().includes("max")
+        ? "plan plan-ultra"
+        : plan.toLowerCase().includes("pro")
+          ? "plan plan-pro"
+          : "plan plan-free";
 
   const head = (
     <div className="dr-id">

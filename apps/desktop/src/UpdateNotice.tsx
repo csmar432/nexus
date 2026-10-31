@@ -96,7 +96,7 @@ export function UpdateNotice() {
         {stage !== "installing" ? (
           <button
             type="button"
-            className="btn btn-sm btn-ghost"
+            className="btn btn-sm btn-quiet"
             disabled={stage === "downloading"}
             onClick={() => setDismissed(true)}
           >

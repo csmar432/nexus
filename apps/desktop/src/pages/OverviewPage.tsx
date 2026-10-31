@@ -169,14 +169,15 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
           </div>
           <div className="ov-kpi-bottom">
             <div className="ov-kpi-sub truncate">
-              {g ? (running ? `http://${g.running?.addr ?? "127.0.0.1"}` : `端口 :${g.settings?.port ?? 8694}`) : "加载中..."}
+              {g ? (running ? `http://${g.running?.addr ?? "127.0.0.1"}` : `端口 :${g.settings?.port ?? 8787}`) : "加载中..."}
               {g?.lane?.candidates?.length ? ` · ${g.lane.candidates.length} 号就绪` : ""}
             </div>
             <button
               type="button"
               className="ov-gw-settings-btn"
               onClick={() => setGatewayModalOpen(true)}
-              title="配置网关监听端口、访问口令与守护进程"
+              aria-label="网关设置"
+              data-tip="端口、口令、随应用启动"
             >
               <Icon name="settings" size={12} />
               <span>设置</span>

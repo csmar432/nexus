@@ -306,7 +306,9 @@
 .fw-grid-2 > .card,
 .mgrid > .card,
 .tools > .card,
-.stats > .card {
+.stats > .card,
+.ov-kpis-grid > .card,
+.channels-grid > .card {
   margin: 0;
 }
 
@@ -816,7 +818,7 @@
   font-size: 18px;
   font-weight: 700;
   letter-spacing: -0.02em;
-  color: #10b981;
+  color: var(--ok);
 }
 
 .ub-badge-right {
@@ -838,6 +840,18 @@
   flex-direction: column;
   padding: 14px 18px 8px;
   min-width: 0;
+}
+
+/* 图跟左栏一样高：绘图区不再钉死 128px，剩下的高度都给它，x 轴下面不再空出一大截。
+   y 轴和绘图区在同一行里一起拉伸，刻度仍然落在 0 / 50% / 100% 那三条线上。 */
+.usage-chart-wrap .ov-chart {
+  flex: 1;
+  grid-template-rows: minmax(128px, 1fr) auto;
+}
+
+.usage-chart-wrap .ov-chart .chart-y,
+.usage-chart-wrap .ov-chart .chart-plot {
+  height: auto;
 }
 
 .chart-legend {
@@ -2139,8 +2153,9 @@
 }
 
 .cselect.is-open .cselect-btn {
-  border-color: var(--color-focus, var(--accent));
-  box-shadow: 0 0 0 2px var(--color-focus-outer, rgba(99, 140, 255, 0.15));
+  border-color: var(--accent);
+  /* 和输入框聚焦同一圈主色淡光；原来的兜底是一圈蓝，边框却是绿的。 */
+  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
 .cselect-left {
@@ -2748,11 +2763,12 @@
   gap: 12px;
 }
 
+/* 图标占两行，右边名字一行、状态一行。 */
 .ctile {
-  display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: 11px;
   margin: 0;
   padding: 12px 14px;
   min-width: 0;
@@ -2772,18 +2788,18 @@
   transform: translateY(-1px);
 }
 
-.ctile-top {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
 .ctile .toolcard-glyph {
   flex: none;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+}
+
+.ctile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
 }
 
 .ctile.is-active .toolcard-glyph {
@@ -2800,6 +2816,7 @@
   color: var(--color-ink);
   font-size: 13px;
   font-weight: 600;
+  line-height: 1.35;
 }
 
 .ctile.is-active .ctile-name {
@@ -2832,7 +2849,7 @@
 
 .ctile-dot.is-ok {
   background: var(--ok);
-  box-shadow: 0 0 0 3px color-mix(in oklab, var(--ok) 18%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in oklab, var(--ok) 24%, transparent);
 }
 
 .ctile-dot.is-warn {
@@ -2855,10 +2872,52 @@
   font-weight: 700;
 }
 
-.ctile-line {
+/* 状态一行：点上色，字只在要动手时（旧版 / 需要修复）跟着变色；后面是它指着哪儿。 */
+.ctile-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
   min-width: 0;
   color: var(--color-muted);
+  font-size: 11.5px;
+  line-height: 1.35;
+}
+
+.ctile-state {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+  font-weight: 500;
+}
+
+.ctile-state.is-flat {
+  color: var(--color-muted);
+}
+
+.ctile-state.is-warn {
+  color: var(--warn);
+}
+
+.ctile-state.is-bad {
+  color: var(--bad);
+}
+
+.ctile-detail {
+  min-width: 0;
+  color: var(--color-muted);
+}
+
+.ctile-detail.mono {
   font-size: 11px;
+}
+
+.ctile-state + .ctile-detail::before {
+  content: "·";
+  margin-right: 6px;
+  color: var(--color-faint);
+  font-family: var(--font-sans);
 }
 
 /* 路由：左边一格小标题，右边控件。和卡头之间只有一条细线。 */
@@ -2944,7 +3003,7 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin: 12px 18px 0;
+  margin: 0;
   padding: 10px 12px;
   border: 1px solid color-mix(in oklab, var(--warn) 30%, var(--color-line));
   border-radius: 9px;
@@ -3000,7 +3059,7 @@
 
 /* 测一下的结果：成功带主色细边，失败带红边。 */
 .ctest {
-  margin: 12px 18px 0;
+  margin: 0;
   padding: 10px 12px;
   border: 1px solid var(--color-line);
   border-radius: 9px;

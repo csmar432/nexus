@@ -45,7 +45,7 @@ export function GrokAccountCard({
         ? "plan plan-pro"
         : plan.toLowerCase().includes("free")
           ? "plan plan-free"
-          : "plan";
+          : "plan plan-free";
 
   const kv = isApiKey ? (
     <>

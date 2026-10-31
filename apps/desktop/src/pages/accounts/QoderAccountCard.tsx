@@ -47,7 +47,7 @@ export function QoderAccountCard({
       ? "plan plan-team"
       : plan.toLowerCase().includes("free")
         ? "plan plan-free"
-        : "plan";
+        : "plan plan-free";
 
   const rows =
     usage?.buckets

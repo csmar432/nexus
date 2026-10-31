@@ -52,28 +52,26 @@ export function RequestStreamTable({
         </div>
 
         <div className="rst-controls">
-          <div className="seg seg-sm rst-seg">
-            <button
-              type="button"
-              className={`seg-btn${statusFilter === "all" ? " is-on" : ""}`}
-              onClick={() => setStatusFilter("all")}
-            >
-              全部 ({requests.length})
-            </button>
-            <button
-              type="button"
-              className={`seg-btn${statusFilter === "ok" ? " is-on" : ""}`}
-              onClick={() => setStatusFilter("ok")}
-            >
-              成功 ({okCount})
-            </button>
-            <button
-              type="button"
-              className={`seg-btn${statusFilter === "err" ? " is-on" : ""}`}
-              onClick={() => setStatusFilter("err")}
-            >
-              异常 ({errCount})
-            </button>
+          <div className="tabs" role="tablist" aria-label="按结果筛选">
+            {(
+              [
+                ["all", "全部", requests.length],
+                ["ok", "成功", okCount],
+                ["err", "异常", errCount],
+              ] as const
+            ).map(([id, label, n]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                className="tab"
+                aria-selected={statusFilter === id}
+                onClick={() => setStatusFilter(id)}
+              >
+                {label}
+                <span className="tab-n num">{n}</span>
+              </button>
+            ))}
           </div>
 
           <label className="search rst-search">

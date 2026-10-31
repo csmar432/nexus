@@ -49,7 +49,7 @@ export function KiroAccountCard({
           ? "plan plan-team"
           : planLower.includes("free")
             ? "plan plan-free"
-            : "plan";
+            : "plan plan-free";
 
   const emptyState = needsLogin
     ? { title: "需重新授权", tone: "warn" as const }

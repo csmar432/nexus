@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState } from "react";
-import { gateway as gatewayApi } from "../ipc/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { errorText, gateway as gatewayApi } from "../ipc/api";
 import type { GatewayStatus, UsageSummary } from "../ipc/types";
+import { confirm } from "../ui/confirm";
 import { compactNumber } from "../ui/traffic";
-import { Modal, Switch } from "../ui/primitives";
+import { Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
 import { go, type Route } from "./nav";
 
 export function GatewayPod({
@@ -122,140 +123,168 @@ export function GatewayInspectorModal({
   onReload: () => Promise<void>;
   onGo?: (r: Route) => void;
 }) {
-  const [portInput, setPortInput] = useState<string>(String(status?.settings.port ?? 8787));
-  const [autostart, setAutostart] = useState<boolean>(status?.settings.autostart ?? false);
-  const [revealedKey, setRevealedKey] = useState<string | null>(null);
-  const [keyCopied, setKeyCopied] = useState(false);
-  const [savingSettings, setSavingSettings] = useState(false);
-  const [settingNotice, setSettingNotice] = useState<string | null>(null);
+  const savedPort = status?.settings.port ?? 8787;
+  const savedAutostart = status?.settings.autostart ?? false;
+  const [portInput, setPortInput] = useState<string>(String(savedPort));
+  const [autostart, setAutostart] = useState<boolean>(savedAutostart);
+  const [key, setKey] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const copiedTimer = useRef<number | undefined>(undefined);
+  useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
   const running = Boolean(status?.running);
-  const currentAddr = status?.running ? status.running.addr : `127.0.0.1:${status?.settings.port ?? 8787}`;
+  const addr = status?.running ? status.running.addr : `127.0.0.1:${savedPort}`;
+  const port = Number.parseInt(portInput.trim(), 10);
+  const portValid = Number.isInteger(port) && port >= 1024 && port <= 65535;
+  const portChanged = portValid && port !== savedPort;
+  const dirty = portChanged || autostart !== savedAutostart;
+  // 端口要重新绑定才算数：开着的网关改了端口，保存时顺手重启，用户不用再去找重启键。
+  const restartOnSave = running && portChanged;
 
-  async function handleRevealKey() {
+  async function revealKey(): Promise<string | null> {
     try {
-      const key = await gatewayApi.revealKey();
-      setRevealedKey(key);
-    } catch {}
+      const k = key ?? (await gatewayApi.revealKey());
+      setKey(k);
+      return k;
+    } catch (e) {
+      setError(errorText(e));
+      return null;
+    }
   }
 
-  async function handleCopyKey() {
-    try {
-      const key = revealedKey ?? (await gatewayApi.revealKey());
-      setRevealedKey(key);
-      await navigator.clipboard.writeText(key);
-      setKeyCopied(true);
-      setTimeout(() => setKeyCopied(false), 2000);
-    } catch {}
+  async function copyKey() {
+    const k = await revealKey();
+    if (!k) return;
+    await navigator.clipboard.writeText(k);
+    setCopied(true);
+    window.clearTimeout(copiedTimer.current);
+    copiedTimer.current = window.setTimeout(() => setCopied(false), 1100);
   }
 
-  async function handleSaveSettings() {
-    const p = parseInt(portInput.trim(), 10);
-    if (isNaN(p) || p < 1024 || p > 65535) {
-      setSettingNotice("端口必须在 1024 到 65535 之间");
+  async function rotateKey() {
+    const ok = await confirm("已经配了旧口令的客户端会立刻 401，要重新填。", {
+      title: "换一把口令？",
+      okLabel: "换口令",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      setKey(await gatewayApi.rotateKey());
+      await onReload();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  async function save() {
+    if (!portValid) {
+      setError("端口要在 1024 到 65535 之间");
       return;
     }
-    setSavingSettings(true);
-    setSettingNotice(null);
+    setSaving(true);
+    setError(null);
     try {
-      await gatewayApi.updateSettings({
-        port: p,
-        autostart,
-      });
+      await gatewayApi.updateSettings({ port, autostart });
+      if (restartOnSave) {
+        await gatewayApi.stop();
+        await gatewayApi.start();
+      }
       await onReload();
-      setSettingNotice("设置已更新（若端口已变更，重启网关后生效）");
-    } catch (e: any) {
-      setSettingNotice(`更新失败: ${e?.message ?? e}`);
+      onClose();
+    } catch (e) {
+      setError(errorText(e));
     } finally {
-      setSavingSettings(false);
+      setSaving(false);
     }
   }
 
   return (
-    <Modal onClose={onClose} title="本地网关设置">
-      <div className="gateway-inspector">
-        {/* 顶部运行状态徽标 */}
-        <div className="ginsp-hero">
-          <div className="ginsp-hero-left">
-            <span className={`pod-dot${running ? " is-live" : ""}`} />
-            <div>
-              <div className="ginsp-status-title">
-                {running ? "网关运行中 (127.0.0.1 守护进程)" : "网关已停止"}
-              </div>
-              <div className="ginsp-status-sub mono">{currentAddr}</div>
-            </div>
-          </div>
-          <div className="ginsp-hero-right">
-            <span className="pill pill-session tiny">
-              {running ? "TCP 监听活跃" : "空闲未启动"}
-            </span>
-          </div>
-        </div>
-
-        {/* 端口与口令配置 */}
-        <div className="ginsp-section">
-          <h3 className="ginsp-section-title">网络与访问口令</h3>
-          <div className="ginsp-form-row">
-            <label className="ginsp-label">监听端口</label>
-            <div className="ginsp-control-group">
-              <input
-                type="number"
-                className="input input-sm mono"
-                style={{ width: 100 }}
-                value={portInput}
-                onChange={(e) => setPortInput(e.target.value)}
-                min={1024}
-                max={65535}
-              />
-              <label className="ginsp-check-label">
-                <input
-                  type="checkbox"
-                  checked={autostart}
-                  onChange={(e) => setAutostart(e.target.checked)}
-                />
-                随应用自动启动
-              </label>
-            </div>
-          </div>
-
-          <div className="ginsp-form-row">
-            <label className="ginsp-label">访问口令 (API Key)</label>
-            <div className="ginsp-key-row">
-              <span className="mono ginsp-key-text">
-                {revealedKey ? revealedKey : "••••••••••••••••••••••••"}
-              </span>
-              <div className="row" style={{ gap: 6 }}>
-                {!revealedKey ? (
-                  <button type="button" className="btn btn-sm btn-soft" onClick={handleRevealKey}>
-                    显示
-                  </button>
-                ) : null}
-                <button type="button" className="btn btn-sm" onClick={handleCopyKey}>
-                  {keyCopied ? "✓ 已复制" : "复制"}
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {settingNotice ? (
-            <div className="ginsp-notice">{settingNotice}</div>
-          ) : null}
-        </div>
-
-        {/* 底部操作栏 */}
-        <div className="ginsp-foot" style={{ marginTop: 16 }}>
-          <button type="button" className="btn btn-sm btn-quiet" onClick={onClose}>
-            关闭
+    <Modal
+      onClose={onClose}
+      compact
+      className="gw-modal"
+      title="本地网关"
+      subtitle={
+        <span className="gw-modal-state">
+          <span className={`pod-dot${running ? " is-live" : ""}`} />
+          {running ? "运行中" : "已关闭"}
+          <span className="mono">{addr}</span>
+        </span>
+      }
+      footer={
+        <>
+          {error ? <span className="gw-modal-err">{error}</span> : null}
+          <button type="button" className="btn" onClick={onClose}>
+            取消
           </button>
-          <button
-            type="button"
-            className="btn btn-sm btn-primary"
-            disabled={savingSettings}
-            onClick={handleSaveSettings}
-          >
-            {savingSettings ? "保存中..." : "保存"}
+          <button type="button" className="btn btn-primary" disabled={!dirty || saving} onClick={() => void save()}>
+            {saving ? <Spinner /> : null}
+            {restartOnSave ? "保存并重启" : "保存"}
           </button>
-        </div>
+        </>
+      }
+    >
+      <div className="opts is-flush">
+        <Opt
+          icon="globe"
+          title="端口"
+          desc={!portValid ? "1024 – 65535" : restartOnSave ? "保存后网关会重启一次" : "只监听本机 127.0.0.1"}
+          tone={!portValid ? "bad" : undefined}
+        >
+          <input
+            className="input num opt-num gw-modal-port"
+            inputMode="numeric"
+            aria-label="端口"
+            aria-invalid={!portValid}
+            value={portInput}
+            onChange={(e) => {
+              setPortInput(e.target.value.replace(/[^\d]/g, "").slice(0, 5));
+              setError(null);
+            }}
+          />
+        </Opt>
+        <Opt icon="power" title="随应用启动" desc="打开 Nexus 时自动开启网关" tone={autostart ? "on" : undefined}>
+          <Switch checked={autostart} label="随应用启动" onChange={setAutostart} />
+        </Opt>
+        <Opt
+          icon="key"
+          title="访问口令"
+          desc={status?.apiKeySet ? "客户端的 API Key 填它" : "首次开启网关时生成"}
+          body={key ? <code className="gw-modal-key mono selectable">{key}</code> : undefined}
+        >
+          <span className="opt-acts">
+            <button
+              type="button"
+              className="btn btn-sm btn-icon btn-quiet"
+              disabled={!status?.apiKeySet}
+              onClick={() => (key ? setKey(null) : void revealKey())}
+              data-tip={key ? "隐藏" : "显示"}
+              aria-label={key ? "隐藏口令" : "显示口令"}
+            >
+              <Icon name={key ? "eyeOff" : "eye"} size={13} />
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`}
+              disabled={!status?.apiKeySet}
+              onClick={() => void copyKey()}
+              data-tip={copied ? "已复制" : "复制"}
+              aria-label="复制口令"
+            >
+              <Icon name={copied ? "check" : "copy"} size={13} />
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-quiet"
+              disabled={!status?.apiKeySet}
+              onClick={() => void rotateKey()}
+            >
+              更换
+            </button>
+          </span>
+        </Opt>
       </div>
     </Modal>
   );
