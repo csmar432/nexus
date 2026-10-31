@@ -12,9 +12,6 @@ import type { AccountPlatform } from "../shell/nav";
 
 const EMPTY_LANE: GatewayLane = { current: null, candidates: [], missing: [], available: [] };
 
-import type { CustomLogicalChannel, ChannelStrategy } from "./customChannels";
-import { loadCustomChannels } from "./customChannels";
-
 /** 本地通道的 id：账号页的平台 id 或是 Mesh 共享网络 / 远端节点。 */
 export type LocalChannelId = AccountPlatform | "mesh" | (string & {});
 
@@ -38,13 +35,10 @@ export interface LocalChannel {
   imageModels: string[];
   videoModels: string[];
   prefixes: string[];
-  /** Nexus 2.0 通道类型：原生本地 / Mesh 远端云端 / 自定义逻辑编排分流 */
-  kind?: "local" | "mesh" | "custom";
+  /** 通道类型：本机订阅 / API Key 供应商（local），或 Mesh 远端节点（mesh）。 */
+  kind?: "local" | "mesh";
+  /** 到远端节点的延迟(ms)；0 / 缺省 = 没量过，界面不要显示。 */
   latencyMs?: number;
-  strategy?: ChannelStrategy;
-  boundAccountCount?: number;
-  boundAccountLabels?: string[];
-  avgQuotaPercent?: number | null;
   platform?: AccountPlatform;
   peerInfo?: { node_id: string; device_name: string; latency_ms: number };
 }
@@ -132,10 +126,9 @@ export function localChannels(
   status: GatewayStatus | null | undefined,
   local?: LocalModel[] | null,
   peers?: { node_id: string; device_name: string; remote_models: string[]; latency_ms: number }[] | null,
-  customChannelsInput?: CustomLogicalChannel[] | null,
 ): LocalChannel[] {
   const defaultId = defaultChannelId(status);
-  let extras: LocalChannel[] = (status?.channels ?? [])
+  const extras: LocalChannel[] = (status?.channels ?? [])
     .filter((ch) => (ch.id as string) !== "mesh" && (ch.id as string) !== "gemini-web")
     .map((ch) => ({
       id: ch.id,
@@ -176,77 +169,6 @@ export function localChannels(
     kind: "local" as const,
     platform: "cursor",
   };
-
-  // 加载自定义逻辑通道
-  const customs = customChannelsInput ?? (typeof window !== "undefined" ? loadCustomChannels() : []);
-  if (customs && customs.length > 0) {
-    const baseList = [cursor, ...extras];
-    for (const c of customs) {
-      // 如果自定义配置的是基础通道本身（id 与 platform 一致），直接增强该通道
-      if (c.id === c.platform) {
-        const target = baseList.find((ch) => ch.id === c.platform);
-        if (target) {
-          if (c.accountIds.length > 0) {
-            const filtered = target.lane.candidates.filter((cand) =>
-              c.accountIds.some((accId) => cand.label.includes(accId) || cand.storedId === accId),
-            );
-            target.lane = {
-              ...target.lane,
-              candidates: filtered,
-              current: filtered.find((cand) => cand.state.kind === "current")?.label ?? null,
-            };
-            target.boundAccountCount = c.accountIds.length;
-            target.boundAccountLabels = c.accountIds;
-          }
-          target.strategy = c.strategy;
-          if (c.label) target.label = c.label;
-        }
-        continue;
-      }
-
-      const baseCh = baseList.find((ch) => ch.id === c.platform);
-      if (baseCh) {
-        // 根据 boundAccountIds 筛选 candidate
-        const filteredCandidates = c.accountIds.length > 0
-          ? baseCh.lane.candidates.filter((cand) => c.accountIds.some((accId) => cand.label.includes(accId) || cand.storedId === accId))
-          : baseCh.lane.candidates;
-        const isReady = filteredCandidates.some(usableCandidate);
-        const prefix = c.prefix.trim().toLowerCase();
-        extras.push({
-          id: c.id,
-          label: c.label,
-          vendor: baseCh.vendor,
-          isDefault: c.isDefault ?? false,
-          unavailableReason: null,
-          ready: isReady,
-          mediaReady: baseCh.mediaReady && isReady,
-          lane: {
-            ...baseCh.lane,
-            candidates: filteredCandidates,
-            current: filteredCandidates.find((cand) => cand.state.kind === "current")?.label ?? null,
-          },
-          chatModels: baseCh.chatModels.map((m) => {
-            const clean = m.includes("/") ? m.slice(m.indexOf("/") + 1) : m;
-            return `${prefix}/${clean}`;
-          }),
-          imageModels: baseCh.imageModels.map((m) => {
-            const clean = m.includes("/") ? m.slice(m.indexOf("/") + 1) : m;
-            return `${prefix}/${clean}`;
-          }),
-          videoModels: baseCh.videoModels.map((m) => {
-            const clean = m.includes("/") ? m.slice(m.indexOf("/") + 1) : m;
-            return `${prefix}/${clean}`;
-          }),
-          prefixes: [`${prefix}/`],
-          kind: "custom" as const,
-          strategy: c.strategy,
-          boundAccountCount: c.accountIds.length,
-          boundAccountLabels: c.accountIds,
-          platform: c.platform,
-        });
-      }
-    }
-  }
 
   if (peers && peers.length > 0) {
     for (const p of peers) {

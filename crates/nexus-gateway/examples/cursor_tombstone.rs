@@ -25,7 +25,6 @@ async fn main() {
         media_jobs: None,
         routes: Arc::default(),
         log: None,
-        mesh: None,
     });
     let listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let address = listener.local_addr().unwrap();

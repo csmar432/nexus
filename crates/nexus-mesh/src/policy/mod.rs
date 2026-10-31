@@ -1,3 +1,3 @@
-pub mod preemption;
+pub mod concurrency;
 
-pub use preemption::{ActiveGuard, PreemptionPolicy};
+pub use concurrency::{ActiveGuard, ConcurrencyLimiter};

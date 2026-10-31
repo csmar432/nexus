@@ -306,7 +306,18 @@ pub fn catalog() -> Vec<CatalogEntry> {
 
 fn chatgpt_model_note(id: &str) -> Option<&'static str> {
     let raw = id.strip_prefix("chatgpt/").unwrap_or(id);
-    if raw.starts_with("gpt-5-codex-mini") {
+    // GPT-6 代命名按体量分档：Astra > Sol > Terra > Luna。
+    if raw.contains("astra") && (raw.starts_with("gpt-6") || raw.starts_with("gpt-7")) {
+        Some("OpenAI 最大旗舰，复杂推理与深度研究的天花板")
+    } else if raw.starts_with("gpt-6") && raw.contains("terra") {
+        Some("高性价比多模态模型，擅长视觉理解与计算机使用，吞吐快")
+    } else if raw.starts_with("gpt-6") && raw.contains("luna") {
+        Some("轻量高吞吐模型，适合高频简单调用")
+    } else if raw.starts_with("gpt-6") && raw.contains("sol") {
+        Some("旗舰推理模型，复杂编程与智能体任务首选")
+    } else if raw.starts_with("gpt-6") {
+        Some("OpenAI GPT-6 代前沿模型")
+    } else if raw.starts_with("gpt-5-codex-mini") {
         Some("高效代码特化模型，响应迅速且吞吐极高")
     } else if raw.starts_with("gpt-5-codex") {
         Some("OpenAI 编程特化模型，专为复杂代码与智能体任务调优")
@@ -314,12 +325,10 @@ fn chatgpt_model_note(id: &str) -> Option<&'static str> {
         Some("轻量级快速模型，兼顾智能与高性价比")
     } else if raw.starts_with("gpt-5-preview") {
         Some("前沿多模态大模型预览版")
+    } else if raw.starts_with("gpt-5.6") || raw.starts_with("gpt-5.4") {
+        Some("GPT-5 代主力模型，通用对话与代码均衡")
     } else if raw.starts_with("gpt-5") {
         Some("OpenAI 旗舰前沿模型，通用与复杂推理基准顶尖")
-    } else if raw.starts_with("o3-mini") {
-        Some("高性价比推理模型，支持推理思考档位调节")
-    } else if raw.starts_with("o3") {
-        Some("顶级深度强化推理模型，专攻数学与高难度逻辑")
     } else if raw.starts_with("gpt-4o") {
         Some("经典全能模型，广泛兼容对话与工具调用")
     } else {

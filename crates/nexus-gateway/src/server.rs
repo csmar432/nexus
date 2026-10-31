@@ -7,7 +7,7 @@
 //! 路由同时挂在 `/v1`、`/openai/v1`、`/anthropic/v1` 下，并容忍客户端把 `/v1` 写进 Base URL 后
 //! 拼出来的 `/v1/v1/…`——那不是客户的错，直接 404 只会让人以为服务挂了。
 //!
-//! 另有按客户端的一组口：`/client/{claude|codex|opencode|grok}/v1/…`。一键接入写进客户端的就是
+//! 另有按客户端的一组口：`/client/{claude|codex|opencode|grok|pi|dsh}/v1/…`。一键接入写进客户端的就是
 //! 这种地址，从这里进来的请求按那个客户端自己的路由选模型（见 [`crate::routes`]）。
 
 use crate::channel::{qualify, Capability, Channel, ChannelRegistry, Resolved};
@@ -35,7 +35,6 @@ use serde_json::{json, Value};
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use tokio::sync::mpsc;
-use tokio_stream::wrappers::UnboundedReceiverStream;
 
 pub struct Gateway {
     /// 全部通道。选路见 [`ChannelRegistry::resolve`]：前缀强制，裸名走用户默认通道。
@@ -53,8 +52,6 @@ pub struct Gateway {
     pub routes: Arc<RwLock<ClientRoutes>>,
     /// 最近请求的明细。`None` = 不记（测试、examples）。
     pub log: Option<Arc<RequestLog>>,
-    /// Mesh 服务实例（用于在本地所有者发起推理时自动触发抢占与避让保护）。
-    pub mesh: Option<Arc<nexus_mesh::MeshService>>,
 }
 
 impl Gateway {
@@ -67,18 +64,11 @@ impl Gateway {
             media_jobs: None,
             routes: Arc::default(),
             log: None,
-            mesh: None,
         }
     }
 
     pub fn route(&self, model: &str, cap: Capability) -> Resolved<'_> {
-        let res = self.channels.resolve(model, cap);
-        if res.channel.id != crate::channel::MESH {
-            if let Some(ref m) = self.mesh {
-                m.record_local_activity();
-            }
-        }
-        res
+        self.channels.resolve(model, cap)
     }
 
     /// 这个客户端的这次请求实际要的模型。不在客户端作用域里、或这个客户端没配路由，原样返回。
@@ -368,17 +358,46 @@ fn dialect_for_path(path: &str) -> Dialect {
     }
 }
 
+/// Axum 自己回的那几种错（413 请求体过大、404 没这个接口、405 方法不对）都是空 body 或一句英文，
+/// SDK 解析不出错误体，只会报一句「Unknown error」。按请求路径的方言换成标准错误 JSON。
+/// handler 自己回的 404（视频任务不存在之类）带着 JSON 的 content-type，不动。
 async fn rewrite_payload_too_large(req: Request, next: Next) -> Response {
-    let dialect = dialect_for_path(req.uri().path());
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+    let dialect = dialect_for_path(&path);
     let res = next.run(req).await;
-    if res.status() != StatusCode::PAYLOAD_TOO_LARGE {
-        return res;
+    // Cursor 那组口讲的是 Connect-RPC，错误形状由它自己的 handler 管。
+    let from_axum = !path.starts_with("/cursor")
+        && (!res.headers().contains_key(axum::http::header::CONTENT_TYPE)
+            || res
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                == Some("text/plain; charset=utf-8"));
+    match res.status() {
+        StatusCode::PAYLOAD_TOO_LARGE => err_json(
+            dialect,
+            413,
+            &format!("请求体过大（上限 {} MB）", MAX_BODY_BYTES / 1024 / 1024),
+        ),
+        StatusCode::NOT_FOUND if from_axum => err_json(
+            dialect,
+            404,
+            &format!(
+                "本机网关没有这个接口：{method} {path}。提供的是 /v1/chat/completions、\
+                 /v1/messages、/v1/messages/count_tokens、/v1/responses、/v1/models 和生图生视频接口"
+            ),
+        ),
+        StatusCode::METHOD_NOT_ALLOWED if from_axum => {
+            let allow = res.headers().get(axum::http::header::ALLOW).cloned();
+            let mut out = err_json(dialect, 405, &format!("{path} 不收 {method} 请求"));
+            if let Some(allow) = allow {
+                out.headers_mut().insert(axum::http::header::ALLOW, allow);
+            }
+            out
+        }
+        _ => res,
     }
-    err_json(
-        dialect,
-        413,
-        &format!("请求体过大（上限 {} MB）", MAX_BODY_BYTES / 1024 / 1024),
-    )
 }
 
 /// 绑到地址。传 `127.0.0.1:0` 让系统挑端口，实际端口从返回值的 `local_addr()` 拿。
@@ -415,13 +434,32 @@ fn err_json(dialect: Dialect, status: u16, message: &str) -> Response {
     (code, Json(protocol_error(dialect, status, message))).into_response()
 }
 
+/// 上游一阵子没给东西（长思考、排队、换号重来）时，隔这么久往流里补一行 SSE 注释，
+/// 让客户端和中间的代理（Nginx 默认 60 秒、Cloudflare 100 秒掐空闲连接）知道连接还活着。
+const SSE_KEEPALIVE_EVERY: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// 发往客户端的流：`every` 这么久没东西就补一行保活注释。每一份都是完整的事件，
+/// 注释只会落在两个事件之间；拉一次等一轮，客户端读得慢时 hyper 不来拉，也就不会攒出一串注释。
+fn with_keepalive(
+    rx: mpsc::UnboundedReceiver<Result<Bytes, std::convert::Infallible>>,
+    every: std::time::Duration,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> + Send + 'static {
+    futures_util::stream::unfold(rx, move |mut rx| async move {
+        match tokio::time::timeout(every, rx.recv()).await {
+            Ok(Some(item)) => Some((item, rx)),
+            Ok(None) => None,
+            Err(_) => Some((Ok(Bytes::from(SseFrame::comment("keepalive"))), rx)),
+        }
+    })
+}
+
 fn sse_response(rx: mpsc::UnboundedReceiver<Result<Bytes, std::convert::Infallible>>) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .header("x-accel-buffering", "no")
-        .body(Body::from_stream(UnboundedReceiverStream::new(rx)))
+        .body(Body::from_stream(with_keepalive(rx, SSE_KEEPALIVE_EVERY)))
         .expect("静态响应头")
 }
 
@@ -715,13 +753,35 @@ fn early_status(e: &UpstreamError) -> u16 {
 
 /// 方言形状的错误响应。上游说了几点恢复就带上 `Retry-After`，客户端按它退避。
 fn error_response(dialect: Dialect, status: u16, e: &UpstreamError) -> Response {
-    let mut res = err_json(dialect, status, &e.message);
+    let (status, message) = told_to_client(status, e);
+    let mut res = err_json(dialect, status, &message);
     if let Some(secs) = e.retry_after_secs() {
         if let Ok(v) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             res.headers_mut().insert(axum::http::header::RETRY_AFTER, v);
         }
     }
     res
+}
+
+/// 上游不认网关这边的号（401，或说 OAuth token 被吊销的 403）时，不能照原样回 401 / 403。
+///
+/// 401 在客户端那里只有一个意思：「你拿来的钥匙不对」。Claude Code 会让人 /login（用 claude.ai
+/// 登录的还会在每次重试前续一遍自己的登录），游乐场以为本地网关换了口令，「测一下」看着像口令
+/// 错了。可客户端的钥匙网关已经认过了，坏的是网关背后的号，所以照实回 502，并说清是哪边的登录。
+/// 网关自己的口令检查不走这里，口令不对仍然是 401。流里报的也不走这里（`early_http_status`
+/// 不提前回鉴权错误），不会招来客户端的 5xx 重试。
+fn told_to_client(status: u16, e: &UpstreamError) -> (u16, String) {
+    let revoked = status == 403 && e.message.contains("OAuth token has been revoked");
+    if !(status == 401 || e.kind == UpstreamKind::Auth || revoked) {
+        return (status, e.message.clone());
+    }
+    // 各通道自己的话大多已经说了「登录失效」「凭证失效」，那就不再叠一层。
+    let message = if e.message.contains("失效") {
+        e.message.clone()
+    } else {
+        format!("网关这边的号登录失效（上游 {status}）：{}", e.message)
+    };
+    (502, message)
 }
 
 /// 透传帧是不是上游自己的终结事件。
@@ -789,8 +849,7 @@ async fn relay(
         let started = std::time::Instant::now();
         let mut emitted = false;
         let mut sink = |d: Delta| {
-            // 响应头不是给客户端的字节：还没吐过内容就能换号。
-            if !matches!(d, Delta::Headers(_) | Delta::ThinkingSignature(_)) {
+            if reaches_the_client(&d) {
                 emitted = true;
             }
             on_delta(d);
@@ -818,6 +877,17 @@ async fn relay(
         }
     }
     Err(last.expect("循环至少跑过一轮，退出时一定带着最后一条错误"))
+}
+
+/// 这一份增量会不会真往客户端写字节。不会的（响应头、思考签名、空串：序列化层对空串一帧都不发）
+/// 不算「出过字」，这之后失败仍然能换号。把它们也算上的话，上游先吐一个空 delta 再报额度用完，
+/// 这一轮就锁死在这个号上了。
+fn reaches_the_client(d: &Delta) -> bool {
+    match d {
+        Delta::Headers(_) | Delta::ThinkingSignature(_) => false,
+        Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => !t.is_empty(),
+        Delta::Raw { .. } => true,
+    }
 }
 
 /// 出图收尾：告诉 lane、记账。没有 token 用量（上游不报），账本上按「一次请求」记，
@@ -1197,6 +1267,9 @@ async fn models(
     // OpenAI 客户端认 `data`。ChatGPT 桌面端 / Codex 的模型管理器认顶层 `models`
     // （`codex_protocol::openai_models::ModelsResponse`），缺了这个字段连接直接失败，
     // 对话还没发出去。两条都给，互不覆盖。
+    // Anthropic SDK 的分页字段：一页给完，`has_more` 恒为 false。
+    let first_id = data.first().and_then(|m| m.get("id")).cloned();
+    let last_id = data.last().and_then(|m| m.get("id")).cloned();
     let count = data.len() as i64;
     let models: Vec<Value> = data
         .iter()
@@ -1210,7 +1283,11 @@ async fn models(
             Some(codex_catalog_model(slug, display_name, count - i as i64))
         })
         .collect();
-    Json(json!({ "object": "list", "data": data, "models": models })).into_response()
+    Json(json!({
+        "object": "list", "data": data, "models": models,
+        "has_more": false, "first_id": first_id, "last_id": last_id,
+    }))
+    .into_response()
 }
 
 /// Codex `/models` 目录里一条模型。字段按 ChatGPT.app 里那份 `ModelInfo` 的必填项给齐，
@@ -1651,7 +1728,6 @@ mod tests {
             media_jobs: Some(jobs.clone()),
             routes: Arc::default(),
             log: None,
-            mesh: None,
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2104,7 +2180,7 @@ mod tests {
         assert_eq!(res.status(), 200);
         assert_eq!(res.headers()["content-type"], "text/event-stream");
         let text = res.text().await.unwrap();
-        assert!(text.starts_with(": keepalive\n\n"), "首字节前先保活");
+        assert!(text.starts_with(": keepalive\n"), "首字节前先保活");
         let order: Vec<&str> = text
             .lines()
             .filter_map(|l| l.strip_prefix("event: "))
@@ -2238,7 +2314,7 @@ mod tests {
         assert_eq!(res.status(), 200);
         assert_eq!(res.headers()["content-type"], "text/event-stream");
         let text = res.text().await.unwrap();
-        assert!(text.starts_with(": keepalive\n\n"), "首字节前先保活");
+        assert!(text.starts_with(": keepalive\n"), "首字节前先保活");
         let order: Vec<&str> = text
             .lines()
             .filter_map(|l| l.strip_prefix("event: "))
@@ -2386,6 +2462,92 @@ mod tests {
         let (base, _) = spawn(
             FakeUpstream {
                 deltas: vec![],
+                result: Err(UpstreamError::new(
+                    UpstreamKind::Quota,
+                    402,
+                    "credits used up",
+                )),
+                seen: Mutex::new(vec![]),
+                images: Mutex::new(vec![]),
+                seen_images: Mutex::new(vec![]),
+            },
+            None,
+        )
+        .await;
+        let res = http()
+            .post(format!("{base}/v1/messages"))
+            .json(&json!({ "model": "m", "max_tokens": 5, "messages": [{ "role": "user", "content": "x" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 402);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "billing_error");
+        assert_eq!(body["error"]["message"], "credits used up");
+    }
+
+    /// 没有的接口、方法不对，回的也是方言形状的错误 JSON：空 body 的 404 / 405 在 SDK 里
+    /// 只剩一句「Unknown error」。
+    #[tokio::test]
+    async fn unknown_routes_and_wrong_methods_answer_in_the_dialects_error_shape() {
+        let (base, _) = spawn(
+            failing(UpstreamError::new(UpstreamKind::Upstream, 502, "unused")),
+            None,
+        )
+        .await;
+        let res = http()
+            .post(format!("{base}/v1/responses/compact"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        let body: Value = res.json().await.unwrap();
+        assert!(body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("/v1/responses/compact"));
+
+        let res = http()
+            .post(format!("{base}/v1/messages/batches"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 404);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["type"], "error", "Anthropic 的错误形状");
+        assert_eq!(body["error"]["type"], "not_found_error");
+
+        let res = http()
+            .get(format!("{base}/v1/chat/completions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 405);
+        assert!(res.headers().contains_key("allow"));
+        let body: Value = res.json().await.unwrap();
+        assert!(body["error"]["message"].as_str().unwrap().contains("GET"));
+
+        let list: Value = http()
+            .get(format!("{base}/v1/models"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(list["has_more"], false);
+        assert_eq!(list["first_id"], list["data"][0]["id"]);
+    }
+
+    /// 401 只留给网关自己的口令检查。上游不认网关的号是 502：Claude Code 看见 401 会让人 /login，
+    /// 游乐场会以为本地网关换了口令。
+    #[tokio::test]
+    async fn an_upstream_sign_in_failure_is_a_502_not_the_clients_401() {
+        let (base, _) = spawn(
+            FakeUpstream {
+                deltas: vec![],
                 result: Err(UpstreamError::new(UpstreamKind::Auth, 401, "token dead")),
                 seen: Mutex::new(vec![]),
                 images: Mutex::new(vec![]),
@@ -2400,10 +2562,62 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(res.status(), 401);
+        assert_eq!(res.status(), 502);
         let body: Value = res.json().await.unwrap();
-        assert_eq!(body["error"]["type"], "authentication_error");
-        assert_eq!(body["error"]["message"], "token dead");
+        assert_eq!(body["error"]["type"], "api_error");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(
+            message.starts_with("网关这边的号登录失效（上游 401）："),
+            "{message}"
+        );
+        assert!(message.ends_with("token dead"), "{message}");
+
+        // 通道自己已经说了「失效」就不再叠一层；OpenAI 方言同样不回 invalid_api_key。
+        let (base, _) = spawn(
+            failing(UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                "Kiro 登录失效：expired",
+            )),
+            None,
+        )
+        .await;
+        let res = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 502);
+        let body: Value = res.json().await.unwrap();
+        assert_eq!(body["error"]["message"], "Kiro 登录失效：expired");
+        assert_ne!(body["error"]["code"], "invalid_api_key");
+    }
+
+    #[tokio::test]
+    async fn a_quiet_upstream_keeps_the_stream_alive_with_bare_comment_lines() {
+        use futures_util::StreamExt;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let stream = with_keepalive(rx, std::time::Duration::from_millis(40));
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            let _ = tx.send(Ok(Bytes::from(SseFrame::data("{\"x\":1}").to_wire())));
+            // tx 在这里 drop：流跟着结束，不再补注释。
+        });
+        let parts: Vec<Bytes> = stream.map(|r| r.unwrap()).collect().await;
+        let text = String::from_utf8(parts.concat()).unwrap();
+        assert!(
+            text.starts_with(": keepalive\n"),
+            "安静的时候补了注释：{text:?}"
+        );
+        assert!(
+            text.ends_with("data: {\"x\":1}\n\n"),
+            "事件原样跟在后面：{text:?}"
+        );
+        assert!(
+            !text.contains(": keepalive\n\n"),
+            "注释后面不跟空行，openai-go 那类解析器不会派发出一个空事件"
+        );
     }
 
     #[tokio::test]
@@ -2922,7 +3136,6 @@ mod tests {
             media_jobs: None,
             routes: Arc::default(),
             log: None,
-            mesh: None,
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();

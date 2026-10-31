@@ -184,7 +184,6 @@ async fn gateway(
         media_jobs: None,
         routes: Arc::new(RwLock::new(routes)),
         log: Some(log.clone()),
-        mesh: None,
     });
     let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();

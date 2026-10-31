@@ -1696,6 +1696,22 @@ export interface MeshPeer {
   is_self: boolean;
   shared_channels: string[];
   remote_models: string[];
+  /** 配对时钉住的对端公钥（十六进制）。请求只会加密给这把钥匙，协调服务器换不掉它。本机自配时为空。 */
+  pubkey: string;
+  /** 对端公钥指纹，如 `A1B2-C3D4-E5F6-0718-293A`，给人核对。 */
+  fingerprint: string;
+  paired_at: number;
+  last_seen_at: number;
+}
+
+/** 出借方授权过的使用方设备。 */
+export interface AuthorizedPeerInfo {
+  /** 使用方公钥（十六进制），撤销授权时用它定位。 */
+  pubkey: string;
+  fingerprint: string;
+  device_name: string;
+  /** 配对当时授权给它的通道。 */
+  channels: string[];
   paired_at: number;
   last_seen_at: number;
 }
@@ -1705,15 +1721,9 @@ export interface HostChannel {
   label: string;
   tier: "tier1_local" | "tier2_byok" | "tier3_residential" | string;
   enabled: boolean;
+  /** 这条通道同时最多服务几路外部请求，超出的直接被拒。 */
   max_concurrency: number;
-  reserve_quota_percent: number;
   allowed_models: string[];
-}
-
-export interface PreemptionStatus {
-  is_preempting: boolean;
-  cooldown_remaining_secs: number;
-  last_local_activity: number | null;
 }
 
 export interface MeshConfig {
@@ -1724,57 +1734,40 @@ export interface MeshConfig {
   auth_token?: string | null;
   share_platforms: string[];
   max_concurrency: number;
-  reserve_quota_percent: number;
-  local_preemption: boolean;
   allowed_domains: string[];
   shared_account_ids?: string[];
-  idle_only?: boolean;
   invite_code?: string | null;
   peers?: MeshPeer[];
   host_channels?: HostChannel[];
-}
-
-export interface SessionLease {
-  lease_id: string;
-  provider_node_id: string;
-  platform: string;
-  model_alias: string;
-  created_at: number;
-  expires_at: number;
-  is_active: boolean;
+  /** 独立隧道端口；空 = 经协调服务器的 HTTPS 入口建立隧道（默认）。 */
+  tunnel_port?: number | null;
 }
 
 export interface EgressMetrics {
   total_requests_served: number;
-  total_bytes_forwarded: number;
   active_connections: number;
   rejected_connections: number;
-  contribution_points: number;
 }
 
 export interface MeshStatus {
   role: MeshRole;
   node_id: string;
   device_name: string;
+  /** 出借隧道此刻是否真的连上了协调服务器并握手成功。 */
   connected: boolean;
   broker_url: string;
   pairing_code: string | null;
   pairing_code_expires_in: number | null;
   peers: MeshPeer[];
   host_channels: HostChannel[];
-  preemption: PreemptionStatus;
   metrics: EgressMetrics;
-  active_leases: SessionLease[];
-  local_preempted: boolean;
-  last_heartbeat_at: number | null;
-}
-
-export interface MarketNode {
-  node_id: string;
-  platform: string;
-  model: string;
-  region: string;
-  latency_ms: number;
-  available_quota: string;
+  /** 本机公钥指纹。 */
+  fingerprint: string;
+  /** 出借方已授权的使用方设备。 */
+  authorized_peers: AuthorizedPeerInfo[];
+  /** 出借隧道是不是走 TLS。 */
+  tunnel_encrypted: boolean;
+  /** 隧道最近一次连不上 / 被拒绝的原因，连上之后为 null。 */
+  tunnel_error: string | null;
 }
 

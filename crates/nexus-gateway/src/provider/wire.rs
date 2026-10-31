@@ -12,8 +12,8 @@
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::inbound::Dialect;
 use crate::normalized::{
-    ChatRequest, Completion, Delta, FinishReason, Message, RawInbound, Role, Sampling, ToolCall,
-    ToolChoice, ToolDef, Usage,
+    ChatRequest, Completion, Delta, FinishReason, ImageInput, Message, RawInbound, Role, Sampling,
+    ToolCall, ToolChoice, ToolDef, ToolResult, Usage,
 };
 use crate::sse::SseDecoder;
 use nexus_claude::fingerprint::{self, ToolMap};
@@ -158,8 +158,15 @@ async fn passthrough(
     let mut forwarded = false;
     // 转发开始之后供应商才报的错已经原封写给客户端了，收尾只把它标成错误。
     let mut failed_midway = false;
+    // 读到的开头几百字节：一个事件都没有时拿它说清楚对方回了什么。
+    let mut head = Vec::new();
     loop {
         let chunk = resp.chunk(target).await?;
+        if let Some(bytes) = &chunk {
+            if head.len() < 512 {
+                head.extend_from_slice(&bytes[..bytes.len().min(512 - head.len())]);
+            }
+        }
         let events = match &chunk {
             Some(bytes) => dec.push(bytes),
             None => dec.finish(),
@@ -187,11 +194,45 @@ async fn passthrough(
             break;
         }
     }
+    // 200 却一个事件都没有（空正文、一段不是流的东西）：不是应答。还没往客户端写过字，
+    // 交给上层换一家，而不是当成一段空回答收下。
+    if !forwarded {
+        return Err(not_a_reply(target, &head));
+    }
     let mut done = finish_with_tools(acc, target, &tools);
     if failed_midway {
         done.finish_reason = FinishReason::Error;
     }
     Ok(done)
+}
+
+/// 2xx 的正文里认不出一个事件、也不是 JSON：按 502 交给上层，它会换一家重来。
+fn not_a_reply(target: &Target, head: &[u8]) -> UpstreamError {
+    let text = String::from_utf8_lossy(head);
+    let message = if text.trim().is_empty() {
+        format!("供应商「{}」回了 200，但正文是空的", target.name)
+    } else {
+        format!(
+            "供应商「{}」回的不是接口应答：{}",
+            target.name,
+            snippet(&text)
+        )
+    };
+    UpstreamError::new(UpstreamKind::Upstream, 502, message)
+}
+
+/// 网页的标题：登录页、Cloudflare 质询页、中转站自己的错误页，标题最能说明是哪一种。
+fn page_title(html: &str) -> Option<String> {
+    let lower = html.to_ascii_lowercase();
+    let start = lower.find("<title")?;
+    let open_end = start + lower[start..].find('>')? + 1;
+    let close = open_end + lower[open_end..].find("</title")?;
+    let title = html
+        .get(open_end..close)?
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!title.is_empty()).then(|| title.chars().take(120).collect())
 }
 
 async fn translate(
@@ -211,9 +252,14 @@ async fn translate(
     // 要的是流，有的中转却一口气回整段 JSON。看第一个非空白字节认形状。
     let mut shape: Option<bool> = None;
     let mut whole = Vec::new();
+    let mut events = 0usize;
+    let mut head = Vec::new();
     loop {
         let chunk = resp.chunk(target).await?;
         let Some(bytes) = chunk else { break };
+        if head.len() < 512 {
+            head.extend_from_slice(&bytes[..bytes.len().min(512 - head.len())]);
+        }
         if shape.is_none() {
             if let Some(b) = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
                 shape = Some(*b != b'{');
@@ -222,6 +268,7 @@ async fn translate(
         match shape {
             Some(true) => {
                 for ev in dec.push(&bytes) {
+                    events += 1;
                     apply_event(target.format, &ev.event, &ev.data, &mut acc, on_delta);
                 }
             }
@@ -230,10 +277,16 @@ async fn translate(
     }
     if shape == Some(true) {
         for ev in dec.finish() {
+            events += 1;
             apply_event(target.format, &ev.event, &ev.data, &mut acc, on_delta);
         }
     } else if let Ok(v) = serde_json::from_slice::<Value>(&whole) {
+        events += 1;
         apply_piece(target.format, "", &v, &mut acc, on_delta);
+    }
+    // 一个事件都没认出来（空正文、半截网页、乱码）：不是应答，别当成一段空回答收下。
+    if events == 0 {
+        return Err(not_a_reply(target, &head));
     }
     if let Some((kind, status, message)) = acc.error.take() {
         if !acc.emitted() {
@@ -563,6 +616,25 @@ async fn finish_send(target: &Target, resp: UpResp) -> Result<UpResp, UpstreamEr
         }
         return Err(err);
     }
+    // 2xx 却是一张网页（中转站的登录页、Cloudflare 质询、它自己的错误页）：不是接口的应答。
+    // 按 502 交给上层，它会换一家；错误里带上网页标题，账本里看得出是哪一种。
+    let html = resp
+        .header("content-type")
+        .is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/html"));
+    if html {
+        let text = resp.error_text().await;
+        let what = page_title(&text)
+            .map(|t| format!("「{t}」"))
+            .unwrap_or_default();
+        return Err(UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!(
+                "供应商「{}」回的是一张网页{what}，不是接口应答：多半是中转站要求登录，或被 Cloudflare 拦下了",
+                target.name
+            ),
+        ));
+    }
     Ok(resp)
 }
 
@@ -836,10 +908,74 @@ fn openai_messages(request: &ChatRequest) -> Vec<Value> {
                         "content": r.text,
                     }));
                 }
+                // OpenAI Chat 的 tool 消息只收文本。截图、读图这类工具的图跟在后面一条 user 消息里，
+                // 不然模型根本看不到它刚截的图。
+                let images: Vec<&ImageInput> = m
+                    .tool_results
+                    .iter()
+                    .flat_map(|r| r.images.iter())
+                    .collect();
+                if !images.is_empty() {
+                    let mut parts = vec![json!({
+                        "type": "text",
+                        "text": "Images returned by the tool calls above:",
+                    })];
+                    for img in images {
+                        parts.push(json!({
+                            "type": "image_url",
+                            "image_url": { "url": data_url(&img.mime_type, &img.data) },
+                        }));
+                    }
+                    out.push(json!({ "role": "user", "content": parts }));
+                }
             }
         }
     }
     out
+}
+
+/// Anthropic 的 `image` 块。
+fn anthropic_image(img: &ImageInput) -> Value {
+    let mime = if img.mime_type.is_empty() {
+        "image/png"
+    } else {
+        &img.mime_type
+    };
+    json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": mime, "data": img.data },
+    })
+}
+
+/// 工具结果的内容：只有文本就是字符串；带图就是块数组（空文本块会被拒，不放）。
+fn anthropic_tool_result_content(r: &ToolResult) -> Value {
+    if r.images.is_empty() {
+        return json!(r.text);
+    }
+    let mut blocks = Vec::new();
+    if !r.text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": r.text }));
+    }
+    blocks.extend(r.images.iter().map(anthropic_image));
+    Value::Array(blocks)
+}
+
+/// Responses 的 `function_call_output.output`：带图时是 input 内容数组。
+fn responses_tool_output(r: &ToolResult) -> Value {
+    if r.images.is_empty() {
+        return json!(r.text);
+    }
+    let mut parts = Vec::new();
+    if !r.text.is_empty() {
+        parts.push(json!({ "type": "input_text", "text": r.text }));
+    }
+    for img in &r.images {
+        parts.push(json!({
+            "type": "input_image",
+            "image_url": data_url(&img.mime_type, &img.data),
+        }));
+    }
+    Value::Array(parts)
 }
 
 fn openai_user(m: &Message) -> Value {
@@ -926,7 +1062,7 @@ fn anthropic_messages(request: &ChatRequest) -> (String, Vec<Value>) {
                         json!({
                             "type": "tool_result",
                             "tool_use_id": r.tool_call_id,
-                            "content": r.text,
+                            "content": anthropic_tool_result_content(r),
                             "is_error": r.is_error,
                         })
                     })
@@ -1039,7 +1175,7 @@ fn responses_input(request: &ChatRequest) -> (String, Vec<Value>) {
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": r.tool_call_id,
-                        "output": r.text,
+                        "output": responses_tool_output(r),
                     }));
                 }
             }
@@ -1726,6 +1862,26 @@ mod tests {
     }
 
     #[test]
+    fn a_web_page_or_an_empty_200_is_a_502_the_relay_can_fail_over_from() {
+        assert_eq!(
+            page_title("<!DOCTYPE html><html><head><TITLE>\n Just a moment...\n</TITLE></head>")
+                .as_deref(),
+            Some("Just a moment...")
+        );
+        assert_eq!(page_title("<html><body>no title</body></html>"), None);
+        assert_eq!(page_title("<title></title>"), None);
+
+        let t = target(ApiFormat::OpenaiChat, "https://relay.example");
+        let empty = not_a_reply(&t, b"  \n");
+        assert_eq!((empty.kind, empty.status), (UpstreamKind::Upstream, 502));
+        assert!(empty.message.contains("正文是空的"));
+        let junk = not_a_reply(&t, b"<html><body>login</body></html>");
+        assert_eq!(junk.status, 502);
+        assert!(junk.message.contains("不是接口应答"));
+        assert!(junk.message.contains("login"));
+    }
+
+    #[test]
     fn chat_body_keeps_system_and_uses_the_upstream_name() {
         let t = target(ApiFormat::OpenaiChat, "https://token.wasu.cn");
         let body = encode(&t, &req());
@@ -1734,6 +1890,66 @@ mod tests {
         assert_eq!(body["messages"][1]["content"], "ping");
         assert_eq!(body["tools"][0]["function"]["name"], "echo");
         assert_eq!(body["stream_options"]["include_usage"], true);
+    }
+
+    /// 截图 / 读图工具的结果里带图：三种格式都得把图交给模型，不能只剩一句文字。
+    #[test]
+    fn images_in_tool_results_reach_the_model_in_every_format() {
+        let img = ImageInput {
+            data: "AAAA".into(),
+            mime_type: "image/png".into(),
+        };
+        let r = ChatRequest {
+            model: "m".into(),
+            messages: vec![
+                Message::text(Role::User, "look"),
+                Message {
+                    tool_calls: vec![ToolCall {
+                        id: "c1".into(),
+                        name: "screenshot".into(),
+                        arguments: "{}".into(),
+                    }],
+                    ..Message::text(Role::Assistant, "")
+                },
+                Message {
+                    tool_results: vec![ToolResult {
+                        tool_call_id: "c1".into(),
+                        tool_name: "screenshot".into(),
+                        text: "captured".into(),
+                        is_error: false,
+                        images: vec![img],
+                    }],
+                    ..Message::text(Role::Tool, "")
+                },
+            ],
+            ..ChatRequest::default()
+        };
+
+        let a = encode(&target(ApiFormat::Anthropic, "https://a.example"), &r);
+        let content = &a["messages"][2]["content"][0]["content"];
+        assert_eq!(content[0]["text"], "captured");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["data"], "AAAA");
+
+        let o = encode(&target(ApiFormat::OpenaiChat, "https://o.example"), &r);
+        let msgs = o["messages"].as_array().unwrap();
+        assert_eq!(msgs[2]["role"], "tool");
+        assert_eq!(msgs[2]["content"], "captured");
+        assert_eq!(msgs[3]["role"], "user", "图跟在 tool 消息后面");
+        assert_eq!(
+            msgs[3]["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+
+        let s = encode(&target(ApiFormat::OpenaiResponses, "https://s.example"), &r);
+        let out = s["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["type"] == "function_call_output")
+            .unwrap();
+        assert_eq!(out["output"][0]["type"], "input_text");
+        assert_eq!(out["output"][1]["type"], "input_image");
     }
 
     #[test]

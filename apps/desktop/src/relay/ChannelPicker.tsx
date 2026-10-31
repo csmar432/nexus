@@ -210,7 +210,7 @@ export function ChannelSelect({
           {current?.isDefault ? <span className="pill tiny">默认</span> : null}
           {activePeer ? (
             <span className="pill pill-session tiny" style={{ color: "var(--accent)" }}>
-              Mesh · {activePeer.latency_ms ? `${activePeer.latency_ms}ms` : "在线"}
+              Mesh{activePeer.latency_ms ? ` · ${activePeer.latency_ms}ms` : ""}
             </span>
           ) : null}
         </div>

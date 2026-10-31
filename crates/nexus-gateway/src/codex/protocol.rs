@@ -70,6 +70,7 @@ pub const PREFERRED_CHAT_MODEL: &str = "gpt-6-astra";
 
 /// 短名 → 上游 slug。只做显式别名，不按家族猜。
 const CODEX_ALIASES: &[(&str, &str)] = &[
+    ("gpt-6.1", "gpt-6.1-sol"),
     ("gpt-6", PREFERRED_CHAT_MODEL),
     ("gpt-6-0-astra", PREFERRED_CHAT_MODEL),
     ("gpt-5.5", "gpt-5.6"),
@@ -80,29 +81,29 @@ const CODEX_ALIASES: &[(&str, &str)] = &[
     ("gpt-4", "gpt-4o"),
     ("gpt-3.5-turbo", "gpt-4o-mini"),
     ("gpt-3.5", "gpt-4o-mini"),
-    ("o1-preview", "o1"),
-    ("o3", "o3-mini"),
-    ("gpt-4.5", "gpt-4.5-preview"),
 ];
 
-/// 本地目录里的 Codex 模型。精选前沿活跃梯队：
-/// - GPT-6 时代旗舰: gpt-6-astra, gpt-6-sol, gpt-6-luna
-/// - GPT-5.6 现役主力: gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6
-/// - 兼容工作马: gpt-5.4 (默认)
-/// - 深度推理: o3-mini, o3, o1
+/// 本地目录里的 Codex 模型。只在**拉不到**上游实时目录时兜底展示；有号时 `/codex/models`
+/// 返回的真实清单覆盖它（见 `merge_chatgpt_chat_models`）。精选当前前沿活跃梯队：
+/// - GPT-6.1 现役新锐: gpt-6.1-sol, gpt-6.1-terra
+/// - GPT-6 旗舰: gpt-6-astra, gpt-6-sol, gpt-6-luna
+/// - GPT-5.6 主力: gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6
+/// - 兼容工作马: gpt-5.4 (默认兜底，开通最广)
 /// - 专项审查: codex-auto-review
+///
+/// 不再预置 o1 / o3 / o3-mini 这类 2025 代推理模型：它们已被 gpt-6 推理档取代，需要的号
+/// 仍可经 `o1-`/`o3-` 前缀直发（`is_codex_model` 认前缀）。
 pub const CODEX_MODELS: &[&str] = &[
     DEFAULT_CHAT_MODEL,
     PREFERRED_CHAT_MODEL,
+    "gpt-6.1-sol",
+    "gpt-6.1-terra",
     "gpt-6-sol",
     "gpt-6-luna",
     "gpt-5.6-sol",
     "gpt-5.6-terra",
     "gpt-5.6-luna",
     "gpt-5.6",
-    "o3-mini",
-    "o3",
-    "o1",
     "codex-auto-review",
 ];
 
@@ -136,7 +137,8 @@ pub fn catalog_aliases(id: &str) -> Vec<&'static str> {
 
 /// ChatGPT 订阅号能出图的模型。Codex 后端没有 `/v1/images`：出图是 Responses 请求里的
 /// `image_generation` 工具，由一个文本模型代为调用，图片以 `image_generation_call` 项回来。
-pub const CODEX_IMAGE_MODELS: &[&str] = &["gpt-image-2", "gpt-image-1.5", "gpt-image-1"];
+/// 只留最新一代 `gpt-image-2`；旧的 `gpt-image-1` / `gpt-image-1.5` 已被取代，不再预置。
+pub const CODEX_IMAGE_MODELS: &[&str] = &["gpt-image-2"];
 
 /// 代为调用出图工具的文本模型。挑最便宜的：它只负责把提示词原样交给工具。
 pub const IMAGE_MAIN_MODEL: &str = "gpt-5.4-mini";
@@ -1758,7 +1760,9 @@ mod tests {
     #[test]
     fn image_requests_become_a_forced_image_generation_tool_call() {
         assert!(is_codex_image_model("gpt-image-2"));
-        assert!(is_codex_image_model("chatgpt/GPT-Image-1.5"));
+        assert!(is_codex_image_model("chatgpt/GPT-Image-2"));
+        // 旧的 gpt-image-1 / 1.5 已下架，不再识别为出图模型。
+        assert!(!is_codex_image_model("gpt-image-1.5"));
         assert!(!is_codex_image_model("nano-banana-2"));
         assert!(!is_codex_image_model("gpt-5.4"));
 

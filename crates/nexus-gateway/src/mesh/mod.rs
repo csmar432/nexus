@@ -8,6 +8,7 @@ use crate::upstream::{DeltaSink, Upstream};
 use nexus_mesh::protocol::TunnelFrame;
 use nexus_mesh::MeshService;
 use std::sync::Arc;
+use tokio::sync::mpsc;
 
 pub const ROUTE_PREFIXES: &[&str] = &["mesh/", "p2p/"];
 
@@ -203,6 +204,55 @@ impl MeshUpstream {
     }
 }
 
+/// 一次调用里收齐的内容。本机回环与远端节点产出的是同一种事件流，走同一套收集逻辑。
+#[derive(Default)]
+struct Collected {
+    text: String,
+    thinking: String,
+    tool_calls: Vec<crate::normalized::ToolCall>,
+    finish_reason: Option<crate::normalized::FinishReason>,
+    thinking_signature: Option<String>,
+    output_tokens: Option<u32>,
+    ttft_ms: Option<u64>,
+    finished: bool,
+}
+
+fn parse_finish(reason: &str) -> crate::normalized::FinishReason {
+    match reason {
+        "tool_calls" | "tool_use" => crate::normalized::FinishReason::ToolCalls,
+        "length" | "max_tokens" => crate::normalized::FinishReason::Length,
+        "content_filter" => crate::normalized::FinishReason::ContentFilter,
+        _ => crate::normalized::FinishReason::Stop,
+    }
+}
+
+/// 出借方（或中继）报的错，翻成对客户端有意义的错误。
+///
+/// 不能把 401 / 403 原样往外传：Claude Code 见到 401 就让人 `/login`，而这里的问题是 Mesh 的
+/// 授权，跟 Claude 登录毫无关系。一律是 502。
+fn remote_error(code: &str, message: &str) -> UpstreamError {
+    let text = match code {
+        "UNAUTHORIZED" | "CHANNEL_DENIED" | "FORBIDDEN" => {
+            format!("出借方拒绝了这次调用：{message}")
+        }
+        "CONCURRENCY_LIMIT" | "BUSY" => format!("出借方的这条通道正忙：{message}"),
+        "CLOCK_SKEW" | "TRUNCATED" | "E2E_FAILED" | "INCOMPLETE" | "REPLAY" => message.to_string(),
+        "PROVIDER_DISCONNECTED" | "TIMEOUT" => message.to_string(),
+        _ => format!("Mesh 对端出错：{message}"),
+    };
+    UpstreamError::new(crate::error::UpstreamKind::Upstream, 502, text)
+}
+
+/// 发起调用本身就失败了（还没有任何事件）。
+fn invoke_error(message: &str) -> UpstreamError {
+    let status = if message.contains("离线") { 503 } else { 502 };
+    UpstreamError::new(
+        crate::error::UpstreamKind::Upstream,
+        status,
+        format!("Mesh 出借节点不可用：{message}"),
+    )
+}
+
 impl Upstream for MeshUpstream {
     fn stream<'a>(
         &'a self,
@@ -211,8 +261,7 @@ impl Upstream for MeshUpstream {
         on_delta: DeltaSink<'a>,
     ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
         Box::pin(async move {
-            self.service.record_local_activity();
-
+            let started = std::time::Instant::now();
             let raw_m = request.model.trim();
             let stripped = raw_m.strip_prefix("mesh/").unwrap_or(raw_m);
             let m_lower = stripped.to_ascii_lowercase();
@@ -241,374 +290,191 @@ impl Upstream for MeshUpstream {
                 }
             }
 
-            let is_self = target_peer.as_ref().map(|p| p.is_self).unwrap_or(false);
-            let is_preempting = !is_self && self.service.is_preempted();
-
-            let preemption_notice = if is_preempting {
-                "⚡ [提示] 节点当前处于本地所有者使用高峰期，外部共享请求正处于排队让路保护中。\n\n"
-            } else {
-                ""
+            let Some(peer) = target_peer else {
+                return Err(UpstreamError::new(
+                    crate::error::UpstreamKind::BadRequest,
+                    400,
+                    format!(
+                        "模型 {raw_m} 没有对应的 Mesh 节点。请先在「通道」页配对一台出借设备，\
+                         再用「设备名/模型名」调用"
+                    ),
+                ));
             };
-            if !preemption_notice.is_empty() {
-                on_delta(Delta::Text(preemption_notice.to_string()));
-            }
+            let channel_id = nexus_mesh::guess_channel(&peer.shared_channels, &sub_model);
 
-            // 1. 如果匹配到本机共享回环节点 (is_self)，直接在本地调用 Invoke Hook 执行，免去云端跳数与离线隐患
-            if let Some(ref peer) = target_peer {
-                if peer.is_self {
-                    if let Some(hook) = self.service.get_invoke_hook() {
-                        let m_sub_lower = sub_model.to_ascii_lowercase();
-                        let channel_id: String = if peer.shared_channels.len() == 1 {
-                            peer.shared_channels[0].clone()
-                        } else if m_sub_lower.contains("kiro") {
-                            "kiro".to_string()
-                        } else if m_sub_lower.contains("claude") {
-                            "claude".to_string()
-                        } else if m_sub_lower.contains("gpt")
-                            || m_sub_lower.starts_with("o1")
-                            || m_sub_lower.starts_with("o3")
-                            || m_sub_lower.starts_with("o4")
-                        {
-                            "chatgpt".to_string()
-                        } else if m_sub_lower.contains("gemini") {
-                            "antigravity".to_string()
-                        } else if m_sub_lower.contains("grok") {
-                            "grok".to_string()
-                        } else if m_sub_lower.contains("glm") {
-                            "zcode".to_string()
-                        } else if m_sub_lower.contains("qwen") || m_sub_lower.contains("deepseek") {
-                            "qoder".to_string()
-                        } else {
-                            peer.shared_channels
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| "kiro".to_string())
-                        };
-
-                        let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel(1024);
-                        let stream_id = 1;
-
-                        let payload_str = if let Some(raw) = &request.raw_inbound {
-                            let mut v = (*raw.body).clone();
-                            if let Some(obj) = v.as_object_mut() {
-                                obj.insert(
-                                    "model".to_string(),
-                                    serde_json::Value::String(sub_model.clone()),
-                                );
-                            }
-                            v.to_string()
-                        } else {
-                            serialize_chat_request_to_mesh_payload(request, &sub_model).to_string()
-                        };
-
-                        let hook_task = tokio::spawn(async move {
-                            hook(
-                                channel_id.to_string(),
-                                sub_model.clone(),
-                                payload_str,
-                                frame_tx,
-                                stream_id,
-                            )
-                            .await
-                        });
-
-                        let mut full_text = String::new();
-                        let mut tool_calls = Vec::new();
-                        let mut finish_reason = crate::normalized::FinishReason::Stop;
-                        let mut thinking_signature: Option<String> = None;
-                        let mut output_tokens = 150u32;
-                        if !preemption_notice.is_empty() {
-                            full_text.push_str(preemption_notice);
-                        }
-
-                        while let Some(frame) = frame_rx.recv().await {
-                            match frame {
-                                TunnelFrame::Delta {
-                                    text, is_thinking, ..
-                                } => {
-                                    if is_thinking {
-                                        on_delta(Delta::Thinking(text.clone()));
-                                    } else {
-                                        on_delta(Delta::Text(text.clone()));
-                                        full_text.push_str(&text);
-                                    }
-                                }
-                                TunnelFrame::Finish {
-                                    total_tokens,
-                                    finish_reason: fr,
-                                    tool_calls: tc,
-                                    thinking_signature: ts,
-                                    ..
-                                } => {
-                                    if let Some(t) = total_tokens {
-                                        output_tokens = t;
-                                    }
-                                    if let Some(ref sig) = ts {
-                                        on_delta(Delta::ThinkingSignature(sig.clone()));
-                                        thinking_signature = Some(sig.clone());
-                                    }
-                                    if let Some(tcs) = tc {
-                                        tool_calls = tcs
-                                            .into_iter()
-                                            .map(|w| crate::normalized::ToolCall {
-                                                id: w.id,
-                                                name: w.name,
-                                                arguments: w.arguments,
-                                            })
-                                            .collect();
-                                    }
-                                    if !tool_calls.is_empty() {
-                                        finish_reason = crate::normalized::FinishReason::ToolCalls;
-                                    } else if let Some(r) = fr {
-                                        finish_reason = match r.as_str() {
-                                            "tool_calls" | "tool_use" => {
-                                                crate::normalized::FinishReason::ToolCalls
-                                            }
-                                            "length" | "max_tokens" => {
-                                                crate::normalized::FinishReason::Length
-                                            }
-                                            "content_filter" => {
-                                                crate::normalized::FinishReason::ContentFilter
-                                            }
-                                            _ => crate::normalized::FinishReason::Stop,
-                                        };
-                                    }
-                                    break;
-                                }
-                                TunnelFrame::Error { message, .. } => {
-                                    return Err(UpstreamError::new(
-                                        crate::error::UpstreamKind::Upstream,
-                                        500,
-                                        format!("Mesh 本机回环调用错误: {message}"),
-                                    ));
-                                }
-                                _ => {}
-                            }
-                        }
-
-                        match hook_task.await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(e)) => {
-                                return Err(UpstreamError::new(
-                                    crate::error::UpstreamKind::Upstream,
-                                    500,
-                                    format!("Mesh 本机回环调用错误: {e}"),
-                                ));
-                            }
-                            Err(e) => {
-                                return Err(UpstreamError::new(
-                                    crate::error::UpstreamKind::Upstream,
-                                    500,
-                                    format!("Mesh 本机回环任务异常: {e}"),
-                                ));
-                            }
-                        }
-
-                        return Ok(Completion {
-                            text: full_text,
-                            thinking: String::new(),
-                            tool_calls,
-                            finish_reason,
-                            usage: crate::normalized::Usage {
-                                input_tokens: 50,
-                                output_tokens,
-                                cache_read_tokens: 0,
-                                cache_write_tokens: 0,
-                                reasoning_tokens: 0,
-                                input_basis: crate::normalized::InputBasis::IncludesCache,
-                            },
-                            usage_measured: true,
-                            routed_model: Some(raw_m.to_string()),
-                            ttft_ms: Some(20),
-                            turn_ms: 100,
-                            raw_response: None,
-                            thinking_signature,
-                            redacted_thinking: None,
-                        });
-                    }
-                }
-            }
-
-            // 2. 远端对等节点调用：将用户自定义别名前缀 (如 kiro-share/) 精准转换为 Broker 可精准寻址的对端真实 node_id
-            let outbound_model = if let Some(ref peer) = target_peer {
-                format!("{}/{}", peer.node_id, sub_model)
-            } else {
-                raw_m.to_string()
-            };
-
-            let body = serialize_chat_request_to_mesh_payload(request, &outbound_model);
-
-            let client = {
-                let consumer = self.service.consumer_client();
-                let c = consumer.read().await;
-                c.clone()
-            };
-
-            let mut resp = match client.chat_stream(&body).await {
-                Ok(r) => r,
-                Err(e) => {
+            // 本机自配（回环）直接在本地执行钩子，免去云端跳数与离线隐患；
+            // 其余走端到端加密的中继。两条路产出同一种事件流。
+            let mut hook_task: Option<tokio::task::JoinHandle<Result<(), String>>> = None;
+            let (origin, mut frames) = if peer.is_self {
+                let Some(hook) = self.service.get_invoke_hook() else {
                     return Err(UpstreamError::new(
                         crate::error::UpstreamKind::Upstream,
                         503,
-                        format!("无法连接 Nexus Mesh 云端/对等节点: {e}"),
+                        "Mesh 本机回环还没有就绪（网关尚未接入通道钩子）",
                     ));
-                }
+                };
+                let (frame_tx, frame_rx) = mpsc::channel(1024);
+                let payload_str = if let Some(raw) = &request.raw_inbound {
+                    let mut v = (*raw.body).clone();
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert(
+                            "model".to_string(),
+                            serde_json::Value::String(sub_model.clone()),
+                        );
+                    }
+                    v.to_string()
+                } else {
+                    serialize_chat_request_to_mesh_payload(request, &sub_model).to_string()
+                };
+                let model = sub_model.clone();
+                hook_task = Some(tokio::spawn(async move {
+                    hook(channel_id, model, payload_str, frame_tx, 1).await
+                }));
+                ("Mesh 本机回环调用错误", frame_rx)
+            } else {
+                let payload = serialize_chat_request_to_mesh_payload(request, &sub_model);
+                let rx = self
+                    .service
+                    .invoke_remote(&peer.node_id, &channel_id, &sub_model, payload.to_string())
+                    .await
+                    .map_err(|e| invoke_error(&e))?;
+                ("Mesh 对端出错", rx)
             };
 
-            if !resp.status().is_success() {
-                let status_code = resp.status().as_u16();
-                let err_text = resp.text().await.unwrap_or_else(|_| "未知错误".to_string());
-                return Err(UpstreamError::new(
-                    crate::error::UpstreamKind::Upstream,
-                    status_code,
-                    format!("Mesh 对端节点返回错误: {err_text}"),
-                ));
+            let mut got = Collected::default();
+            while let Some(frame) = frames.recv().await {
+                match frame {
+                    TunnelFrame::Delta {
+                        text, is_thinking, ..
+                    } => {
+                        got.ttft_ms
+                            .get_or_insert(started.elapsed().as_millis() as u64);
+                        if is_thinking {
+                            on_delta(Delta::Thinking(text.clone()));
+                            got.thinking.push_str(&text);
+                        } else {
+                            on_delta(Delta::Text(text.clone()));
+                            got.text.push_str(&text);
+                        }
+                    }
+                    TunnelFrame::Finish {
+                        total_tokens,
+                        finish_reason,
+                        tool_calls,
+                        thinking_signature,
+                        ..
+                    } => {
+                        got.finished = true;
+                        got.output_tokens = total_tokens;
+                        if let Some(sig) = thinking_signature {
+                            on_delta(Delta::ThinkingSignature(sig.clone()));
+                            got.thinking_signature = Some(sig);
+                        }
+                        if let Some(tcs) = tool_calls {
+                            got.tool_calls = tcs
+                                .into_iter()
+                                .map(|w| crate::normalized::ToolCall {
+                                    id: w.id,
+                                    name: w.name,
+                                    arguments: w.arguments,
+                                })
+                                .collect();
+                        }
+                        got.finish_reason = Some(if !got.tool_calls.is_empty() {
+                            crate::normalized::FinishReason::ToolCalls
+                        } else {
+                            finish_reason
+                                .as_deref()
+                                .map(parse_finish)
+                                .unwrap_or(crate::normalized::FinishReason::Stop)
+                        });
+                        break;
+                    }
+                    TunnelFrame::Error { code, message, .. } => {
+                        return Err(if peer.is_self {
+                            UpstreamError::new(
+                                crate::error::UpstreamKind::Upstream,
+                                500,
+                                format!("{origin}: {message}"),
+                            )
+                        } else {
+                            remote_error(&code, &message)
+                        });
+                    }
+                    _ => {}
+                }
             }
 
-            let mut full_text = String::new();
-            let mut full_thinking = String::new();
-            let mut tool_calls = Vec::new();
-            let mut finish_reason = crate::normalized::FinishReason::Stop;
-            let mut thinking_signature: Option<String> = None;
-            if !preemption_notice.is_empty() {
-                full_text.push_str(preemption_notice);
-            }
-
-            let mut line_buf = String::new();
-
-            while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                UpstreamError::new(
-                    crate::error::UpstreamKind::Upstream,
-                    502,
-                    format!("Mesh 流传输中断: {e}"),
-                )
-            })? {
-                let text = String::from_utf8_lossy(&chunk);
-                line_buf.push_str(&text);
-
-                while let Some(pos) = line_buf.find('\n') {
-                    let line = line_buf[..pos].trim().to_string();
-                    line_buf = line_buf[pos + 1..].to_string();
-
-                    if line.starts_with("data: ") {
-                        let data = line.trim_start_matches("data: ").trim();
-                        if data == "[DONE]" {
-                            break;
-                        }
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                            if let Some(content) = v
-                                .pointer("/choices/0/delta/content")
-                                .and_then(|c| c.as_str())
-                            {
-                                if !content.is_empty() {
-                                    on_delta(Delta::Text(content.to_string()));
-                                    full_text.push_str(content);
-                                }
-                            }
-                            if let Some(th) = v
-                                .pointer("/choices/0/delta/reasoning_content")
-                                .or_else(|| v.pointer("/choices/0/delta/thinking"))
-                                .and_then(|c| c.as_str())
-                            {
-                                if !th.is_empty() {
-                                    on_delta(Delta::Thinking(th.to_string()));
-                                    full_thinking.push_str(th);
-                                }
-                            }
-                            if let Some(sig) = v
-                                .pointer("/choices/0/delta/thinking_signature")
-                                .and_then(|s| s.as_str())
-                            {
-                                on_delta(Delta::ThinkingSignature(sig.to_string()));
-                                thinking_signature = Some(sig.to_string());
-                            }
-                            if let Some(delta_calls) = v
-                                .pointer("/choices/0/delta/tool_calls")
-                                .and_then(|c| c.as_array())
-                            {
-                                for call_val in delta_calls {
-                                    let idx =
-                                        call_val.get("index").and_then(|i| i.as_u64()).unwrap_or(0)
-                                            as usize;
-                                    while tool_calls.len() <= idx {
-                                        tool_calls.push(crate::normalized::ToolCall {
-                                            id: String::new(),
-                                            name: String::new(),
-                                            arguments: String::new(),
-                                        });
-                                    }
-                                    if let Some(id) = call_val.get("id").and_then(|s| s.as_str()) {
-                                        tool_calls[idx].id.push_str(id);
-                                    }
-                                    if let Some(name) =
-                                        call_val.pointer("/function/name").and_then(|s| s.as_str())
-                                    {
-                                        tool_calls[idx].name.push_str(name);
-                                    }
-                                    if let Some(args) = call_val
-                                        .pointer("/function/arguments")
-                                        .and_then(|s| s.as_str())
-                                    {
-                                        tool_calls[idx].arguments.push_str(args);
-                                    }
-                                }
-                            }
-                            if let Some(fr) = v
-                                .pointer("/choices/0/finish_reason")
-                                .and_then(|s| s.as_str())
-                            {
-                                finish_reason = match fr {
-                                    "tool_calls" | "tool_use" => {
-                                        crate::normalized::FinishReason::ToolCalls
-                                    }
-                                    "length" | "max_tokens" => {
-                                        crate::normalized::FinishReason::Length
-                                    }
-                                    "content_filter" => {
-                                        crate::normalized::FinishReason::ContentFilter
-                                    }
-                                    _ => crate::normalized::FinishReason::Stop,
-                                };
-                            }
-                        }
+            if let Some(task) = hook_task {
+                match task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        return Err(UpstreamError::new(
+                            crate::error::UpstreamKind::Upstream,
+                            500,
+                            format!("{origin}: {e}"),
+                        ));
+                    }
+                    Err(e) => {
+                        return Err(UpstreamError::new(
+                            crate::error::UpstreamKind::Upstream,
+                            500,
+                            format!("Mesh 本机回环任务异常: {e}"),
+                        ));
                     }
                 }
             }
-
-            if !tool_calls.is_empty() {
-                finish_reason = crate::normalized::FinishReason::ToolCalls;
+            // 没有收到收尾帧：回复是不完整的，不能当成功。
+            if !got.finished {
+                return Err(UpstreamError::new(
+                    crate::error::UpstreamKind::Upstream,
+                    502,
+                    if peer.is_self {
+                        "Mesh 本机回环没有收到完整的回复"
+                    } else {
+                        "Mesh 对端连接中断，回复不完整"
+                    },
+                ));
             }
 
             Ok(Completion {
-                text: full_text,
-                thinking: full_thinking,
-                tool_calls,
-                finish_reason,
-                usage: crate::normalized::Usage {
-                    input_tokens: 50,
-                    output_tokens: 150,
-                    cache_read_tokens: 0,
-                    cache_write_tokens: 0,
-                    reasoning_tokens: 0,
-                    input_basis: crate::normalized::InputBasis::IncludesCache,
-                },
-                usage_measured: true,
+                // 出借方只回了输出 token，输入是按请求估的：不能标成"已测量"。
+                usage: mesh_usage(request, &got.text, got.output_tokens),
+                usage_measured: false,
+                text: got.text,
+                thinking: got.thinking,
+                tool_calls: got.tool_calls,
+                finish_reason: got
+                    .finish_reason
+                    .unwrap_or(crate::normalized::FinishReason::Stop),
                 routed_model: Some(raw_m.to_string()),
-                ttft_ms: Some(150),
-                turn_ms: 400,
+                ttft_ms: got.ttft_ms,
+                turn_ms: started.elapsed().as_millis() as u64,
                 raw_response: None,
-                thinking_signature,
+                thinking_signature: got.thinking_signature,
                 redacted_thinking: None,
             })
         })
     }
+}
 
-    fn count_tokens<'a>(
-        &'a self,
-        _credential: &'a Credential,
-        _request: &'a ChatRequest,
-    ) -> BoxFuture<'a, Result<u64, UpstreamError>> {
-        Box::pin(async move { Ok(42) })
+/// Mesh 回包里的用量。输出 token 有出借方上报的就用它，否则按文本估；输入没有回传，按请求估。
+/// 一律是估算，调用方要把 `usage_measured` 标成 false。
+fn mesh_usage(
+    request: &ChatRequest,
+    reply: &str,
+    reported_output: Option<u32>,
+) -> crate::normalized::Usage {
+    let input: String = request
+        .messages
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    crate::normalized::Usage {
+        input_tokens: crate::normalized::estimate_tokens(&input),
+        output_tokens: reported_output.unwrap_or_else(|| crate::normalized::estimate_tokens(reply)),
+        ..Default::default()
     }
 }
 
@@ -641,9 +507,11 @@ mod tests {
                 device_name: "Kiro-share".to_string(),
                 status: "connected".to_string(),
                 latency_ms: 12,
-                is_self: true,
+                is_self: false,
                 shared_channels: vec!["kiro".to_string()],
                 remote_models: vec!["kiro-claude-sonnet-5".to_string()],
+                pubkey: "cd".repeat(32),
+                fingerprint: String::new(),
                 paired_at: 0,
                 last_seen_at: 0,
             },
@@ -655,6 +523,9 @@ mod tests {
                 is_self: false,
                 shared_channels: vec!["kiro".to_string()],
                 remote_models: vec!["kro-claude-opus-4.5".to_string()],
+                // 远端节点必有配对时钉住的公钥(没有公钥的是旧协议留下的，加载时会被清掉)。
+                pubkey: "ab".repeat(32),
+                fingerprint: String::new(),
                 paired_at: 0,
                 last_seen_at: 0,
             },
@@ -695,7 +566,6 @@ mod tests {
             tier: "tier1_local".to_string(),
             enabled: true,
             max_concurrency: 2,
-            reserve_quota_percent: 20,
             allowed_models: vec!["kiro-claude-sonnet-5".to_string()],
         }];
         config.peers = vec![MeshPeer {
@@ -706,6 +576,8 @@ mod tests {
             is_self: true,
             shared_channels: vec!["kiro".to_string()],
             remote_models: vec!["kiro-claude-sonnet-5".to_string()],
+            pubkey: String::new(),
+            fingerprint: String::new(),
             paired_at: 0,
             last_seen_at: 0,
         }];
@@ -786,7 +658,6 @@ mod tests {
             tier: "tier1_local".to_string(),
             enabled: true,
             max_concurrency: 2,
-            reserve_quota_percent: 20,
             allowed_models: vec!["kiro-claude-sonnet-5".to_string()],
         }];
         config.peers = vec![MeshPeer {
@@ -797,6 +668,8 @@ mod tests {
             is_self: true,
             shared_channels: vec!["kiro".to_string()],
             remote_models: vec!["kiro-claude-sonnet-5".to_string()],
+            pubkey: String::new(),
+            fingerprint: String::new(),
             paired_at: 0,
             last_seen_at: 0,
         }];
@@ -871,5 +744,348 @@ mod tests {
             r#"{"command":"git status"}"#
         );
         assert_eq!(result.thinking_signature.as_deref(), Some("sig_valid_123"));
+    }
+
+    // ── 远端路径：真的 Broker + 真的出借方 MeshService，请求端到端加密后往返 ──
+
+    use nexus_mesh::broker::server::{start, BrokerConfig, RunningBroker};
+    use nexus_mesh::tunnel::client::MeshInvokeHook;
+
+    /// 一张完整的网：Broker、一个出借方、一个已配对的使用方（`MeshUpstream`）。
+    struct Net {
+        _broker: RunningBroker,
+        provider: Arc<MeshService>,
+        upstream: MeshUpstream,
+    }
+
+    fn frame_finish(stream_id: u64) -> TunnelFrame {
+        TunnelFrame::Finish {
+            stream_id,
+            total_tokens: None,
+            finish_reason: Some("stop".into()),
+            tool_calls: None,
+            thinking_signature: None,
+        }
+    }
+
+    fn delta(stream_id: u64, text: &str) -> TunnelFrame {
+        TunnelFrame::Delta {
+            stream_id,
+            text: text.to_string(),
+            is_thinking: false,
+        }
+    }
+
+    async fn net(hook: MeshInvokeHook) -> Net {
+        let broker = start(BrokerConfig {
+            http_addr: "127.0.0.1:0".parse().unwrap(),
+            // 默认部署形态：出借隧道经 HTTP 升级建立，没有独立端口。
+            tunnel_addr: None,
+            tls: None,
+            allow_plaintext_tunnel: false,
+            shared_secret: None,
+            trust_proxy: false,
+            cert_reload: std::time::Duration::from_secs(60),
+        })
+        .await
+        .unwrap();
+        let cfg = |name: &str| MeshConfig {
+            broker_url: format!("http://{}", broker.http_addr),
+            device_name: name.to_string(),
+            ..MeshConfig::default()
+        };
+
+        let provider = Arc::new(MeshService::new(cfg("home-pc")));
+        provider
+            .update_host_channel(HostChannel {
+                channel_id: "claude".into(),
+                label: "Claude".into(),
+                tier: "tier1_local".into(),
+                enabled: true,
+                max_concurrency: 4,
+                allowed_models: vec!["claude-sonnet-5".into()],
+            })
+            .await;
+        provider.set_invoke_hook(Some(hook));
+        for _ in 0..300 {
+            if provider.get_status().await.connected {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(provider.get_status().await.connected, "出借隧道应当连上");
+
+        let consumer = Arc::new(MeshService::new(cfg("laptop")));
+        let code = provider.generate_pairing_code().await.unwrap().code;
+        consumer
+            .pair_device(&code, Some("home-pc".into()))
+            .await
+            .unwrap();
+        let upstream = MeshUpstream::new(Arc::clone(&consumer));
+        Net {
+            _broker: broker,
+            provider,
+            upstream,
+        }
+    }
+
+    fn remote_request() -> ChatRequest {
+        ChatRequest {
+            model: "home-pc/claude-sonnet-5".to_string(),
+            messages: vec![crate::normalized::Message::text(
+                crate::normalized::Role::User,
+                "你好，帮我看一下这个仓库有哪些改动",
+            )],
+            ..Default::default()
+        }
+    }
+
+    fn cred() -> Credential {
+        Credential {
+            label: "t".to_string(),
+            access_token: "t".to_string(),
+            identity: crate::identity::DeviceIdentity::derived("t"),
+        }
+    }
+
+    async fn run_remote(
+        hook: MeshInvokeHook,
+    ) -> (Result<Completion, UpstreamError>, Vec<String>, Net) {
+        let n = net(hook).await;
+        let mut texts = Vec::new();
+        let mut sink = |d: Delta| {
+            if let Delta::Text(t) = d {
+                texts.push(t);
+            }
+        };
+        let res = n
+            .upstream
+            .stream(&cred(), &remote_request(), &mut sink)
+            .await;
+        (res, texts, n)
+    }
+
+    #[tokio::test]
+    async fn a_complete_remote_reply_succeeds_and_never_claims_measured_usage() {
+        let seen_payload = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&seen_payload);
+        let hook: MeshInvokeHook = Arc::new(move |channel, model, payload, tx, stream_id| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                assert_eq!(channel, "claude");
+                assert_eq!(model, "claude-sonnet-5", "出借方收到的是裸模型名");
+                *seen.lock().unwrap() = payload;
+                let _ = tx.send(delta(stream_id, "你")).await;
+                let _ = tx.send(delta(stream_id, "好")).await;
+                let _ = tx.send(frame_finish(stream_id)).await;
+                Ok(())
+            })
+        });
+        let (res, texts, _n) = run_remote(hook).await;
+        let done = res.expect("完整的流应当成功");
+        assert_eq!(done.text, "你好");
+        assert_eq!(texts, vec!["你".to_string(), "好".to_string()]);
+        // 出借方真的拿到了完整的提示词(OpenAI 对话格式)。
+        let payload: serde_json::Value =
+            serde_json::from_str(&seen_payload.lock().unwrap()).unwrap();
+        assert_eq!(payload["model"], "claude-sonnet-5");
+        assert_eq!(
+            payload["messages"][0]["content"],
+            "你好，帮我看一下这个仓库有哪些改动"
+        );
+        // 回归：旧版写死 input 50 / output 150 / ttft 150ms / turn 400ms 并标成"已测量"，污染账本。
+        assert!(!done.usage_measured, "Mesh 没回传真实用量，不能标成已测量");
+        assert_ne!(done.usage.output_tokens, 150, "不能是写死的 150");
+        assert_ne!(done.usage.input_tokens, 50, "不能是写死的 50");
+        assert!(done.usage.input_tokens > 0, "输入按请求估，不是 0");
+        assert_ne!(done.turn_ms, 400, "耗时来自真实计时");
+        assert_eq!(
+            done.routed_model.as_deref(),
+            Some("home-pc/claude-sonnet-5")
+        );
+    }
+
+    #[tokio::test]
+    async fn an_error_from_the_lender_is_an_error_not_a_truncated_success() {
+        let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, tx, stream_id| {
+            Box::pin(async move {
+                let _ = tx.send(delta(stream_id, "半截")).await;
+                let _ = tx
+                    .send(TunnelFrame::Error {
+                        stream_id,
+                        code: "500".into(),
+                        message: "出借节点的号被限流了".into(),
+                    })
+                    .await;
+                Ok(())
+            })
+        });
+        let (res, _, _n) = run_remote(hook).await;
+        let err = res.expect_err("出借方报错必须传给调用方");
+        assert!(
+            err.message.contains("出借节点的号被限流了"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.status, 502);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_stops_without_a_finish_is_not_a_success() {
+        let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, tx, stream_id| {
+            Box::pin(async move {
+                let _ = tx.send(delta(stream_id, "说到一半")).await;
+                Ok(()) // 钩子正常返回,却没送出收尾帧
+            })
+        });
+        let (res, _, _n) = run_remote(hook).await;
+        let err = res.expect_err("回复不完整");
+        assert!(err.message.contains("完整"), "{}", err.message);
+        assert_eq!(err.status, 502);
+    }
+
+    #[tokio::test]
+    async fn tool_calls_thinking_and_signatures_cross_the_encrypted_hop() {
+        let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, tx, stream_id| {
+            Box::pin(async move {
+                let _ = tx
+                    .send(TunnelFrame::Delta {
+                        stream_id,
+                        text: "先想一想".into(),
+                        is_thinking: true,
+                    })
+                    .await;
+                let _ = tx
+                    .send(TunnelFrame::Finish {
+                        stream_id,
+                        total_tokens: Some(33),
+                        finish_reason: Some("tool_use".into()),
+                        tool_calls: Some(vec![nexus_mesh::protocol::ToolCallWire {
+                            id: "call_1".into(),
+                            name: "bash".into(),
+                            arguments: "{\"c\":1}".into(),
+                        }]),
+                        thinking_signature: Some("sig_1".into()),
+                    })
+                    .await;
+                Ok(())
+            })
+        });
+        let (res, _, _n) = run_remote(hook).await;
+        let done = res.unwrap();
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(done.tool_calls[0].name, "bash");
+        assert_eq!(done.tool_calls[0].arguments, "{\"c\":1}");
+        assert_eq!(
+            done.finish_reason,
+            crate::normalized::FinishReason::ToolCalls
+        );
+        assert_eq!(done.thinking, "先想一想");
+        assert_eq!(done.thinking_signature.as_deref(), Some("sig_1"));
+        assert_eq!(done.usage.output_tokens, 33, "出借方上报的输出 token 优先");
+    }
+
+    #[tokio::test]
+    async fn the_lenders_refusals_never_surface_as_401_to_the_client() {
+        // 401 在 Claude Code 里的意思是"去 /login"，而这里的问题是 Mesh 授权，跟 Claude 登录无关。
+        let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, tx, stream_id| {
+            Box::pin(async move {
+                let _ = tx.send(frame_finish(stream_id)).await;
+                Ok(())
+            })
+        });
+        let n = net(hook).await;
+        let pubkey = n.provider.get_status().await.authorized_peers[0]
+            .pubkey
+            .clone();
+        assert!(n.provider.revoke_authorized_peer(&pubkey).await);
+
+        let mut sink = |_d: Delta| {};
+        let err = n
+            .upstream
+            .stream(&cred(), &remote_request(), &mut sink)
+            .await
+            .expect_err("授权被撤销");
+        assert_eq!(err.status, 502, "必须是 502,绝不能是 401/403");
+        assert!(err.message.contains("重新配对"), "{}", err.message);
+        assert!(err.message.contains("出借方拒绝"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn an_offline_lender_is_a_503_with_a_readable_reason() {
+        let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, _tx, _s| Box::pin(async { Ok(()) }));
+        let n = net(hook).await;
+        n.provider.set_sharing_enabled(false).await;
+        for _ in 0..100 {
+            if n._broker.broker.online_providers().await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let mut sink = |_d: Delta| {};
+        let err = n
+            .upstream
+            .stream(&cred(), &remote_request(), &mut sink)
+            .await
+            .expect_err("出借方离线");
+        assert_eq!(err.status, 503);
+        assert!(err.message.contains("离线"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_model_without_a_paired_peer_says_how_to_fix_it() {
+        let up = MeshUpstream::new(Arc::new(MeshService::new(MeshConfig::default())));
+        let mut sink = |_d: Delta| {};
+        let err = up
+            .stream(&cred(), &remote_request(), &mut sink)
+            .await
+            .expect_err("没有配对任何节点");
+        assert_eq!(err.status, 400);
+        assert!(err.message.contains("配对"), "{}", err.message);
+    }
+
+    #[test]
+    fn mesh_usage_estimates_and_prefers_what_the_lender_reported() {
+        let req = remote_request();
+        let estimated = mesh_usage(&req, "一些回复文本", None);
+        assert!(estimated.input_tokens > 0);
+        assert!(estimated.output_tokens > 0);
+        let reported = mesh_usage(&req, "一些回复文本", Some(321));
+        assert_eq!(
+            reported.output_tokens, 321,
+            "出借方上报的真实输出 token 优先"
+        );
+    }
+
+    #[test]
+    fn remote_errors_are_always_502_and_say_what_happened() {
+        for code in [
+            "UNAUTHORIZED",
+            "CHANNEL_DENIED",
+            "FORBIDDEN",
+            "CONCURRENCY_LIMIT",
+            "BUSY",
+            "CLOCK_SKEW",
+            "TRUNCATED",
+            "E2E_FAILED",
+            "WHATEVER",
+        ] {
+            let e = remote_error(code, "原因");
+            assert_eq!(e.status, 502, "{code}");
+            assert!(e.message.contains("原因"), "{code}: {}", e.message);
+        }
+        assert_eq!(invoke_error("出借节点当前离线，无法中继推理").status, 503);
+        assert_eq!(invoke_error("请重新配对").status, 502);
+    }
+
+    #[tokio::test]
+    async fn the_mesh_channel_has_no_fake_count_tokens() {
+        // 以前恒回 42：Claude Code 靠它估上下文，会以为上下文永远很小而从不压缩。
+        let up = MeshUpstream::new(Arc::new(MeshService::new(MeshConfig::default())));
+        let err = up
+            .count_tokens(&cred(), &remote_request())
+            .await
+            .expect_err("没有真实计数能力就该报不支持，让网关回退到本地估算");
+        assert_eq!(err.status, 400);
     }
 }

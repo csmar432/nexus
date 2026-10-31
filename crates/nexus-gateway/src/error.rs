@@ -128,9 +128,18 @@ pub fn is_context_overflow(message: &str) -> bool {
         "reduce the length of",
         "content_length_exceeds_threshold",
         "exceeds the context",
+        // 智谱 / z.ai、Kimi、xAI 的说法。
+        "prompt too long",
+        "prompt exceeds max length",
+        "exceeded model token limit",
+        "maximum prompt length",
         "上下文过长",
         "上下文超长",
         "超出上下文",
+        "超过上下文",
+        "超过最大上下文",
+        "prompt 超长",
+        "prompt超长",
     ]
     .iter()
     .any(|w| lower.contains(w))

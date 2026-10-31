@@ -91,7 +91,6 @@ import type {
   ZcodeImportReport,
   MeshConfig,
   MeshStatus,
-  MarketNode,
   PairingCodeInfo,
   MeshPeer,
   HostChannel,
@@ -746,16 +745,17 @@ export async function meshUpdateConfig(config: MeshConfig): Promise<MeshStatus> 
   return invoke<MeshStatus>("mesh_update_config", { config });
 }
 
-export async function meshListMarketNodes(): Promise<MarketNode[]> {
-  return invoke<MarketNode[]>("mesh_list_market_nodes");
-}
-
 export async function meshGeneratePairingCode(): Promise<PairingCodeInfo> {
   return invoke<PairingCodeInfo>("mesh_generate_pairing_code");
 }
 
 export async function meshPairDevice(code: string, peerName?: string): Promise<MeshPeer> {
   return invoke<MeshPeer>("mesh_pair_device", { code, peerName: peerName ?? null });
+}
+
+/** 出借方撤销一台使用方设备的授权，它的下一个请求立即被拒。 */
+export async function meshRevokeAuthorizedPeer(pubkey: string): Promise<boolean> {
+  return invoke<boolean>("mesh_revoke_authorized_peer", { pubkey });
 }
 
 export async function meshUnpairDevice(peerNodeId: string): Promise<boolean> {

@@ -9,7 +9,7 @@ use crate::normalized::{
     ToolResult,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -515,6 +515,115 @@ fn fill_tool_result_names(mut messages: Vec<Message>) -> Vec<Message> {
     messages
 }
 
+/// 给没结果的工具调用补一条结果，没调用的结果改成正文。
+///
+/// 每家上游都要求「调用后面紧跟它的结果、结果前面一定有它的调用」，缺一边整轮 400，而且之后每一轮
+/// 都带着这段历史，于是一个被打断的工具调用会让这个会话再也发不出去。客户端多半自己会补
+/// （Claude Code 补一条 interrupted、Codex 补 aborted），没补的那些（中途换了客户端、手搓的历史、
+/// 截断过的上下文）在这里兜住：
+/// - 调用在全程都找不到结果，而且对话在它之后还在继续：在它那一串结果的末尾补一条报错的结果。
+///   最后一条就是这个调用的，不补，那是客户端还没来得及执行。
+/// - 结果的 id 在前面找不到调用：改成一段用户正文，内容不丢。
+///
+/// 空 id 不管：有的客户端只按函数名配对（Gemini 那一路），没法判断。
+fn pair_tool_results(messages: Vec<Message>) -> Vec<Message> {
+    let answered: HashSet<String> = messages
+        .iter()
+        .flat_map(|m| m.tool_results.iter())
+        .map(|r| r.tool_call_id.clone())
+        .filter(|id| !id.is_empty())
+        .collect();
+    let total = messages.len();
+    let mut called: HashSet<String> = HashSet::new();
+    let mut out: Vec<Message> = Vec::with_capacity(total + 1);
+    // 等这一串结果走完再补的那几条。
+    let mut pending: Vec<ToolResult> = Vec::new();
+    let mut repaired = (0usize, 0usize);
+    for (i, mut m) in messages.into_iter().enumerate() {
+        if m.role != Role::Tool && !pending.is_empty() {
+            out.push(synthetic_results(std::mem::take(&mut pending)));
+        }
+        if m.role == Role::Assistant && !m.tool_calls.is_empty() {
+            called.extend(
+                m.tool_calls
+                    .iter()
+                    .map(|c| c.id.clone())
+                    .filter(|id| !id.is_empty()),
+            );
+            if i + 1 < total {
+                for c in &m.tool_calls {
+                    if !c.id.is_empty() && !answered.contains(&c.id) {
+                        repaired.0 += 1;
+                        pending.push(ToolResult {
+                            tool_call_id: c.id.clone(),
+                            tool_name: c.name.clone(),
+                            text: "No result: this tool call was interrupted before it returned."
+                                .into(),
+                            is_error: true,
+                            images: Vec::new(),
+                        });
+                    }
+                }
+            }
+            out.push(m);
+            continue;
+        }
+        if m.role == Role::Tool {
+            let (kept, orphans): (Vec<ToolResult>, Vec<ToolResult>) =
+                std::mem::take(&mut m.tool_results)
+                    .into_iter()
+                    .partition(|r| r.tool_call_id.is_empty() || called.contains(&r.tool_call_id));
+            if !kept.is_empty() {
+                m.tool_results = kept;
+                out.push(m);
+            }
+            if !orphans.is_empty() {
+                repaired.1 += orphans.len();
+                let text = orphans
+                    .iter()
+                    .map(|r| {
+                        let name = if r.tool_name.is_empty() {
+                            &r.tool_call_id
+                        } else {
+                            &r.tool_name
+                        };
+                        format!("[Tool result for {name}]\n{}", r.text)
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n");
+                out.push(Message {
+                    images: orphans.into_iter().flat_map(|r| r.images).collect(),
+                    ..Message::text(Role::User, text)
+                });
+            }
+            continue;
+        }
+        out.push(m);
+    }
+    if !pending.is_empty() {
+        out.push(synthetic_results(pending));
+    }
+    if repaired != (0, 0) {
+        tracing::warn!(
+            unanswered = repaired.0,
+            orphaned = repaired.1,
+            "工具调用和结果对不上，已补齐后再发上游"
+        );
+    }
+    out
+}
+
+fn synthetic_results(results: Vec<ToolResult>) -> Message {
+    Message {
+        role: Role::Tool,
+        text: String::new(),
+        images: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_results: results,
+        reasoning: Vec::new(),
+    }
+}
+
 /// Responses 里并行的工具调用是一串相邻的 `function_call` item，各自解析成一条 assistant 消息。
 /// 并回同一条：OpenAI Chat 要求一条 assistant 消息带齐这一轮的全部 `tool_calls`，后面紧跟各自的
 /// tool 消息；拆成「调用 A、调用 B、结果 A、结果 B」会被整轮 400。正文后面紧跟的调用也并进去。
@@ -996,7 +1105,7 @@ pub fn parse_request(
     if let Some(m) = missing_history_message(dialect, body) {
         return Err(ParseError::MissingHistory(m));
     }
-    let messages = fill_tool_result_names(parse_messages(dialect, body)?);
+    let messages = pair_tool_results(fill_tool_result_names(parse_messages(dialect, body)?));
     if !messages
         .iter()
         .any(|m| m.role != Role::System || !m.text.trim().is_empty())
@@ -1037,6 +1146,85 @@ mod tests {
     }
     fn responses(body: Value) -> ParsedRequest {
         parse_request(Dialect::OpenAiResponses, &body, None).unwrap()
+    }
+
+    #[test]
+    fn an_interrupted_tool_call_gets_an_error_result_so_the_session_can_go_on() {
+        let p = anthropic(json!({
+            "model": "m",
+            "messages": [
+                { "role": "user", "content": "read both" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "toolu_1", "name": "Read", "input": { "path": "a" } },
+                    { "type": "tool_use", "id": "toolu_2", "name": "Read", "input": { "path": "b" } }
+                ] },
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "toolu_1", "content": "a body" },
+                    { "type": "text", "text": "never mind, stop" }
+                ] }
+            ]
+        }));
+        let roles: Vec<Role> = p.request.messages.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            vec![
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::Tool,
+                Role::User
+            ],
+            "补的那条紧跟在真结果后面、用户正文前面"
+        );
+        let filled = &p.request.messages[3].tool_results[0];
+        assert_eq!(filled.tool_call_id, "toolu_2");
+        assert_eq!(filled.tool_name, "Read");
+        assert!(filled.is_error);
+        assert_eq!(p.request.messages[2].tool_results[0].text, "a body");
+    }
+
+    #[test]
+    fn a_result_without_its_call_becomes_text_and_a_trailing_call_is_left_alone() {
+        let p = openai(json!({
+            "model": "m",
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "tool", "tool_call_id": "call_gone", "content": "42" },
+                { "role": "assistant", "content": null, "tool_calls": [
+                    { "id": "call_1", "type": "function", "function": { "name": "ls", "arguments": "{}" } }
+                ] }
+            ]
+        }));
+        let m = &p.request.messages;
+        assert_eq!(m.len(), 3);
+        assert_eq!(m[1].role, Role::User);
+        assert!(m[1].text.contains("42"), "{:?}", m[1].text);
+        assert!(m[1].tool_results.is_empty());
+        // 最后一条就是调用：客户端还没执行，不补。
+        assert_eq!(m[2].role, Role::Assistant);
+        assert!(m.iter().all(|x| x.tool_results.iter().all(|r| !r.is_error)));
+    }
+
+    #[test]
+    fn a_well_formed_conversation_is_not_touched() {
+        let r = responses(json!({
+            "model": "m",
+            "input": [
+                { "role": "user", "content": "go" },
+                { "type": "function_call", "call_id": "c1", "name": "shell", "arguments": "{}" },
+                { "type": "function_call", "call_id": "c2", "name": "shell", "arguments": "{}" },
+                { "type": "function_call_output", "call_id": "c1", "output": "ok 1" },
+                { "type": "function_call_output", "call_id": "c2", "output": "ok 2" },
+                { "role": "user", "content": "thanks" }
+            ]
+        }));
+        let m = &r.request.messages;
+        assert_eq!(m.len(), 5);
+        assert_eq!(m[1].tool_calls.len(), 2);
+        assert!(m
+            .iter()
+            .flat_map(|x| x.tool_results.iter())
+            .all(|r| !r.is_error && r.text.starts_with("ok")));
     }
 
     #[test]
@@ -1326,12 +1514,15 @@ mod tests {
         // OpenAI 的 tool 消息：一条结果，图跟着它。
         let p = openai(json!({"messages":[
             {"role":"user","content":"x"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"c","type":"function","function":{"name":"shot","arguments":"{}"}}
+            ]},
             {"role":"tool","tool_call_id":"c","content":[
                 {"type":"text","text":"ok"},
                 {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,BBBB"}}
             ]}
         ]}));
-        let r = &p.request.messages[1].tool_results[0];
+        let r = &p.request.messages[2].tool_results[0];
         assert_eq!(
             (r.text.as_str(), r.images[0].mime_type.as_str()),
             ("ok", "image/jpeg")

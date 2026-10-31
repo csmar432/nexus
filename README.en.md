@@ -51,9 +51,13 @@ Manage multiple accounts across different platforms. When an account runs out of
 </div>
 
 ### 3. 🌐 Nexus Mesh (Decentralized P2P Sharing)
-Lend your idle channels to other computers or team members using secure, end-to-end encrypted reverse tunnels.
-- **Zero Configuration**: Pair in seconds using a 6-character dynamic code without public IPs or port forwarding;
-- **Local Owner Protection**: If you make a request locally, Nexus automatically prioritizes local traffic so external sharing never lags your own experience.
+Lend your idle channels to your other computers or people you trust through a reverse tunnel.
+- **Zero Configuration**: Pair in seconds using a dynamic code, no public IP or port forwarding needed;
+- **Credentials stay local**: the lender's tokens never leave their machine; the other side only gets model inputs and outputs;
+- **End-to-end encrypted**: requests and replies are readable only by the two devices; the coordinator relays ciphertext, and the lender tunnel runs over HTTPS on port 443 (no extra port to open). Pair with a one-time 16-character code, and revoke any device from the Channels page at any time;
+- **Concurrency limits**: set how many external requests each shared channel serves at once (1 / 2 / 4 / 8). Extra requests are rejected; your own local use is never limited.
+
+> The coordinator is a blind relay: it cannot read conversations or swap your keys. It can still see who is online, device names, which channels and models are opened, who talks to whom, and request sizes. The other device gets your subscription's inference capacity, so only share with people you trust. The trust model and its limits are in [docs/MESH.md](docs/MESH.md).
 
 ### 4. ⚡ One-Click Client Onboarding
 Stop manually editing config files. Nexus seamlessly hooks into developer tools, creating automatic backups before making any modifications:
@@ -68,7 +72,7 @@ Stop manually editing config files. Nexus seamlessly hooks into developer tools,
 </div>
 
 ### 5. 🔒 100% Local-First & Private
-All tokens, credentials, and request logs are stored strictly inside your local machine's SQLite database. **No central servers, no cloud tracking, zero telemetry**. Your sensitive code never passes through third-party servers.
+All tokens, credentials, and request logs are stored strictly inside your local machine's SQLite database. **No cloud account, zero telemetry**. In normal use requests go straight from your machine to each vendor's official endpoint. The one exception is Mesh sharing, which you turn on yourself: that traffic is end-to-end encrypted and relayed by the coordinator server.
 
 ---
 

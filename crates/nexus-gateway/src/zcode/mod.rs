@@ -380,15 +380,135 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
 }
 
 fn map_status(status: u16, text: &str) -> UpstreamError {
-    let head: String = text.chars().take(300).collect();
-    // 上游把业务码放在 JSON 里，HTTP 状态常常还是 200/400。3012 是「没通过内容检查」。
-    let kind = match status {
-        401 | 403 => UpstreamKind::Auth,
-        429 => UpstreamKind::RateLimit,
-        400 | 404 | 422 => UpstreamKind::BadRequest,
-        _ => UpstreamKind::Upstream,
+    classify(status, text)
+}
+
+/// 智谱的错误：HTTP 状态常常只是 400 / 429，真正的原因在 JSON 里的业务码和那句中文里。
+///
+/// 分对了才换得了号、冷却得对：额度用完（1113 欠费、1308 / 1310 套餐的 5 小时 / 周限额）要换号并按
+/// 它说的时刻歇着，限流（1302 并发、1303 频率）冷却一下，过载（1305）谁来都一样、别罚号，模型不存在
+/// （1211 / 404）换个能出这个模型的号。流里报的错（HTTP 已经 200）也走这里，`status` 传 0。
+fn classify(status: u16, text: &str) -> UpstreamError {
+    let v: Value = serde_json::from_str(text).unwrap_or(Value::Null);
+    let message = v
+        .pointer("/error/message")
+        .or_else(|| v.get("message"))
+        .or_else(|| v.get("msg"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .unwrap_or_else(|| text.chars().take(300).collect());
+    let error_type = v
+        .pointer("/error/type")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let code = v
+        .pointer("/error/code")
+        .or_else(|| v.get("code"))
+        .and_then(|c| match c {
+            Value::String(s) => Some(s.trim().to_string()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        });
+    let kind = zcode_kind(status, error_type, code.as_deref());
+    let http = match (status, kind) {
+        (s, _) if s >= 400 => s,
+        (_, UpstreamKind::Auth) => 401,
+        (_, UpstreamKind::Forbidden) => 403,
+        (_, UpstreamKind::Quota) => 402,
+        (_, UpstreamKind::RateLimit) => 429,
+        (_, UpstreamKind::Provider) => 529,
+        (_, UpstreamKind::BadRequest) => 400,
+        (_, UpstreamKind::ModelUnsupported) => 404,
+        _ => 502,
     };
-    UpstreamError::new(kind, status, format!("ZCode {status}：{head}"))
+    let shown = match &code {
+        Some(c) => format!("ZCode {http}（{c}）：{message}"),
+        None => format!("ZCode {http}：{message}"),
+    };
+    let mut err = UpstreamError::new(kind, http, shown);
+    if matches!(kind, UpstreamKind::RateLimit | UpstreamKind::Quota) {
+        let now = now_ms();
+        // 只采信未来 31 天之内的重置时刻；更远的（跨年等离谱值）不当真。
+        if let Some(at) = zhipu_reset_at_ms(&message, now) {
+            if at - now <= 31 * 24 * 3600 * 1000 {
+                err = err.with_reset_at_ms(at);
+            }
+        }
+    }
+    err
+}
+
+fn zcode_kind(status: u16, error_type: &str, code: Option<&str>) -> UpstreamKind {
+    match code.unwrap_or("") {
+        "1000" | "1001" | "1002" | "1003" | "1004" => return UpstreamKind::Auth,
+        "1110" | "1111" | "1112" | "1120" => return UpstreamKind::Forbidden,
+        "1113" | "1309" => return UpstreamKind::Quota,
+        "1302" | "1303" | "1304" | "1308" | "1310" => return UpstreamKind::RateLimit,
+        "1305" => return UpstreamKind::Provider,
+        "1211" => return UpstreamKind::ModelUnsupported,
+        "1210" | "1213" | "1214" | "1261" | "1301" => return UpstreamKind::BadRequest,
+        _ => {}
+    }
+    match error_type {
+        "rate_limit_error" => return UpstreamKind::RateLimit,
+        "overloaded_error" => return UpstreamKind::Provider,
+        "authentication_error" => return UpstreamKind::Auth,
+        "permission_error" => return UpstreamKind::Forbidden,
+        "billing_error" => return UpstreamKind::Quota,
+        "not_found_error" => return UpstreamKind::ModelUnsupported,
+        "invalid_request_error" => return UpstreamKind::BadRequest,
+        _ => {}
+    }
+    match status {
+        401 | 403 => UpstreamKind::Auth,
+        402 => UpstreamKind::Quota,
+        429 => UpstreamKind::RateLimit,
+        404 => UpstreamKind::ModelUnsupported,
+        400 | 413 | 422 => UpstreamKind::BadRequest,
+        503 | 529 => UpstreamKind::Provider,
+        _ => UpstreamKind::Upstream,
+    }
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// 「您的限额将在 2026-10-29 21:30:16 重置」：智谱写的是北京时间。这里只解析出**未来**的那个
+/// 时刻（过去的、没写「重置」的不当真）；「离现在太远（>31 天）就不采信」的窗口判定交给调用方
+/// [`classify`]，这样函数本身能单独测出解析是否正确。
+fn zhipu_reset_at_ms(message: &str, now: i64) -> Option<i64> {
+    static AT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?")
+            .expect("静态正则")
+    });
+    if !(message.contains("重置") || message.to_ascii_lowercase().contains("reset")) {
+        return None;
+    }
+    let m = AT.captures(message)?;
+    let n = |i: usize| m.get(i).map_or(Some(0), |g| g.as_str().parse::<u32>().ok());
+    let month = time::Month::try_from(u8::try_from(n(2)?).ok()?).ok()?;
+    let date = time::Date::from_calendar_date(
+        i32::try_from(n(1)?).ok()?,
+        month,
+        u8::try_from(n(3)?).ok()?,
+    )
+    .ok()?;
+    let clock = time::Time::from_hms(
+        u8::try_from(n(4)?).ok()?,
+        u8::try_from(n(5)?).ok()?,
+        u8::try_from(n(6)?).ok()?,
+    )
+    .ok()?;
+    let beijing = time::UtcOffset::from_hms(8, 0, 0).ok()?;
+    let at = time::PrimitiveDateTime::new(date, clock)
+        .assume_offset(beijing)
+        .unix_timestamp()
+        * 1000;
+    (at > now).then_some(at)
 }
 
 // ---------------------------------------------------------------------------
@@ -424,6 +544,8 @@ struct Collected {
     routed_model: Option<String>,
     ttft: Option<u64>,
     error: Option<String>,
+    /// 流里那帧 `error` 的原文，收尾时按它分类。
+    error_raw: Option<String>,
 }
 
 impl Collected {
@@ -583,6 +705,8 @@ fn handle_event(ev: &SseEvent, c: &mut Collected, started: Instant, on_delta: De
                 .unwrap_or("上游报了一个错误")
                 .to_string();
             c.error = Some(msg);
+            // 整帧留着：类型（rate_limit_error / overloaded_error）和业务码都在里面。
+            c.error_raw = Some(v.to_string());
         }
         // message_stop / ping：不关心。
         _ => {}
@@ -655,12 +779,13 @@ async fn read_sse(
         handle_event(&ev, &mut c, started, on_delta);
     }
 
-    if let Some(msg) = c.error {
-        return Err(UpstreamError::new(
-            UpstreamKind::Upstream,
-            502,
-            format!("ZCode：{msg}"),
-        ));
+    if let Some(msg) = c.error.take() {
+        // 流里报的错：按它自己的类型 / 业务码分，别一律当成上游抖动（那样号不冷却、也不换号）。
+        let raw = c
+            .error_raw
+            .take()
+            .unwrap_or_else(|| json!({ "error": { "message": msg } }).to_string());
+        return Err(classify(0, &raw));
     }
 
     finish_tool_blocks(&mut c);
@@ -1035,12 +1160,71 @@ mod tests {
         assert_eq!(map_stop_reason("refusal"), FinishReason::ContentFilter);
     }
 
+    /// 智谱的业务码决定换不换号、歇多久：套餐限额带着北京时间的重置时刻，要交给 lane。
+    #[test]
+    fn zhipu_codes_and_reset_times_are_read_from_the_body() {
+        let body = r#"{"error":{"code":"1308","message":"已达到 5 小时的使用上限。您的限额将在 2099-01-02 03:04:05 重置。"}}"#;
+        let e = map_status(429, body);
+        assert_eq!(e.kind, UpstreamKind::RateLimit);
+        assert!(e.message.contains("1308"), "{}", e.message);
+        // 2099-01-02 03:04:05 +08:00 = 2099-01-01 19:04:05 UTC。
+        let at = zhipu_reset_at_ms("您的限额将在 2099-01-02 03:04:05 重置", 0).unwrap();
+        assert_eq!(at, 4_070_977_445_000);
+        assert_eq!(e.reset_at_ms, None, "离现在超过 31 天的时刻不当真");
+        let soon = now_ms() + 3_600_000;
+        let t = time::OffsetDateTime::from_unix_timestamp(soon / 1000)
+            .unwrap()
+            .to_offset(time::UtcOffset::from_hms(8, 0, 0).unwrap());
+        let text = format!(
+            "您的限额将在 {}-{:02}-{:02} {:02}:{:02}:{:02} 重置",
+            t.year(),
+            u8::from(t.month()),
+            t.day(),
+            t.hour(),
+            t.minute(),
+            t.second()
+        );
+        let e = map_status(
+            429,
+            &json!({ "error": { "code": 1308, "message": text } }).to_string(),
+        );
+        assert_eq!(e.reset_at_ms, Some(soon / 1000 * 1000));
+
+        assert_eq!(
+            map_status(
+                400,
+                r#"{"error":{"code":"1113","message":"您的账户已欠费"}}"#
+            )
+            .kind,
+            UpstreamKind::Quota
+        );
+        assert_eq!(
+            map_status(
+                429,
+                r#"{"error":{"code":"1305","message":"当前API请求过多"}}"#
+            )
+            .kind,
+            UpstreamKind::Provider,
+            "过载谁来都一样，不罚号"
+        );
+        assert_eq!(
+            map_status(404, "no such model").kind,
+            UpstreamKind::ModelUnsupported
+        );
+        // 流里报的错（HTTP 已经 200）：按类型分。
+        let e = classify(
+            0,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"busy"}}"#,
+        );
+        assert_eq!((e.kind, e.status), (UpstreamKind::Provider, 529));
+    }
+
     #[test]
     fn auth_failures_are_marked_so_the_lane_can_switch_accounts() {
         assert_eq!(map_status(401, "bad key").kind, UpstreamKind::Auth);
         assert_eq!(map_status(429, "slow down").kind, UpstreamKind::RateLimit);
         assert_eq!(map_status(400, "nope").kind, UpstreamKind::BadRequest);
-        assert_eq!(map_status(503, "oops").kind, UpstreamKind::Upstream);
+        assert_eq!(map_status(500, "oops").kind, UpstreamKind::Upstream);
     }
 
     #[test]

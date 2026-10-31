@@ -10,10 +10,17 @@ use crate::protocol::{
 };
 use reqwest::header::SET_COOKIE;
 
+/// 生成时两片之间最多等多久。整段不限时：带思考的长回答本来就要好几分钟，按总时长掐会把
+/// 正在稳定出字的回答一起杀掉。
+const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// 换票、开页这类一次性请求的总时长上限。生成请求只等到响应头，正文按 `STREAM_IDLE` 管。
+const QUICK_REQUEST: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub fn http_client() -> reqwest::Client {
     reqwest::Client::builder()
         .http1_only()
-        .timeout(std::time::Duration::from_secs(120))
+        .connect_timeout(std::time::Duration::from_secs(15))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new())
 }
@@ -33,6 +40,7 @@ pub async fn refresh_session(client: &reqwest::Client, cookie: &str) -> String {
         .header("User-Agent", CHROME_UA)
         .header("Cookie", subset)
         .body("[000,\"-0000000000000000000\"]")
+        .timeout(QUICK_REQUEST)
         .send()
         .await;
     let Ok(resp) = resp else { return cookie };
@@ -52,6 +60,7 @@ pub async fn open_app(
         .header("User-Agent", CHROME_UA)
         .header("Accept", "text/html")
         .header("Cookie", cookie)
+        .timeout(QUICK_REQUEST)
         .send()
         .await
         .map_err(|err| format!("打开 Gemini 网页失败：{err}"))?;
@@ -119,17 +128,21 @@ pub async fn generate(
     let mut thinking = String::new();
     let mut upstream = None;
     let mut raw = String::new();
-    let mut buf = String::new();
+    // 按字节攒、按整行解码：一个汉字的三个字节可能被拆在两片里，逐片解码会变成乱码。
+    let mut buf: Vec<u8> = Vec::new();
     let mut resp = resp;
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|err| format!("读取网页流失败：{err}"))?
-    {
-        buf.push_str(&String::from_utf8_lossy(&chunk));
-        while let Some(idx) = buf.find('\n') {
-            let line = buf[..idx].to_string();
-            buf.drain(..=idx);
+    loop {
+        // 两片之间最多等这么久。不设整段总时长：长回答本来就要几分钟。
+        let next = tokio::time::timeout(STREAM_IDLE, resp.chunk())
+            .await
+            .map_err(|_| format!("网页版 {} 秒没有新内容", STREAM_IDLE.as_secs()))?;
+        let Some(chunk) = next.map_err(|err| format!("读取网页流失败：{err}"))? else {
+            break;
+        };
+        buf.extend_from_slice(&chunk);
+        while let Some(idx) = buf.iter().position(|b| *b == b'\n') {
+            let bytes: Vec<u8> = buf.drain(..=idx).collect();
+            let line = String::from_utf8_lossy(&bytes[..bytes.len() - 1]).into_owned();
             raw.push_str(&line);
             raw.push('\n');
             ingest(
@@ -143,10 +156,11 @@ pub async fn generate(
             );
         }
     }
-    if !buf.trim().is_empty() {
-        raw.push_str(&buf);
+    let rest = String::from_utf8_lossy(&buf).into_owned();
+    if !rest.trim().is_empty() {
+        raw.push_str(&rest);
         ingest(
-            &buf,
+            &rest,
             &mut text_tracker,
             &mut think_tracker,
             &mut text,

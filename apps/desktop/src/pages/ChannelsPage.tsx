@@ -6,19 +6,13 @@ import {
   usableCandidate,
   type LocalChannel,
 } from "../gateway/channels";
+import { cleanPairingInput, normalizePairingCode, pairingProgress } from "../gateway/pairing";
 import {
-  deleteCustomChannel,
-  loadCustomChannels,
-  upsertCustomChannel,
-  type ChannelStrategy,
-  type CustomLogicalChannel,
-} from "../gateway/customChannels";
-import {
-  accounts as accountsApi,
   gateway as gatewayApi,
   meshGeneratePairingCode,
   meshGetStatus,
   meshPairDevice,
+  meshRevokeAuthorizedPeer,
   meshSetSharing,
   meshUnpairDevice,
   meshUpdateHostChannel,
@@ -26,8 +20,8 @@ import {
 import type { HostChannel, MeshPeer, MeshStatus, PairingCodeInfo } from "../ipc/types";
 import { ChannelLogo } from "../relay/ChannelPicker";
 import { useRelay } from "../relay/useRelay";
-import { go, type AccountPlatform, type Route } from "../shell/nav";
-import { Drawer, Icon, Modal } from "../ui/primitives";
+import { ACCOUNT_PLATFORMS, go, type AccountPlatform, type Route } from "../shell/nav";
+import { Icon, Modal } from "../ui/primitives";
 
 export function ChannelsPage({
   route,
@@ -60,7 +54,6 @@ function ChannelsMainView({
   const [loadingMesh, setLoadingMesh] = useState<boolean>(true);
   const [filter, setFilter] = useState<"all" | "local" | "remote" | "shared">("all");
   const [search, setSearch] = useState<string>(route.channel ?? "");
-  const [customChannels, setCustomChannels] = useState<CustomLogicalChannel[]>(() => loadCustomChannels());
 
   useEffect(() => {
     if (route.channel && !route.sub) {
@@ -74,9 +67,8 @@ function ChannelsMainView({
   const [activeInvite, setActiveInvite] = useState<PairingCodeInfo | null>(null);
   const [inviteSecondsLeft, setInviteSecondsLeft] = useState<number>(600);
 
-  // Composer Drawer state
-  const [composerOpen, setComposerOpen] = useState<boolean>(false);
-  const [composerChannel, setComposerChannel] = useState<CustomLogicalChannel | null>(null);
+  // 新建通道：选厂商 → 去加号。通道就是某个厂商的账号池，加了号它才作为通道出现。
+  const [newChannelOpen, setNewChannelOpen] = useState<boolean>(false);
 
   // Pairing form
   const [pairCode, setPairCode] = useState<string>("");
@@ -135,8 +127,8 @@ function ChannelsMainView({
   );
 
   const locals = useMemo(
-    () => localChannels(relay.gateway, relay.local, peers, customChannels),
-    [relay.gateway, relay.local, peers, customChannels],
+    () => localChannels(relay.gateway, relay.local, peers),
+    [relay.gateway, relay.local, peers],
   );
 
   const defaultId = useMemo(
@@ -176,12 +168,12 @@ function ChannelsMainView({
     if (!sharingModalChannel) return;
     setSharingBusy(true);
     try {
-      let cleanModels = modelsOf(sharingModalChannel).map((m) => {
+      const cleanModels = modelsOf(sharingModalChannel).map((m) => {
         const idx = m.indexOf("/");
         return idx >= 0 ? m.slice(idx + 1) : m;
       });
-      if (cleanModels.length === 0 && sharingModalChannel.id === "cursor") {
-        cleanModels = ["claude-sonnet-5", "claude-opus-5", "gpt-5.6-sol", "grok-4.6", "auto"];
+      if (cleanModels.length === 0) {
+        throw new Error("这条通道还没有可出借的模型，先去添加账号。");
       }
       const hostChannel: HostChannel = {
         channel_id: sharingModalChannel.id,
@@ -189,7 +181,6 @@ function ChannelsMainView({
         tier: "tier1_local",
         enabled: true,
         max_concurrency: shareConcurrency,
-        reserve_quota_percent: 20,
         allowed_models: cleanModels,
       };
       await meshUpdateHostChannel(hostChannel);
@@ -217,7 +208,6 @@ function ChannelsMainView({
         tier: "tier1_local",
         enabled: false,
         max_concurrency: shareConcurrency,
-        reserve_quota_percent: 20,
         allowed_models: [],
       });
       await loadMesh();
@@ -232,9 +222,9 @@ function ChannelsMainView({
 
   // Connect remote peer
   async function handlePairRemote() {
-    const code = pairCode.trim().toUpperCase();
+    const code = normalizePairingCode(pairCode);
     if (!code) {
-      setPairingError("请输入 6 位配对码");
+      setPairingError("配对码不完整：应是 16 位字母数字，例如 NX-ABCD-EFGH-JKMN-PQRT");
       return;
     }
     setPairingBusy(true);
@@ -248,9 +238,20 @@ function ChannelsMainView({
       await relay.reload();
       setActionNotice("远端通道已成功挂载！可在列表中立即调用");
     } catch (e: any) {
-      setPairingError(e?.message ?? "配对连接失败，请检查配对码是否过期");
+      setPairingError(e?.message ?? "配对连接失败，请检查配对码是否过期（有效期 10 分钟，只能用一次）");
     } finally {
       setPairingBusy(false);
+    }
+  }
+
+  // 撤销一台使用方设备的授权（出借方）
+  async function handleRevokeAuthorized(pubkey: string, name: string) {
+    try {
+      await meshRevokeAuthorizedPeer(pubkey);
+      await loadMesh();
+      setActionNotice(`已撤销【${name}】的授权，它的下一个请求会被拒绝`);
+    } catch (e: any) {
+      setActionNotice(`撤销失败: ${e?.message ?? e}`);
     }
   }
 
@@ -266,75 +267,21 @@ function ChannelsMainView({
     }
   }
 
-  // Open Composer
-  function handleOpenComposer(ch?: LocalChannel) {
-    if (ch && ch.kind === "custom") {
-      const existing = customChannels.find((c) => c.id === ch.id);
-      setComposerChannel(
-        existing ?? {
-          id: ch.id,
-          label: ch.label,
-          platform: (ch.platform as AccountPlatform) || "claude",
-          prefix: ch.prefixes[0]?.replace(/\/$/, "") || ch.id,
-          accountIds: ch.boundAccountLabels ?? [],
-          strategy: ch.strategy ?? "quota_first",
-          createdAt: Date.now(),
-        }
-      );
-    } else if (ch) {
-      const existing = customChannels.find((c) => c.id === ch.id);
-      const basePlatform = (ch.platform as AccountPlatform) || (ch.id as AccountPlatform) || "claude";
-      setComposerChannel(
-        existing ?? {
-          id: ch.id,
-          label: ch.label,
-          platform: basePlatform,
-          prefix: ch.prefixes[0]?.replace(/\/$/, "") || ch.id,
-          accountIds: ch.boundAccountLabels ?? [],
-          strategy: ch.strategy ?? "quota_first",
-          createdAt: Date.now(),
-        }
-      );
-    } else {
-      setComposerChannel({
-        id: `custom-pool-${Date.now().toString().slice(-4)}`,
-        label: "Claude-主力工作组",
-        platform: "claude",
-        prefix: "claude-work",
-        accountIds: [],
-        strategy: "quota_first",
-        createdAt: Date.now(),
-      });
-    }
-    setComposerOpen(true);
-  }
-
-  function handleSaveComposer(channelToSave: CustomLogicalChannel) {
-    upsertCustomChannel(channelToSave);
-    const updated = loadCustomChannels();
-    setCustomChannels(updated);
-    setComposerOpen(false);
-    setComposerChannel(null);
-    setActionNotice(`已保存通道【${channelToSave.label}】编排策略`);
-    void relay.reload();
-  }
-
-  function handleDeleteCustomChannel(id: string) {
-    deleteCustomChannel(id);
-    const updated = loadCustomChannels();
-    setCustomChannels(updated);
-    setComposerOpen(false);
-    setComposerChannel(null);
-    setActionNotice("已删除自定义分流通道");
-    void relay.reload();
-  }
-
   // Filter channels
   const query = search.trim().toLowerCase();
 
+  // 通道 = 某个厂商的一池账号：加了号才出现。没有账号、也不是默认通道、也没在共享的厂商不预置，
+  // 等用户点「新建通道」选厂商去加号。默认通道始终显示——它是一项设置，藏起来用户就没法改。
   const actualLocals = useMemo(
-    () => locals.filter((c) => c.kind !== "mesh"),
-    [locals],
+    () =>
+      locals.filter((c) => {
+        if (c.kind === "mesh") return false;
+        if (c.id === defaultId) return true;
+        if (sharedHostChannels.some((h) => h.channel_id === c.id)) return true;
+        const l = c.lane;
+        return l.candidates.length + l.missing.length + l.available.length > 0;
+      }),
+    [locals, defaultId, sharedHostChannels],
   );
 
   const searchLocals = useMemo(() => {
@@ -383,6 +330,8 @@ function ChannelsMainView({
       codex: "Codex CLI",
       opencode: "OpenCode",
       grok: "Grok CLI",
+      pi: "Pi",
+      dsh: "DeepSeek Harness",
     };
     for (const [tool, r] of Object.entries(routes)) {
       if (!r?.model) continue;
@@ -488,7 +437,7 @@ function ChannelsMainView({
           <button
             type="button"
             className="btn btn-sm btn-primary channels-new-btn"
-            onClick={() => handleOpenComposer()}
+            onClick={() => setNewChannelOpen(true)}
           >
             <Icon name="plus" size={13} />
             新建通道
@@ -509,6 +458,67 @@ function ChannelsMainView({
           </button>
         </div>
       </div>
+
+      {/* 出借状态与已授权设备：只有在出借、或有人被授权时才出现 */}
+      {sharedHostChannels.length > 0 || (meshStatus?.authorized_peers.length ?? 0) > 0 ? (
+        <div className="card mesh-lend-panel">
+          <div className="mesh-lend-head">
+            <span className="mesh-lend-title">
+              <Icon name="mesh" size={13} style={{ color: "var(--accent)" }} />
+              Mesh 出借
+            </span>
+            {meshStatus?.connected ? (
+              <span className="pill mesh-lend-state is-ok" title="出借隧道已连上协调服务器">
+                <span className="pod-dot is-live" style={{ width: 5, height: 5 }} />
+                {meshStatus.tunnel_encrypted ? "已连接 · TLS 加密" : "已连接 · 本机明文（仅调试）"}
+              </span>
+            ) : (
+              <span className="pill mesh-lend-state is-bad" title={meshStatus?.tunnel_error ?? "正在连接协调服务器…"}>
+                {meshStatus?.tunnel_error ? "未连接" : "连接中…"}
+              </span>
+            )}
+            <span className="mesh-lend-fp mono" title="本机设备指纹。对方设备的列表里会显示同一个指纹，可以用来核对。">
+              本机指纹 {meshStatus?.fingerprint}
+            </span>
+          </div>
+          {!meshStatus?.connected && meshStatus?.tunnel_error ? (
+            <div className="mesh-lend-err">{meshStatus.tunnel_error}</div>
+          ) : null}
+          {(meshStatus?.authorized_peers.length ?? 0) > 0 ? (
+            <div className="mesh-lend-list">
+              <div className="mesh-lend-sub">
+                已授权的设备
+                <span className="faint">　请求用对方设备的密钥端到端加密，协调服务器看不到内容</span>
+              </div>
+              {meshStatus?.authorized_peers.map((ap) => (
+                <div key={ap.pubkey} className="mesh-lend-row">
+                  <div className="mesh-lend-row-main">
+                    <span className="mesh-lend-name truncate" title={ap.device_name}>
+                      {ap.device_name || "未命名设备"}
+                    </span>
+                    <span className="mono faint mesh-lend-row-fp" title="对方设备的公钥指纹">
+                      {ap.fingerprint}
+                    </span>
+                  </div>
+                  <div className="mesh-lend-row-meta faint">
+                    可用通道 {ap.channels.length > 0 ? ap.channels.join("、") : "无"}
+                    {" · "}
+                    {ap.last_seen_at > 0 ? `最近使用 ${relTime(ap.last_seen_at)}` : "尚未使用"}
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-soft text-bad"
+                    onClick={() => void handleRevokeAuthorized(ap.pubkey, ap.device_name || "该设备")}
+                    title="立即撤销授权：这台设备的下一个请求会被拒绝"
+                  >
+                    撤销授权
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Channels Grid */}
       <div className="channels-grid">
@@ -533,15 +543,27 @@ function ChannelsMainView({
                   <span className="channel-card-title truncate" title={displayName}>
                     {displayName}
                   </span>
-                  <span className="channel-route-prefix mono">{prefix}/*</span>
+                  <span className="channel-route-prefix mono" title={`${prefix}/*`}>
+                    {prefix}/*
+                  </span>
                 </div>
 
                 <div className="channel-card-badges">
                   <span className="pill pill-mesh-badge">Mesh 远端</span>
-                  <span className="pill pill-latency mono">
-                    <span className="pod-dot is-live" style={{ width: 5, height: 5 }} />
-                    {peer.latency_ms}ms
-                  </span>
+                  {peer.pubkey ? (
+                    <span
+                      className="pill pill-mesh-badge"
+                      title="请求用配对时钉住的对端公钥端到端加密，协调服务器只能看到密文"
+                    >
+                      端到端加密
+                    </span>
+                  ) : null}
+                  {peer.latency_ms > 0 ? (
+                    <span className="pill pill-latency mono">
+                      <span className="pod-dot is-live" style={{ width: 5, height: 5 }} />
+                      {peer.latency_ms}ms
+                    </span>
+                  ) : null}
                 </div>
               </div>
 
@@ -550,18 +572,18 @@ function ChannelsMainView({
                 <div className="chan-metrics-grid">
                   <div
                     className="chan-metric-box"
-                    title={`远端设备: ${peer.device_name}\n节点指纹: ${peer.node_id}\n链路 RTT: ${peer.latency_ms}ms`}
+                    title={`远端设备: ${peer.device_name}\n节点 ID: ${peer.node_id}${peer.fingerprint ? `\n公钥指纹: ${peer.fingerprint}` : ""}`}
                   >
                     <div className="chan-metric-head-row">
-                      <span className="chan-metric-label">节点与拓扑</span>
-                      <span className="pill tiny chan-strategy-pill">
-                        {peer.latency_ms > 0 && peer.latency_ms < 30 ? "⚡ LAN 直连" : "🛡️ 加密隧道"}
-                      </span>
+                      <span className="chan-metric-label">{peer.fingerprint ? "公钥指纹" : "远端节点"}</span>
                     </div>
                     <div className="chan-metric-content">
                       <span className="pod-dot is-live" />
-                      <span className="chan-metric-val mono" title={peer.node_id}>
-                        node_{peer.node_id.slice(0, 8)}
+                      <span className="chan-metric-val mono" title={peer.fingerprint || peer.node_id}>
+                        {peer.fingerprint
+                          ? peer.fingerprint.split("-").slice(0, 3).join("-")
+                          : /* 节点 id 自己就带 node_ 前缀，再拼一次就成了 node_node_xxx。 */
+                            `node_${peer.node_id.replace(/^node_/, "").slice(0, 8)}`}
                       </span>
                     </div>
                   </div>
@@ -569,7 +591,7 @@ function ChannelsMainView({
                   <div
                     className="chan-metric-box chan-metric-clickable"
                     onClick={() => onGo(go("models", { channel: prefix }))}
-                    title={`共 ${peer.remote_models.length} 款远端可用模型，并发上限 4 路，点击前往模型广场查看`}
+                    title={`共 ${peer.remote_models.length} 款远端可用模型，点击前往模型广场查看`}
                   >
                     <div className="chan-metric-head-row">
                       <span className="chan-metric-label">可用模型</span>
@@ -746,13 +768,15 @@ function ChannelsMainView({
                   <button
                     type="button"
                     className="btn btn-xs btn-soft"
-                    onClick={() => handleOpenComposer(ch)}
+                    onClick={() => onGo(go("accounts", { platform: ch.id as AccountPlatform }))}
                   >
-                    编辑
+                    账号
                   </button>
                   <button
                     type="button"
                     className="btn btn-xs btn-soft"
+                    disabled={Boolean(ch.unavailableReason)}
+                    title={ch.unavailableReason ? "这条通道当前不可用，没有可出借的内容" : undefined}
                     onClick={() => openShareModal(ch)}
                   >
                     {isShared ? "管理出借" : "↗ 出借"}
@@ -763,6 +787,25 @@ function ChannelsMainView({
           );
         })}
       </div>
+
+      {filteredPeers.length + filteredLocals.length === 0 && !relay.loading && !loadingMesh ? (
+        <div className="card card-pad" style={{ textAlign: "center", padding: "48px 24px", marginTop: 12 }}>
+          <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>
+            {query || filter !== "all" ? "没有符合条件的通道" : "还没有通道"}
+          </div>
+          <p className="faint" style={{ margin: "0 auto 16px", maxWidth: 420, fontSize: 13, lineHeight: 1.6 }}>
+            {query || filter !== "all"
+              ? "换个关键词，或切回「全部」。"
+              : "通道就是某个厂商的一池账号。选一个厂商去添加账号，它就会出现在这里。"}
+          </p>
+          {query || filter !== "all" ? null : (
+            <button type="button" className="btn btn-sm btn-primary" onClick={() => setNewChannelOpen(true)}>
+              <Icon name="plus" size={13} />
+              新建通道
+            </button>
+          )}
+        </div>
+      ) : null}
 
       {/* Two-Stage Mesh Sharing Modal */}
       {sharingModalChannel ? (
@@ -832,7 +875,7 @@ function ChannelsMainView({
                 <div className="mesh-connect-callout">
                   <Icon name="mesh" size={15} />
                   <div className="mesh-connect-callout-text">
-                    将通道作为 Mesh 跨机通道共享给局域网或远端设备。<b>账号凭证绝不离开本机</b>，远端仅发送安全代理推理请求。
+                    将通道作为 Mesh 跨机通道共享给另一台设备。<b>账号凭证只留在本机、绝不离开</b>，对方只发推理请求、拿走模型输出，上游调用由本机代发。请求与回复端到端加密，经协调服务器转发时它只能看到密文。
                   </div>
                 </div>
 
@@ -857,11 +900,10 @@ function ChannelsMainView({
 
                 <div className="mesh-field-group">
                   <div className="mesh-field-head">
-                    <label className="mesh-field-label">本机优先</label>
-                    <span className="pill pill-tag is-ok">已启用</span>
+                    <label className="mesh-field-label">本机保护</label>
                   </div>
                   <div className="mesh-field-desc">
-                    本机在用网关时暂停出借，空闲 30 秒后恢复。
+                    外部请求受上面的并发上限约束，满了就排队；本机自用不走这条限制，随时可发。
                   </div>
                 </div>
               </div>
@@ -910,7 +952,8 @@ function ChannelsMainView({
                 </div>
 
                 <div className="mesh-active-hint">
-                  在另一台运行 Nexus 的设备上，进入<b>「通道 › 接入 Mesh」</b>并填入此配对码即可建立直连。
+                  在另一台运行 Nexus 的设备上，进入<b>「通道 › 接入 Mesh」</b>填入此配对码。<b>码只能用一次</b>，10 分钟内有效；
+                  配对码只在你们两台设备之间使用，协调服务器看不到它，也看不到之后的对话内容。
                 </div>
               </div>
             )}
@@ -936,7 +979,7 @@ function ChannelsMainView({
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                disabled={pairingBusy || pairCode.trim().length < 4}
+                disabled={pairingBusy || normalizePairingCode(pairCode) === null}
                 onClick={handlePairRemote}
               >
                 {pairingBusy ? "连接配对中…" : "确认连接并挂载"}
@@ -948,7 +991,8 @@ function ChannelsMainView({
             <div className="mesh-connect-callout">
               <Icon name="mesh" size={15} />
               <div className="mesh-connect-callout-text">
-                在另一台运行 Nexus 的设备上，点击通道卡片的<b>「出借」</b>即可生成专属动态配对码。
+                在另一台运行 Nexus 的设备上，点击通道卡片的<b>「出借」</b>生成配对码（16 位，只能用一次）。
+                配对时会交换设备密钥，之后的对话只有你们两台设备能读。本机指纹 <span className="mono">{meshStatus?.fingerprint ?? "…"}</span>
               </div>
             </div>
 
@@ -961,13 +1005,20 @@ function ChannelsMainView({
                 <input
                   className="mesh-code-input mono"
                   value={pairCode}
-                  placeholder="NX-XXXX-XXXX"
-                  maxLength={16}
-                  onChange={(e) => setPairCode(e.target.value.toUpperCase().replace(/[^A-Z0-9-]/g, ""))}
+                  placeholder="NX-XXXX-XXXX-XXXX-XXXX"
+                  maxLength={32}
+                  spellCheck={false}
+                  autoComplete="off"
+                  onChange={(e) => setPairCode(cleanPairingInput(e.target.value))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && normalizePairingCode(pairCode) !== null && !pairingBusy) {
+                      void handlePairRemote();
+                    }
+                  }}
                   autoFocus
                 />
                 {pairCode.length > 0 ? (
-                  <span className="mesh-code-counter">{pairCode.length} 字符</span>
+                  <span className="mesh-code-counter">{pairingProgress(pairCode)}/16</span>
                 ) : null}
               </div>
             </div>
@@ -994,274 +1045,73 @@ function ChannelsMainView({
         </Modal>
       ) : null}
 
-      {/* Channel Composer Drawer */}
-      {composerOpen && composerChannel ? (
-        <ChannelComposerDrawer
-          channel={composerChannel}
-          allChannels={actualLocals}
-          onClose={() => {
-            setComposerOpen(false);
-            setComposerChannel(null);
-          }}
-          onSave={handleSaveComposer}
-          onDelete={handleDeleteCustomChannel}
-        />
+      {/* New Channel: pick a vendor, then add a real account for it */}
+      {newChannelOpen ? (
+        <Modal
+          onClose={() => setNewChannelOpen(false)}
+          title="新建通道"
+          footer={
+            <button
+              type="button"
+              className="btn btn-sm btn-soft"
+              onClick={() => setNewChannelOpen(false)}
+            >
+              取消
+            </button>
+          }
+        >
+          <div style={{ padding: 2 }}>
+            <p className="faint" style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.6 }}>
+              一条通道就是某个厂商的一池账号。选厂商去添加账号，添加后它就作为通道出现，可被各客户端路由（前缀 <code className="mono">厂商/*</code>）。
+            </p>
+            <div
+              style={{
+                display: "grid",
+                gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))",
+                gap: 10,
+              }}
+            >
+              {ACCOUNT_PLATFORMS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className="card"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 10,
+                    padding: "12px 14px",
+                    cursor: "pointer",
+                    textAlign: "left",
+                  }}
+                  onClick={() => {
+                    setNewChannelOpen(false);
+                    onGo(go("accounts", { platform: p.id }));
+                  }}
+                >
+                  <ChannelLogo id={p.id} size={20} />
+                  <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
+                    <span style={{ fontWeight: 600, fontSize: 13 }}>{p.label}</span>
+                    <span className="mono faint" style={{ fontSize: 11 }}>
+                      {p.id}/*
+                    </span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        </Modal>
       ) : null}
+
     </div>
   );
 }
 
-function ChannelComposerDrawer({
-  channel: initial,
-  allChannels,
-  onClose,
-  onSave,
-  onDelete,
-}: {
-  channel: CustomLogicalChannel;
-  allChannels: LocalChannel[];
-  onClose: () => void;
-  onSave: (c: CustomLogicalChannel) => void;
-  onDelete: (id: string) => void;
-}) {
-  const [label, setLabel] = useState(initial.label);
-  const [prefix, setPrefix] = useState(initial.prefix);
-  const [strategy, setStrategy] = useState<ChannelStrategy>(initial.strategy);
-  const [selectedAccounts, setSelectedAccounts] = useState<string[]>(initial.accountIds);
-  const platform = initial.platform;
-
-  const baseCh = allChannels.find((c) => c.id === platform);
-  const availableCandidates = baseCh?.lane.candidates ?? [];
-
-  const [extraCandidates, setExtraCandidates] = useState<any[]>([]);
-  useEffect(() => {
-    if (availableCandidates.length === 0) {
-      accountsApi
-        .list()
-        .then((list) => {
-          const matched = list.filter((a) => {
-            const ch = a.codeChannelResolved || a.codeChannel;
-            return ch === platform;
-          });
-          setExtraCandidates(
-            matched.map((a) => ({
-              label: a.email,
-              storedId: a.id,
-              percentUsed: a.usage?.apiPercentUsed ?? null,
-              state: { kind: a.status === "active" ? "idle" : "cooldown" },
-            })),
-          );
-        })
-        .catch(() => {});
-    }
-  }, [availableCandidates.length, platform]);
-
-  const candidatesToDisplay =
-    availableCandidates.length > 0 ? availableCandidates : extraCandidates;
-
-  function toggleAccount(accId: string) {
-    if (selectedAccounts.includes(accId)) {
-      setSelectedAccounts(selectedAccounts.filter((id) => id !== accId));
-    } else {
-      setSelectedAccounts([...selectedAccounts, accId]);
-    }
-  }
-
-  function handleSave() {
-    onSave({
-      ...initial,
-      label: label.trim() || initial.label,
-      prefix: prefix.trim().toLowerCase().replace(/[^a-z0-9_-]/g, "") || initial.prefix,
-      platform,
-      strategy,
-      accountIds: selectedAccounts,
-    });
-  }
-
-  const BUILTIN_PLATFORMS = [
-    "cursor",
-    "claude",
-    "chatgpt",
-    "grok",
-    "kiro",
-    "zcode",
-    "qoder",
-    "antigravity",
-  ];
-  const isBuiltin = BUILTIN_PLATFORMS.includes(initial.id);
-  const isEditing = Boolean(initial.id && initial.label);
-
-  const head = (
-    <div className="act-drawer-title-wrap">
-      <Icon name="channels" size={16} />
-      <h2 className="act-drawer-title">
-        {isBuiltin
-          ? `配置通道 · ${initial.label}`
-          : isEditing
-          ? `编辑通道 · ${initial.label}`
-          : "新建分流通道"}
-      </h2>
-    </div>
-  );
-
-  const footer = (
-    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", width: "100%" }}>
-      <div>
-        {!isBuiltin ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-soft composer-del-btn"
-            onClick={() => onDelete(initial.id)}
-          >
-            删除通道
-          </button>
-        ) : null}
-      </div>
-      <div className="row" style={{ gap: 10 }}>
-        <button type="button" className="btn btn-sm btn-soft" onClick={onClose}>
-          取消
-        </button>
-        <button type="button" className="btn btn-sm btn-primary" onClick={handleSave}>
-          {isEditing ? "保存通道" : "创建通道"}
-        </button>
-      </div>
-    </div>
-  );
-
-  return (
-    <Drawer
-      label={isEditing ? `编辑通道 · ${initial.label}` : "新建分流通道"}
-      head={head}
-      footer={footer}
-      onClose={onClose}
-    >
-      <div className="composer-form-section">
-        <label className="composer-form-label">通道名称</label>
-        <input
-          className="input composer-input-field"
-          value={label}
-          onChange={(e) => setLabel(e.target.value)}
-          placeholder="例如：Claude-主力工作组"
-        />
-      </div>
-
-      <div className="composer-form-section">
-        <div className="composer-form-label-row">
-          <label className="composer-form-label">路由前缀 (Route Prefix)</label>
-        </div>
-        <div className="composer-input-group">
-          <input
-            className="composer-group-input mono"
-            value={prefix}
-            onChange={(e) => setPrefix(e.target.value)}
-            placeholder="例如：claude-work"
-          />
-          <span className="composer-group-suffix mono">/*</span>
-        </div>
-        <span className="composer-form-hint">
-          客户端请求以此前缀开头（如 <code className="mono">{prefix || "..."}/*</code>）时，网关将自动分配至本通道
-        </span>
-      </div>
-
-      <div className="composer-form-section">
-        <label className="composer-form-label">调度策略</label>
-        <div className="composer-strategy-grid">
-          <button
-            type="button"
-            className={`strategy-card${strategy === "quota_first" ? " is-active" : ""}`}
-            onClick={() => setStrategy("quota_first")}
-          >
-            <div className="strategy-card-head">
-              <span className="strategy-card-title">额度充足优先</span>
-              <span className={`strategy-dot${strategy === "quota_first" ? " is-active" : ""}`} />
-            </div>
-            <div className="strategy-card-desc">按剩余百分比择优调用</div>
-          </button>
-
-          <button
-            type="button"
-            className={`strategy-card${strategy === "round_robin" ? " is-active" : ""}`}
-            onClick={() => setStrategy("round_robin")}
-          >
-            <div className="strategy-card-head">
-              <span className="strategy-card-title">顺序轮询</span>
-              <span className={`strategy-dot${strategy === "round_robin" ? " is-active" : ""}`} />
-            </div>
-            <div className="strategy-card-desc">按顺序轮换可用账号</div>
-          </button>
-
-          <button
-            type="button"
-            className={`strategy-card${strategy === "sticky" ? " is-active" : ""}`}
-            onClick={() => setStrategy("sticky")}
-          >
-            <div className="strategy-card-head">
-              <span className="strategy-card-title">单号粘性</span>
-              <span className={`strategy-dot${strategy === "sticky" ? " is-active" : ""}`} />
-            </div>
-            <div className="strategy-card-desc">锁定当前号直至耗尽</div>
-          </button>
-        </div>
-      </div>
-
-      <div className="composer-form-section">
-        <div className="composer-form-label-row">
-          <label className="composer-form-label">选择要绑定的账号</label>
-          <span className="pill tiny mono" style={{ background: "var(--wash-2)", color: "var(--color-ink-2)" }}>
-            {selectedAccounts.length} / {candidatesToDisplay.length} 已选
-          </span>
-        </div>
-        <div className="composer-accounts-box" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {candidatesToDisplay.length > 0 ? (
-            candidatesToDisplay.map((cand) => {
-              const checked = selectedAccounts.includes(cand.label) || (cand.storedId ? selectedAccounts.includes(cand.storedId) : false);
-              const isReady = usableCandidate(cand);
-              const pct = cand.percentUsed != null ? Math.round(Math.max(0, Math.min(100, 100 - cand.percentUsed))) : 100;
-              return (
-                <div
-                  key={cand.label}
-                  className={`composer-acc-row${checked ? " is-checked" : ""}`}
-                  onClick={() => toggleAccount(cand.storedId || cand.label)}
-                >
-                  <div className="composer-acc-left">
-                    <div className={`composer-checkbox${checked ? " is-on" : ""}`}>
-                      {checked ? <Icon name="check" size={10} /> : null}
-                    </div>
-                    <span className={`chan-acc-dot ${isReady ? "is-ok" : "is-err"}`} />
-                    <span className="composer-acc-email mono truncate" title={cand.label}>
-                      {cand.label}
-                    </span>
-                    {cand.pinned ? (
-                      <span className="pill tiny mono" style={{ fontSize: 9.5, padding: "0 4px" }}>
-                        当前登录
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="composer-acc-right">
-                    <div className="chan-meter-track" style={{ width: 44 }}>
-                      <div
-                        className={`chan-meter-fill${pct < 25 ? " is-warn" : ""}`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                    <span className="mono tabular-nums" style={{ fontSize: 11, color: "var(--color-muted)", minWidth: 28, textAlign: "right" }}>
-                      {pct}%
-                    </span>
-                  </div>
-                </div>
-              );
-            })
-          ) : (
-            <div className="composer-empty-slot">
-              <Icon name="layers" size={18} style={{ opacity: 0.6 }} />
-              <div className="composer-empty-texts" style={{ display: "flex", flexDirection: "column", gap: 2 }}>
-                <span style={{ fontWeight: 600, color: "var(--color-ink-2)" }}>当前平台暂无托管账号</span>
-                <span className="faint" style={{ fontSize: 11 }}>请先在「资产库 › 账号」中添加可用账号</span>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-    </Drawer>
-  );
+/** 秒级时间戳 → “3 分钟前”。 */
+function relTime(unixSecs: number): string {
+  const d = Math.max(0, Math.floor(Date.now() / 1000) - unixSecs);
+  if (d < 60) return "刚刚";
+  if (d < 3600) return `${Math.floor(d / 60)} 分钟前`;
+  if (d < 86400) return `${Math.floor(d / 3600)} 小时前`;
+  return `${Math.floor(d / 86400)} 天前`;
 }

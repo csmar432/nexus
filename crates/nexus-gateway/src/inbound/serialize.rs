@@ -90,14 +90,36 @@ fn anthropic_error_type(status: u16) -> &'static str {
 /// Claude Code 认「上下文超长」只看措辞里有没有 `prompt is too long`，据此提示压缩。
 /// 各通道的原话五花八门，这里补上这半句，原话照留。
 fn anthropic_message(status: u16, message: &str) -> String {
+    let message = without_x_api_key(message);
     if matches!(status, 400 | 413)
-        && crate::error::is_context_overflow(message)
+        && crate::error::is_context_overflow(&message)
         && !message.to_lowercase().contains("prompt is too long")
     {
         format!("prompt is too long: {message}")
     } else {
-        message.to_string()
+        message
     }
+}
+
+/// Claude Code 把措辞里带 `x-api-key` 的错误一律说成「Not logged in · Please run /login」，
+/// 不看状态码。到了网关这里，那几乎总是供应商在说网关递过去的钥匙，和 Claude Code 自己的登录
+/// 无关，所以换成「API key」。大小写不论，别的字一个不动。
+fn without_x_api_key(message: &str) -> String {
+    const NEEDLE: &str = "x-api-key";
+    // 只改 ASCII 字母的大小写，字节位置和原文一一对应，按它切原文不会切进多字节字符。
+    let lower = message.to_ascii_lowercase();
+    if !lower.contains(NEEDLE) {
+        return message.to_string();
+    }
+    let mut out = String::with_capacity(message.len());
+    let mut last = 0;
+    for (at, _) in lower.match_indices(NEEDLE) {
+        out.push_str(&message[last..at]);
+        out.push_str("API key");
+        last = at + NEEDLE.len();
+    }
+    out.push_str(&message[last..]);
+    out
 }
 
 fn openai_error_type(status: u16) -> &'static str {
@@ -1487,6 +1509,31 @@ mod tests {
         assert_eq!(native["error"]["message"], "prompt is too long: 1 > 0");
         let tpm = protocol_error(Dialect::OpenAiChat, 429, "too many tokens per minute");
         assert_eq!(tpm["error"]["code"], "rate_limit_exceeded");
+    }
+
+    /// Claude Code 见到 x-api-key 就说「Not logged in · Please run /login」：给它的话里换掉，
+    /// 流里流外一样；OpenAI 方言的客户端没这个毛病，原话不动。
+    #[test]
+    fn claude_code_is_never_told_about_x_api_key() {
+        let said = "供应商「DeepSeek」：Invalid X-API-KEY header；中文 x-api-key 也换";
+        let a = protocol_error(Dialect::AnthropicMessages, 400, said);
+        assert_eq!(
+            a["error"]["message"],
+            "供应商「DeepSeek」：Invalid API key header；中文 API key 也换"
+        );
+        let mut s = Serializer::new(Dialect::AnthropicMessages, "m", &[]);
+        let frames = s.error("bad x-api-key", 400);
+        let err = frames
+            .iter()
+            .find(|f| f.event.as_deref() == Some("error"))
+            .expect("error frame");
+        assert!(
+            !err.data.to_lowercase().contains("x-api-key"),
+            "{}",
+            err.data
+        );
+        let o = protocol_error(Dialect::OpenAiChat, 400, said);
+        assert_eq!(o["error"]["message"], said);
     }
 
     #[test]

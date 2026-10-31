@@ -1,3 +1,6 @@
+# 用法：DOMAIN=nexus.example.com docker compose up -d
+# 对外只需要 80 / 443（Caddy）。配对、密文中继和出借隧道（GET /v2/mesh/tunnel，协议升级成长连接）
+# 都走 443，不需要放行别的端口，也不需要把证书交给 broker。
 services:
   nexus-broker:
     build:
@@ -6,14 +9,14 @@ services:
     container_name: nexus-broker
     restart: unless-stopped
     ports:
-      - "8790:8790"
-      - "8791:8791"
+      # 只映射给宿主机本机（健康检查、排错用）；对外由 Caddy 提供 HTTPS
+      - "127.0.0.1:8790:8790"
     environment:
       - NEXUS_PORT_HTTP=8790
-      - NEXUS_PORT_TUNNEL=8791
-      - NEXUS_BIND_ADDR=0.0.0.0
+      - NEXUS_HTTP_BIND=0.0.0.0
+      # Caddy 在另一个容器里，直连方不是本机回环，所以显式声明信任它传来的 X-Forwarded-For
+      - NEXUS_TRUST_PROXY=1
       - RUST_LOG=info
-
   caddy:
     image: caddy:2-alpine
     container_name: nexus-caddy
@@ -21,13 +24,15 @@ services:
     ports:
       - "80:80"
       - "443:443"
+    environment:
+      - NEXUS_DOMAIN=${DOMAIN:-nexus.roviix.com}
+      - NEXUS_UPSTREAM=nexus-broker:8790
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
       - caddy_config:/config
     depends_on:
       - nexus-broker
-
 volumes:
   caddy_data:
   caddy_config:

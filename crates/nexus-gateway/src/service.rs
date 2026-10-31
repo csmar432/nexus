@@ -496,6 +496,9 @@ impl GatewayService {
         );
 
         let mesh_for_hook = mesh.clone();
+        // provider 通道（用户自己的 API Key，含领到的 OpenAI 赠送额度）也要能经 Mesh 出借。
+        let provider_lane_hook = provider_lane.clone();
+        let db_hook = db.clone();
         let mesh_invoke_hook: nexus_mesh::tunnel::client::MeshInvokeHook = Arc::new(
             move |channel_id, model, payload_json, outbound_tx, stream_id| {
                 let claude = claude_srv.clone();
@@ -507,6 +510,8 @@ impl GatewayService {
                 let qoder = qoder_srv.clone();
                 let mesh_inst = mesh_for_hook.clone();
                 let lanes_map = channel_lanes_map.clone();
+                let provider_lane = provider_lane_hook.clone();
+                let db = db_hook.clone();
 
                 Box::pin(async move {
                     let run_impl = async {
@@ -516,11 +521,14 @@ impl GatewayService {
                             .await
                             .map_err(|e| format!("Mesh 外部调用鉴权拒绝: {e}"))?;
 
-                        // 2. 清洗模型前缀 (去除 peer_id/ 或 channel_id/ 嵌套前缀)
-                        let effective_model = if let Some((_, stripped)) = model.split_once('/') {
-                            stripped.to_string()
-                        } else {
-                            model.clone()
+                        // 2. 清洗模型前缀：只剥掉**通道自己的** `channel_id/`。
+                        // 以前无条件去掉第一段，供应商的模型 id 本身带斜杠（`openai/gpt-oss-120b`
+                        // 这类）就被误剥成 `gpt-oss-120b`，上游报模型不存在。
+                        let effective_model = match model.split_once('/') {
+                            Some((head, rest)) if head.eq_ignore_ascii_case(&channel_id) => {
+                                rest.to_string()
+                            }
+                            _ => model.clone(),
                         };
 
                         let parsed: serde_json::Value = serde_json::from_str(&payload_json)
@@ -564,38 +572,56 @@ impl GatewayService {
                         };
                         chat_req.model = effective_model.clone();
 
-                        let lane: Arc<dyn Lane> = lanes_map
-                            .get(channel_id.as_str())
-                            .cloned()
-                            .map(|l| l as Arc<dyn Lane>)
-                            .ok_or_else(|| format!("本地 Provider 未配置该通道: {channel_id}"))?;
-
-                        let upstream: Arc<dyn crate::upstream::Upstream> = match channel_id.as_str()
-                        {
-                            channel::CLAUDE => {
-                                subscriptions::claude_channel(lane.clone(), claude).upstream
-                            }
-                            channel::CHATGPT => {
-                                subscriptions::chatgpt_channel(lane.clone(), chatgpt).upstream
-                            }
-                            channel::ANTIGRAVITY => {
-                                subscriptions::antigravity_channel(lane.clone(), antigravity)
-                                    .upstream
-                            }
-                            channel::GROK => {
-                                subscriptions::grok_channel(lane.clone(), grok).upstream
-                            }
-                            channel::KIRO => {
-                                subscriptions::kiro_channel(lane.clone(), kiro).upstream
-                            }
-                            channel::ZCODE => {
-                                subscriptions::zcode_channel(lane.clone(), zcode).upstream
-                            }
-                            channel::QODER => {
-                                subscriptions::qoder_channel(lane.clone(), qoder).upstream
-                            }
-                            other => return Err(format!("本地 Provider 不支持该通道: {other}")),
-                        };
+                        // provider 通道走独立号队（不在 channel_lanes_map 里），单独组装；
+                        // 其余订阅通道从 lanes_map 取号队，按 channel_id 选后端。
+                        let (lane, upstream): (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>) =
+                            if channel_id == channel::PROVIDER {
+                                let ch =
+                                    provider::provider_channel(provider_lane.clone(), db.clone());
+                                (ch.lane, ch.upstream)
+                            } else {
+                                let lane: Arc<dyn Lane> = lanes_map
+                                    .get(channel_id.as_str())
+                                    .cloned()
+                                    .map(|l| l as Arc<dyn Lane>)
+                                    .ok_or_else(|| {
+                                        format!("本地 Provider 未配置该通道: {channel_id}")
+                                    })?;
+                                let upstream: Arc<dyn crate::upstream::Upstream> = match channel_id
+                                    .as_str()
+                                {
+                                    channel::CLAUDE => {
+                                        subscriptions::claude_channel(lane.clone(), claude).upstream
+                                    }
+                                    channel::CHATGPT => {
+                                        subscriptions::chatgpt_channel(lane.clone(), chatgpt)
+                                            .upstream
+                                    }
+                                    channel::ANTIGRAVITY => {
+                                        subscriptions::antigravity_channel(
+                                            lane.clone(),
+                                            antigravity,
+                                        )
+                                        .upstream
+                                    }
+                                    channel::GROK => {
+                                        subscriptions::grok_channel(lane.clone(), grok).upstream
+                                    }
+                                    channel::KIRO => {
+                                        subscriptions::kiro_channel(lane.clone(), kiro).upstream
+                                    }
+                                    channel::ZCODE => {
+                                        subscriptions::zcode_channel(lane.clone(), zcode).upstream
+                                    }
+                                    channel::QODER => {
+                                        subscriptions::qoder_channel(lane.clone(), qoder).upstream
+                                    }
+                                    other => {
+                                        return Err(format!("本地 Provider 不支持该通道: {other}"))
+                                    }
+                                };
+                                (lane, upstream)
+                            };
 
                         let mut last_err: Option<String> = None;
                         let switch_on_upstream = lane.switch_helps_on_upstream_error();
@@ -1217,7 +1243,6 @@ impl GatewayService {
             media_jobs: Some(self.media_jobs.clone()),
             routes: self.routes.clone(),
             log: Some(self.log.clone()),
-            mesh: Some(self.mesh.clone()),
         });
 
         // 端口被占就往后找一个空的。找到的那个写回设置：下次开还是它，客户端里抄过的地址

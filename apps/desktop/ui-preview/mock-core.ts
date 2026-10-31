@@ -1827,7 +1827,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
         device_name: "MacBook-Pro-16",
         connected: true,
         broker_url: "https://nexus.roviix.com",
-        pairing_code: "NX-8839",
+        pairing_code: "NX-CFGH-JKMN-PQRT-VWXY",
         pairing_code_expires_in: 580,
         peers: [
           {
@@ -1837,7 +1837,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             latency_ms: 18,
             is_self: true,
             shared_channels: ["claude"],
-            remote_models: ["claude-3-7-sonnet", "claude-3-5-sonnet"],
+            remote_models: ["claude-sonnet-5", "claude-opus-5"],
+            pubkey: "",
+            fingerprint: "",
             paired_at: Date.now() - 86400000,
             last_seen_at: Date.now() - 10000,
           },
@@ -1848,7 +1850,9 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             latency_ms: 32,
             is_self: false,
             shared_channels: ["chatgpt"],
-            remote_models: ["gpt-4o", "o3-mini", "gpt-4.1"],
+            remote_models: ["gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra"],
+            pubkey: "c1".repeat(32),
+            fingerprint: "A1B2-C3D4-E5F6-0718-293A",
             paired_at: Date.now() - 3600000,
             last_seen_at: Date.now() - 25000,
           },
@@ -1860,7 +1864,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             tier: "tier1_local",
             enabled: true,
             max_concurrency: 2,
-            reserve_quota_percent: 20,
             allowed_models: ["*"],
           },
           {
@@ -1869,7 +1872,6 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             tier: "tier2_byok",
             enabled: true,
             max_concurrency: 3,
-            reserve_quota_percent: 30,
             allowed_models: ["*"],
           },
           {
@@ -1878,8 +1880,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             tier: "tier3_residential",
             enabled: true,
             max_concurrency: 1,
-            reserve_quota_percent: 30,
-            allowed_models: ["claude-3-7-sonnet", "claude-3-5-sonnet"],
+            allowed_models: ["claude-sonnet-5", "claude-opus-5"],
           },
           {
             channel_id: "chatgpt",
@@ -1887,25 +1888,27 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
             tier: "tier3_residential",
             enabled: false,
             max_concurrency: 1,
-            reserve_quota_percent: 30,
-            allowed_models: ["gpt-4o", "o3-mini"],
+            allowed_models: ["gpt-6.1-sol", "gpt-5.6-sol"],
           },
         ],
-        preemption: {
-          is_preempting: false,
-          cooldown_remaining_secs: 0,
-          last_local_activity: null,
-        },
         metrics: {
           total_requests_served: 42,
-          total_bytes_forwarded: 8432100,
           active_connections: 1,
           rejected_connections: 0,
-          contribution_points: 210,
         },
-        active_leases: [],
-        local_preempted: false,
-        last_heartbeat_at: Math.floor(Date.now() / 1000),
+        fingerprint: "7F3A-91C2-B84E-0D55-1A6C",
+        authorized_peers: [
+          {
+            pubkey: "d2".repeat(32),
+            fingerprint: "5B1E-9A07-C3D8-42F6-E0B1",
+            device_name: "同行好友的 MacBook",
+            channels: ["claude"],
+            paired_at: Math.floor(Date.now() / 1000) - 7200,
+            last_seen_at: Math.floor(Date.now() / 1000) - 90,
+          },
+        ],
+        tunnel_encrypted: true,
+        tunnel_error: null,
       });
 
     case "mesh_set_sharing": {
@@ -1916,48 +1919,50 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
         device_name: "MacBook-Pro-16",
         connected: enabled,
         broker_url: "https://mesh.nexus.roviix.com",
-        pairing_code: "NX-8839",
+        pairing_code: "NX-CFGH-JKMN-PQRT-VWXY",
         pairing_code_expires_in: 580,
         peers: [],
         host_channels: [],
-        preemption: { is_preempting: false, cooldown_remaining_secs: 0, last_local_activity: null },
         metrics: {
           total_requests_served: 42,
-          total_bytes_forwarded: 8432100,
           active_connections: enabled ? 1 : 0,
           rejected_connections: 0,
-          contribution_points: 210,
         },
-        active_leases: [],
-        local_preempted: false,
-        last_heartbeat_at: Math.floor(Date.now() / 1000),
+        fingerprint: "7F3A-91C2-B84E-0D55-1A6C",
+        authorized_peers: [],
+        tunnel_encrypted: true,
+        tunnel_error: null,
       });
     }
 
     case "mesh_generate_pairing_code":
       return v({
-        code: "NX-8839",
+        code: "NX-CFGH-JKMN-PQRT-VWXY",
         created_at: Math.floor(Date.now() / 1000),
         expires_at: Math.floor(Date.now() / 1000) + 600,
       });
 
     case "mesh_pair_device": {
-      const code = (args?.code as string) || "8839";
-      const name = (args?.peerName as string) || `Peer-${code}`;
+      const code = ((args?.code as string) || "CFGH").replace(/[^A-Za-z0-9]/g, "");
+      const name = (args?.peerName as string) || `Peer-${code.slice(0, 4)}`;
       return v({
-        node_id: `node_peer_${code.toLowerCase().replace(/[^a-z0-9]/g, "")}`,
+        node_id: `node_peer_${code.toLowerCase()}`,
         device_name: name,
         status: "connected",
-        latency_ms: 22,
+        latency_ms: 0,
         is_self: false,
         shared_channels: ["chatgpt"],
-        remote_models: ["gpt-4o", "o3-mini", "gpt-4.1"],
+        remote_models: ["gpt-6.1-sol", "gpt-5.6-sol", "gpt-5.6-terra"],
+        pubkey: "e3".repeat(32),
+        fingerprint: "C0DE-1A2B-3C4D-5E6F-7081",
         paired_at: Date.now(),
         last_seen_at: Date.now(),
       });
     }
 
     case "mesh_unpair_device":
+      return v(true);
+    case "mesh_revoke_authorized_peer":
       return v(true);
 
     case "mesh_update_peer_channels":
@@ -1973,15 +1978,15 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
         device_name: (args?.name as string) || "MacBook-Pro",
         connected: true,
         broker_url: "https://mesh.nexus.roviix.com",
-        pairing_code: "NX-8839",
+        pairing_code: "NX-CFGH-JKMN-PQRT-VWXY",
         pairing_code_expires_in: 580,
         peers: [],
         host_channels: [],
-        preemption: { is_preempting: false, cooldown_remaining_secs: 0, last_local_activity: null },
-        metrics: { total_requests_served: 42, total_bytes_forwarded: 8432100, active_connections: 1, rejected_connections: 0, contribution_points: 210 },
-        active_leases: [],
-        local_preempted: false,
-        last_heartbeat_at: Math.floor(Date.now() / 1000),
+        metrics: { total_requests_served: 42, active_connections: 1, rejected_connections: 0 },
+        fingerprint: "7F3A-91C2-B84E-0D55-1A6C",
+        authorized_peers: [],
+        tunnel_encrypted: true,
+        tunnel_error: null,
       });
 
     case "mesh_update_config":
@@ -1995,46 +2000,17 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
         pairing_code_expires_in: null,
         peers: [],
         host_channels: [],
-        preemption: { is_preempting: false, cooldown_remaining_secs: 0, last_local_activity: null },
         metrics: {
           total_requests_served: 42,
-          total_bytes_forwarded: 8432100,
           active_connections: 1,
           rejected_connections: 0,
-          contribution_points: 210,
         },
-        active_leases: [],
-        local_preempted: false,
-        last_heartbeat_at: Math.floor(Date.now() / 1000),
+        fingerprint: "7F3A-91C2-B84E-0D55-1A6C",
+        authorized_peers: [],
+        tunnel_encrypted: true,
+        tunnel_error: null,
       });
 
-    case "mesh_list_market_nodes":
-      return v([
-        {
-          node_id: "node_res_shanghai_01",
-          platform: "claude",
-          model: "claude-3-7-sonnet",
-          region: "住宅IP · 上海电信",
-          latency_ms: 28,
-          available_quota: "92% (充足)",
-        },
-        {
-          node_id: "node_res_guangzhou_03",
-          platform: "chatgpt",
-          model: "gpt-5",
-          region: "住宅IP · 广州联通",
-          latency_ms: 35,
-          available_quota: "85% (充足)",
-        },
-        {
-          node_id: "node_res_tokyo_09",
-          platform: "claude",
-          model: "claude-3-5-sonnet",
-          region: "住宅IP · 东京",
-          latency_ms: 68,
-          available_quota: "100% (充足)",
-        },
-      ]);
 
     default:
       console.warn("[preview] 没有 fixture 的命令", cmd, args);

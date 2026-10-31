@@ -609,6 +609,12 @@ struct StreamReader {
     ttft_ms: Option<u64>,
     /// 透传时已经原样交给客户端至少一帧。
     forwarded: bool,
+    /// 透传时先扣着的开场帧（`response.created` / `response.in_progress`）。
+    ///
+    /// 它们一到就转出去的话，客户端那边的流就开了：紧跟着的 `response.failed`（额度用完、限流）
+    /// 只能原样转给客户端，这个号这一轮就算失败，换不了号。扣到第一帧真内容再一起放出去；
+    /// 先等来的是失败，就整组丢掉，交给上层换下一个号重来，客户端只看见一个干净的开场。
+    held: Vec<(String, String)>,
 }
 
 impl StreamReader {
@@ -634,7 +640,17 @@ impl StreamReader {
             raw_response: None,
             ttft_ms: None,
             forwarded: false,
+            held: Vec::new(),
         }
+    }
+
+    /// 透传一帧：先把扣着的开场帧按原顺序放出去。
+    fn forward(&mut self, event: String, data: String, on_delta: DeltaSink<'_>) {
+        for (event, data) in std::mem::take(&mut self.held) {
+            on_delta(Delta::Raw { event, data });
+        }
+        self.forwarded = true;
+        on_delta(Delta::Raw { event, data });
     }
 
     async fn read(
@@ -706,10 +722,7 @@ impl StreamReader {
             Err(_) => {
                 // 非 JSON 的帧（不该有）：透传原样，桥接忽略。
                 if self.passthrough {
-                    on_delta(Delta::Raw {
-                        event: ev.event,
-                        data: ev.data,
-                    });
+                    self.forward(ev.event, ev.data, on_delta);
                 }
                 return Ok(());
             }
@@ -724,6 +737,12 @@ impl StreamReader {
             "response.created" | "response.in_progress" => {
                 if let Some(m) = data.pointer("/response/model").and_then(|m| m.as_str()) {
                     self.routed_model = Some(m.to_string());
+                }
+                // 见 `held`：还没放出过帧就先扣着。
+                if self.passthrough && !self.forwarded {
+                    let event = if ev.event.is_empty() { kind } else { ev.event };
+                    self.held.push((event, data.to_string()));
+                    return Ok(());
                 }
             }
             "response.output_text.delta" => {
@@ -805,14 +824,12 @@ impl StreamReader {
                 // 自己的 `response.failed`（`context_length_exceeded` 据此提示压缩、
                 // `insufficient_quota` 不再重试）。还没交出过帧就不转，交给上层换号或回真实状态。
                 if self.passthrough && self.forwarded {
-                    on_delta(Delta::Raw {
-                        event: if ev.event.is_empty() {
-                            kind.clone()
-                        } else {
-                            ev.event.clone()
-                        },
-                        data: data.to_string(),
-                    });
+                    let event = if ev.event.is_empty() {
+                        kind.clone()
+                    } else {
+                        ev.event.clone()
+                    };
+                    self.forward(event, data.to_string(), on_delta);
                 }
                 return Err(UpstreamError::new(v.kind, status_for(v.kind), v.message));
             }
@@ -834,11 +851,8 @@ impl StreamReader {
         }
 
         if self.passthrough {
-            self.forwarded = true;
-            on_delta(Delta::Raw {
-                event: if ev.event.is_empty() { kind } else { ev.event },
-                data: data.to_string(),
-            });
+            let event = if ev.event.is_empty() { kind } else { ev.event };
+            self.forward(event, data.to_string(), on_delta);
         }
         Ok(())
     }

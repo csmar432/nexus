@@ -2,7 +2,7 @@
 
 use crate::state::AppState;
 use nexus_core::Result;
-use nexus_mesh::{HostChannel, MarketNode, MeshConfig, MeshPeer, MeshStatus, PairingCodeInfo};
+use nexus_mesh::{HostChannel, MeshConfig, MeshPeer, MeshStatus, PairingCodeInfo};
 use tauri::State;
 
 #[tauri::command]
@@ -26,13 +26,13 @@ pub async fn mesh_update_config(
 }
 
 #[tauri::command]
-pub async fn mesh_list_market_nodes(state: State<'_, AppState>) -> Result<Vec<MarketNode>> {
-    Ok(state.mesh.list_market_nodes().await)
-}
-
-#[tauri::command]
 pub async fn mesh_generate_pairing_code(state: State<'_, AppState>) -> Result<PairingCodeInfo> {
-    Ok(state.mesh.generate_pairing_code().await)
+    // 注册不成功就不给码：给用户一个没人能用的码比报错更糟。
+    state
+        .mesh
+        .generate_pairing_code()
+        .await
+        .map_err(nexus_core::AppError::network)
 }
 
 #[tauri::command]
@@ -51,6 +51,15 @@ pub async fn mesh_pair_device(
 #[tauri::command]
 pub async fn mesh_unpair_device(state: State<'_, AppState>, peer_node_id: String) -> Result<bool> {
     Ok(state.mesh.unpair_device(&peer_node_id).await)
+}
+
+/// 出借方撤销一台使用方设备的授权（按它的公钥）。立即生效。
+#[tauri::command]
+pub async fn mesh_revoke_authorized_peer(
+    state: State<'_, AppState>,
+    pubkey: String,
+) -> Result<bool> {
+    Ok(state.mesh.revoke_authorized_peer(&pubkey).await)
 }
 
 #[tauri::command]

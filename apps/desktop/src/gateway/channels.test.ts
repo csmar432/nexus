@@ -150,67 +150,25 @@ describe("laneOf / starved", () => {
     expect(starved(withGrok)).toBe(false);
   });
 
-  it("supports Nexus 2.0 custom logical channels and mesh cloud channels", () => {
-    const claudeBase = channel({
-      id: "claude",
-      label: "Claude",
-      vendor: "anthropic",
-      ready: true,
-      chatModels: ["claude-sonnet-4-6", "claude-opus-4-6"],
-      prefixes: ["claude/"],
-      lane: {
-        current: "ada@work.com",
-        candidates: [
-          candidate("ada@work.com", { kind: "ready" }),
-          candidate("backup@me.com", { kind: "ready" }),
-        ],
-        missing: [],
-        available: [],
-      },
-    });
-
-    const customChannels = [
-      {
-        id: "claude-work",
-        label: "Claude-主力工作组",
-        platform: "claude" as const,
-        prefix: "claude-work",
-        accountIds: ["ada@work.com"],
-        strategy: "quota_first" as const,
-        createdAt: Date.now(),
-      },
-    ];
-
+  it("lists mesh peers as their own channels and keeps unknown latency out of the model", () => {
     const meshPeers = [
-      {
-        node_id: "node-123",
-        device_name: "home-pc",
-        remote_models: ["gpt-5-codex", "grok-4-vision"],
-        latency_ms: 22,
-      },
+      { node_id: "node-123", device_name: "home-pc", remote_models: ["gpt-6.1-sol", "grok-4.7"], latency_ms: 22 },
+      { node_id: "node-456", device_name: "Office Mac", remote_models: ["claude-sonnet-5"], latency_ms: 0 },
     ];
+    const channels = localChannels(base, null, meshPeers);
 
-    const statusWithClaude: GatewayStatus = {
-      ...base,
-      channels: [claudeBase],
-    };
+    const home = channels.find((c) => c.id === "home-pc");
+    expect(home?.kind).toBe("mesh");
+    expect(home?.latencyMs).toBe(22);
+    expect(home?.chatModels).toEqual(["home-pc/gpt-6.1-sol", "home-pc/grok-4.7"]);
 
-    const channels = localChannels(statusWithClaude, null, meshPeers, customChannels);
-
-    // Should include Cursor, Claude, custom channel claude-work, and mesh channel home-pc
-    const workCh = channels.find((c) => c.id === "claude-work");
-    expect(workCh).toBeDefined();
-    expect(workCh?.kind).toBe("custom");
-    expect(workCh?.label).toBe("Claude-主力工作组");
-    expect(workCh?.chatModels).toEqual(["claude-work/claude-sonnet-4-6", "claude-work/claude-opus-4-6"]);
-    expect(workCh?.lane.candidates.length).toBe(1);
-    expect(workCh?.lane.candidates[0]?.label).toBe("ada@work.com");
-
-    const meshCh = channels.find((c) => c.id === "home-pc");
-    expect(meshCh).toBeDefined();
-    expect(meshCh?.kind).toBe("mesh");
-    expect(meshCh?.latencyMs).toBe(22);
-    expect(meshCh?.chatModels).toContain("home-pc/gpt-5-codex");
+    // 设备名里的空格在前缀里变成连字符，模型 id 也跟着。
+    const office = channels.find((c) => c.label === "Office Mac");
+    expect(office?.prefixes).toContain("office-mac/");
+    expect(office?.chatModels).toEqual(["office-mac/claude-sonnet-5"]);
+    // 没量过延迟的节点照样可用，只是不带延迟。
+    expect(office?.ready).toBe(true);
+    expect(office?.latencyMs).toBe(0);
   });
 });
 

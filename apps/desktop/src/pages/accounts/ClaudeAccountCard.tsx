@@ -5,7 +5,6 @@ import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
 import { timeAgo } from "../../ui/format";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { GatewayCard } from "./GatewayCard";
-import { assignAccountToChannel, channelOfAccount, loadCustomChannels } from "../../gateway/customChannels";
 
 export function ClaudeAccountCard({
   account: a,
@@ -42,11 +41,11 @@ export function ClaudeAccountCard({
     ? "plan pill-key"
     : plan.toLowerCase().includes("team")
       ? "plan plan-team"
-      : plan.toLowerCase().includes("pro")
-        ? "plan plan-pro"
-        : plan.toLowerCase().includes("free")
-          ? "plan plan-free"
-          : "plan";
+      : plan.toLowerCase().includes("max")
+        ? "plan plan-ultra"
+        : plan.toLowerCase().includes("pro")
+          ? "plan plan-pro"
+          : "plan plan-free";
 
   const kv = isApiKey ? (
     <>
@@ -75,38 +74,7 @@ export function ClaudeAccountCard({
     </span>
   );
 
-  const customChs = loadCustomChannels().filter((c) => c.platform === "claude");
-  const accKey = a.accountRef || a.email || "";
-  const currentChId = channelOfAccount(accKey, "claude");
-
-  const channelPill = (
-    <span className="acct-ch-capsule" title="点击分配所属分流通道">
-      <span className="acct-ch-label">所属通道:</span>
-      <select
-        className="acct-ch-select mono"
-        value={currentChId}
-        onClick={(e) => e.stopPropagation()}
-        onChange={(e) => {
-          assignAccountToChannel(accKey, "claude", e.target.value);
-          if (onRefresh) onRefresh();
-        }}
-      >
-        <option value="claude">● Claude-默认 (claude/*)</option>
-        {customChs.map((c) => (
-          <option key={c.id} value={c.id}>
-            ● {c.label} ({c.prefix}/*)
-          </option>
-        ))}
-      </select>
-    </span>
-  );
-
-  const recentActivity =
-    lane?.state.kind === "current"
-      ? "最近活动: 刚才由 Claude Code 调用"
-      : a.updatedAt
-        ? `最近同步: ${timeAgo(a.updatedAt)}`
-        : null;
+  const recentActivity = lane?.state.kind === "current" ? "网关正在用这个号" : null;
 
   const remainingPct = pct != null ? Math.max(0, 100 - pct) : null;
 
@@ -116,7 +84,6 @@ export function ClaudeAccountCard({
       title={title}
       plan={plan}
       planClass={planClass}
-      channelPill={channelPill}
       recentActivity={recentActivity}
       current={lane?.state.kind === "current"}
       dimmed={needsLogin || a.status === "dead" || !a.enabled}

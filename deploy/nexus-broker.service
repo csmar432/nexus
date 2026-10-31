@@ -1,21 +1,40 @@
 [Unit]
-Description=Nexus Mesh Cloud Broker Coordinator
-After=network.target
-
+Description=Nexus Mesh Broker (blind relay, end-to-end encrypted)
+After=network-online.target caddy.service
+Wants=network-online.target
 [Service]
 Type=simple
-User=ubuntu
 WorkingDirectory=/opt/nexus
 ExecStart=/opt/nexus/nexus-broker
+# 端口、部署口令等都在这个文件里；见 docs/CLOUD_DEPLOYMENT.md
+EnvironmentFile=-/etc/nexus/broker.env
+Environment=RUST_LOG=info,nexus_mesh=info
 Restart=always
 RestartSec=3
-Environment=NEXUS_PORT_HTTP=8790
-Environment=NEXUS_PORT_TUNNEL=8791
-Environment=NEXUS_BIND_ADDR=0.0.0.0
-Environment=RUST_LOG=info,nexus_mesh=info
-
-# 资源与文件限制
 LimitNOFILE=65536
-
+# Broker 只监听本机 HTTP（Caddy 反代进来），出借隧道也走这个入口，不读任何文件，
+# 所以用一个临时的非特权用户跑，收掉全部能力。
+#
+# 只有开了可选的独立隧道端口、并且要让它读 Caddy 管理的证书（属主 caddy、权限 0600）时才需要更高权限，
+# 用 `systemctl edit nexus-broker` 加一个 drop-in：
+#   [Service]
+#   DynamicUser=no
+#   User=root
+#   CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+DynamicUser=yes
+CapabilityBoundingSet=
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
 [Install]
 WantedBy=multi-user.target

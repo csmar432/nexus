@@ -51,9 +51,12 @@ impl SseFrame {
         }
     }
 
-    /// 注释行。SSE 解析器会忽略它，只用来在首字节之前保活。
+    /// 注释行，只用来保活，SSE 解析器会跳过它。
+    ///
+    /// 后面**不跟空行**：空行在 SSE 里是「派发一个事件」，openai-go v2 这类解析器遇到
+    /// 没有 data 的空事件，会把它当成一段空 JSON 去解析，报 `unexpected end of JSON input`。
     pub fn comment(text: &str) -> String {
-        format!(": {text}\n\n")
+        format!(": {text}\n")
     }
 
     pub fn to_wire(&self) -> String {
@@ -81,7 +84,7 @@ mod tests {
             SseFrame::event("ping", r#"{"type":"ping"}"#).to_wire(),
             "event: ping\ndata: {\"type\":\"ping\"}\n\n"
         );
-        assert_eq!(SseFrame::comment("keepalive"), ": keepalive\n\n");
+        assert_eq!(SseFrame::comment("keepalive"), ": keepalive\n");
     }
 
     #[test]

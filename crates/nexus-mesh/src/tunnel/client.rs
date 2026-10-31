@@ -1,15 +1,19 @@
 //! 供给方反向隧道长连接客户端 (Provider Tunnel Client)。
+//!
+//! 出借方主动连到 Broker，把自己「挂」在那里；使用方的请求以密文形式从这条隧道进来，
+//! 在 [`super::sealed`] 里解密、鉴权、执行，回复同样以密文形式送回。
 
-use crate::egress::L4Forwarder;
-use crate::policy::PreemptionPolicy;
-use crate::protocol::{StreamId, TunnelFrame};
-use bytes::Bytes;
+use super::sealed::{self, PairConfirmRequest, ProviderHost, ServeCtx};
+use crate::e2e::{self, ReplayCache};
+use crate::policy::ConcurrencyLimiter;
+use crate::protocol::{read_frame, StreamId, TunnelFrame};
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, RwLock};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 
 pub type MeshInvokeHook = Arc<
@@ -24,25 +28,63 @@ pub type MeshInvokeHook = Arc<
         + Sync,
 >;
 
+/// 同时在途（含还在接收中）的密文请求上限。再多就是被刷。
+const MAX_INBOUND_STREAMS: usize = 32;
+/// 单个密文请求的接收上限：请求体上限再加记录开销。
+const MAX_INBOUND_BYTES: usize = e2e::MAX_BODY + 4 * 1024 * 1024;
+/// 等 Broker 确认配对码登记的最长时间。
+const REGISTER_TIMEOUT: Duration = Duration::from_secs(8);
+
+type PendingRegister = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
+type Inbound = Arc<Mutex<HashMap<StreamId, Vec<u8>>>>;
+type Tasks = Arc<Mutex<HashMap<StreamId, tokio::task::AbortHandle>>>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    // 持锁期间没有会 panic 的代码；万一中毒也照用。
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// 一次隧道会话里，帧处理要用到的共享状态。
+struct SessionCtx {
+    host: Arc<dyn ProviderHost>,
+    limiter: Arc<ConcurrencyLimiter>,
+    replay: Arc<Mutex<ReplayCache>>,
+    invoke_hook: Arc<std::sync::RwLock<Option<MeshInvokeHook>>>,
+    registered: Arc<AtomicBool>,
+    last_error: Arc<Mutex<Option<String>>>,
+    pending_register: PendingRegister,
+    inbound: Inbound,
+    tasks: Tasks,
+}
+
 pub struct TunnelClient {
-    forwarder: Arc<L4Forwarder>,
-    policy: Arc<PreemptionPolicy>,
-    active_streams: Arc<RwLock<HashMap<StreamId, mpsc::Sender<Bytes>>>>,
-    stream_listeners: Arc<RwLock<HashMap<StreamId, mpsc::Sender<TunnelFrame>>>>,
+    host: Arc<dyn ProviderHost>,
+    limiter: Arc<ConcurrencyLimiter>,
+    replay: Arc<Mutex<ReplayCache>>,
     session_outbound: Arc<RwLock<Option<mpsc::Sender<TunnelFrame>>>>,
     invoke_hook: Arc<std::sync::RwLock<Option<MeshInvokeHook>>>,
+    /// 握手被 Broker 接受之后为 `true`。界面上的「已连接」就是它，不是「打算连」。
+    registered: Arc<AtomicBool>,
+    /// 当前这条隧道是不是走 TLS。
+    secure: Arc<AtomicBool>,
+    /// 最近一次连不上 / 被拒绝的原因，界面上展示。
+    last_error: Arc<Mutex<Option<String>>>,
+    pending_register: PendingRegister,
     is_running: Arc<AtomicBool>,
 }
 
 impl TunnelClient {
-    pub fn new(forwarder: Arc<L4Forwarder>, policy: Arc<PreemptionPolicy>) -> Self {
+    pub fn new(limiter: Arc<ConcurrencyLimiter>, host: Arc<dyn ProviderHost>) -> Self {
         Self {
-            forwarder,
-            policy,
-            active_streams: Arc::new(RwLock::new(HashMap::new())),
-            stream_listeners: Arc::new(RwLock::new(HashMap::new())),
+            host,
+            limiter,
+            replay: Arc::new(Mutex::new(ReplayCache::new())),
             session_outbound: Arc::new(RwLock::new(None)),
             invoke_hook: Arc::new(std::sync::RwLock::new(None)),
+            registered: Arc::new(AtomicBool::new(false)),
+            secure: Arc::new(AtomicBool::new(false)),
+            last_error: Arc::new(Mutex::new(None)),
+            pending_register: Arc::new(Mutex::new(HashMap::new())),
             is_running: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -53,6 +95,27 @@ impl TunnelClient {
 
     pub fn stop(&self) {
         self.is_running.store(false, Ordering::Relaxed);
+    }
+
+    /// 隧道此刻是否已经握手成功。
+    pub fn is_registered(&self) -> bool {
+        self.registered.load(Ordering::Relaxed)
+    }
+
+    pub fn set_secure(&self, secure: bool) {
+        self.secure.store(secure, Ordering::Relaxed);
+    }
+
+    pub fn is_secure(&self) -> bool {
+        self.secure.load(Ordering::Relaxed)
+    }
+
+    pub fn last_error(&self) -> Option<String> {
+        lock(&self.last_error).clone()
+    }
+
+    pub fn set_last_error(&self, err: Option<String>) {
+        *lock(&self.last_error) = err;
     }
 
     pub fn set_invoke_hook(&self, hook: Option<MeshInvokeHook>) {
@@ -74,22 +137,29 @@ impl TunnelClient {
         }
     }
 
-    pub async fn register_stream_listener(
-        &self,
-        stream_id: StreamId,
-        tx: mpsc::Sender<TunnelFrame>,
-    ) {
-        let mut listeners = self.stream_listeners.write().await;
-        listeners.insert(stream_id, tx);
-    }
-
-    pub async fn unregister_stream_listener(&self, stream_id: StreamId) {
-        let mut listeners = self.stream_listeners.write().await;
-        listeners.remove(&stream_id);
+    /// 经隧道向 Broker 登记一个配对码，等它确认。
+    pub async fn register_pairing(&self, frame: TunnelFrame) -> Result<(), String> {
+        let TunnelFrame::PairRegister { lookup_id, .. } = &frame else {
+            return Err("内部错误：不是配对登记帧".to_string());
+        };
+        let lookup_id = lookup_id.clone();
+        let (tx, rx) = oneshot::channel();
+        lock(&self.pending_register).insert(lookup_id.clone(), tx);
+        if let Err(e) = self.send_frame(frame).await {
+            lock(&self.pending_register).remove(&lookup_id);
+            return Err(e);
+        }
+        let res = tokio::time::timeout(REGISTER_TIMEOUT, rx).await;
+        lock(&self.pending_register).remove(&lookup_id);
+        match res {
+            Ok(Ok(r)) => r,
+            Ok(Err(_)) => Err("隧道在等待确认时断开了".to_string()),
+            Err(_) => Err("协调服务器没有回应配对码登记".to_string()),
+        }
     }
 
     /// 在给定的已建立双向流上处理隧道数据帧。
-    /// （可以是真实的 TCP/TLS 连接、WebSocket 转换流、或测试用 DuplexStream）。
+    /// （可以是真实的 TCP/TLS 连接、或测试用 DuplexStream）。
     pub async fn run_session<S>(&self, stream: S)
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -140,41 +210,32 @@ impl TunnelClient {
         };
 
         // 读任务与帧调度
-        let forwarder = Arc::clone(&self.forwarder);
-        let policy = Arc::clone(&self.policy);
-        let active_streams = Arc::clone(&self.active_streams);
-        let stream_listeners = Arc::clone(&self.stream_listeners);
-        let invoke_hook = Arc::clone(&self.invoke_hook);
+        let ctx = SessionCtx {
+            host: Arc::clone(&self.host),
+            limiter: Arc::clone(&self.limiter),
+            replay: Arc::clone(&self.replay),
+            invoke_hook: Arc::clone(&self.invoke_hook),
+            registered: Arc::clone(&self.registered),
+            last_error: Arc::clone(&self.last_error),
+            pending_register: Arc::clone(&self.pending_register),
+            inbound: Arc::new(Mutex::new(HashMap::new())),
+            tasks: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let inbound = Arc::clone(&ctx.inbound);
+        let tasks = Arc::clone(&ctx.tasks);
         let is_running = Arc::clone(&self.is_running);
         let outbound_tx_clone = outbound_tx.clone();
 
         let reader_task = async move {
             let mut read_buf = bytes::BytesMut::with_capacity(16 * 1024);
-            let mut temp_buf = [0u8; 8192];
-
             while is_running.load(Ordering::Relaxed) {
-                // 尝试解码帧
-                while let Ok(Some(frame)) = TunnelFrame::decode(&mut read_buf) {
-                    Self::handle_incoming_frame(
-                        frame,
-                        &forwarder,
-                        &policy,
-                        &active_streams,
-                        &stream_listeners,
-                        &invoke_hook,
-                        &outbound_tx_clone,
-                    )
-                    .await;
-                }
-
-                // 读取更多字节
-                match reader.read(&mut temp_buf).await {
-                    Ok(0) => {
+                match read_frame(&mut reader, &mut read_buf).await {
+                    Ok(Some(frame)) => {
+                        Self::handle_incoming_frame(frame, &ctx, &outbound_tx_clone).await
+                    }
+                    Ok(None) => {
                         info!("反向隧道远端已关闭连接");
                         break;
-                    }
-                    Ok(n) => {
-                        read_buf.extend_from_slice(&temp_buf[..n]);
                     }
                     Err(e) => {
                         warn!("反向隧道读取错误: {e}");
@@ -190,37 +251,41 @@ impl TunnelClient {
         }
 
         self.is_running.store(false, Ordering::Relaxed);
+        // 会话结束：握手状态随连接一起作废，界面不能再显示「已连接」。
+        self.registered.store(false, Ordering::Relaxed);
         {
             let mut guard = self.session_outbound.write().await;
             *guard = None;
         }
-        // 清理所有未关闭流
-        let mut streams = self.active_streams.write().await;
-        streams.clear();
-        let mut listeners = self.stream_listeners.write().await;
-        listeners.clear();
+        // 没人收得到回复了：中止所有正在执行的外部请求，别继续烧上游额度。
+        for (_, h) in lock(&tasks).drain() {
+            h.abort();
+        }
+        lock(&inbound).clear();
+        // 还在等登记确认的调用方立刻得到“隧道断开”，而不是干等到超时。
+        lock(&self.pending_register).clear();
         info!("Provider 反向隧道会话已结束");
     }
 
     async fn handle_incoming_frame(
         frame: TunnelFrame,
-        forwarder: &Arc<L4Forwarder>,
-        policy: &Arc<PreemptionPolicy>,
-        active_streams: &Arc<RwLock<HashMap<StreamId, mpsc::Sender<Bytes>>>>,
-        stream_listeners: &Arc<RwLock<HashMap<StreamId, mpsc::Sender<TunnelFrame>>>>,
-        invoke_hook: &Arc<std::sync::RwLock<Option<MeshInvokeHook>>>,
+        ctx: &SessionCtx,
         outbound_tx: &mpsc::Sender<TunnelFrame>,
     ) {
         match frame {
-            TunnelFrame::Handshake { node_id, .. } => {
-                debug!(%node_id, "收到对端 Handshake 帧，自动确认");
-                let _ = outbound_tx
-                    .send(TunnelFrame::HandshakeAck {
-                        success: true,
-                        node_id,
-                        error: None,
-                    })
-                    .await;
+            TunnelFrame::HandshakeChallenge { nonce, broker_key } => {
+                // Broker 要我证明自己真的持有这把私钥。
+                let identity = ctx.host.identity();
+                match e2e::pop_prove(&identity, &broker_key, &nonce) {
+                    Ok(proof) => {
+                        let _ = outbound_tx
+                            .send(TunnelFrame::HandshakeProof {
+                                proof: e2e::to_hex(&proof),
+                            })
+                            .await;
+                    }
+                    Err(e) => warn!("无法回答 Broker 的持有证明: {e}"),
+                }
             }
 
             TunnelFrame::HandshakeAck {
@@ -228,120 +293,148 @@ impl TunnelClient {
                 node_id,
                 error,
             } => {
-                info!(success, %node_id, ?error, "收到对端 HandshakeAck 回执");
+                if success {
+                    info!(%node_id, "出借隧道握手成功");
+                    *lock(&ctx.last_error) = None;
+                    ctx.registered.store(true, Ordering::Relaxed);
+                } else {
+                    warn!(%node_id, ?error, "出借隧道握手被 Broker 拒绝");
+                    *lock(&ctx.last_error) =
+                        Some(error.unwrap_or_else(|| "协调服务器拒绝了这次连接".to_string()));
+                    ctx.registered.store(false, Ordering::Relaxed);
+                }
             }
 
-            TunnelFrame::Connect {
-                stream_id,
-                host,
-                port,
+            TunnelFrame::PairRegisterAck {
+                lookup_id,
+                ok,
+                error,
             } => {
-                debug!(stream_id, host = %host, port, "收到出站连接请求");
+                if let Some(tx) = lock(&ctx.pending_register).remove(&lookup_id) {
+                    let _ = tx.send(if ok {
+                        Ok(())
+                    } else {
+                        Err(error.unwrap_or_else(|| "协调服务器拒绝了这个配对码".to_string()))
+                    });
+                }
+            }
 
-                // 1. 本地优先策略与并发准入
-                let guard = match policy.try_acquire() {
-                    Ok(g) => g,
-                    Err(reason) => {
-                        warn!(stream_id, "连接准入被拒绝: {reason}");
+            TunnelFrame::PairConfirm {
+                req_id,
+                lookup_id,
+                consumer_pubkey,
+                consumer_name,
+                confirm_mac,
+            } => {
+                let host = Arc::clone(&ctx.host);
+                let out = outbound_tx.clone();
+                tokio::spawn(async move {
+                    let reply = host
+                        .confirm_pairing(PairConfirmRequest {
+                            lookup_id,
+                            consumer_pubkey,
+                            consumer_name,
+                            confirm_mac,
+                        })
+                        .await;
+                    let ack = match reply {
+                        Ok(ack_mac) => TunnelFrame::PairConfirmAck {
+                            req_id,
+                            ok: true,
+                            error: None,
+                            ack_mac: Some(ack_mac),
+                        },
+                        Err(error) => TunnelFrame::PairConfirmAck {
+                            req_id,
+                            ok: false,
+                            error: Some(error),
+                            ack_mac: None,
+                        },
+                    };
+                    let _ = out.send(ack).await;
+                });
+            }
+
+            TunnelFrame::Sealed {
+                stream_id,
+                data,
+                fin,
+            } => {
+                // 攒够一整份密文请求再处理：记录之间有顺序和完整性要求。
+                // 持锁的部分单独放进同步块，保证锁不会跨 await。
+                enum Collected {
+                    Partial,
+                    Complete(Vec<u8>),
+                    Busy,
+                    TooLarge,
+                }
+                let collected = {
+                    let mut inbound = lock(&ctx.inbound);
+                    if !inbound.contains_key(&stream_id) && inbound.len() >= MAX_INBOUND_STREAMS {
+                        Collected::Busy
+                    } else {
+                        let buf = inbound.entry(stream_id).or_default();
+                        if buf.len() + data.len() > MAX_INBOUND_BYTES {
+                            inbound.remove(&stream_id);
+                            Collected::TooLarge
+                        } else {
+                            buf.extend_from_slice(&data);
+                            if fin {
+                                Collected::Complete(inbound.remove(&stream_id).unwrap_or_default())
+                            } else {
+                                Collected::Partial
+                            }
+                        }
+                    }
+                };
+                let bytes = match collected {
+                    Collected::Partial => return,
+                    Collected::Complete(b) => b,
+                    Collected::Busy => {
+                        warn!(stream_id, "同时在途的密文请求过多，拒绝新的一路");
                         let _ = outbound_tx
-                            .send(TunnelFrame::Connected {
+                            .send(TunnelFrame::Error {
                                 stream_id,
-                                success: false,
-                                error: Some(reason.to_string()),
+                                code: "BUSY".to_string(),
+                                message: "出借方正忙，请稍后再试".to_string(),
+                            })
+                            .await;
+                        return;
+                    }
+                    Collected::TooLarge => {
+                        let _ = outbound_tx
+                            .send(TunnelFrame::Error {
+                                stream_id,
+                                code: "TOO_LARGE".to_string(),
+                                message: "请求体超过上限".to_string(),
                             })
                             .await;
                         return;
                     }
                 };
 
-                // 2. 出站目标白名单严格门禁
-                if let Err(reason) = forwarder.check_allowed(&host, port) {
-                    warn!(stream_id, host = %host, port, "出站连接被白名单拦截: {reason}");
-                    let _ = outbound_tx
-                        .send(TunnelFrame::Connected {
-                            stream_id,
-                            success: false,
-                            error: Some(reason.to_string()),
-                        })
-                        .await;
-                    return;
-                }
-
-                // 3. 为此虚拟流建立数据管道
-                let (stream_data_tx, stream_data_rx) = mpsc::channel::<Bytes>(64);
-                {
-                    let mut streams = active_streams.write().await;
-                    streams.insert(stream_id, stream_data_tx);
-                }
-
-                let forwarder = Arc::clone(forwarder);
-                let outbound_tx = outbound_tx.clone();
-                let active_streams = Arc::clone(active_streams);
-
-                tokio::spawn(async move {
-                    let _guard = guard; // 保持并发计数并在结束时释放
-                    let (bridge_tx, mut bridge_rx) = mpsc::channel::<Bytes>(64);
-
-                    // 启动返回帧泵
-                    let outbound_tx_sub = outbound_tx.clone();
-                    let return_pump = async move {
-                        while let Some(chunk) = bridge_rx.recv().await {
-                            if outbound_tx_sub
-                                .send(TunnelFrame::Data {
-                                    stream_id,
-                                    data: chunk,
-                                })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    };
-
-                    // 通知 Broker 准备好
-                    let _ = outbound_tx
-                        .send(TunnelFrame::Connected {
-                            stream_id,
-                            success: true,
-                            error: None,
-                        })
-                        .await;
-
-                    // 执行本地出站 TCP 拨号与桥接
-                    tokio::select! {
-                        _ = return_pump => {},
-                        res = forwarder.dial_and_bridge(stream_id, host, port, stream_data_rx, bridge_tx) => {
-                            if let Err(e) = res {
-                                warn!(stream_id, "桥接执行失败: {e}");
-                            }
-                        }
-                    }
-
-                    // 结束后清理流并通知 Broker
-                    {
-                        let mut streams = active_streams.write().await;
-                        streams.remove(&stream_id);
-                    }
-                    let _ = outbound_tx
-                        .send(TunnelFrame::Close {
-                            stream_id,
-                            reason: None,
-                        })
-                        .await;
+                let serve_ctx = ServeCtx {
+                    host: Arc::clone(&ctx.host),
+                    limiter: Arc::clone(&ctx.limiter),
+                    replay: Arc::clone(&ctx.replay),
+                    hook: ctx.invoke_hook.read().ok().and_then(|g| g.clone()),
+                };
+                let out = outbound_tx.clone();
+                let tasks = Arc::clone(&ctx.tasks);
+                let handle = tokio::spawn(async move {
+                    sealed::serve(serve_ctx, stream_id, bytes, out).await;
                 });
-            }
-
-            TunnelFrame::Data { stream_id, data } => {
-                let streams = active_streams.read().await;
-                if let Some(tx) = streams.get(&stream_id) {
-                    let _ = tx.send(data).await;
-                }
+                let mut t = lock(&tasks);
+                t.retain(|_, h| !h.is_finished());
+                t.insert(stream_id, handle.abort_handle());
             }
 
             TunnelFrame::Close { stream_id, .. } => {
-                let mut streams = active_streams.write().await;
-                streams.remove(&stream_id);
+                // 使用方走了：停掉这一路，别继续烧上游额度。
+                lock(&ctx.inbound).remove(&stream_id);
+                if let Some(h) = lock(&ctx.tasks).remove(&stream_id) {
+                    h.abort();
+                }
             }
 
             TunnelFrame::Ping { timestamp } => {
@@ -352,83 +445,863 @@ impl TunnelClient {
                 debug!(timestamp, "收到对端 Pong 心跳回执");
             }
 
-            TunnelFrame::Invoke {
-                stream_id,
-                channel_id,
-                model,
-                payload_json,
-            } => {
-                debug!(stream_id, channel = %channel_id, model = %model, "收到 Channel 调用请求");
-                let guard = match policy.try_acquire() {
-                    Ok(g) => g,
-                    Err(reason) => {
-                        let _ = outbound_tx
-                            .send(TunnelFrame::Error {
-                                stream_id,
-                                code: "PREEMPTION_ACTIVE".to_string(),
-                                message: reason.to_string(),
-                            })
-                            .await;
-                        return;
-                    }
-                };
-
-                let maybe_hook = invoke_hook.read().ok().and_then(|g| g.clone());
-
-                let outbound_tx = outbound_tx.clone();
-                if let Some(hook) = maybe_hook {
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        if let Err(e) = hook(
-                            channel_id,
-                            model,
-                            payload_json,
-                            outbound_tx.clone(),
-                            stream_id,
-                        )
-                        .await
-                        {
-                            let _ = outbound_tx
-                                .send(TunnelFrame::Error {
-                                    stream_id,
-                                    code: "INVOKE_FAILED".to_string(),
-                                    message: e,
-                                })
-                                .await;
-                        }
-                    });
-                } else {
-                    // 无真实执行钩子时的兜底通知
-                    tokio::spawn(async move {
-                        let _guard = guard;
-                        let _ = outbound_tx.send(TunnelFrame::Delta {
-                            stream_id,
-                            text: format!("【对等住宅节点在线响应 · 通道: {channel_id} / 模型: {model}】\n\n已成功连通对端设备并激活保护屏障。"),
-                            is_thinking: false,
-                        }).await;
-                        let _ = outbound_tx
-                            .send(TunnelFrame::Finish {
-                                stream_id,
-                                total_tokens: Some(36),
-                                finish_reason: Some("stop".to_string()),
-                                tool_calls: None,
-                                thinking_signature: None,
-                            })
-                            .await;
-                    });
-                }
+            // 明文的调用 / 出站请求一律不执行：Broker 不是可信方，它没有资格替任何人调用
+            // 出借方的通道。真正的请求只会以 `Sealed` 到达，并经过公钥鉴权。
+            TunnelFrame::Invoke { stream_id, .. } | TunnelFrame::Connect { stream_id, .. } => {
+                warn!(
+                    stream_id,
+                    "拒绝了 Broker 发来的明文调用（只接受端到端加密的请求）"
+                );
             }
 
-            TunnelFrame::Delta { stream_id, .. }
-            | TunnelFrame::Finish { stream_id, .. }
-            | TunnelFrame::Error { stream_id, .. }
-            | TunnelFrame::Connected { stream_id, .. } => {
-                // 将响应帧转发给注册的消费者流监听器
-                let listeners = stream_listeners.read().await;
-                if let Some(tx) = listeners.get(&stream_id) {
-                    let _ = tx.send(frame).await;
+            TunnelFrame::Handshake { .. }
+            | TunnelFrame::HandshakeProof { .. }
+            | TunnelFrame::PairRegister { .. }
+            | TunnelFrame::PairConfirmAck { .. }
+            | TunnelFrame::Connected { .. }
+            | TunnelFrame::Data { .. }
+            | TunnelFrame::Delta { .. }
+            | TunnelFrame::Finish { .. }
+            | TunnelFrame::Error { .. }
+            | TunnelFrame::Unknown => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::e2e::{
+        seal_request, Identity, PopChallenge, RequestHeader, ResponseItem, ResponseOpener,
+    };
+    use std::collections::HashSet;
+    use tokio::io::DuplexStream;
+
+    const NOW_SKEW_OK: i64 = 0; // 请求头里的时间戳取当前时间
+
+    /// 测试用的出借方本机：授权名单与确认结果由测试控制。
+    struct TestHost {
+        identity: Arc<Identity>,
+        allowed: Mutex<HashSet<String>>,
+        /// 只放行这些通道（空 = 不限）。
+        channels: Mutex<HashSet<String>>,
+        confirm: Mutex<Result<String, String>>,
+        confirmed: Mutex<Vec<String>>,
+    }
+
+    impl TestHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                identity: Arc::new(Identity::generate().unwrap()),
+                allowed: Mutex::new(HashSet::new()),
+                channels: Mutex::new(HashSet::new()),
+                confirm: Mutex::new(Ok("ack-mac".to_string())),
+                confirmed: Mutex::new(Vec::new()),
+            })
+        }
+        fn allow(&self, consumer: &Identity) {
+            lock(&self.allowed).insert(consumer.public_hex());
+        }
+    }
+
+    impl ProviderHost for TestHost {
+        fn identity(&self) -> Arc<Identity> {
+            Arc::clone(&self.identity)
+        }
+        fn authorize(
+            &self,
+            sender_pubkey: String,
+            channel: String,
+            _model: String,
+        ) -> BoxFuture<'static, Result<(), (String, String)>> {
+            let known = lock(&self.allowed).contains(&sender_pubkey);
+            let ch_ok = {
+                let c = lock(&self.channels);
+                c.is_empty() || c.contains(&channel)
+            };
+            Box::pin(async move {
+                if !known {
+                    Err(("UNAUTHORIZED".into(), "这台设备没有被授权".into()))
+                } else if !ch_ok {
+                    Err(("CHANNEL_DENIED".into(), format!("通道 {channel} 未开放")))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+        fn confirm_pairing(
+            &self,
+            req: PairConfirmRequest,
+        ) -> BoxFuture<'static, Result<String, String>> {
+            lock(&self.confirmed).push(req.consumer_pubkey);
+            let r = lock(&self.confirm).clone();
+            Box::pin(async move { r })
+        }
+    }
+
+    fn client(limit: usize, host: &Arc<TestHost>) -> Arc<TunnelClient> {
+        Arc::new(TunnelClient::new(
+            Arc::new(ConcurrencyLimiter::new(limit)),
+            Arc::clone(host) as Arc<dyn ProviderHost>,
+        ))
+    }
+
+    fn now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+            + NOW_SKEW_OK
+    }
+
+    /// 把 `server` 当成 Broker 一端：读客户端发来的帧。
+    async fn next_frame(
+        server: &mut (impl AsyncRead + Unpin),
+        buf: &mut bytes::BytesMut,
+    ) -> TunnelFrame {
+        tokio::time::timeout(Duration::from_secs(5), read_frame(server, buf))
+            .await
+            .expect("等帧超时")
+            .unwrap()
+            .expect("对端提前关闭")
+    }
+
+    async fn send(server: &mut DuplexStream, f: &TunnelFrame) {
+        server.write_all(&f.encode().unwrap()).await.unwrap();
+    }
+
+    /// 一个已发出的密文请求：回复要用它的 stream_id 认领，用它的握手哈希解密。
+    #[derive(Clone, Copy)]
+    struct Req {
+        stream_id: StreamId,
+        binding: [u8; 32],
+    }
+
+    struct Rig {
+        host: Arc<TestHost>,
+        client: Arc<TunnelClient>,
+        server: DuplexStream,
+        buf: bytes::BytesMut,
+        session: tokio::task::JoinHandle<()>,
+        /// 先到的、属于别的请求的帧。多路并发时回复会交错到达。
+        stash: Vec<TunnelFrame>,
+    }
+
+    impl Rig {
+        fn new(limit: usize) -> Self {
+            let host = TestHost::new();
+            let c = client(limit, &host);
+            let (client_end, server) = tokio::io::duplex(1 << 20);
+            let c2 = Arc::clone(&c);
+            let session = tokio::spawn(async move { c2.run_session(client_end).await });
+            Self {
+                host,
+                client: c,
+                server,
+                buf: bytes::BytesMut::new(),
+                session,
+                stash: Vec::new(),
+            }
+        }
+
+        async fn finish(self) {
+            drop(self.server);
+            let _ = tokio::time::timeout(Duration::from_secs(3), self.session).await;
+        }
+
+        /// 以 `consumer` 的身份发一份密文请求，返回 (stream_id, 响应握手绑定)。
+        async fn request(
+            &mut self,
+            consumer: &Identity,
+            stream_id: StreamId,
+            channel: &str,
+            model: &str,
+        ) -> Req {
+            let sealed = seal_request(
+                consumer,
+                &self.host.identity.public(),
+                &RequestHeader::new(channel, model, now()).unwrap(),
+                br#"{"messages":[]}"#,
+            )
+            .unwrap();
+            self.send_sealed(stream_id, sealed.bytes.clone()).await;
+            Req {
+                stream_id,
+                binding: sealed.binding,
+            }
+        }
+
+        async fn send_sealed(&mut self, stream_id: StreamId, bytes: Vec<u8>) {
+            send(
+                &mut self.server,
+                &TunnelFrame::Sealed {
+                    stream_id,
+                    data: bytes::Bytes::from(bytes),
+                    fin: true,
+                },
+            )
+            .await;
+        }
+
+        /// 收完 `req` 这一路回复，用使用方的身份解密，返回其中的事件。
+        async fn read_reply(
+            &mut self,
+            consumer: &Identity,
+            req: Req,
+        ) -> Result<Vec<TunnelFrame>, String> {
+            fn stream_of(f: &TunnelFrame) -> Option<StreamId> {
+                match f {
+                    TunnelFrame::Sealed { stream_id, .. }
+                    | TunnelFrame::Error { stream_id, .. } => Some(*stream_id),
+                    _ => None,
+                }
+            }
+            let mut opener =
+                ResponseOpener::new(consumer, self.host.identity.public(), req.binding);
+            let mut events = Vec::new();
+            loop {
+                let frame = match self
+                    .stash
+                    .iter()
+                    .position(|f| stream_of(f) == Some(req.stream_id))
+                {
+                    Some(i) => self.stash.remove(i),
+                    None => {
+                        let f = next_frame(&mut self.server, &mut self.buf).await;
+                        if matches!(f, TunnelFrame::Pong { .. }) {
+                            continue;
+                        }
+                        if stream_of(&f) != Some(req.stream_id) {
+                            self.stash.push(f);
+                            continue;
+                        }
+                        f
+                    }
+                };
+                match frame {
+                    TunnelFrame::Sealed { data, fin, .. } => {
+                        for item in opener.push(&data).map_err(|e| e.to_string())? {
+                            if let ResponseItem::Event(json) = item {
+                                events.push(serde_json::from_slice(&json).unwrap());
+                            }
+                        }
+                        if fin {
+                            assert!(opener.is_ended(), "收尾必须带结束标记");
+                            return Ok(events);
+                        }
+                    }
+                    TunnelFrame::Error { code, message, .. } => {
+                        return Err(format!("{code}: {message}"))
+                    }
+                    other => panic!("意外的帧 {other:?}"),
                 }
             }
         }
+    }
+
+    fn echo_hook() -> MeshInvokeHook {
+        Arc::new(move |_ch, model, _payload, tx, stream_id| {
+            Box::pin(async move {
+                let _ = tx
+                    .send(TunnelFrame::Delta {
+                        stream_id,
+                        text: format!("来自 {model}"),
+                        is_thinking: false,
+                    })
+                    .await;
+                let _ = tx
+                    .send(TunnelFrame::Finish {
+                        stream_id,
+                        total_tokens: Some(3),
+                        finish_reason: Some("stop".into()),
+                        tool_calls: None,
+                        thinking_signature: None,
+                    })
+                    .await;
+                Ok(())
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn handshake_ack_marks_the_tunnel_registered_and_a_disconnect_clears_it() {
+        let mut rig = Rig::new(2);
+        assert!(!rig.client.is_registered());
+        send(
+            &mut rig.server,
+            &TunnelFrame::HandshakeAck {
+                success: true,
+                node_id: "node_a".into(),
+                error: None,
+            },
+        )
+        .await;
+        for _ in 0..200 {
+            if rig.client.is_registered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(rig.client.is_registered());
+        assert!(rig.client.last_error().is_none());
+        let client = Arc::clone(&rig.client);
+        rig.finish().await;
+        assert!(!client.is_registered(), "断线后不能再显示已连接");
+    }
+
+    #[tokio::test]
+    async fn a_rejected_handshake_leaves_the_reason_for_the_ui() {
+        let mut rig = Rig::new(2);
+        send(
+            &mut rig.server,
+            &TunnelFrame::HandshakeAck {
+                success: false,
+                node_id: "node_a".into(),
+                error: Some("客户端版本过旧".into()),
+            },
+        )
+        .await;
+        for _ in 0..200 {
+            if rig.client.last_error().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(rig.client.last_error().as_deref(), Some("客户端版本过旧"));
+        assert!(!rig.client.is_registered());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn the_client_answers_the_brokers_ownership_challenge() {
+        let mut rig = Rig::new(2);
+        let challenge = PopChallenge::new().unwrap();
+        send(
+            &mut rig.server,
+            &TunnelFrame::HandshakeChallenge {
+                nonce: challenge.nonce_hex(),
+                broker_key: challenge.public_hex(),
+            },
+        )
+        .await;
+        let TunnelFrame::HandshakeProof { proof } = next_frame(&mut rig.server, &mut rig.buf).await
+        else {
+            panic!("应当回一个持有证明")
+        };
+        let id = rig.host.identity.clone();
+        challenge
+            .verify(&id.node_id(), &id.public(), &e2e::from_hex(&proof).unwrap())
+            .expect("证明应当通过");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_authorised_request_runs_and_only_the_consumer_can_read_the_reply() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        rig.client.set_invoke_hook(Some(echo_hook()));
+
+        let binding = rig.request(&consumer, 7, "claude", "claude-sonnet-5").await;
+        let events = rig.read_reply(&consumer, binding).await.unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(&events[0], TunnelFrame::Delta { text, .. } if text == "来自 claude-sonnet-5")
+        );
+        assert!(matches!(&events[1], TunnelFrame::Finish { .. }));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn broker_visible_bytes_never_contain_the_conversation() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        rig.client
+            .set_invoke_hook(Some(Arc::new(|_c, _m, _p, tx, stream_id| {
+                Box::pin(async move {
+                    let _ = tx
+                        .send(TunnelFrame::Delta {
+                            stream_id,
+                            text: "绝密回复内容".into(),
+                            is_thinking: false,
+                        })
+                        .await;
+                    let _ = tx
+                        .send(TunnelFrame::Finish {
+                            stream_id,
+                            total_tokens: None,
+                            finish_reason: None,
+                            tool_calls: None,
+                            thinking_signature: None,
+                        })
+                        .await;
+                    Ok(())
+                })
+            })));
+        let req = rig.request(&consumer, 1, "claude", "m").await;
+        // 直接看线上的原始字节（Broker 能看到的全部）。
+        let mut wire = Vec::new();
+        let mut opener = ResponseOpener::new(&consumer, rig.host.identity.public(), req.binding);
+        loop {
+            let f = next_frame(&mut rig.server, &mut rig.buf).await;
+            wire.extend_from_slice(&f.encode().unwrap());
+            if let TunnelFrame::Sealed { data, fin, .. } = f {
+                opener.push(&data).unwrap();
+                if fin {
+                    break;
+                }
+            }
+        }
+        let seen = String::from_utf8_lossy(&wire);
+        assert!(!seen.contains("绝密回复内容"), "回复明文不能出现在线上");
+        assert!(!seen.contains("delta"), "连事件类型都不该暴露");
+        assert!(opener.is_ended());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn an_unauthorised_key_is_refused_and_the_hook_never_runs() {
+        let mut rig = Rig::new(2);
+        let stranger = Identity::generate().unwrap();
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran2 = Arc::clone(&ran);
+        rig.client
+            .set_invoke_hook(Some(Arc::new(move |_c, _m, _p, _tx, _s| {
+                let r = Arc::clone(&ran2);
+                Box::pin(async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })));
+        let binding = rig.request(&stranger, 1, "claude", "m").await;
+        let events = rig.read_reply(&stranger, binding).await.unwrap();
+        match &events[..] {
+            [TunnelFrame::Error { code, .. }] => assert_eq!(code, "UNAUTHORIZED"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "没授权的请求绝不能执行");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_channel_the_peer_was_not_granted_is_refused() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        lock(&rig.host.channels).insert("claude".into());
+        rig.client.set_invoke_hook(Some(echo_hook()));
+
+        let binding = rig.request(&consumer, 1, "chatgpt", "m").await;
+        let events = rig.read_reply(&consumer, binding).await.unwrap();
+        assert!(
+            matches!(&events[..], [TunnelFrame::Error { code, .. }] if code == "CHANNEL_DENIED")
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_request_for_someone_else_or_with_a_bad_clock_is_refused_in_the_clear() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        rig.client.set_invoke_hook(Some(echo_hook()));
+
+        // 加密给了另一个人。
+        let other = Identity::generate().unwrap();
+        let wrong = seal_request(
+            &consumer,
+            &other.public(),
+            &RequestHeader::new("claude", "m", now()).unwrap(),
+            b"{}",
+        )
+        .unwrap();
+        rig.send_sealed(1, wrong.bytes).await;
+        match next_frame(&mut rig.server, &mut rig.buf).await {
+            TunnelFrame::Error {
+                stream_id, code, ..
+            } => {
+                assert_eq!(stream_id, 1);
+                assert_eq!(code, "BAD_REQUEST");
+            }
+            other => panic!("{other:?}"),
+        }
+
+        // 时钟差太多。
+        let mut h = RequestHeader::new("claude", "m", now()).unwrap();
+        h.ts -= e2e::MAX_SKEW_SECS + 60;
+        let stale = seal_request(&consumer, &rig.host.identity.public(), &h, b"{}").unwrap();
+        rig.send_sealed(2, stale.bytes).await;
+        match next_frame(&mut rig.server, &mut rig.buf).await {
+            TunnelFrame::Error { code, message, .. } => {
+                assert_eq!(code, "CLOCK_SKEW");
+                assert!(message.contains("时间"), "{message}");
+            }
+            other => panic!("{other:?}"),
+        }
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_captured_request_cannot_be_replayed() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        rig.client.set_invoke_hook(Some(echo_hook()));
+
+        let sealed = seal_request(
+            &consumer,
+            &rig.host.identity.public(),
+            &RequestHeader::new("claude", "m", now()).unwrap(),
+            b"{}",
+        )
+        .unwrap();
+        let first = Req {
+            stream_id: 1,
+            binding: sealed.binding,
+        };
+        rig.send_sealed(1, sealed.bytes.clone()).await;
+        assert!(rig.read_reply(&consumer, first).await.is_ok());
+
+        // Broker 把同一份密文再发一遍。
+        let again = Req {
+            stream_id: 2,
+            binding: sealed.binding,
+        };
+        rig.send_sealed(2, sealed.bytes).await;
+        let events = rig.read_reply(&consumer, again).await.unwrap();
+        assert!(matches!(&events[..], [TunnelFrame::Error { code, .. }] if code == "REPLAY"));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn requests_are_limited_per_channel_and_the_slot_comes_back() {
+        let mut rig = Rig::new(1);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        rig.client
+            .set_invoke_hook(Some(Arc::new(move |_c, _m, _p, tx, stream_id| {
+                let mut release = release_rx.clone();
+                Box::pin(async move {
+                    let _ = release.wait_for(|r| *r).await;
+                    let _ = tx
+                        .send(TunnelFrame::Finish {
+                            stream_id,
+                            total_tokens: None,
+                            finish_reason: Some("stop".into()),
+                            tool_calls: None,
+                            thinking_signature: None,
+                        })
+                        .await;
+                    Ok(())
+                })
+            })));
+
+        let b1 = rig.request(&consumer, 1, "claude", "m").await; // 占住名额
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let b2 = rig.request(&consumer, 2, "claude", "m").await; // 同通道:被拒
+                                                                 // 第二路的拒绝先到(第一路还在等放行)。
+        let events = rig.read_reply(&consumer, b2).await.unwrap();
+        assert!(
+            matches!(&events[..], [TunnelFrame::Error { code, .. }] if code == "CONCURRENCY_LIMIT"),
+            "{events:?}"
+        );
+
+        let _ = release_tx.send(true);
+        assert!(rig.read_reply(&consumer, b1).await.is_ok());
+        // 名额归还后又能进。
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let b3 = rig.request(&consumer, 3, "claude", "m").await;
+        assert!(rig.read_reply(&consumer, b3).await.is_ok());
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn without_a_hook_the_peer_gets_an_explicit_error_not_a_fake_success() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        let binding = rig.request(&consumer, 1, "claude", "m").await;
+        let events = rig.read_reply(&consumer, binding).await.unwrap();
+        assert!(matches!(&events[..], [TunnelFrame::Error { code, .. }] if code == "NOT_READY"));
+        assert_eq!(
+            rig.client.limiter.metrics().active_connections,
+            0,
+            "名额已归还"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_hook_that_fails_reports_one_error_and_one_that_stops_short_is_incomplete() {
+        let mut rig = Rig::new(4);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+
+        // 先发 Error 再返回 Err(真实网关钩子就是这么干的)：对方只应收到一个错误。
+        rig.client
+            .set_invoke_hook(Some(Arc::new(|_c, _m, _p, tx, stream_id| {
+                Box::pin(async move {
+                    let _ = tx
+                        .send(TunnelFrame::Error {
+                            stream_id,
+                            code: "500".into(),
+                            message: "上游挂了".into(),
+                        })
+                        .await;
+                    Err("上游挂了".to_string())
+                })
+            })));
+        let b = rig.request(&consumer, 1, "claude", "m").await;
+        let events = rig.read_reply(&consumer, b).await.unwrap();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert!(matches!(&events[0], TunnelFrame::Error { message, .. } if message == "上游挂了"));
+
+        // 只发了半截文本就返回 Ok:必须标成不完整。
+        rig.client
+            .set_invoke_hook(Some(Arc::new(|_c, _m, _p, tx, stream_id| {
+                Box::pin(async move {
+                    let _ = tx
+                        .send(TunnelFrame::Delta {
+                            stream_id,
+                            text: "说到一半".into(),
+                            is_thinking: false,
+                        })
+                        .await;
+                    Ok(())
+                })
+            })));
+        let b = rig.request(&consumer, 2, "claude", "m").await;
+        let events = rig.read_reply(&consumer, b).await.unwrap();
+        assert!(matches!(&events[0], TunnelFrame::Delta { .. }));
+        assert!(matches!(&events[1], TunnelFrame::Error { code, .. } if code == "INCOMPLETE"));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn plaintext_invokes_from_the_broker_are_never_executed() {
+        let mut rig = Rig::new(2);
+        let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran2 = Arc::clone(&ran);
+        rig.client
+            .set_invoke_hook(Some(Arc::new(move |_c, _m, _p, _tx, _s| {
+                let r = Arc::clone(&ran2);
+                Box::pin(async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                })
+            })));
+        send(
+            &mut rig.server,
+            &TunnelFrame::Invoke {
+                stream_id: 9,
+                channel_id: "claude".into(),
+                model: "m".into(),
+                payload_json: "{}".into(),
+            },
+        )
+        .await;
+        send(
+            &mut rig.server,
+            &TunnelFrame::Connect {
+                stream_id: 10,
+                host: "api.anthropic.com".into(),
+                port: 443,
+            },
+        )
+        .await;
+        // 之后的正常帧照常处理(会话没被带崩)。
+        send(&mut rig.server, &TunnelFrame::Ping { timestamp: 5 }).await;
+        assert!(matches!(
+            next_frame(&mut rig.server, &mut rig.buf).await,
+            TunnelFrame::Pong { timestamp: 5 }
+        ));
+        assert_eq!(ran.load(Ordering::SeqCst), 0, "明文调用绝不能触达通道");
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn unknown_frames_do_not_break_the_session() {
+        let mut rig = Rig::new(2);
+        let mut raw = bytes::BytesMut::new();
+        let json = br#"{"type":"from_the_future","payload":{}}"#;
+        raw.extend_from_slice(&crate::protocol::MAGIC);
+        raw.extend_from_slice(&[crate::protocol::PROTOCOL_VERSION]);
+        raw.extend_from_slice(&(json.len() as u32).to_be_bytes());
+        raw.extend_from_slice(json);
+        rig.server.write_all(&raw).await.unwrap();
+        send(&mut rig.server, &TunnelFrame::Ping { timestamp: 1 }).await;
+        assert!(matches!(
+            next_frame(&mut rig.server, &mut rig.buf).await,
+            TunnelFrame::Pong { timestamp: 1 }
+        ));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_close_from_the_broker_stops_the_running_request() {
+        let mut rig = Rig::new(2);
+        let consumer = Identity::generate().unwrap();
+        rig.host.allow(&consumer);
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        struct Flag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for Flag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let d = Arc::clone(&dropped);
+        rig.client
+            .set_invoke_hook(Some(Arc::new(move |_c, _m, _p, _tx, _s| {
+                let flag = Flag(Arc::clone(&d));
+                Box::pin(async move {
+                    let _flag = flag; // 任务被中止时才会被丢掉
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    Ok(())
+                })
+            })));
+        let _ = rig.request(&consumer, 4, "claude", "m").await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(rig.client.limiter.metrics().active_connections, 1);
+
+        send(
+            &mut rig.server,
+            &TunnelFrame::Close {
+                stream_id: 4,
+                reason: Some("consumer_gone".into()),
+            },
+        )
+        .await;
+        for _ in 0..200 {
+            if dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "使用方走了，上游调用必须被中止"
+        );
+        assert_eq!(
+            rig.client.limiter.metrics().active_connections,
+            0,
+            "名额归还"
+        );
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn a_pairing_confirmation_is_passed_to_the_host_and_answered() {
+        let mut rig = Rig::new(2);
+        send(
+            &mut rig.server,
+            &TunnelFrame::PairConfirm {
+                req_id: 11,
+                lookup_id: "l".into(),
+                consumer_pubkey: "cc".repeat(32),
+                consumer_name: "笔记本".into(),
+                confirm_mac: "mm".into(),
+            },
+        )
+        .await;
+        match next_frame(&mut rig.server, &mut rig.buf).await {
+            TunnelFrame::PairConfirmAck {
+                req_id,
+                ok,
+                ack_mac,
+                ..
+            } => {
+                assert_eq!(req_id, 11);
+                assert!(ok);
+                assert_eq!(ack_mac.as_deref(), Some("ack-mac"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(lock(&rig.host.confirmed).as_slice(), ["cc".repeat(32)]);
+
+        *lock(&rig.host.confirm) = Err("配对码签名不对".into());
+        send(
+            &mut rig.server,
+            &TunnelFrame::PairConfirm {
+                req_id: 12,
+                lookup_id: "l".into(),
+                consumer_pubkey: "dd".repeat(32),
+                consumer_name: "x".into(),
+                confirm_mac: "bad".into(),
+            },
+        )
+        .await;
+        assert!(matches!(
+            next_frame(&mut rig.server, &mut rig.buf).await,
+            TunnelFrame::PairConfirmAck { req_id: 12, ok: false, error: Some(e), .. } if e.contains("签名")
+        ));
+        rig.finish().await;
+    }
+
+    #[tokio::test]
+    async fn registering_a_pairing_code_waits_for_the_brokers_answer() {
+        let mut rig = Rig::new(2);
+        let frame = |id: &str| TunnelFrame::PairRegister {
+            lookup_id: id.to_string(),
+            pubkey: "aa".repeat(32),
+            device_name: "d".into(),
+            channels: vec![],
+            models: vec![],
+            expires_at: 1,
+            reg_mac: "m".into(),
+        };
+
+        let c = Arc::clone(&rig.client);
+        let ok = tokio::spawn(async move { c.register_pairing(frame("id-ok")).await });
+        let TunnelFrame::PairRegister { lookup_id, .. } =
+            next_frame(&mut rig.server, &mut rig.buf).await
+        else {
+            panic!("应当发出登记帧")
+        };
+        send(
+            &mut rig.server,
+            &TunnelFrame::PairRegisterAck {
+                lookup_id,
+                ok: true,
+                error: None,
+            },
+        )
+        .await;
+        assert_eq!(ok.await.unwrap(), Ok(()));
+
+        let c = Arc::clone(&rig.client);
+        let rejected = tokio::spawn(async move { c.register_pairing(frame("id-bad")).await });
+        let TunnelFrame::PairRegister { lookup_id, .. } =
+            next_frame(&mut rig.server, &mut rig.buf).await
+        else {
+            panic!()
+        };
+        send(
+            &mut rig.server,
+            &TunnelFrame::PairRegisterAck {
+                lookup_id,
+                ok: false,
+                error: Some("公钥不一致".into()),
+            },
+        )
+        .await;
+        assert_eq!(rejected.await.unwrap(), Err("公钥不一致".to_string()));
+
+        // 隧道在等待中断开:立刻得到明确的错误,而不是干等到超时。
+        let c = Arc::clone(&rig.client);
+        let cut = tokio::spawn(async move { c.register_pairing(frame("id-cut")).await });
+        next_frame(&mut rig.server, &mut rig.buf).await;
+        let client = Arc::clone(&rig.client);
+        rig.finish().await;
+        let err = tokio::time::timeout(Duration::from_secs(3), cut)
+            .await
+            .expect("断线要立刻有结果")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("断开"), "{err}");
+        // 没有会话时调用也是明确的错误。
+        assert!(client.register_pairing(frame("id-none")).await.is_err());
     }
 }

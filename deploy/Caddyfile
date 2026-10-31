@@ -1,19 +1,20 @@
-# Caddy 自动申请与管理 Let's Encrypt HTTPS 证书
-# 支持将子域名 (如 nexus.roviix.com) 安全反代到本地 nexus-broker 服务
-
-nexus.roviix.com {
-    # 启用 Gzip / Zstandard 压缩
-    encode gzip zstd
-
-    # HTTP API / 市场接口 / 配对服务反代
-    reverse_proxy 127.0.0.1:8790 {
-        header_up Host {host}
-        header_up X-Real-IP {remote_host}
+# Caddy 自动申请并续期 Let's Encrypt 证书，把 HTTPS 反代到 nexus-broker。
+#
+# 配对、密文中继、出借隧道（GET /v2/mesh/tunnel：协议升级成一条长连接）都走这一个入口，
+# 对外只需要 443。Caddy 对 Upgrade 请求的处理是内建的，不需要额外配置。
+#
+# 域名和上游地址取自环境变量，没设就用后面的默认值：
+#   直接装在宿主机上（deploy/setup-ec2.sh）：上游是 127.0.0.1:8790
+#   docker compose（同目录的 docker-compose.yml）：上游是容器名 nexus-broker:8790
+{$NEXUS_DOMAIN:nexus.roviix.com} {
+    # 中继是 SSE 流式响应，必须立刻转发，不能被缓冲，也不要压缩
+    # （所以这里不开 encode）；响应体本来就是不可压缩的密文。
+    reverse_proxy {$NEXUS_UPSTREAM:127.0.0.1:8790} {
+        flush_interval -1
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto {scheme}
     }
-
-    # 日志输出
+    # 访问日志只有请求行与状态码，没有请求体（Authorization / Cookie 默认就是打码的）。
     log {
         output file /var/log/caddy/nexus.log
         format json

@@ -197,8 +197,24 @@ impl Upstream for CursorFake {
 
 /// 记回报的 lane：证明 429 的重置时刻、401 的分类都到了 lane 手里。
 struct RecordingLane {
-    inner: StaticLane,
+    inner: Box<dyn Lane>,
     reports: Mutex<Vec<(String, Option<i64>)>>,
+}
+
+/// 轮流给号的 lane：第 n 次取号拿第 n 个。用来看「一个号失败、换下一个号重来」。
+struct RotatingLane {
+    accounts: Vec<Credential>,
+    next: std::sync::atomic::AtomicUsize,
+}
+
+impl Lane for RotatingLane {
+    fn acquire<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        let i = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let credential = self.accounts[i % self.accounts.len()].clone();
+        Box::pin(async move { Ok(credential) })
+    }
+
+    fn report(&self, _credential: &Credential, _model: &str, _outcome: Outcome<'_>) {}
 }
 
 impl Lane for RecordingLane {
@@ -266,6 +282,15 @@ async fn spawn(ready: bool) -> Harness {
 }
 
 async fn spawn_with_models(ready: bool, extra_models: Vec<String>) -> Harness {
+    let credential = Credential {
+        label: "alice@example.com".into(),
+        access_token: jwt_with_account("acct_A"),
+        identity: DeviceIdentity::derived("x"),
+    };
+    spawn_with_lane(ready, extra_models, Box::new(StaticLane::new(credential))).await
+}
+
+async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn Lane>) -> Harness {
     let fake = Arc::new(Fake::default());
     let app = Router::new()
         .route("/backend-api/codex/responses", post(responses))
@@ -274,13 +299,8 @@ async fn spawn_with_models(ready: bool, extra_models: Vec<String>) -> Harness {
     let up_addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let credential = Credential {
-        label: "alice@example.com".into(),
-        access_token: jwt_with_account("acct_A"),
-        identity: DeviceIdentity::derived("x"),
-    };
     let lane = Arc::new(RecordingLane {
-        inner: StaticLane::new(credential),
+        inner,
         reports: Mutex::new(vec![]),
     });
     let cursor = Arc::new(CursorFake {
@@ -320,7 +340,6 @@ async fn spawn_with_models(ready: bool, extra_models: Vec<String>) -> Harness {
         media_jobs: None,
         routes: Arc::default(),
         log: None,
-        mesh: None,
     });
     let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -689,7 +708,8 @@ async fn upstream_errors_are_classified_and_the_reset_time_reaches_the_lane() {
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), 401);
+    // 号归 lane 记成 auth；客户端看到的是 502：它的钥匙网关认过了，401 会让它以为钥匙错了。
+    assert_eq!(res.status(), 502);
     assert_eq!(h.lane.reports.lock().unwrap()[1].0, "auth");
 
     // 400 指着字段不认 → 修了再发，客户端无感；上游收到两次。
@@ -1028,4 +1048,56 @@ async fn in_stream_errors_become_gateway_errors_in_the_clients_dialect() {
     let (last_ev, last) = events.last().unwrap();
     assert_eq!(last_ev, "response.failed");
     assert!(last["response"]["error"]["code"].is_string());
+}
+
+/// 透传时 `response.created` 先扣着：紧跟着来的是额度用完，这个号不算开过流，换下一个号重来。
+/// 客户端只看见第二个号那一轮，开场帧也只有一份，看不到第一个号的失败。
+#[tokio::test]
+async fn a_quota_failure_right_after_response_created_switches_accounts() {
+    let account = |label: &str, id: &str| Credential {
+        label: label.into(),
+        access_token: jwt_with_account(id),
+        identity: DeviceIdentity::derived(label),
+    };
+    let lane = RotatingLane {
+        accounts: vec![account("a@x", "acct_A"), account("b@x", "acct_B")],
+        next: Default::default(),
+    };
+    let h = spawn_with_lane(true, vec![], Box::new(lane)).await;
+    h.fake.queue.lock().unwrap().push(Plan::ok(vec![
+        json!({ "type": "response.created", "response": { "id": "resp_dry", "model": "gpt-5.4", "status": "in_progress" } }),
+        json!({ "type": "response.in_progress", "response": { "id": "resp_dry", "model": "gpt-5.4", "status": "in_progress" } }),
+        json!({ "type": "response.failed", "response": { "id": "resp_dry", "status": "failed",
+                "error": { "code": "insufficient_quota", "message": "You exceeded your current quota" } } }),
+    ]));
+    h.fake.queue.lock().unwrap().push(Plan::ok(happy(false)));
+    let res = http()
+        .post(format!("{}/v1/responses", h.base))
+        .json(&json!({ "model": "gpt-5.4", "input": "hi", "stream": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let text = res.text().await.unwrap();
+    let events = sse_events(&text);
+    let created: Vec<_> = events
+        .iter()
+        .filter(|(e, _)| e == "response.created")
+        .collect();
+    assert_eq!(created.len(), 1, "{text}");
+    assert_eq!(created[0].1["response"]["id"], "resp_1", "{text}");
+    assert!(
+        events.iter().any(|(e, _)| e == "response.completed"),
+        "{text}"
+    );
+    assert!(
+        !events.iter().any(|(e, _)| e == "response.failed"),
+        "{text}"
+    );
+    assert_eq!(
+        h.fake.calls.lock().unwrap().len(),
+        2,
+        "第一个号失败后换第二个号重来"
+    );
+    assert_eq!(h.lane.reports.lock().unwrap()[0].0, "quota");
 }

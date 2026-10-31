@@ -1,6 +1,45 @@
 //! Nexus Mesh 核心数据类型与模型。
 
+use crate::e2e::{self, E2eError, Identity};
 use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// 落盘的私钥（十六进制）。`Debug` 永远不打印它，日志和断言失败信息里不会漏。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretHex(String);
+
+impl fmt::Debug for SecretHex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+/// 本机的长期身份（落盘形态）。私钥随本地库保存，和库里其它凭证同一保护级别。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeshIdentity {
+    /// 公钥，十六进制。
+    pub public: String,
+    pub secret: SecretHex,
+}
+
+impl MeshIdentity {
+    pub fn generate() -> Result<Self, E2eError> {
+        Ok(Self::from_identity(&Identity::generate()?))
+    }
+
+    pub fn from_identity(id: &Identity) -> Self {
+        Self {
+            public: id.public_hex(),
+            secret: SecretHex(id.secret_hex()),
+        }
+    }
+
+    /// 还原成可用的密钥对。公钥与私钥对不上、格式不对都会报错。
+    pub fn to_identity(&self) -> Result<Identity, E2eError> {
+        Identity::from_hex(&self.secret.0, &self.public)
+    }
+}
 
 /// 节点唯一身份标识。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -9,6 +48,11 @@ pub struct NodeId(pub String);
 impl NodeId {
     pub fn generate() -> Self {
         Self(format!("node_{}", uuid::Uuid::new_v4().simple()))
+    }
+
+    /// 由公钥决定的 id（见 [`e2e::node_id_of`]）。
+    pub fn of_identity(id: &Identity) -> Self {
+        Self(id.node_id())
     }
 
     pub fn as_str(&self) -> &str {
@@ -37,7 +81,7 @@ pub enum MeshRole {
     Peer,
 }
 
-/// 临时配对码信息 (6 位验证码，10 分钟有效)
+/// 临时配对码信息 (`NX-XXXX-XXXX-XXXX-XXXX`，10 分钟有效，用一次就作废)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingCodeInfo {
     pub code: String,
@@ -54,9 +98,55 @@ pub struct MeshPeer {
     pub latency_ms: u32,
     pub is_self: bool,
     pub shared_channels: Vec<String>, // 本机授权给该设备的通道列表 (如 ["claude", "ollama"])
-    pub remote_models: Vec<String>,   // 该设备向我公开的可用模型清单 (如 ["claude-3-7-sonnet"])
+    pub remote_models: Vec<String>,   // 该设备向我公开的可用模型清单 (如 ["claude-sonnet-5"])
+    /// 配对时钉住的对端公钥（十六进制）。请求只会加密给这把钥匙，Broker 换不掉它。
+    /// 旧版配对留下的条目没有它，需要重新配对；本机自配（`is_self`）不需要。
+    #[serde(default)]
+    pub pubkey: String,
+    /// 公钥指纹，给人核对用。
+    #[serde(default)]
+    pub fingerprint: String,
     pub paired_at: i64,
     pub last_seen_at: i64,
+}
+
+/// 出借方授权过的使用方设备。只认公钥：名字是对方自己报的，仅供显示。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedPeer {
+    /// 使用方公钥（十六进制）。
+    pub pubkey: String,
+    pub device_name: String,
+    /// 它被授权调用的通道（配对当时出借方开着的通道）。
+    pub channels: Vec<String>,
+    pub paired_at: i64,
+    #[serde(default)]
+    pub last_seen_at: i64,
+}
+
+/// 展示给界面的已授权设备。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthorizedPeerInfo {
+    pub pubkey: String,
+    pub fingerprint: String,
+    pub device_name: String,
+    pub channels: Vec<String>,
+    pub paired_at: i64,
+    pub last_seen_at: i64,
+}
+
+impl AuthorizedPeer {
+    pub fn info(&self) -> AuthorizedPeerInfo {
+        AuthorizedPeerInfo {
+            fingerprint: e2e::from_hex(&self.pubkey)
+                .map(|b| e2e::fingerprint_of(&b))
+                .unwrap_or_default(),
+            pubkey: self.pubkey.clone(),
+            device_name: self.device_name.clone(),
+            channels: self.channels.clone(),
+            paired_at: self.paired_at,
+            last_seen_at: self.last_seen_at,
+        }
+    }
 }
 
 /// 本机托管的通道共享规则 (Host Channel)
@@ -66,17 +156,9 @@ pub struct HostChannel {
     pub label: String,
     pub tier: String, // "tier1_local" | "tier2_byok" | "tier3_residential"
     pub enabled: bool,
+    /// 这条通道同时最多服务几路外部请求。超出的直接被拒，保护出借方的号不被一次打满。
     pub max_concurrency: usize,
-    pub reserve_quota_percent: u8,
     pub allowed_models: Vec<String>,
-}
-
-/// 本地所有者优先抢占状态
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct PreemptionStatus {
-    pub is_preempting: bool,
-    pub cooldown_remaining_secs: u64,
-    pub last_local_activity: Option<i64>,
 }
 
 /// Mesh 网络配置项。
@@ -95,20 +177,13 @@ pub struct MeshConfig {
     pub auth_token: Option<String>,
     /// 允许共享的账号平台 (例如 ["claude", "chatgpt"])
     pub share_platforms: Vec<String>,
-    /// 最大并发转发连接数
+    /// 没有单独规则的通道用的默认并发上限
     pub max_concurrency: usize,
-    /// 自留额度百分比 (0-100)，默认保留 20%
-    pub reserve_quota_percent: u8,
-    /// 是否开启本地使用优先抢占 (当 A 本地发请求时自动挂起或限流外部 Mesh 流量)
-    pub local_preemption: bool,
     /// 严格域名白名单 (只有在此名单内的目标主机才允许由本地网卡发起出站连接)
     pub allowed_domains: Vec<String>,
     /// 用户明确勾选共享的具体账号 ID 列表
     #[serde(default)]
     pub shared_account_ids: Vec<String>,
-    /// 仅在电脑闲置时接单共享
-    #[serde(default)]
-    pub idle_only: bool,
     /// 私人圈子配对邀请码
     #[serde(default)]
     pub invite_code: Option<String>,
@@ -118,6 +193,16 @@ pub struct MeshConfig {
     /// 本地通道开放规则
     #[serde(default = "default_host_channels")]
     pub host_channels: Vec<HostChannel>,
+    /// 本机长期身份。首次启动时生成并落盘；`node_id` 由它决定。
+    #[serde(default)]
+    pub identity: Option<MeshIdentity>,
+    /// 出借方授权过的使用方设备。
+    #[serde(default)]
+    pub authorized_peers: Vec<AuthorizedPeer>,
+    /// 独立隧道端口；空（默认）= 经协调服务器的 HTTPS 入口升级建立隧道，只需要 443。
+    /// 只有自建 Broker 单独开了隧道端口（`NEXUS_PORT_TUNNEL`）才需要填。
+    #[serde(default)]
+    pub tunnel_port: Option<u16>,
 }
 
 fn default_device_name() -> String {
@@ -130,9 +215,14 @@ pub fn default_host_channels() -> Vec<HostChannel> {
 
 impl Default for MeshConfig {
     fn default() -> Self {
+        // 系统随机数不可用时本机根本没法安全联网，直接中止比带着一个假身份往下走好。
+        let identity = Identity::generate().expect("系统随机数不可用，无法生成设备密钥");
         Self {
             role: MeshRole::Disabled,
-            node_id: NodeId::generate(),
+            node_id: NodeId::of_identity(&identity),
+            identity: Some(MeshIdentity::from_identity(&identity)),
+            authorized_peers: Vec::new(),
+            tunnel_port: None,
             device_name: default_device_name(),
             broker_url: "https://nexus.roviix.com".to_string(),
             auth_token: None,
@@ -141,9 +231,7 @@ impl Default for MeshConfig {
                 "chatgpt".to_string(),
                 "cursor".to_string(),
             ],
-            max_concurrency: 3,
-            reserve_quota_percent: 20,
-            local_preemption: true,
+            max_concurrency: 4,
             allowed_domains: vec![
                 "api.claude.ai".to_string(),
                 "claude.ai".to_string(),
@@ -160,7 +248,6 @@ impl Default for MeshConfig {
                 "cursor.sh".to_string(),
             ],
             shared_account_ids: Vec::new(),
-            idle_only: true,
             invite_code: None,
             peers: Vec::new(),
             host_channels: default_host_channels(),
@@ -168,31 +255,15 @@ impl Default for MeshConfig {
     }
 }
 
-/// 临时租约对象 (Session Lease)：由供给方发布、有效生命周期由心跳维持。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionLease {
-    pub lease_id: String,
-    pub provider_node_id: NodeId,
-    pub platform: String,
-    pub model_alias: String,
-    pub created_at: i64,
-    pub expires_at: i64,
-    pub is_active: bool,
-}
-
-/// 运行时统计指标。
+/// 出借侧的运行时统计。只放真正量得到的数。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EgressMetrics {
-    /// 累计服务请求数
+    /// 累计放行的外部请求数
     pub total_requests_served: u64,
-    /// 累计转发字节数
-    pub total_bytes_forwarded: u64,
-    /// 当前活跃连接数
+    /// 当前正在服务的外部请求数
     pub active_connections: usize,
-    /// 拒绝连接数 (如白名单拦截或本地抢占)
+    /// 因并发已满或白名单被拒的外部请求数
     pub rejected_connections: u64,
-    /// 今日预估收益/贡献点
-    pub contribution_points: u64,
 }
 
 /// 供给方或消费方当前的运行状态。
@@ -201,26 +272,20 @@ pub struct MeshStatus {
     pub role: MeshRole,
     pub node_id: String,
     pub device_name: String,
+    /// 出借隧道此刻是否真的连上了协调服务器并完成握手。
     pub connected: bool,
     pub broker_url: String,
     pub pairing_code: Option<String>,
     pub pairing_code_expires_in: Option<u64>,
     pub peers: Vec<MeshPeer>,
     pub host_channels: Vec<HostChannel>,
-    pub preemption: PreemptionStatus,
     pub metrics: EgressMetrics,
-    pub active_leases: Vec<SessionLease>,
-    pub local_preempted: bool,
-    pub last_heartbeat_at: Option<i64>,
-}
-
-/// 市场中可用的订阅资源池节点概览。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MarketNode {
-    pub node_id: String,
-    pub platform: String,
-    pub model: String,
-    pub region: String,
-    pub latency_ms: u32,
-    pub available_quota: String,
+    /// 本机公钥指纹。配对时两边念一遍核对，确认没被中间人换钥匙。
+    pub fingerprint: String,
+    /// 出借方已授权的使用方设备。
+    pub authorized_peers: Vec<AuthorizedPeerInfo>,
+    /// 出借隧道是不是走 TLS。`false` 只会出现在本机回环调试时。
+    pub tunnel_encrypted: bool,
+    /// 隧道最近一次连不上 / 被拒绝的原因（连上之后清空）。
+    pub tunnel_error: Option<String>,
 }

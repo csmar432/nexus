@@ -47,14 +47,16 @@ pub const OAUTH_SCOPES: &[&str] = &[
 
 /// 目录里报的模型。按三档共识精选暴露：
 /// - 前沿超旗舰: claude-opus-5-5, claude-opus-5
-/// - 编程与对话主力: claude-sonnet-5, claude-sonnet-4-6
+/// - 编程与对话主力: claude-sonnet-5
 /// - 经济高吞吐: claude-haiku-4-5
 /// - 实验旗舰: claude-fable-5-1, claude-fable-5
+///
+/// 旧的 claude-sonnet-4-6 已被 sonnet-5 取代，不再对外展示；但仍保留在 `MODEL_ID_OVERRIDES`
+/// 里，老客户端继续发它也能正常路由。
 pub const MODELS: &[&str] = &[
     "claude-opus-5-5",
     "claude-opus-5",
     "claude-sonnet-5",
-    "claude-sonnet-4-6",
     "claude-haiku-4-5",
     "claude-fable-5-1",
     "claude-fable-5",
