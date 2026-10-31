@@ -1021,7 +1021,7 @@ export interface GatewayStatus {
   channels: ChannelSnapshot[];
   /** 最近的异步媒体任务（生视频），新的在前。 */
   mediaJobs: MediaJob[];
-  /** 按客户端的路由：键是 claude / codex / opencode / grok。 */
+  /** 按客户端的路由：键是 claude / codex / opencode / grok / pi / dsh / cursor。 */
   routes: Record<string, ClientRoute>;
 }
 
@@ -1468,8 +1468,8 @@ export interface EnvConflict {
 }
 
 export interface ClientState {
-  tool: "claude" | "codex" | "opencode" | "grok";
-  /** 主配置文件（Claude 的 settings.json / Codex 的 config.toml）。 */
+  tool: "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
+  /** 主配置文件（Claude 的 settings.json / Codex 的 config.toml / Pi 的 models.json / dsh 的 cordis.patch.yml）。 */
   path: string;
   exists: boolean;
   baseUrl: string | null;

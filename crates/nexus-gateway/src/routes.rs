@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// 会写配置的几个客户端。地址里的名字就是这几个。
-pub const CLIENTS: &[&str] = &["claude", "codex", "opencode", "grok", "cursor"];
+pub const CLIENTS: &[&str] = &["claude", "codex", "opencode", "grok", "cursor", "pi", "dsh"];
 
 /// 地址里认不认这个客户端名（大小写不敏感）。
 pub fn parse_client(raw: &str) -> Option<&'static str> {

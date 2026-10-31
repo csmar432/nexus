@@ -13,6 +13,8 @@ const CLIENT_LABEL: Record<string, string> = {
   codex: "Codex",
   opencode: "OpenCode",
   grok: "Grok CLI",
+  pi: "Pi",
+  dsh: "DeepSeek Harness",
 };
 
 function clock(at: string): string {

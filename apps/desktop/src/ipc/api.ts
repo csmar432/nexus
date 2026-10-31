@@ -593,12 +593,12 @@ export const qoder = {
 // ── 一键接入 ─────────────────────────────────────────────────────────────────
 
 /** 有能直接写的配置文件的客户端。 */
-export type ConnectTool = "claude" | "codex" | "opencode" | "grok";
+export type ConnectTool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
 
 export const connect = {
   /** 这个工具的配置现在指向哪。不改任何东西。 */
   inspect: (tool: ConnectTool) => call<ClientState>("connect_inspect", { tool }),
-  /** 四个客户端一起查。 */
+  /** 所有客户端一起查。 */
   inspectAll: () => call<ClientState[]>("connect_inspect_all"),
   /**
    * 接入 / 更新接入：记下这个客户端的路由、确保网关开着、备份原文件、合并写入。

@@ -1,22 +1,27 @@
-//! `nexus-connect` —— 一键接入：把客户端（Claude Code / Codex）的配置文件直接改到中转 API 上。
+//! `nexus-connect` —— 一键接入：把客户端（Claude Code / Codex / OpenCode / Grok CLI / Pi /
+//! DeepSeek Harness）的配置文件直接改到中转 API 上。
 //!
 //! 接入页原来只给「复制」：用户抄一段 JSON / TOML 回自己的配置文件里。桌面应用明明就在这台
 //! 机器上、拿得到那些文件，让人手抄是把最容易错的一步留给了人。这个 crate 替他改：
 //!
-//! - **只动我们那几个键**，其余一字不改（`claude.rs` / `codex.rs`）；文件本来就坏的（不是合法
-//!   JSON / TOML）**拒绝改**，让人自己看；
+//! - **只动我们那几个键**，其余一字不改（`claude.rs` / `codex.rs`；YAML 见 `yamlx.rs`）；文件
+//!   本来就坏的（不是合法 JSON / TOML / YAML）**拒绝改**，让人自己看；
 //! - **动之前先备份**到 `~/.roviix/backups/clients/<tool>/`，并记一份清单；
 //! - **可撤销**：按清单把备份拷回去；文件是我们建的就删掉；清单丢了就退回「只删我们的键」。
+//!   客户端自己的凭证库（`strip_only`，里面有别家的钥匙）例外：撤销时只删我们那一把。
 //!
 //! 它只认三个字串 —— 地址、钥匙、模型 —— 从哪个号源来、钥匙怎么取，是 Tauri 层的事；
 //! 这里不依赖 gateway / shop。写进去的键与前端 `relay/snippets.ts` 里「复制」给出的一致。
 
 mod claude;
 mod codex;
+mod dsh;
 pub mod env;
 mod fsx;
 mod grok;
 mod opencode;
+mod pi;
+mod yamlx;
 
 pub use claude::{ensure_onboarded as ensure_claude_onboarded, ClaudeModels, ClaudeSlot};
 pub use env::{env_conflicts, EnvConflict};
@@ -45,6 +50,10 @@ pub enum Tool {
     OpenCode,
     /// `~/.grok/config.toml`
     Grok,
+    /// `~/.pi/agent/models.json` + `~/.pi/agent/settings.json`
+    Pi,
+    /// `~/.dsh/profiles/web/cordis.patch.yml` + `~/.dsh/.credentials.yaml`
+    Dsh,
 }
 
 impl Tool {
@@ -54,6 +63,8 @@ impl Tool {
             Tool::Codex => "codex",
             Tool::OpenCode => "opencode",
             Tool::Grok => "grok",
+            Tool::Pi => "pi",
+            Tool::Dsh => "dsh",
         }
     }
 
@@ -63,6 +74,8 @@ impl Tool {
             Tool::Codex => "Codex CLI",
             Tool::OpenCode => "OpenCode",
             Tool::Grok => "Grok CLI",
+            Tool::Pi => "Pi",
+            Tool::Dsh => "DeepSeek Harness",
         }
     }
 
@@ -73,6 +86,8 @@ impl Tool {
             "codex" => Some(Tool::Codex),
             "opencode" => Some(Tool::OpenCode),
             "grok" => Some(Tool::Grok),
+            "pi" => Some(Tool::Pi),
+            "dsh" => Some(Tool::Dsh),
             _ => None,
         }
     }
@@ -188,6 +203,17 @@ impl Layout {
                 .join("opencode")
                 .join("opencode.json")],
             Tool::Grok => vec![self.home.join(".grok").join("config.toml")],
+            Tool::Pi => {
+                let agent = self.home.join(".pi").join("agent");
+                vec![agent.join("models.json"), agent.join("settings.json")]
+            }
+            Tool::Dsh => {
+                let home = self.home.join(".dsh");
+                vec![
+                    home.join("profiles").join("web").join("cordis.patch.yml"),
+                    home.join(".credentials.yaml"),
+                ]
+            }
         }
     }
 
@@ -242,7 +268,7 @@ pub struct AppliedFile {
 pub struct Reverted {
     pub restored: Vec<String>,
     pub removed: Vec<String>,
-    /// 没有清单、也没有备份，只删掉了我们的键。
+    /// 只删掉了我们的键：没有清单 / 备份，或是客户端自己也在写的文件。
     pub stripped: Vec<String>,
 }
 
@@ -270,15 +296,31 @@ fn display(p: &Path) -> String {
     p.display().to_string()
 }
 
+fn file_name(p: &Path) -> Option<&str> {
+    p.file_name().and_then(|s| s.to_str())
+}
+
+/// dsh 的凭证文件：里面是别家的钥匙，dsh 的设置页之后也一直往里存。撤销时只删我们那一把，
+/// 不拿接入前的备份覆盖、也不删文件——接入之后用户在 dsh 里存的钥匙不能跟着「撤销」没了。
+/// 既然用不上备份，也就不备份：没必要把别家的钥匙多拷一份。
+fn strip_only(tool: Tool, path: &Path) -> bool {
+    tool == Tool::Dsh && file_name(path) == Some(".credentials.yaml")
+}
+
 pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
     let files = layout.files(tool);
     let main = &files[0];
     let text = fsx::read_opt(main)?;
+    // 第二份文件（Pi 的 settings.json、dsh 的凭证）只用来补模型和钥匙：读不出来就当没有，
+    // 不让整页状态跟着报错。
+    let second = || files.get(1).and_then(|p| fsx::read_opt(p).ok().flatten());
     let seen = match tool {
         Tool::ClaudeCode => claude::inspect(text.as_deref()),
         Tool::Codex => codex::inspect_config(text.as_deref()),
         Tool::OpenCode => opencode::inspect(text.as_deref()),
         Tool::Grok => grok::inspect(text.as_deref()),
+        Tool::Pi => pi::inspect(text.as_deref(), second().as_deref()),
+        Tool::Dsh => dsh::inspect(text.as_deref(), second().as_deref()),
     };
     let manifest = read_manifest(layout, tool);
     Ok(Inspection {
@@ -292,24 +334,35 @@ pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
     })
 }
 
-/// 接入：备份 → 合并 → 原子写。任一文件失败就停在那儿（已写的文件留着——它们各自完整，
-/// 且备份都在清单里，撤销能收回来）。
+/// 接入：合并 → 备份 → 原子写。所有文件先合并好再动盘：哪一份看不懂（坏文件、没法安全地改），
+/// 一份都不写。写的时候某一份失败就停在那儿（已写的文件留着——它们各自完整，撤销能收回来）。
 pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
     let mut written = Vec::new();
     // 已经有清单 = 之前接过：备份沿用第一次的，不再拿「我们自己写的」当备份。
     let first_time = read_manifest(layout, tool).is_none();
     let mut manifest_files = Vec::new();
 
+    let mut planned = Vec::new();
     for path in layout.files(tool) {
         let existing = fsx::read_opt(&path)?;
-        let merged = match (tool, path.file_name().and_then(|s| s.to_str())) {
+        let merged = match (tool, file_name(&path)) {
             (Tool::ClaudeCode, _) => claude::merge(existing.as_deref(), target)?,
             (Tool::Codex, Some("auth.json")) => codex::merge_auth(existing.as_deref(), target)?,
             (Tool::Codex, _) => codex::merge_config(existing.as_deref(), target)?,
             (Tool::OpenCode, _) => opencode::merge(existing.as_deref(), target)?,
             (Tool::Grok, _) => grok::merge(existing.as_deref(), target)?,
+            (Tool::Pi, Some("settings.json")) => pi::merge_settings(existing.as_deref(), target)?,
+            (Tool::Pi, _) => pi::merge_models(existing.as_deref(), target)?,
+            (Tool::Dsh, Some(".credentials.yaml")) => {
+                dsh::merge_credentials(existing.as_deref(), target)?
+            }
+            (Tool::Dsh, _) => dsh::merge_patch(existing.as_deref(), target)?,
         };
-        let backup = if first_time {
+        planned.push((path, existing, merged));
+    }
+
+    for (path, existing, merged) in planned {
+        let backup = if first_time && !strip_only(tool, &path) {
             fsx::backup(&path, &layout.backup_dir(tool))?
         } else {
             None
@@ -348,6 +401,10 @@ pub fn revert(layout: &Layout, tool: Tool) -> Result<Reverted> {
         Some(m) => {
             for f in &m.files {
                 let path = PathBuf::from(&f.path);
+                if strip_only(tool, &path) {
+                    strip_file(tool, &path, &mut out)?;
+                    continue;
+                }
                 match &f.backup {
                     Some(b) if Path::new(b).is_file() => {
                         fsx::restore(Path::new(b), &path)?;
@@ -378,14 +435,19 @@ fn strip_file(tool: Tool, path: &Path, out: &mut Reverted) -> Result<()> {
     let Some(existing) = fsx::read_opt(path)? else {
         return Ok(());
     };
-    let stripped = match (tool, path.file_name().and_then(|s| s.to_str())) {
+    let stripped = match (tool, file_name(path)) {
         (Tool::ClaudeCode, _) => claude::strip(&existing)?,
         (Tool::Codex, Some("auth.json")) => codex::strip_auth(&existing)?,
         (Tool::Codex, _) => codex::strip_config(&existing)?,
         (Tool::OpenCode, _) => opencode::strip(&existing)?,
         (Tool::Grok, _) => grok::strip(&existing)?,
+        (Tool::Pi, Some("settings.json")) => pi::strip_settings(&existing)?,
+        (Tool::Pi, _) => pi::strip_models(&existing)?,
+        (Tool::Dsh, Some(".credentials.yaml")) => dsh::strip_credentials(&existing)?,
+        (Tool::Dsh, _) => dsh::strip_patch(&existing)?,
     };
     match stripped {
+        Some(text) if text == existing => {}
         Some(text) => {
             fsx::write_atomic(path, &text)?;
             out.stripped.push(display(path));

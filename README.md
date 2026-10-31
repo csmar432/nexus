@@ -60,6 +60,8 @@
 告别繁琐的手动编辑配置文件。Nexus 深度适配主流开发工具，改动前自动创建完整快照备份，随时一键还原：
 - **Claude Code**：自动配置 `~/.claude/settings.json`，跳过登录引导，支持 Sonnet / Opus / Haiku / Fable 四档分流；
 - **Codex CLI**：自动写入 `~/.codex/config.toml`；
+- **Pi**：在 `~/.pi/agent/models.json` 加一个 `nexus` 供应商并设为启动默认，Pi 自带的供应商与登录态不动；
+- **DeepSeek Harness**：在 `~/.dsh/profiles/web/cordis.patch.yml` 加一个 `nexus` 自定义供应商，口令存进 dsh 自己的凭证文件；
 - **OpenCode** / **Grok CLI** / **Cursor IDE** 等开箱即用。
 
 <div align="center">
@@ -84,7 +86,7 @@
 | **Google Antigravity** | 授权凭证对接 | Google 反重力开发系列模型调度 |
 | **API 供应商 (Provider)** | 填入 Base URL + API Key | 支持 DeepSeek、Kimi、OpenRouter、硅基流动等任意兼容地址 |
 
-**支持连接的下游**：Claude Code CLI、Codex CLI、OpenCode、Cursor、Chatbox、NextChat、官方 Python/Node.js SDK 及任意支持自定义 Base URL 的应用。
+**支持连接的下游**：Claude Code CLI、Codex CLI、OpenCode、Grok CLI、Pi、DeepSeek Harness、Cursor、Chatbox、NextChat、官方 Python/Node.js SDK 及任意支持自定义 Base URL 的应用。
 
 ---
 

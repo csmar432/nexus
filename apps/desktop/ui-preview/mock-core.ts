@@ -991,6 +991,8 @@ const CLIENTS: Record<string, ClientState> = EMPTY
       codex: none("codex", "/Users/me/.codex/config.toml"),
       opencode: none("opencode", "/Users/me/.config/opencode/opencode.json"),
       grok: none("grok", "/Users/me/.grok/config.toml"),
+      pi: none("pi", "/Users/me/.pi/agent/models.json"),
+      dsh: none("dsh", "/Users/me/.dsh/profiles/web/cordis.patch.yml"),
     }
   : {
       claude: {
@@ -1010,6 +1012,8 @@ const CLIENTS: Record<string, ClientState> = EMPTY
       codex: { tool: "codex", path: "/Users/me/.codex/config.toml", exists: true, baseUrl: "https://api.openai.com/v1", model: "gpt-5-codex", revertible: false, appliedAt: null, pointsTo: "other", scoped: false, keyOk: null, portOk: null, env: [] },
       opencode: { tool: "opencode", path: "/Users/me/.config/opencode/opencode.json", exists: true, baseUrl: "http://127.0.0.1:8787/v1", model: "gpt-5.6-sol", revertible: true, appliedAt: iso(5 * D), pointsTo: "local", scoped: false, keyOk: true, portOk: true, env: [] },
       grok: none("grok", "/Users/me/.grok/config.toml"),
+      pi: none("pi", "/Users/me/.pi/agent/models.json"),
+      dsh: none("dsh", "/Users/me/.dsh/profiles/web/cordis.patch.yml"),
     };
 
 /** 权限：macOS 上两项系统弹窗类还没申请过；两项探针类已通过。`&denied=1` 看被拒的样子。 */

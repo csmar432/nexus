@@ -27,11 +27,15 @@ import {
   clientModelId,
   clineFields,
   codexToml,
+  dshCredentialsYaml,
+  dshPatchYaml,
   endpointOf,
   grokToml,
   KEY_PLACEHOLDER,
   LANG_LABEL,
   opencodeJson,
+  piModelsJson,
+  piSettingsJson,
   PROTOCOL_INFO,
   protocolBase,
   sdkSnippet,
@@ -66,6 +70,8 @@ const CLIENTS: Record<ClientId, ClientMeta> = {
   codex: { id: "codex", label: "Codex CLI", dialect: "Responses", file: ".codex/config.toml", vendor: "openai", glyph: "≥" },
   opencode: { id: "opencode", label: "OpenCode", dialect: "OpenAI", file: ".config/opencode/opencode.json", glyph: "○" },
   grok: { id: "grok", label: "Grok CLI", dialect: "Responses", file: ".grok/config.toml", vendor: "xai", glyph: "G" },
+  pi: { id: "pi", label: "Pi", dialect: "OpenAI", file: ".pi/agent/models.json", glyph: "π" },
+  dsh: { id: "dsh", label: "DeepSeek Harness", dialect: "OpenAI", file: ".dsh/profiles/web/cordis.patch.yml", glyph: "D" },
 };
 
 /**
@@ -73,22 +79,21 @@ const CLIENTS: Record<ClientId, ClientMeta> = {
  * 按名字（去掉通道前缀）在所选通道的目录里找，找不到就取目录第一个。
  */
 const PREFERRED: Record<ClientId, string[]> = {
-  cursor: ["claude-sonnet-4-6", "claude-3-7-sonnet", "claude-sonnet-5", "claude-opus-5", "gpt-4o", "deepseek-r1"],
+  cursor: ["claude-sonnet-5", "claude-opus-5", "gpt-5.6-sol", "gpt-5.6-terra", "grok-4.7"],
   claude: [
-    "claude-sonnet-4-6-thinking",
-    "claude-sonnet-4-6",
     "claude-sonnet-5",
-    "claude-3-7-sonnet",
-    "gemini-4-argon",
-    "gemini-3.8-flash-high",
-    "claude-opus-4-6-thinking",
     "claude-opus-5-5",
     "claude-opus-5",
+    "claude-fable-5-1",
     "claude-haiku-4-5",
+    "gemini-4-argon",
+    "gemini-3.8-flash-high",
   ],
-  codex: ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6"],
-  opencode: ["gpt-6-astra", "claude-sonnet-5", "gpt-5.6-sol", "gemini-4-argon", "gemini-3.8-flash-high", "grok-4.7"],
+  codex: ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6"],
+  opencode: ["gpt-6.1-sol", "gpt-6-astra", "claude-sonnet-5", "gpt-5.6-sol", "gemini-4-argon", "grok-4.7"],
   grok: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4-fast"],
+  pi: ["claude-sonnet-5", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gemini-4-argon", "grok-4.7"],
+  dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon"],
 };
 
 /** 第一次配时先看哪条通道：Codex 天然配 ChatGPT 的号，Grok CLI 配 Grok 的号；有号才轮得到它。 */
@@ -260,7 +265,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
       {relay.gateway && !running ? (
         <Banner
           title="本地网关未开启"
-          hint="请求经本机网关转发。一键接入会自动开启它，并设为随应用启动。"
+          hint="一键接入时会自动开启。"
           action={
             <button type="button" className="btn btn-sm btn-primary" disabled={starting} onClick={() => void startGateway()}>
               {starting ? <Spinner /> : null}
@@ -292,21 +297,15 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
             aria-pressed={pane === "other"}
             onClick={() => choose("other")}
           >
-            <span className="ctile-top">
-              <span className="ctile-brand">
+            <TileFace
+              glyph={
                 <span className="toolcard-glyph">
                   <span className="mono">{"{}"}</span>
                 </span>
-                <span className="ctile-name">其他客户端 / SDK</span>
-              </span>
-              <span className="ctile-status-badge is-flat">
-                <span className="ctile-dot" aria-hidden />
-                <span className="ctile-status-text">通用协议</span>
-              </span>
-            </span>
-            <span className="ctile-line truncate" title="Cline、cURL、OpenAI / Anthropic SDK">
-              Cline、cURL、OpenAI / Anthropic SDK
-            </span>
+              }
+              name="其他客户端 / SDK"
+              detail="Cline、cURL、OpenAI / Anthropic SDK"
+            />
           </button>
         </div>
       </section>
@@ -373,65 +372,106 @@ function ClientTile({
         ? { tone: "warn" as const, label: "有冲突" }
         : { tone: "flat" as const, label: "未接管" };
 
-    const line = loading
-      ? "读取中…"
-      : isLive
-        ? isMock
-          ? (saved?.model ? splitModelId(saved.model).name : "自选异构模型")
-          : "Cursor 原生号池"
-        : "官方直连";
+    const detail = isLive ? (isMock ? (saved?.model ? splitModelId(saved.model).name : "自选异构模型") : "Cursor 原生号池") : "官方直连";
 
     return (
       <button type="button" className={`card ctile${active ? " card-hot is-active" : ""}`} aria-pressed={active} onClick={onPick}>
-        <span className="ctile-top">
-          <span className="ctile-brand">
+        <TileFace
+          glyph={
             <span className="toolcard-glyph">
               <span className="mono">{meta.glyph}</span>
             </span>
-            <span className="ctile-name">{meta.label}</span>
-          </span>
-          <span className={`ctile-status-badge is-${h.tone}`}>
-            <span className={`ctile-dot is-${h.tone}`} aria-hidden />
-            <span className="ctile-status-text">{loading ? "…" : h.label}</span>
-          </span>
-        </span>
-        <span className="ctile-line mono truncate" title={line}>
-          {line}
-        </span>
+          }
+          name={meta.label}
+          tone={loading ? "flat" : h.tone}
+          state={loading ? "读取中…" : h.label}
+          detail={loading ? undefined : detail}
+          mono={Boolean(isLive && isMock && saved?.model)}
+        />
       </button>
     );
   }
 
   const health = healthOf(state);
   const h = HEALTH_TEXT[health];
-  const line = loading
-    ? "读取中…"
-    : health === "live" || health === "stale"
-      ? (saved?.model ?? state?.model ?? "")
+  // 「未配置」本身就说完了；别的状态后面跟一句它现在指着哪儿。
+  const detail =
+    health === "live" || health === "stale"
+      ? (saved?.model ?? state?.model ?? undefined)
       : health === "legacy"
-        ? `全局默认通道 · ${state?.model ?? ""}`
+        ? (state?.model ?? undefined)
         : health === "other"
           ? hostOf(state?.baseUrl)
-          : "还没接";
+          : undefined;
   return (
     <button type="button" className={`card ctile${active ? " card-hot is-active" : ""}`} aria-pressed={active} onClick={onPick}>
-      <span className="ctile-top">
-        <span className="ctile-brand">
+      <TileFace
+        glyph={
           <span className={`toolcard-glyph${meta.vendor ? ` is-${meta.vendor}` : ""}`}>
             {meta.vendor ? <VendorLogo vendor={meta.vendor} size={16} mono={!active} /> : <span className="mono">{meta.glyph}</span>}
           </span>
-          <span className="ctile-name">{meta.label}</span>
-        </span>
-        <span className={`ctile-status-badge is-${h.tone}`}>
-          <span className={`ctile-dot is-${h.tone}`} aria-hidden />
-          <span className="ctile-status-text">{loading ? "…" : h.label}</span>
-          {state?.env.length ? <span className="ctile-env" title="有环境变量可能架空这份配置">!</span> : null}
-        </span>
-      </span>
-      <span className="ctile-line mono truncate" title={line}>
-        {line}
-      </span>
+        }
+        name={meta.label}
+        tone={loading ? "flat" : h.tone}
+        state={loading ? "读取中…" : h.label}
+        env={!loading && Boolean(state?.env.length)}
+        detail={loading ? undefined : detail || undefined}
+        mono
+      />
     </button>
+  );
+}
+
+type Tone = "ok" | "warn" | "bad" | "flat";
+
+/**
+ * 卡面：图标占两行，右边是名字和一行状态。状态只给一个点上色，
+ * 名字一整行都归它，「DeepSeek Harness」这种长名不再被徽章挤成省略号。
+ */
+function TileFace({
+  glyph,
+  name,
+  tone = "flat",
+  state,
+  env,
+  detail,
+  mono,
+}: {
+  glyph: ReactNode;
+  name: string;
+  tone?: Tone;
+  state?: string;
+  env?: boolean;
+  detail?: string;
+  mono?: boolean;
+}) {
+  return (
+    <>
+      {glyph}
+      <span className="ctile-body">
+        <span className="ctile-name" title={name}>
+          {name}
+        </span>
+        <span className="ctile-meta">
+          {state ? (
+            <span className={`ctile-state is-${tone}`}>
+              <span className={`ctile-dot is-${tone}`} aria-hidden />
+              {state}
+              {env ? (
+                <span className="ctile-env" title="有环境变量可能架空这份配置">
+                  !
+                </span>
+              ) : null}
+            </span>
+          ) : null}
+          {detail ? (
+            <span className={`ctile-detail truncate${mono ? " mono" : ""}`} title={detail}>
+              {detail}
+            </span>
+          ) : null}
+        </span>
+      </span>
+    </>
   );
 }
 
@@ -795,14 +835,13 @@ function ClientPanel({
           {/* 左栏：路由与模型编排 */}
           <div className="cpanel-editor">
             <div className="cpanel-section-title">
-              <span>路由与模型编排</span>
+              <span>路由</span>
             </div>
 
             <div className="croute-v-flow">
               <div className="croute-v-item">
                 <div className="croute-v-head">
-                  <span className="croute-v-title">路由通道</span>
-                  <span className="croute-v-desc">分配给该工具的账号池或 Mesh 节点</span>
+                  <span className="croute-v-title">通道</span>
                 </div>
                 <div className="croute-v-control">
                   <ChannelSelect
@@ -818,12 +857,7 @@ function ClientPanel({
 
               <div className="croute-v-item">
                 <div className="croute-v-head">
-                  <span className="croute-v-title">{client === "claude" ? "主模型" : "目标模型"}</span>
-                  <span className="croute-v-desc">
-                    {client === "claude"
-                      ? "Sonnet 档与未单独配置的档位默认使用此模型"
-                      : `请求路由至此模型 (写入 ${clientModelId(qualify(draft.model, channel)) || "…"})`}
-                  </span>
+                  <span className="croute-v-title">{client === "claude" ? "主模型" : "模型"}</span>
                 </div>
                 <div className="croute-v-control">
                   <ModelPicker
@@ -859,7 +893,7 @@ function ClientPanel({
           {/* 右栏：实时写入预览与链路状态 */}
           <div className="cpanel-inspector">
             <div className="cpanel-section-title">
-              <span>写入配置预览</span>
+              <span>配置</span>
               <span className="mono faint tiny truncate" title={meta.file}>{homePath(meta.file)}</span>
             </div>
 
@@ -894,8 +928,7 @@ function ClaudeRoles({
     <div className="croute-tier-section">
       <div className="croute-tier-header">
         <div className="croute-tier-label">
-          <span className="croute-v-title">分档配置</span>
-          <span className="croute-v-desc">为 Claude Code 的 Opus / Haiku / Fable 角色分别指定模型</span>
+          <span className="croute-v-title">分档</span>
         </div>
         <div className="croute-seg-ctrl" role="tablist">
           <button
@@ -908,7 +941,7 @@ function ClaudeRoles({
               setOpen(false);
             }}
           >
-            统一使用主模型
+            同主模型
           </button>
           <button
             type="button"
@@ -917,21 +950,16 @@ function ClaudeRoles({
             className={`croute-seg-btn${open ? " is-active" : ""}`}
             onClick={() => setOpen(true)}
           >
-            按四档分别配置
+            分别配置
           </button>
         </div>
-      </div>
-
-      <div className="faint tiny" style={{ marginTop: 6, lineHeight: 1.5 }}>
-        Opus 限流更严：日常用 Sonnet，后台任务用 Haiku / Flash。
       </div>
 
       {open ? (
         <div className="croute-tiers-grid">
           <div className="crole-grid-item">
             <label className="crole-label">
-              <span className="crole-title">Opus 档位 (深度推理)</span>
-              <span className="crole-desc">复杂架构规划与深度分析</span>
+              <span className="crole-title">Opus</span>
             </label>
             <ModelPicker
               value={draft.opus ?? ""}
@@ -943,8 +971,7 @@ function ClaudeRoles({
 
           <div className="crole-grid-item">
             <label className="crole-label">
-              <span className="crole-title">Haiku 档位 (轻量高频)</span>
-              <span className="crole-desc">后台索引与生成摘要</span>
+              <span className="crole-title">Haiku</span>
             </label>
             <ModelPicker
               value={draft.haiku ?? ""}
@@ -956,8 +983,7 @@ function ClaudeRoles({
 
           <div className="crole-grid-item">
             <label className="crole-label">
-              <span className="crole-title">Fable 档位 (内部代理)</span>
-              <span className="crole-desc">内部多 Agent 派生任务</span>
+              <span className="crole-title">Fable</span>
             </label>
             <ModelPicker
               value={draft.fable ?? ""}
@@ -975,15 +1001,14 @@ function ClaudeRoles({
                 checked={Boolean(draft.context1m)}
                 onChange={(e) => onChange({ context1m: e.target.checked })}
               />
-              <span>按 1M 上下文算 (Sonnet / Opus / Fable)</span>
+              <span>1M 上下文</span>
             </label>
             <button
               type="button"
               className="btn btn-xs btn-quiet"
               onClick={onSuggest}
-              title="按模型名字智能分派"
             >
-              按名字自动分
+              自动分配
             </button>
           </div>
         </div>
@@ -1001,7 +1026,9 @@ function envRank(name: string): number {
     name === "CODEX_HOME" ||
     name === "OPENCODE_CONFIG" ||
     name === "OPENCODE_CONFIG_DIR" ||
-    name === "GROK_HOME"
+    name === "GROK_HOME" ||
+    name === "PI_CODING_AGENT_DIR" ||
+    name === "DSH_HOME"
   ) {
     return 0;
   }
@@ -1018,6 +1045,8 @@ function envHeadline(name: string): string {
     case "OPENCODE_CONFIG":
     case "OPENCODE_CONFIG_DIR":
     case "GROK_HOME":
+    case "PI_CODING_AGENT_DIR":
+    case "DSH_HOME":
       return `${name} 会让写入的配置不生效`;
     case "CLAUDE_CODE_USE_BEDROCK":
       return "CLAUDE_CODE_USE_BEDROCK 会改走 Bedrock";
@@ -1122,55 +1151,87 @@ function gatewayEndpoint(gateway: GatewayStatus | null): Endpoint {
   return endpointOf(`http://127.0.0.1:${gateway?.settings.port ?? 8787}`);
 }
 
+/** 预览里的一份文件。一键接入改几份文件就摆几块：Pi、DeepSeek Harness 的钥匙 / 默认模型在第二份里。 */
+interface PreviewFile {
+  id: string;
+  /** 相对家目录。 */
+  file: string;
+  build: (key: string) => string;
+}
+
+function previewFiles(meta: ClientMeta, ep: Endpoint, route: ClientRoute): PreviewFile[] {
+  const written = clientModelId(route.model);
+  const main = (build: (key: string) => string): PreviewFile => ({ id: "cfg", file: meta.file, build });
+  switch (meta.id) {
+    case "claude":
+      return [main((key) => claudeSettings(ep, key, route))];
+    case "codex":
+      return [main((key) => codexToml(clientEndpoint(ep, "codex"), key, written))];
+    case "opencode":
+      return [main((key) => opencodeJson(clientEndpoint(ep, "opencode"), key, written))];
+    case "grok":
+      return [main((key) => grokToml(clientEndpoint(ep, "grok"), key, written))];
+    case "pi":
+      return [
+        main((key) => piModelsJson(clientEndpoint(ep, "pi"), key, written)),
+        { id: "cfg-settings", file: ".pi/agent/settings.json", build: () => piSettingsJson(written) },
+      ];
+    case "dsh":
+      return [
+        main(() => dshPatchYaml(clientEndpoint(ep, "dsh"), written)),
+        { id: "cfg-credentials", file: ".dsh/.credentials.yaml", build: (key) => dshCredentialsYaml(key) },
+      ];
+    case "cursor":
+    default:
+      return [];
+  }
+}
+
+function formatOf(file: string): string {
+  if (file.endsWith(".toml")) return "TOML";
+  if (file.endsWith(".yml") || file.endsWith(".yaml")) return "YAML";
+  return "JSON";
+}
+
 function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: GatewayStatus; route: ClientRoute }) {
   const k = useRevealedKey();
   const { copied, mark } = useCopied();
   const ep = gatewayEndpoint(gateway);
-  const build = (key: string) => {
-    const written = clientModelId(route.model);
-    switch (meta.id) {
-      case "claude":
-        return claudeSettings(ep, key, route);
-      case "codex":
-        return codexToml(clientEndpoint(ep, "codex"), key, written);
-      case "opencode":
-        return opencodeJson(clientEndpoint(ep, "opencode"), key, written);
-      case "grok":
-        return grokToml(clientEndpoint(ep, "grok"), key, written);
-      case "cursor":
-      default:
-        return "";
-    }
-  };
-  const text = build(k.visible && k.key ? k.key : KEY_PLACEHOLDER);
+  const files = previewFiles(meta, ep, route);
+  const shown = k.visible && k.key ? k.key : KEY_PLACEHOLDER;
   return (
     <div className="cpreview-live">
       {k.error ? <span className="tiny" style={{ color: "var(--bad)" }}>{k.error}</span> : null}
-      <ConfigBlock
-        title={homePath(meta.file)}
-        format={meta.file.endsWith(".toml") ? "TOML" : "JSON"}
-        code={text}
-        copied={copied === "cfg"}
-        onCopy={() =>
-          void k.ensure().then(async (key) => {
-            if (!key) return;
-            await navigator.clipboard.writeText(build(key)).catch(() => {});
-            mark("cfg");
-          })
-        }
-        extraAction={
-          <button
-            type="button"
-            className="btn btn-sm btn-quiet"
-            onClick={() => void (k.visible ? k.setVisible(false) : k.ensure().then((v) => v && k.setVisible(true)))}
-            title={k.visible ? "隐藏真实口令" : "显示真实口令"}
-            style={{ fontSize: 11.5, gap: 4, height: 24, padding: "0 6px" }}
-          >
-            <Icon name={k.visible ? "eyeOff" : "eye"} size={12} />
-            {k.visible ? "隐藏口令" : "显示口令"}
-          </button>
-        }
-      />
+      {files.map((f, i) => (
+        <ConfigBlock
+          key={f.id}
+          title={homePath(f.file)}
+          format={formatOf(f.file)}
+          code={f.build(shown)}
+          copied={copied === f.id}
+          onCopy={() =>
+            void k.ensure().then(async (key) => {
+              if (!key) return;
+              await navigator.clipboard.writeText(f.build(key)).catch(() => {});
+              mark(f.id);
+            })
+          }
+          extraAction={
+            i === 0 ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={() => void (k.visible ? k.setVisible(false) : k.ensure().then((v) => v && k.setVisible(true)))}
+                title={k.visible ? "隐藏真实口令" : "显示真实口令"}
+                style={{ fontSize: 11.5, gap: 4, height: 24, padding: "0 6px" }}
+              >
+                <Icon name={k.visible ? "eyeOff" : "eye"} size={12} />
+                {k.visible ? "隐藏口令" : "显示口令"}
+              </button>
+            ) : undefined
+          }
+        />
+      ))}
     </div>
   );
 }
@@ -1257,7 +1318,7 @@ function BaseAccountPicker({
               ) : null}
             </>
           ) : (
-            <span className="base-acc-placeholder">未绑定底座账号 (点击选择)</span>
+            <span className="base-acc-placeholder">选择账号</span>
           )}
         </div>
         <span className="base-acc-trigger-arrow">▾</span>
@@ -1793,7 +1854,7 @@ function CursorClientPanel({
                     </option>
                     {meshCursorPeers.map((p) => (
                       <option key={p.node_id} value={`cursor:mesh:${p.node_id}`}>
-                        Mesh · {p.device_name} ({p.latency_ms}ms)
+                        Mesh · {p.device_name}{p.latency_ms > 0 ? ` (${p.latency_ms}ms)` : ""}
                       </option>
                     ))}
                   </optgroup>
@@ -1812,7 +1873,7 @@ function CursorClientPanel({
                   })}
                   {/* Mesh 远端与共享通道模型 */}
                   {peers.filter((p) => (p.remote_models?.length ?? 0) > 0).map((p) => (
-                    <optgroup key={p.node_id} label={`Mesh 共享模型 · ${p.device_name} (${p.latency_ms}ms)`}>
+                    <optgroup key={p.node_id} label={`Mesh 共享模型 · ${p.device_name}${p.latency_ms > 0 ? ` (${p.latency_ms}ms)` : ""}`}>
                       {p.remote_models.map((rm) => {
                         const scoped = rm.toLowerCase().startsWith(`${p.device_name.toLowerCase()}/`)
                           ? rm
@@ -1828,8 +1889,8 @@ function CursorClientPanel({
                 </select>
                 {isSelectedMock && cursorDisplayName && (
                   <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 10, fontSize: 12, flexWrap: "wrap" }}>
-                    <span style={{ color: "var(--color-fg-muted)" }}>
-                      在 Cursor 里选：<code className="mono" style={{ color: "var(--color-fg)", fontWeight: 600 }}>{cursorDisplayName}</code>
+                    <span style={{ color: "var(--color-muted)" }}>
+                      在 Cursor 里选：<code className="mono" style={{ color: "var(--color-ink)", fontWeight: 600 }}>{cursorDisplayName}</code>
                     </span>
                     <button
                       type="button"
@@ -1843,7 +1904,7 @@ function CursorClientPanel({
                       {copiedModel ? "✓ 已复制" : "复制模型名"}
                     </button>
                     {isModelSynced ? (
-                      <span className="badge badge-ok" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span className="tag tag-ok" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
                         ✓ 已在 Cursor 模型列表
                       </span>
                     ) : (
@@ -1922,24 +1983,23 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
         <p className="cfg-note is-flat">
           <i aria-hidden />
           <span>
-            直接打 <code className="mono">/v1</code>：模型名带通道前缀（<code className="mono">chatgpt/gpt-5.4</code>）就走那条通道，裸名走默认通道（{defaultLocal?.label ?? "未设置"}{defaultLocal?.unavailableReason ? "，当前不可用" : ""}）。默认通道在
+            不带通道前缀的模型名走默认通道：
             <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
-              通道管理
+              {defaultLocal?.label ?? "未设置"}
             </button>
-            页改。
+            {defaultLocal?.unavailableReason ? "（当前不可用）" : ""}
           </span>
         </p>
         <div className="cpanel-workbench">
           {/* 左栏：通道、模型与协议选择 */}
           <div className="cpanel-editor">
             <div className="cpanel-section-title">
-              <span>通道与模型选择</span>
+              <span>路由</span>
             </div>
             <div className="croute-v-flow">
               <div className="croute-v-item">
                 <div className="croute-v-head">
-                  <span className="croute-v-title">路由通道</span>
-                  <span className="croute-v-desc">分配给该调用的通道或节点</span>
+                  <span className="croute-v-title">通道</span>
                 </div>
                 <div className="croute-v-control">
                   <ChannelSelect channel={ch} onChange={(id) => setChannel(isChannelId(id, channels) ? id : null)} gateway={gateway} local={local} peers={peers} />
@@ -1947,8 +2007,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
               </div>
               <div className="croute-v-item">
                 <div className="croute-v-head">
-                  <span className="croute-v-title">目标模型</span>
-                  <span className="croute-v-desc">通道内可用模型</span>
+                  <span className="croute-v-title">模型</span>
                 </div>
                 <div className="croute-v-control">
                   <ModelPicker value={model} options={ids.map((id) => ({ id }))} onChange={setModel} />
@@ -1957,7 +2016,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
             </div>
 
             <div className="cpanel-section-title" style={{ marginTop: 20 }}>
-              <span>客户端形式与协议标准</span>
+              <span>客户端</span>
             </div>
             <div className="tabs" role="tablist" aria-label="客户端" style={{ marginBottom: 12 }}>
               <button type="button" role="tab" aria-selected={kind === "cline"} className={kind === "cline" ? "tab is-active" : "tab"} onClick={() => setKind("cline")}>
@@ -1972,7 +2031,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
               <div className="croute-v-flow" style={{ gap: 14 }}>
                 <div className="croute-v-item">
                   <div className="croute-v-head">
-                    <span className="croute-v-title">协议标准</span>
+                    <span className="croute-v-title">协议</span>
                   </div>
                   <div className="tabs" role="tablist" aria-label="协议">
                     {(Object.keys(PROTOCOL_INFO) as Protocol[]).map((p) => (
@@ -2002,7 +2061,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
           {/* 右栏：生成的配置与代码 */}
           <div className="cpanel-inspector">
             <div className="cpanel-section-title">
-              <span>调用参数与配置示例</span>
+              <span>配置</span>
               <button type="button" className="btn btn-xs btn-quiet" onClick={() => void (k.visible ? k.setVisible(false) : k.ensure().then((v) => v && k.setVisible(true)))}>
                 <Icon name={k.visible ? "eyeOff" : "eye"} size={12} />
                 {k.visible ? "隐藏口令" : "显示口令"}

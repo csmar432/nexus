@@ -9,7 +9,7 @@ import type { ClientRoute } from "../ipc/types";
 import type { ClientId } from "../shell/nav";
 import { homePath, PLATFORM, type Platform } from "../ui/platform";
 
-export type Tool = "claude" | "codex" | "opencode" | "grok" | "cline" | "sdk";
+export type Tool = "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh" | "cline" | "sdk";
 export type Protocol = "openai" | "anthropic" | "responses";
 export type Lang = "curl" | "python" | "js";
 
@@ -72,6 +72,24 @@ export const TOOLS: ToolMeta[] = [
     glyph: "G",
     protocol: "responses",
     configRel: ".grok/config.toml",
+    where: "",
+  },
+  {
+    id: "pi",
+    label: "Pi",
+    sub: "OpenAI 兼容",
+    glyph: "π",
+    protocol: "openai",
+    configRel: ".pi/agent/models.json",
+    where: "",
+  },
+  {
+    id: "dsh",
+    label: "DeepSeek Harness",
+    sub: "OpenAI 兼容",
+    glyph: "D",
+    protocol: "openai",
+    configRel: ".dsh/profiles/web/cordis.patch.yml",
     where: "",
   },
   {
@@ -264,6 +282,82 @@ export function grokToml(ep: Endpoint, key: string, model: string): string {
     `api_key = "${key}"`,
     `api_backend = "responses"`,
   ].join("\n");
+}
+
+/** Pi 把 `$NAME` 当环境变量、开头的 `!` 当命令：钥匙按字面量写要转义。与 Rust `pi::literal` 一致。 */
+function piLiteral(key: string): string {
+  const escaped = key.replace(/\$/g, "$$$$");
+  return escaped.startsWith("!") ? `$${escaped}` : escaped;
+}
+
+/**
+ * Pi 的 models.json：加一个自定义供应商 `nexus`（OpenAI Chat 协议），内置的供应商一个不动。
+ * 与 Rust `nexus_connect::pi::merge_models` 同一份键表。
+ */
+export function piModelsJson(ep: Endpoint, key: string, model: string): string {
+  model = clientModelId(model);
+  return (
+    JSON.stringify(
+      {
+        providers: {
+          nexus: {
+            name: "Nexus",
+            baseUrl: ep.v1,
+            api: "openai-completions",
+            apiKey: piLiteral(key),
+            models: [{ id: model }],
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+/** Pi 的 settings.json：启动默认的供应商和模型。 */
+export function piSettingsJson(model: string): string {
+  return JSON.stringify({ defaultProvider: "nexus", defaultModel: clientModelId(model) }, null, 2) + "\n";
+}
+
+/** 能不加引号写的 YAML 字串；其余用 JSON 字串（本身就是合法的 YAML）。与 Rust `yamlx::plain_ok` 一致。 */
+function yamlStr(s: string): string {
+  const plain = /^[A-Za-z_][A-Za-z0-9_./-]*$/.test(s) && !/^(true|false|null|yes|no|on|off|y|n)$/i.test(s);
+  return plain ? s : JSON.stringify(s);
+}
+
+/**
+ * DeepSeek Harness 的 profile 补丁层（`~/.dsh/profiles/web/cordis.patch.yml`）：`llm-pi-ai` 里加一个
+ * OpenAI Chat 协议的自定义供应商，默认模型指过去。钥匙不在这份文件里，`apiKeyEnv` 只是引用，值在
+ * 凭证文件（`dshCredentialsYaml`）。与 Rust `nexus_connect::dsh::merge_patch` 同一份键表。
+ */
+export function dshPatchYaml(ep: Endpoint, model: string): string {
+  model = yamlStr(clientModelId(model));
+  return [
+    "- id: llm-pi-ai",
+    `  name: ${yamlStr("@deepseek-ai/dsh-llm-pi-ai")}`,
+    "  config:",
+    "    providers:",
+    "      nexus:",
+    "        displayName: Nexus",
+    "        api: openai-completions",
+    `        baseURL: ${yamlStr(ep.v1)}`,
+    "        apiKeyEnv: NEXUS_API_KEY",
+    "        defaultContextWindow: 200000",
+    "        defaultMaxTokens: 32000",
+    "        models:",
+    `          - id: ${model}`,
+    "- id: agent-default-model",
+    `  name: ${yamlStr("@deepseek-ai/dsh-agent-default-model")}`,
+    "  config:",
+    "    provider: nexus",
+    `    model: ${model}`,
+  ].join("\n");
+}
+
+/** DeepSeek Harness 的凭证文件（`~/.dsh/.credentials.yaml`）里我们那一把。 */
+export function dshCredentialsYaml(key: string): string {
+  return ["version: 1", "refs:", `  NEXUS_API_KEY: ${yamlStr(key)}`].join("\n");
 }
 
 export interface Field {

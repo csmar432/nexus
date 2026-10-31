@@ -59,6 +59,8 @@ Lend your idle channels to other computers or team members using secure, end-to-
 Stop manually editing config files. Nexus seamlessly hooks into developer tools, creating automatic backups before making any modifications:
 - **Claude Code**: Configures `~/.claude/settings.json`, skips login onboarding, and supports Sonnet / Opus / Haiku / Fable routes;
 - **Codex CLI**: Injects config into `~/.codex/config.toml`;
+- **Pi**: Adds a `nexus` provider to `~/.pi/agent/models.json` and makes it the startup default; Pi's built-in providers and logins stay untouched;
+- **DeepSeek Harness**: Adds a `nexus` custom provider to `~/.dsh/profiles/web/cordis.patch.yml` and stores the key in dsh's own credentials file;
 - **OpenCode** / **Grok CLI** / **Cursor IDE** ready out-of-the-box.
 
 <div align="center">
@@ -83,7 +85,7 @@ All tokens, credentials, and request logs are stored strictly inside your local 
 | **Google Antigravity** | Auth Token Import | Google Antigravity developer model suite |
 | **Custom Providers** | Custom Base URL + API Key | DeepSeek, Kimi, OpenRouter, SiliconFlow, and OpenAI/Anthropic proxies |
 
-**Supported Downstream Clients**: Claude Code CLI, Codex CLI, OpenCode, Cursor, Chatbox, NextChat, official Python/Node.js SDKs, and any client supporting custom base URLs.
+**Supported Downstream Clients**: Claude Code CLI, Codex CLI, OpenCode, Grok CLI, Pi, DeepSeek Harness, Cursor, Chatbox, NextChat, official Python/Node.js SDKs, and any client supporting custom base URLs.
 
 ---
 

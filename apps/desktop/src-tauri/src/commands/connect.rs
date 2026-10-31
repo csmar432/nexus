@@ -26,12 +26,19 @@ fn layout(state: &AppState) -> Layout {
     Layout::new(state.home_dir.clone(), state.client_backups_dir.clone())
 }
 
-const TOOLS: [Tool; 4] = [Tool::ClaudeCode, Tool::Codex, Tool::OpenCode, Tool::Grok];
+const TOOLS: [Tool; 6] = [
+    Tool::ClaudeCode,
+    Tool::Codex,
+    Tool::OpenCode,
+    Tool::Grok,
+    Tool::Pi,
+    Tool::Dsh,
+];
 
 fn tool_of(id: &str) -> Result<Tool> {
     Tool::parse(id).ok_or_else(|| {
         AppError::invalid(format!("「{id}」没有可以直接写的配置文件。"))
-            .with_hint("只有 Claude Code、Codex、OpenCode、Grok CLI 有配置文件；其余工具照配置抄进设置面板即可。")
+            .with_hint("只有 Claude Code、Codex、OpenCode、Grok CLI、Pi、DeepSeek Harness 有配置文件；其余工具照配置抄进设置面板即可。")
     })
 }
 
@@ -116,7 +123,7 @@ pub fn connect_inspect(state: State<'_, AppState>, tool: String) -> Result<Clien
     inspect_one(&state, tool, key.as_deref(), state.gateway.effective_port())
 }
 
-/// 四个客户端一起查：接入页的总览要一眼看全。
+/// 所有客户端一起查：接入页的总览要一眼看全。
 #[tauri::command(async)]
 pub fn connect_inspect_all(state: State<'_, AppState>) -> Result<Vec<ClientState>> {
     let key = state.gateway.api_key_if_set()?;
@@ -316,7 +323,7 @@ pub async fn connect_test(
             format!("{root}/messages"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),
-        Tool::OpenCode => (
+        Tool::OpenCode | Tool::Pi | Tool::Dsh => (
             format!("{root}/chat/completions"),
             json!({ "model": requested, "max_tokens": 256, "messages": [{ "role": "user", "content": prompt }] }),
         ),

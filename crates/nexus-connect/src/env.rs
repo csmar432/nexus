@@ -84,6 +84,14 @@ fn rules(tool: Tool) -> &'static [Rule] {
             "GROK_HOME",
             "Grok CLI 会去读这个目录里的 config.toml，接入写的那份不生效。",
         )],
+        Tool::Pi => &[Rule::Exact(
+            "PI_CODING_AGENT_DIR",
+            "Pi 会去读这个目录里的 models.json / settings.json，接入写的那份不生效。",
+        )],
+        Tool::Dsh => &[Rule::Exact(
+            "DSH_HOME",
+            "DeepSeek Harness 会去读这个目录里的配置和凭证，接入写在 ~/.dsh 的那份不生效。",
+        )],
     }
 }
 

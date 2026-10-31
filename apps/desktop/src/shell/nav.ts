@@ -35,7 +35,7 @@ export type Section =
 export type AccountPlatform = "cursor" | "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "gemini-web" | "provider";
 
 /** 能一键写配置的客户端。接入页按它选中哪一个。 */
-export type ClientId = "cursor" | "claude" | "codex" | "opencode" | "grok";
+export type ClientId = "cursor" | "claude" | "codex" | "opencode" | "grok" | "pi" | "dsh";
 
 /**
  * 游乐场的三个子项。对话与图片是两种会话（走的接口不同：chat completions / images），
@@ -157,7 +157,7 @@ export const ACCOUNT_PLATFORMS: AccountPlatformMeta[] = [
   { id: "provider", label: "供应商" },
 ];
 
-export const CLIENT_IDS: ClientId[] = ["cursor", "claude", "codex", "opencode", "grok"];
+export const CLIENT_IDS: ClientId[] = ["cursor", "claude", "codex", "opencode", "grok", "pi", "dsh"];
 
 export interface SettingsTabMeta {
   id: SettingsTab;
