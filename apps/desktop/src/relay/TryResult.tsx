@@ -3,7 +3,7 @@
  * 接入页的测试结果和模型广场的试用抽屉共用。
  */
 import { useEffect, useRef } from "react";
-import { Banner, Icon, Tag } from "../ui/primitives";
+import { Banner, Icon } from "../ui/primitives";
 import type { Run, RunStats } from "./useTryRun";
 
 export function TryResult({ run, stats, busy }: { run: Run; stats: RunStats | null; busy: boolean }) {
@@ -19,7 +19,6 @@ export function TryResult({ run, stats, busy }: { run: Run; stats: RunStats | nu
       <div className="tryout-head">
         <span className={`tryout-dot${busy ? " is-busy" : ok ? " is-ok" : run.endedAt ? " is-bad" : ""}`} />
         <span className="tryout-title">{busy ? "正在生成…" : ok ? "通了" : run.endedAt ? "没通" : ""}</span>
-        <Tag>本地网关</Tag>
         <span className="mono tryout-model">{run.model}</span>
         {run.routed && run.routed !== run.model ? (
           <span className="muted tryout-routed">
@@ -36,7 +35,7 @@ export function TryResult({ run, stats, busy }: { run: Run; stats: RunStats | nu
       </div>
 
       {run.failed ? <Banner tone="bad" title="请求没有发出去" hint={run.failed} /> : null}
-      {run.error ? <Banner tone="bad" title="上游出错，流已终结" hint={run.error} /> : null}
+      {run.error ? <Banner tone="bad" title="上游出错" hint={run.error} /> : null}
 
       {run.thinking ? (
         <details className="tryout-thinking" open={!run.text}>

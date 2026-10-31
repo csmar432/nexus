@@ -179,6 +179,23 @@
   --bubble: #16221f; /* 用户气泡：带一点品牌色的实底 */
 
   /**
+   * 钛白材质：小面积的「可按 / 被选中」不铺灰底，而是一层受光的面 + 一圈发丝环 + 两层很近的影，
+   * 像一枚铣出来的金属键帽。大面照旧是实色，这一套只给控件、选中行、标这类小东西。
+   *   --ti-face   键帽的面（自上而下极轻的一道受光）
+   *   --ti-raise  发丝环 + 近影：键帽浮起来靠它
+   *   --ti-wash   悬停时那层几乎看不见的雾，代替灰底
+   *   --ti-line   输入框这类「凹进去」的东西的描边；focus 时深一档
+   *   --ti-float  浮在内容上的大块（输入区）的远影
+   */
+  --ti-face: linear-gradient(180deg, #1c1f24, #16181c);
+  --ti-raise: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.5);
+  --ti-raise-hover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.11), 0 2px 6px -1px rgba(0, 0, 0, 0.55);
+  --ti-wash: rgba(255, 255, 255, 0.04);
+  --ti-line: rgba(255, 255, 255, 0.08);
+  --ti-line-focus: rgba(255, 255, 255, 0.2);
+  --ti-float: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.85);
+
+  /**
    * 字体栈的顺序**很要紧，别照「中文优先」的直觉排**。
    *
    * 浏览器是逐字符回退的：排在前面的字体有这个字就用它。原先把 "PingFang SC" 放第一位，
@@ -383,4 +400,13 @@
   --chart-ok: linear-gradient(180deg, var(--accent), color-mix(in srgb, var(--accent) 84%, transparent));
 
   --bubble: #eaf5f0;
+
+  /* 钛白：白面自上而下收进一丝冷调，环和影都压在 10% 以内 —— 重了就是画框。 */
+  --ti-face: linear-gradient(180deg, #ffffff, #f6f7f9);
+  --ti-raise: 0 0 0 1px rgba(16, 18, 26, 0.075), 0 1px 1px rgba(16, 18, 26, 0.04), 0 2px 6px -2px rgba(16, 18, 26, 0.1);
+  --ti-raise-hover: 0 0 0 1px rgba(16, 18, 26, 0.11), 0 1px 2px rgba(16, 18, 26, 0.05), 0 4px 10px -3px rgba(16, 18, 26, 0.12);
+  --ti-wash: rgba(16, 18, 26, 0.035);
+  --ti-line: rgba(16, 18, 26, 0.09);
+  --ti-line-focus: rgba(16, 18, 26, 0.22);
+  --ti-float: 0 1px 1px rgba(16, 18, 26, 0.03), 0 4px 12px -4px rgba(16, 18, 26, 0.06), 0 18px 40px -20px rgba(16, 18, 26, 0.16);
 }

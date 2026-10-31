@@ -1,11 +1,8 @@
 /**
- * 模型广场：全景聚合 + 通道胶囊筛选（Nexus 2.0 §4.3）。
+ * 模型：网关此刻能接的所有模型，一张卡一个。
  *
- * 核心升级：
- * 1. 从「先选通道才能看」升级为「全量视图 + 通道胶囊过滤」；
- * 2. 默认展示所有已就绪通道的模型，无需先选通道；
- * 3. 智能隐藏空通道，末尾提供微型气泡提示去配置；
- * 4. 模型卡集成「试一下 (Live Probe)」与「指派给软件 (一键绑定)」。
+ * 两行筛选：第一行是来源（全部 / 某条通道 / 某台 Mesh 设备），第二行是类型、厂商和搜索。
+ * 默认只摆已就绪通道的模型；卡片上的「试一下」对话模型开抽屉，出图 / 视频直接去体验页。
  */
 import { useEffect, useMemo, useState } from "react";
 import { channelOfModel, localChannels } from "../gateway/channels";
@@ -18,6 +15,7 @@ import { go, type Route } from "../shell/nav";
 import { filterCards, groupLocal, modalityRail, vendorRail, type CardFilter } from "../ui/models";
 import { Icon } from "../ui/primitives";
 import { TryDrawer, type TryLane } from "./models/TryDrawer";
+import "./models/models.css";
 
 const MODALITY_LABEL: Record<Modality, string> = { chat: "对话", image: "图片", video: "视频" };
 
@@ -133,7 +131,7 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
   const loading = relay.local == null;
 
   return (
-    <div>
+    <div className="mdl">
       {trying ? (
         <TryDrawer
           lane={lane}
@@ -146,156 +144,150 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
         />
       ) : null}
 
-      {/* 第一行：主通道过滤层 + 右侧刷新按钮 */}
-      <div className="plaza-channel-filter-bar">
-        <div className="pcf-scroll">
+      {/* 第一行：来源。Mesh 设备前面一枚网状标，和本机通道分得开。 */}
+      <div className="mdl-bar">
+        <div className="ti-tabs scroll-x mdl-sources" role="tablist" aria-label="来源">
           <button
             type="button"
-            className={`pcf-pill${channelFilter === "all" ? " is-active" : ""}`}
+            role="tab"
+            aria-selected={channelFilter === "all"}
+            className={`ti-tab${channelFilter === "all" ? " is-active" : ""}`}
             onClick={() => setChannelFilter("all")}
           >
-            全部可用通道 ({localShown.length})
+            全部
+            <span className="ti-tab-n">{localShown.length}</span>
           </button>
-
           {readyChannels.map((ch) => {
-            const isMesh = ch.kind === "mesh";
-            const isSel = channelFilter === ch.id;
-            const modelsCount = ch.chatModels.length + ch.imageModels.length + ch.videoModels.length;
+            const on = channelFilter === ch.id;
+            const n = ch.chatModels.length + ch.imageModels.length + ch.videoModels.length;
             return (
               <button
                 key={ch.id}
                 type="button"
-                className={`pcf-pill${isSel ? " is-active" : ""}${isMesh ? " is-mesh" : ""}`}
+                role="tab"
+                aria-selected={on}
+                className={`ti-tab${on ? " is-active" : ""}`}
+                title={ch.label}
                 onClick={() => setChannelFilter(ch.id)}
               >
-                {isMesh ? <span>☁️</span> : <span className="pod-dot is-live" />}
-                <span>{ch.label}</span>
-                <span className="pcf-count mono">({modelsCount})</span>
-                {isMesh && ch.latencyMs ? (
-                  <span className="pcf-latency mono">{ch.latencyMs}ms</span>
-                ) : null}
+                {ch.kind === "mesh" ? <Icon name="mesh" size={13} /> : null}
+                <span className="mdl-source-name truncate">{ch.label}</span>
+                <span className="ti-tab-n">{n}</span>
               </button>
             );
           })}
         </div>
-
         <button
           type="button"
-          className="btn btn-sm btn-icon btn-soft plaza-refresh-btn"
+          className="ti-key is-icon tip-end"
           disabled={relay.loading}
           onClick={() => void relay.reload()}
-          title="刷新模型列表"
           aria-label="刷新"
+          data-tip="刷新"
         >
-          <Icon name="refresh" size={13} />
+          <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
         </button>
       </div>
 
-      {/* 第二行：细粒度聚合筛选层 (类型 Tab + 右侧厂商下拉与搜索) */}
-      <div className="plaza-sub-filter-bar">
-        <div className="plaza-sub-left">
-          {/* 能力类型分段器 */}
-          <div className="tabs" role="tablist">
+      {/* 第二行：类型、厂商、搜索。只有一个厂商时不摆厂商下拉 —— 单选项的下拉是噪音。 */}
+      <div className="mdl-bar">
+        <div className="ti-tabs is-sm" role="tablist" aria-label="类型">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={filter.modality === "all"}
+            className={`ti-tab${filter.modality === "all" ? " is-active" : ""}`}
+            onClick={() => setFilter({ ...filter, modality: "all" })}
+          >
+            全部
+            <span className="ti-tab-n">{modalities.reduce((n, k) => n + k.n, 0)}</span>
+          </button>
+          {modalities.map((k) => (
             <button
+              key={k.id}
               type="button"
               role="tab"
-              className={`tab${filter.modality === "all" ? " is-active" : ""}`}
-              onClick={() => setFilter({ ...filter, modality: "all" })}
+              aria-selected={filter.modality === k.id}
+              className={`ti-tab${filter.modality === k.id ? " is-active" : ""}`}
+              onClick={() => setFilter({ ...filter, modality: k.id })}
             >
-              全部 {modalities.reduce((n, k) => n + k.n, 0)}
+              {MODALITY_LABEL[k.id]}
+              <span className="ti-tab-n">{k.n}</span>
             </button>
-            {modalities.map((k) => (
-              <button
-                key={k.id}
-                type="button"
-                role="tab"
-                className={`tab${filter.modality === k.id ? " is-active" : ""}`}
-                onClick={() => setFilter({ ...filter, modality: k.id })}
-              >
-                {MODALITY_LABEL[k.id]} {k.n}
-              </button>
-            ))}
-          </div>
+          ))}
         </div>
-
-        {/* 右侧：厂商下拉选择器 + 搜索框 */}
-        <div className="plaza-sub-right">
-          <div className="plaza-vendor-dropdown-wrap">
+        <span className="grow" />
+        {vendors.length > 1 || filter.vendor !== "all" ? (
+          <label className="ti-select">
             <select
-              className="select plaza-vendor-select"
               value={filter.vendor}
-              onChange={(e) => setFilter({ ...filter, vendor: e.target.value as any })}
-              aria-label="筛选厂商"
+              onChange={(e) => setFilter({ ...filter, vendor: e.target.value as CardFilter["vendor"] })}
+              aria-label="厂商"
             >
-              <option value="all">全部厂商 ({groups.length})</option>
+              <option value="all">全部厂商</option>
               {vendors.map((v) => (
                 <option key={v.vendor} value={v.vendor}>
-                  {v.label} ({v.n})
+                  {v.label}
                 </option>
               ))}
             </select>
-          </div>
-
-          <label className="search plaza-search-input">
-            <Icon name="search" size={13} />
-            <input
-              value={filter.query}
-              placeholder="搜索模型、前缀或能力"
-              onChange={(e) => setFilter({ ...filter, query: e.target.value })}
-            />
-            {filter.query ? (
-              <button
-                type="button"
-                className="search-clear"
-                aria-label="清空"
-                onClick={() => setFilter({ ...filter, query: "" })}
-              >
-                <Icon name="close" size={12} />
-              </button>
-            ) : null}
+            <Icon name="chevron" size={12} />
           </label>
-        </div>
+        ) : null}
+        <label className="ti-search mdl-search">
+          <Icon name="search" size={13} />
+          <input
+            value={filter.query}
+            placeholder="搜索模型"
+            spellCheck={false}
+            onChange={(e) => setFilter({ ...filter, query: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") setFilter({ ...filter, query: "" });
+            }}
+          />
+          {filter.query ? (
+            <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setFilter({ ...filter, query: "" })}>
+              <Icon name="close" size={10} />
+            </button>
+          ) : null}
+        </label>
       </div>
 
-      {/* 主视区：独占全宽的三列模型卡片网格 */}
-      <div className="plaza-content">
-        {loading ? (
-          <div className="mgrid">
-            {[0, 1, 2, 3, 4, 5].map((i) => (
-              <div key={i} className="card skeleton" style={{ height: 160 }} />
-            ))}
-          </div>
-        ) : shown.length === 0 ? (
-          <div className="card plaza-empty">
-            <p>当前通道或筛选条件下没有可用的模型</p>
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => {
-                setChannelFilter("all");
-                setFilter({ query: "", vendor: "all", modality: "all" });
-              }}
-            >
-              重置筛选条件
-            </button>
-          </div>
-        ) : (
-          <div className="mgrid">
-            {shown.map((g) => (
-              <div key={g.key} className="model-card-wrapper">
-                <ModelCard
-                  g={g}
-                  onTry={(id) =>
-                    g.modality === "image" || g.modality === "video"
-                      ? onGo(go("playground", { view: g.modality, model: id }))
-                      : setTrying(id)
-                  }
-                />
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+      {loading ? (
+        <div className="mdl-grid">
+          {[0, 1, 2, 3, 4, 5].map((i) => (
+            <div key={i} className="skeleton mdl-skel" />
+          ))}
+        </div>
+      ) : shown.length === 0 ? (
+        <div className="mdl-empty">
+          <p>没有匹配的模型</p>
+          <button
+            type="button"
+            className="ti-key is-sm"
+            onClick={() => {
+              setChannelFilter("all");
+              setFilter({ query: "", vendor: "all", modality: "all" });
+            }}
+          >
+            清除筛选
+          </button>
+        </div>
+      ) : (
+        <div className="mdl-grid">
+          {shown.map((g) => (
+            <ModelCard
+              key={g.key}
+              g={g}
+              onTry={(id) =>
+                g.modality === "image" || g.modality === "video"
+                  ? onGo(go("playground", { view: g.modality, model: id }))
+                  : setTrying(id)
+              }
+            />
+          ))}
+        </div>
+      )}
     </div>
   );
 }

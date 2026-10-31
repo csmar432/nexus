@@ -344,18 +344,13 @@ function isSilentThinkModel(model: string | null | undefined): boolean {
   return k.includes("grok-4.7") || k.includes("grok-4-7") || k.includes("4-7-0910") || k.includes("sand-cua");
 }
 
-function waitingLabel(selected?: string, routed?: string | null): string {
-  return isSilentThinkModel(routed) || isSilentThinkModel(selected) ? "模型在思考" : "正在连上游";
+/** 只有「先想完再吐字」的模型才值得多说一句：那种空等一般人会当成卡死。 */
+function waitingHint(selected?: string, routed?: string | null): string | null {
+  return isSilentThinkModel(routed) || isSilentThinkModel(selected) ? "这个模型会先想完再输出，通常要 20–40 秒" : null;
 }
 
-function waitingHint(selected?: string, routed?: string | null): string {
-  if (isSilentThinkModel(routed) || isSilentThinkModel(selected)) {
-    return "4.7 会先在上游想完再吐字，思考过程经常不流下来，所以这里会空等 20–40 秒。不是又卡死了。";
-  }
-  return "上游还没吐第一个字。带思考的模型首字常要十几秒；一直没动静可以停掉重发。";
-}
-
-function Waiting({ since, what, hint }: { since: number; what: string; hint: string }) {
+/** 首字之前：三颗起伏的点；过几秒带上秒数。状态词在头上那一行，这里不再写一遍。 */
+function Waiting({ since, hint }: { since: number; hint: string | null }) {
   const s = useElapsed(since);
   return (
     <div className="pg-waiting">
@@ -364,11 +359,8 @@ function Waiting({ since, what, hint }: { since: number; what: string; hint: str
         <i />
         <i />
       </span>
-      <span className="pg-waiting-text">
-        {what}
-        {s >= 4 ? <span className="num pg-waiting-s"> · {s} s</span> : null}
-      </span>
-      {s >= 8 ? <span className="pg-waiting-hint">{hint}</span> : null}
+      {s >= 4 ? <span className="num pg-waiting-s">{s} s</span> : null}
+      {hint && s >= 8 ? <span className="pg-waiting-hint">{hint}</span> : null}
     </div>
   );
 }
@@ -392,7 +384,7 @@ function StreamingReply({ run, model, artifact }: { run: Run; model?: string; ar
           </span>
           {run.routed ? <span className="mono pg-meta-model">{run.routed}</span> : null}
         </div>
-        {waiting ? <Waiting since={run.startedAt} what={waitingLabel(model, run.routed)} hint={waitingHint(model, run.routed)} /> : null}
+        {waiting ? <Waiting since={run.startedAt} hint={waitingHint(model, run.routed)} /> : null}
         {/* 还没开始出正文时思考区默认展开：那会儿它是屏幕上唯一在动的东西。 */}
         {run.thinking ? <Thinking text={run.thinking} live={!run.text} open={!run.text} /> : null}
         {run.text ? (
@@ -522,7 +514,7 @@ function sizeMismatch(img: { size: string | null; width: number | null; height: 
   const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(img.size ?? "");
   if (!m || !img.width || !img.height) return null;
   if (Number(m[1]) === img.width && Number(m[2]) === img.height) return null;
-  return `要的是 ${m[1]} × ${m[2]}，实际出了 ${img.width} × ${img.height}——这条链路的规格是固定的`;
+  return `实际出图 ${img.width} × ${img.height}，此通道规格固定`;
 }
 
 function ImageReply({ m, onOpen, onDelete, onRetry }: { m: Message; onOpen: (imageId: string) => void; onDelete: () => void; onRetry?: () => void }) {
@@ -577,29 +569,13 @@ function ImageReply({ m, onOpen, onDelete, onRetry }: { m: Message; onOpen: (ima
 
 /**
  * 出图中的占位：按请求的规格画 n 个同比例的闪烁格子，秒表放在第一格里。
- * 出图没有中间态可报，能给的只有时间：先说通常要多久，等过了那个区间再说「还在画」——
- * 一个静止的「生成中」在四十秒后就会被当成卡死。
+ * 出图没有中间态可报，能给的只有时间：一个在走的秒表 + 通常要多久，就不会被当成卡死。
  */
 function GeneratingCard({ run }: { run: Run }) {
   const video = run.kind === "video";
   const n = video ? 1 : Math.min(Math.max(run.image?.n ?? 1, 1), 4);
   const ratio = video ? aspectOfRatio(run.video?.aspectRatio) : aspectOf(run.image?.size);
   const elapsed = useElapsed(run.startedAt);
-  const stage = video
-    ? elapsed < 10
-      ? "任务已提交给上游"
-      : elapsed < 90
-        ? "上游正在生成，我们每 4 秒查一次"
-        : elapsed < 240
-          ? "还在生成，长视频 / 高分辨率要几分钟"
-          : "等得有点久了，最多七分钟就会放弃"
-    : elapsed < 8
-      ? "已发给上游"
-      : elapsed < 45
-        ? `正在画${n > 1 ? `，${n} 张是一张一张出的` : ""}`
-        : elapsed < 120
-          ? "还在画，出图偶尔要一两分钟"
-          : "等得有点久了，最多再等两分钟就会放弃";
   const spec = video
     ? [run.video?.duration ? `${run.video.duration}s` : null, run.video?.resolution ?? null, run.video?.aspectRatio ?? null].filter(Boolean).join(" · ")
     : run.image?.size?.replace("x", " × ");
@@ -612,7 +588,6 @@ function GeneratingCard({ run }: { run: Run }) {
             <Spinner /> {video ? "生成视频中" : "出图中"}
           </span>
           {spec ? <span className="mono pg-meta-model">{spec}</span> : null}
-          <span className="pg-meta-fact">{stage}</span>
         </div>
         <div className={`pg-grid n${n}`}>
           {Array.from({ length: n }, (_, i) => (

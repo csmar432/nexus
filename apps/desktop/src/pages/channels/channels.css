@@ -1,0 +1,670 @@
+/* ============================================================
+   通道页。类名一律 `chn-` 前缀；页签、搜索、键帽用 framework.css 的 `.ti-*` 基元。
+
+   和体验、模型两页同一套说法：卡片白面一道发丝线，悬停才给近影；能按的、选中的是钛白键帽；
+   不铺灰块（以前每张卡里两块灰底的指标格）、不用蓝色药丸（Mesh 的身份交给那枚网状标）。
+   颜色只留给状态：绿点 = 号都能用，琥珀 = 有号不能用，红 = 一个都不能用，品牌色 = 默认。
+   ============================================================ */
+
+.chn {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 40px;
+}
+
+.chn-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.chn-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.chn-search {
+  width: 200px;
+}
+
+/* 操作结果：浮在主区底部正中的一枚钛白小条，不把整页往下推。
+   108 = 应用侧栏 216 的一半：居中在主区里，而不是整个窗口里。 */
+.chn-toast {
+  position: fixed;
+  bottom: 24px;
+  left: calc(50% + 108px);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(520px, calc(100vw - 280px));
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--color-surface);
+  box-shadow:
+    var(--ti-raise),
+    var(--lift-2);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  transform: translateX(-50%);
+  animation: rise 0.18s ease-out;
+}
+
+.chn-toast > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+/* ── Mesh 出借 ──────────────────────────────────────────────────────────── */
+
+.chn-lend {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+
+.chn-lend-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 16px;
+}
+
+.chn-lend-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.chn-lend-title > svg {
+  color: var(--accent);
+}
+
+/* 连接状态：一颗点 + 一句话，不套药丸。 */
+.chn-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.chn-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+
+.chn-state.is-ok::before {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.chn-state.is-bad {
+  color: var(--bad);
+}
+
+.chn-state.is-bad::before {
+  background: var(--bad);
+}
+
+.chn-fp {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.chn-fp .mono {
+  color: var(--color-muted);
+}
+
+.chn-lend-err {
+  margin: 0;
+  padding: 0 16px 12px;
+  color: var(--bad);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.chn-lend-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-lend-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 8px 10px 8px 16px;
+}
+
+.chn-lend-row + .chn-lend-row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-lend-name {
+  min-width: 0;
+  max-width: 260px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.chn-lend-fp {
+  flex: none;
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.chn-lend-meta {
+  flex: none;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+/* ── 卡片 ───────────────────────────────────────────────────────────────── */
+
+.chn-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.chn-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 14px 14px 10px 16px;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  transition:
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.chn-card:hover,
+.chn-card:focus-within {
+  border-color: var(--line-strong);
+  box-shadow: var(--lift-1);
+}
+
+.chn-card-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* 通道的标坐在一枚钛白小章里。Mesh 设备的章里是品牌色的网状标 —— 身份交给它，不再挂蓝药丸。 */
+.chn-logo {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
+}
+
+.chn-logo.is-peer {
+  color: var(--accent);
+}
+
+.chn-logo.is-sm {
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+}
+
+/* 名字一行、路由前缀一行：以前两样挤在同一行里，「家中台式机 (Mac Stud…」和
+   「家中台式机（mac s…」各被截掉一半，哪个都认不全。 */
+.chn-names {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.chn-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+.chn-prefix {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-faint);
+}
+
+.chn-badges {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+/* 徽记：小字 + 很淡的底，只有「默认」带品牌色。 */
+.chn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--ti-wash);
+  color: var(--color-muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.chn-badge.is-icon {
+  width: 20px;
+  padding: 0;
+  justify-content: center;
+}
+
+.chn-badge.is-ok {
+  color: var(--ok);
+  background: transparent;
+  padding: 0 2px;
+}
+
+.chn-badge.is-ok::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.chn-badge.is-accent {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* 设为默认：常态藏着，指到卡片上才浮出来。 */
+.chn-set-default {
+  height: 22px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-faint);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.14s ease,
+    background 0.12s ease,
+    color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.chn-card:hover .chn-set-default,
+.chn-set-default:focus-visible {
+  opacity: 1;
+}
+
+.chn-set-default:hover {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+/* 两格指标：不垫灰底，字的轻重就是层级。能点的那格悬停一层雾，右边一枚小箭头说「点了去哪」。 */
+.chn-stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0 -8px;
+}
+
+.chn-stat {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.chn-stat.is-link {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.chn-stat.is-link:hover {
+  background: var(--ti-wash);
+}
+
+.chn-stat-k {
+  font-size: 11px;
+  line-height: 1.3;
+  color: var(--color-faint);
+}
+
+.chn-stat-v {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.chn-stat-v.mono {
+  font-size: 12px;
+}
+
+.chn-stat-warn {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--warn);
+}
+
+/* 箭头紧跟在数字后面：贴到格子最右边时，左边那格的箭头会孤零零悬在卡片中间。 */
+.chn-stat-go {
+  flex: none;
+  margin-left: -2px;
+  color: var(--color-dim);
+  transition:
+    color 0.12s ease,
+    transform 0.12s ease;
+}
+
+.chn-stat.is-link:hover .chn-stat-go {
+  color: var(--color-muted);
+  transform: translateX(2px);
+}
+
+.chn-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+
+.chn-dot.is-ok {
+  background: var(--ok);
+}
+
+.chn-dot.is-warn {
+  background: var(--warn);
+}
+
+.chn-dot.is-bad {
+  background: var(--bad);
+}
+
+.chn-card-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-clients {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--color-ink-2);
+}
+
+.chn-clients-k {
+  margin-right: 6px;
+  color: var(--color-faint);
+}
+
+.chn-clients.is-idle {
+  color: var(--color-faint);
+}
+
+.chn-empty {
+  display: grid;
+  place-items: center;
+  gap: 10px;
+  padding: 72px 24px;
+  text-align: center;
+}
+
+.chn-empty p {
+  margin: 0;
+}
+
+.chn-empty-title {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--color-ink-2);
+}
+
+.chn-empty-sub {
+  margin-top: -4px !important;
+  font-size: 12.5px;
+  color: var(--color-faint);
+}
+
+/* ── 对话框 ─────────────────────────────────────────────────────────────── */
+
+/* 写成 `.modal.chn-modal`：全局样式表后加载，单写一个类压不过它的 `.modal` 宽度。 */
+.modal.chn-modal {
+  width: min(440px, 100%);
+}
+
+.modal.chn-modal.is-wide {
+  width: min(560px, 100%);
+}
+
+.chn-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-bottom: 4px;
+}
+
+.chn-dialog-lead {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--color-muted);
+}
+
+.chn-dialog-err {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--bad);
+}
+
+.chn-dialog-foot {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.chn-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.chn-field-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.chn-field-k {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.chn-field-hint {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.chn-input {
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--ti-line);
+  border-radius: 9px;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.chn-input::placeholder {
+  color: var(--placeholder);
+}
+
+.chn-input:hover:not(:focus) {
+  border-color: var(--line-strong);
+}
+
+.chn-input:focus {
+  border-color: var(--ti-line-focus);
+  box-shadow: 0 0 0 3px var(--ti-wash);
+}
+
+.chn-code-input {
+  height: 44px;
+  font-size: 16px;
+  letter-spacing: 0.06em;
+  text-align: center;
+}
+
+/* 配对码：整块是一枚能点的键，点一下复制。 */
+.chn-code {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 20px 12px 16px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  cursor: pointer;
+  transition: box-shadow 0.12s ease;
+}
+
+.chn-code:hover {
+  box-shadow: var(--ti-raise-hover);
+}
+
+.chn-code-num {
+  font-size: 19px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--color-ink);
+}
+
+.chn-code-hint {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.chn-code.is-copied .chn-code-hint {
+  color: var(--accent);
+}
+
+.chn-code-meta {
+  display: flex;
+  justify-content: center;
+  gap: 20px;
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+.chn-code-meta b {
+  margin-left: 6px;
+  font-weight: 500;
+  color: var(--color-ink-2);
+}
+
+/* 新建通道：一格一个厂商，钛白小键。 */
+.chn-vendors {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 8px;
+}
+
+.chn-vendor {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 10px 12px 10px 10px;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.chn-vendor:hover {
+  border-color: var(--line-strong);
+  box-shadow: var(--lift-1);
+}
+
+.chn-vendor-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-ink);
+}

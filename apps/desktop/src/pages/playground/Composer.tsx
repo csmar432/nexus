@@ -37,7 +37,8 @@ export interface ImageOptions {
 /** 条件不齐：说清是什么、给一个去处。横幅就摆在输入框上面。 */
 export interface Blocker {
   text: string;
-  hint: string;
+  /** 只在「去哪儿补」不显然时才写。 */
+  hint?: string;
   fixLabel: string;
   fix: () => void;
 }
@@ -76,7 +77,6 @@ export function Composer({
   target,
   cat,
   onTargetChange,
-  localReady,
   blocker,
   disabled,
   busy,
@@ -88,7 +88,6 @@ export function Composer({
   target: Target;
   cat: Catalogs;
   onTargetChange: (next: Target) => void;
-  localReady: boolean;
   /** 就绪拦截；有它时发不出去。 */
   blocker: Blocker | null;
   /** 目标没就绪：输入框可以打字、可以改目标，但发不出去。 */
@@ -277,8 +276,8 @@ export function Composer({
       {empty && !text && !attachments.length ? (
         <div className="pg-samples">
           {(kind === "chat" ? CHAT_SAMPLES : kind === "video" ? VIDEO_SAMPLES : IMAGE_SAMPLES).map((s) => (
-            <button key={s} type="button" className="tier" onClick={() => pick(s)}>
-              {s}
+            <button key={s} type="button" className="tier" title={s} onClick={() => pick(s)}>
+              <span className="truncate">{s}</span>
             </button>
           ))}
         </div>
@@ -349,7 +348,7 @@ export function Composer({
           className="pg-input"
           rows={1}
           value={text}
-          placeholder={kind === "chat" ? "说点什么… Enter 发送，Shift + Enter 换行" : kind === "video" ? "描述这段视频里发生什么… 可以带一张首帧图。Enter 生成" : "描述你想要的画面… Enter 生成"}
+          placeholder={kind === "chat" ? "输入消息" : kind === "video" ? "描述你想要的视频" : "描述你想要的画面"}
           onChange={(e) => {
             setText(e.target.value);
             autosize();
@@ -370,12 +369,6 @@ export function Composer({
 
         <div className="pg-cbar">
           {canAttach ? <AttachButton disabled={busy} max={maxAttach} hint={kind === "video" ? "首帧图（图生视频）" : undefined} onFiles={(files) => void addFiles(files)} /> : null}
-
-          {/* 网关就绪与否的一枚小灯：亮着才发得出去。 */}
-          <span className="pg-pill-btn pg-pill-static" title={localReady ? "本地网关就绪" : "本地网关未就绪"}>
-            <span className={`pg-dot${localReady ? " is-ok" : ""}`} />
-            <span className="pg-pill-v">本地网关</span>
-          </span>
 
           <ModelMenu kind={kind} target={target} cat={cat} disabled={busy} onChange={(model) => onTargetChange({ ...target, model })} />
 

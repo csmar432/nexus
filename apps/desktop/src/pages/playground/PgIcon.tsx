@@ -69,6 +69,15 @@ export function PgIcon({ name, size = 16, className }: { name: string; size?: nu
       </svg>
     );
   }
+  // 画框里一枚播放键：视频。和 ShellIcon 的 image 同一个框，三个子项的图标才是一家。
+  if (name === "video") {
+    return (
+      <svg {...common}>
+        <rect x="3.5" y="5" width="17" height="14" rx="2.5" />
+        <path d="M10.5 9.6v4.8l4-2.4-4-2.4Z" />
+      </svg>
+    );
+  }
   if (name === "folder") {
     return (
       <svg {...common}>

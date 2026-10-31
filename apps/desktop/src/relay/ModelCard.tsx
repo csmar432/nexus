@@ -1,8 +1,10 @@
 /**
- * 模型广场精密卡片规范：三段式钛白卡片 + 四宫格价格槽（Nexus 2.0 §4.3）。
- * 顶部模型名主次分明（弱化前缀，突出模型名）
- * 中部四列等宽价格槽（绝不折行，图片/文本模型统一高度）
- * 底部档位芯片 + 试一下 / 指派明确操作按钮。
+ * 一张模型卡：叫什么、从哪来、多少钱、试一下。
+ *
+ * 名字在前、来源在后：以前一行写「同行好友（张工的ubuntu工作站)/gpt…」，最该认的模型名被前缀挤成了省略号。
+ * 价格是每百万 tokens 的美元价（出图按张），四格不垫底色，单位跟在数字后面一个小小的 /M ——
+ * 以前每格都写「/ 1M」，窄一点的卡里全被截成「$1.25 / …」。
+ * 只有一个档位时不摆档位芯片：一屏卡片每张都写着 standard 是噪音。
  */
 import { useEffect, useRef, useState } from "react";
 import type { Modality } from "../ipc/models";
@@ -36,107 +38,91 @@ export function ModelCard({
   const primary = g.variants[0]?.id ?? g.title;
   const pricing = resolveModelPrice(primary);
 
-  // 拆分通道前缀与模型真实名，主次分明
-  const slashIndex = g.title.indexOf("/");
-  const prefix = slashIndex !== -1 ? g.title.slice(0, slashIndex + 1) : "";
-  const name = slashIndex !== -1 ? g.title.slice(slashIndex + 1) : g.title;
+  // 「通道/模型」拆成两行：模型名是主角，通道前缀退到下面一行。
+  // Mesh 设备的前缀是小写过的设备名，下面那行改写它本来的名字。
+  const slash = g.title.indexOf("/");
+  const source = g.vendor === "nexus-mesh" && g.vendorLabel ? g.vendorLabel : slash > 0 ? g.title.slice(0, slash) : g.vendorLabel;
+  const name = slash > 0 ? g.title.slice(slash + 1) : g.title;
+  const primaryCopied = copied === primary;
 
   return (
-    <div className="card model-card">
-      {/* 1. 顶部：左侧图标 + 前缀与高亮模型名，右侧复制完整路由 */}
-      <div className="mc-header">
-        <div className="mc-title-group truncate">
-          <VendorLogo vendor={g.vendor} size={16} className="mcard-logo" />
-          <div className="mc-name-col truncate">
-            <span className="mono mc-name-row truncate" title={primary}>
-              {prefix ? <span className="mc-prefix">{prefix}</span> : null}
-              <span className="mc-name">{name}</span>
-            </span>
-          </div>
-          {!chat ? <span className="pill tiny mono mc-modality-pill">{MODALITY_LABEL[g.modality]}</span> : null}
+    <article className="mdl-card">
+      <header className="mdl-card-head">
+        <span className="mdl-logo" aria-hidden>
+          <VendorLogo vendor={g.vendor} size={16} />
+        </span>
+        <div className="mdl-names">
+          <span className="mdl-name mono truncate" title={primary}>
+            {name}
+          </span>
+          <span className="mdl-src truncate">
+            {source}
+            {chat ? null : <span className="mdl-kind">{MODALITY_LABEL[g.modality]}</span>}
+          </span>
         </div>
         <button
           type="button"
-          className={`mc-icon-btn${copied === primary ? " is-copied" : ""}`}
+          className={`mdl-copy${primaryCopied ? " is-on" : ""}`}
           onClick={() => void copy(primary)}
-          title={`点击复制完整模型名 ${primary}`}
-          aria-label="复制模型名"
+          aria-label={primaryCopied ? "已复制" : "复制模型 id"}
+          data-tip={primaryCopied ? "已复制" : primary}
         >
-          <Icon name={copied === primary ? "check" : "copy"} size={13} />
+          <Icon name={primaryCopied ? "check" : "copy"} size={13} />
         </button>
-      </div>
+      </header>
 
-      {/* 2. 中部：精密价格矩阵 (永不折行，直接带上计价单位) */}
-      <div className={`mc-price-matrix${pricing.mode === "image" ? " is-image" : ""}`}>
+      <dl className={`mdl-price${pricing.mode === "image" ? " is-image" : ""}`} title={pricing.mode === "image" ? "美元 / 张" : "美元 / 百万 tokens"}>
         {pricing.mode === "image" ? (
-          <>
-            <div className="price-cell">
-              <span className="p-label">计费模式</span>
-              <span className="p-val">按次生成</span>
-            </div>
-            <div className="price-cell">
-              <span className="p-label">单价</span>
-              <span className="p-val mono">${formatPrice(pricing.usdPerImage?.default ?? 0.04)} <span className="p-unit">/ 张</span></span>
-            </div>
-          </>
+          <Price label="单价" usd={pricing.usdPerImage?.default ?? 0.04} unit="/张" />
         ) : (
           <>
-            <div className="price-cell">
-              <span className="p-label">Input</span>
-              <span className="p-val mono">${formatPrice(pricing.inputUsdPerMtok)} <span className="p-unit">/ 1M</span></span>
-            </div>
-            <div className="price-cell">
-              <span className="p-label">Output</span>
-              <span className="p-val mono">${formatPrice(pricing.outputUsdPerMtok)} <span className="p-unit">/ 1M</span></span>
-            </div>
-            <div className="price-cell">
-              <span className="p-label">Cache Read</span>
-              <span className="p-val mono">{pricing.cacheReadUsdPerMtok !== undefined ? <>${formatPrice(pricing.cacheReadUsdPerMtok)} <span className="p-unit">/ 1M</span></> : "—"}</span>
-            </div>
-            <div className="price-cell">
-              <span className="p-label">Cache Write</span>
-              <span className="p-val mono">{pricing.cacheWriteUsdPerMtok !== undefined ? <>${formatPrice(pricing.cacheWriteUsdPerMtok)} <span className="p-unit">/ 1M</span></> : "—"}</span>
-            </div>
+            <Price label="输入" usd={pricing.inputUsdPerMtok} />
+            <Price label="输出" usd={pricing.outputUsdPerMtok} />
+            <Price label="缓存读" usd={pricing.cacheReadUsdPerMtok} />
+            <Price label="缓存写" usd={pricing.cacheWriteUsdPerMtok} />
           </>
         )}
-      </div>
+      </dl>
 
-      {/* 3. 底部：左侧档位胶囊，右侧明确的操作按钮 */}
-      <div className="mc-footer">
-        <div className="mc-footer-left truncate">
-          {chat && g.variants.length > 0 ? (
-            g.variants.slice(0, 2).map((v) => {
-              const on = copied === v.id;
-              return (
-                <button
-                  key={v.id}
-                  type="button"
-                  className={`tier-pill${on ? " is-on" : ""}`}
-                  onClick={() => void copy(v.id)}
-                  title={`复制档位 ${v.id}`}
-                >
-                  <span className="mono">{v.variant}</span>
-                  <Icon name={on ? "check" : "copy"} size={10} />
-                </button>
-              );
-            })
-          ) : (
-            <span className="tier-pill default mono">standard</span>
-          )}
-        </div>
+      <footer className="mdl-card-foot">
+        {chat && g.variants.length > 1 ? (
+          <div className="mdl-variants">
+            {g.variants.slice(0, 3).map((v) => (
+              <button
+                key={v.id}
+                type="button"
+                className={`mdl-variant mono${copied === v.id ? " is-on" : ""}`}
+                onClick={() => void copy(v.id)}
+                title={`复制 ${v.id}`}
+              >
+                {copied === v.id ? "已复制" : v.variant}
+              </button>
+            ))}
+          </div>
+        ) : null}
+        <button type="button" className="ti-key is-sm mdl-card-try" onClick={() => onTry(primary)}>
+          <ShellIcon name="flask" size={12} />
+          试一下
+        </button>
+      </footer>
+    </article>
+  );
+}
 
-        <div className="mc-actions">
-          <button
-            type="button"
-            className="mc-btn"
-            onClick={() => onTry(primary)}
-            title="在调试台中测试该模型"
-          >
-            <ShellIcon name="flask" size={11} />
-            <span>试一下</span>
-          </button>
-        </div>
-      </div>
+function Price({ label, usd, unit = "/M" }: { label: string; usd: number | undefined; unit?: string }) {
+  return (
+    <div className="mdl-price-cell">
+      <dt>{label}</dt>
+      <dd>
+        {usd !== undefined ? (
+          <>
+            ${formatPrice(usd)}
+            <small>{unit}</small>
+          </>
+        ) : (
+          "—"
+        )}
+      </dd>
     </div>
   );
 }

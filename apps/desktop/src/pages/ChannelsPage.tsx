@@ -22,6 +22,7 @@ import { ChannelLogo } from "../relay/ChannelPicker";
 import { useRelay } from "../relay/useRelay";
 import { ACCOUNT_PLATFORMS, go, type AccountPlatform, type Route } from "../shell/nav";
 import { Icon, Modal } from "../ui/primitives";
+import "./channels/channels.css";
 
 export function ChannelsPage({
   route,
@@ -144,10 +145,10 @@ function ChannelsMainView({
   async function handleSetDefault(id: string) {
     try {
       await gatewayApi.updateSettings({ defaultChannel: id });
-      setActionNotice(`已将【${id}】设为全局默认路由通道`);
+      setActionNotice("已设为默认通道");
       await relay.reload();
     } catch (e: any) {
-      setActionNotice(`设置失败: ${e?.message ?? e}`);
+      setActionNotice(`设置失败：${e?.message ?? e}`);
     }
   }
 
@@ -173,7 +174,7 @@ function ChannelsMainView({
         return idx >= 0 ? m.slice(idx + 1) : m;
       });
       if (cleanModels.length === 0) {
-        throw new Error("这条通道还没有可出借的模型，先去添加账号。");
+        throw new Error("这条通道还没有可出借的模型");
       }
       const hostChannel: HostChannel = {
         channel_id: sharingModalChannel.id,
@@ -189,9 +190,9 @@ function ChannelsMainView({
       const invite = await meshGeneratePairingCode();
       setActiveInvite(invite);
       setInviteSecondsLeft(600);
-      setActionNotice(`已开启【${sharingModalChannel.label}】的 Mesh 共享并生成配对码`);
+      setActionNotice(`已开始出借「${sharingModalChannel.label}」`);
     } catch (e: any) {
-      setActionNotice(`生成配对码失败: ${e?.message ?? e}`);
+      setActionNotice(`生成配对码失败：${e?.message ?? e}`);
     } finally {
       setSharingBusy(false);
     }
@@ -212,9 +213,9 @@ function ChannelsMainView({
       });
       await loadMesh();
       setActiveInvite(null);
-      setActionNotice(`已停止【${sharingModalChannel.label}】的 Mesh 共享`);
+      setActionNotice(`已停止出借「${sharingModalChannel.label}」`);
     } catch (e: any) {
-      setActionNotice(`停止失败: ${e?.message ?? e}`);
+      setActionNotice(`停止失败：${e?.message ?? e}`);
     } finally {
       setSharingBusy(false);
     }
@@ -224,7 +225,7 @@ function ChannelsMainView({
   async function handlePairRemote() {
     const code = normalizePairingCode(pairCode);
     if (!code) {
-      setPairingError("配对码不完整：应是 16 位字母数字，例如 NX-ABCD-EFGH-JKMN-PQRT");
+      setPairingError("配对码应为 16 位，形如 NX-ABCD-EFGH-JKMN-PQRT");
       return;
     }
     setPairingBusy(true);
@@ -236,9 +237,9 @@ function ChannelsMainView({
       setPairAlias("");
       await loadMesh();
       await relay.reload();
-      setActionNotice("远端通道已成功挂载！可在列表中立即调用");
+      setActionNotice("已连接");
     } catch (e: any) {
-      setPairingError(e?.message ?? "配对连接失败，请检查配对码是否过期（有效期 10 分钟，只能用一次）");
+      setPairingError(e?.message ?? "连接失败：配对码可能已过期或已被使用");
     } finally {
       setPairingBusy(false);
     }
@@ -249,9 +250,9 @@ function ChannelsMainView({
     try {
       await meshRevokeAuthorizedPeer(pubkey);
       await loadMesh();
-      setActionNotice(`已撤销【${name}】的授权，它的下一个请求会被拒绝`);
+      setActionNotice(`已撤销「${name}」的授权`);
     } catch (e: any) {
-      setActionNotice(`撤销失败: ${e?.message ?? e}`);
+      setActionNotice(`撤销失败：${e?.message ?? e}`);
     }
   }
 
@@ -261,9 +262,9 @@ function ChannelsMainView({
       await meshUnpairDevice(nodeId);
       await loadMesh();
       await relay.reload();
-      setActionNotice("已断开远端节点");
+      setActionNotice("已断开");
     } catch (e: any) {
-      setActionNotice(`操作失败: ${e?.message ?? e}`);
+      setActionNotice(`操作失败：${e?.message ?? e}`);
     }
   }
 
@@ -347,82 +348,70 @@ function ChannelsMainView({
     return map;
   }, [relay.gateway?.routes, defaultId, peers]);
 
+  const authorized = meshStatus?.authorized_peers ?? [];
+  const refreshing = relay.loading || loadingMesh;
+
+  async function copyInvite(code: string) {
+    await navigator.clipboard.writeText(code).catch(() => {});
+    setCopiedInvite(true);
+    setTimeout(() => setCopiedInvite(false), 2000);
+  }
+
   return (
-    <div className="page-wrap" style={{ paddingBottom: 40 }}>
-      {/* Toast notification */}
+    <div className="chn">
       {actionNotice ? (
-        <div className="app-toast">
-          <Icon name="check" size={14} style={{ color: "var(--accent)" }} />
+        <div className="chn-toast" role="status">
+          <Icon name="check" size={13} />
           <span>{actionNotice}</span>
         </div>
       ) : null}
 
-      {/* 单行集成顶栏：左侧筛选胶囊，右侧搜索+操作 */}
-      <div className="channels-topbar">
-        <div className="channels-topbar-left">
-          <div className="tabs" role="tablist">
+      {/* 一行：筛选在左，搜索与动作在右。主动作只有「新建通道」一枚墨色键。 */}
+      <div className="chn-bar">
+        <div className="ti-tabs" role="tablist" aria-label="筛选">
+          {(
+            [
+              ["all", "全部", searchLocals.length + searchPeers.length],
+              ["local", "本地", searchLocals.length],
+              ["remote", "远端", searchPeers.length],
+              ["shared", "出借中", sharedMatchesCount],
+            ] as const
+          ).map(([id, label, n]) => (
             <button
+              key={id}
               type="button"
               role="tab"
-              aria-selected={filter === "all"}
-              className={filter === "all" ? "tab is-active" : "tab"}
-              onClick={() => setFilter("all")}
+              aria-selected={filter === id}
+              className={`ti-tab${filter === id ? " is-active" : ""}`}
+              onClick={() => setFilter(id)}
             >
-              全部 {searchLocals.length + searchPeers.length}
+              {label}
+              <span className="ti-tab-n">{n}</span>
             </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === "local"}
-              className={filter === "local" ? "tab is-active" : "tab"}
-              onClick={() => setFilter("local")}
-            >
-              本地 {searchLocals.length}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === "remote"}
-              className={filter === "remote" ? "tab is-active" : "tab"}
-              onClick={() => setFilter("remote")}
-            >
-              Mesh 云端 {searchPeers.length}
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filter === "shared"}
-              className={filter === "shared" ? "tab is-active" : "tab"}
-              onClick={() => setFilter("shared")}
-            >
-              已共享 {sharedMatchesCount}
-            </button>
-          </div>
+          ))}
         </div>
-
-        <div className="channels-topbar-right">
-          <label className="search channels-search">
+        {/* 右边这一组整体换行：窗口窄到放不下时一起掉到第二行、仍然靠右，不会拆成两截。 */}
+        <div className="chn-actions">
+          <label className="ti-search chn-search">
             <Icon name="search" size={13} />
             <input
               value={search}
-              placeholder="搜索通道、模型、前缀"
+              placeholder="搜索通道或模型"
+              spellCheck={false}
               onChange={(e) => setSearch(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") setSearch("");
+              }}
             />
             {search ? (
-              <button
-                type="button"
-                className="search-clear"
-                onClick={() => setSearch("")}
-                aria-label="清空"
-              >
-                <Icon name="close" size={12} />
+              <button type="button" className="ti-search-x" onClick={() => setSearch("")} aria-label="清空">
+                <Icon name="close" size={10} />
               </button>
             ) : null}
           </label>
-
           <button
             type="button"
-            className="btn btn-sm btn-soft"
+            className="ti-key"
             onClick={() => {
               setPairCode("");
               setPairAlias("");
@@ -430,671 +419,409 @@ function ChannelsMainView({
               setConnectModalOpen(true);
             }}
           >
-            <Icon name="mesh" size={13} style={{ marginRight: 5, color: "var(--accent)" }} />
+            <Icon name="mesh" size={14} />
             接入 Mesh
           </button>
-
-          <button
-            type="button"
-            className="btn btn-sm btn-primary channels-new-btn"
-            onClick={() => setNewChannelOpen(true)}
-          >
-            <Icon name="plus" size={13} />
+          <button type="button" className="ti-key is-ink" onClick={() => setNewChannelOpen(true)}>
+            <Icon name="plus" size={14} />
             新建通道
           </button>
-
           <button
             type="button"
-            className="btn btn-sm btn-icon btn-soft"
-            disabled={relay.loading || loadingMesh}
+            className="ti-key is-icon tip-end"
+            disabled={refreshing}
             onClick={() => {
               void relay.reload();
               void loadMesh();
             }}
-            title="刷新通道与网络"
             aria-label="刷新"
+            data-tip="刷新"
           >
-            <Icon name="refresh" size={13} className={relay.loading || loadingMesh ? "is-spinning" : undefined} />
+            <Icon name="refresh" size={14} className={refreshing ? "is-spinning" : undefined} />
           </button>
         </div>
       </div>
 
-      {/* 出借状态与已授权设备：只有在出借、或有人被授权时才出现 */}
-      {sharedHostChannels.length > 0 || (meshStatus?.authorized_peers.length ?? 0) > 0 ? (
-        <div className="card mesh-lend-panel">
-          <div className="mesh-lend-head">
-            <span className="mesh-lend-title">
-              <Icon name="mesh" size={13} style={{ color: "var(--accent)" }} />
+      {/* 出借：只有在出借、或有设备被授权时才出现。 */}
+      {sharedHostChannels.length > 0 || authorized.length > 0 ? (
+        <section className="chn-lend" aria-label="Mesh 出借">
+          <header className="chn-lend-head">
+            <span className="chn-lend-title">
+              <Icon name="mesh" size={14} />
               Mesh 出借
             </span>
             {meshStatus?.connected ? (
-              <span className="pill mesh-lend-state is-ok" title="出借隧道已连上协调服务器">
-                <span className="pod-dot is-live" style={{ width: 5, height: 5 }} />
-                {meshStatus.tunnel_encrypted ? "已连接 · TLS 加密" : "已连接 · 本机明文（仅调试）"}
+              <span className="chn-state is-ok" title="出借隧道已连上协调服务器">
+                {meshStatus.tunnel_encrypted ? "已连接 · TLS" : "已连接 · 明文（仅调试）"}
               </span>
             ) : (
-              <span className="pill mesh-lend-state is-bad" title={meshStatus?.tunnel_error ?? "正在连接协调服务器…"}>
+              <span className={`chn-state${meshStatus?.tunnel_error ? " is-bad" : ""}`} title={meshStatus?.tunnel_error ?? undefined}>
                 {meshStatus?.tunnel_error ? "未连接" : "连接中…"}
               </span>
             )}
-            <span className="mesh-lend-fp mono" title="本机设备指纹。对方设备的列表里会显示同一个指纹，可以用来核对。">
-              本机指纹 {meshStatus?.fingerprint}
+            <span className="grow" />
+            <span className="chn-fp" title="本机设备指纹：对方设备上显示的是同一串，可以用来核对">
+              本机指纹 <span className="mono">{meshStatus?.fingerprint}</span>
             </span>
-          </div>
-          {!meshStatus?.connected && meshStatus?.tunnel_error ? (
-            <div className="mesh-lend-err">{meshStatus.tunnel_error}</div>
-          ) : null}
-          {(meshStatus?.authorized_peers.length ?? 0) > 0 ? (
-            <div className="mesh-lend-list">
-              <div className="mesh-lend-sub">
-                已授权的设备
-                <span className="faint">　请求用对方设备的密钥端到端加密，协调服务器看不到内容</span>
-              </div>
-              {meshStatus?.authorized_peers.map((ap) => (
-                <div key={ap.pubkey} className="mesh-lend-row">
-                  <div className="mesh-lend-row-main">
-                    <span className="mesh-lend-name truncate" title={ap.device_name}>
-                      {ap.device_name || "未命名设备"}
-                    </span>
-                    <span className="mono faint mesh-lend-row-fp" title="对方设备的公钥指纹">
-                      {ap.fingerprint}
-                    </span>
-                  </div>
-                  <div className="mesh-lend-row-meta faint">
-                    可用通道 {ap.channels.length > 0 ? ap.channels.join("、") : "无"}
+          </header>
+          {!meshStatus?.connected && meshStatus?.tunnel_error ? <p className="chn-lend-err">{meshStatus.tunnel_error}</p> : null}
+          {authorized.length > 0 ? (
+            <ul className="chn-lend-list" aria-label="已授权的设备">
+              {authorized.map((ap) => (
+                <li key={ap.pubkey} className="chn-lend-row">
+                  <span className="chn-lend-name truncate" title={ap.device_name}>
+                    {ap.device_name || "未命名设备"}
+                  </span>
+                  <span className="chn-lend-fp mono" title="对方设备的公钥指纹">
+                    {ap.fingerprint}
+                  </span>
+                  <span className="grow" />
+                  <span className="chn-lend-meta">
+                    {ap.channels.length > 0 ? ap.channels.join("、") : "无可用通道"}
                     {" · "}
-                    {ap.last_seen_at > 0 ? `最近使用 ${relTime(ap.last_seen_at)}` : "尚未使用"}
-                  </div>
+                    {ap.last_seen_at > 0 ? relTime(ap.last_seen_at) : "尚未使用"}
+                  </span>
                   <button
                     type="button"
-                    className="btn btn-xs btn-soft text-bad"
+                    className="ti-key is-sm is-quiet is-danger"
                     onClick={() => void handleRevokeAuthorized(ap.pubkey, ap.device_name || "该设备")}
-                    title="立即撤销授权：这台设备的下一个请求会被拒绝"
+                    title="撤销后，这台设备的下一个请求会被拒绝"
                   >
                     撤销授权
                   </button>
-                </div>
+                </li>
               ))}
-            </div>
+            </ul>
           ) : null}
-        </div>
+        </section>
       ) : null}
 
-      {/* Channels Grid */}
-      <div className="channels-grid">
-        {/* Remote Mesh Peers as Cloud Channel Cards */}
+      <div className="chn-grid">
+        {/* 远端设备：接进来的 Mesh 节点。 */}
         {filteredPeers.map((peer) => {
-          const displayName = peer.device_name;
-          const prefix = displayName.toLowerCase();
+          const prefix = peer.device_name.toLowerCase();
+          const clients = poweringMap.get(prefix) ?? poweringMap.get(peer.node_id) ?? [];
+          // 节点 id 自己就带 node_ 前缀，再拼一次就成了 node_node_xxx。
+          const node = peer.fingerprint ? peer.fingerprint.split("-").slice(0, 3).join("-") : `node_${peer.node_id.replace(/^node_/, "").slice(0, 8)}`;
           return (
-            <div key={peer.node_id} className="card channel-card channel-cloud-card">
-              <div className="channel-card-head" style={{ alignItems: "center" }}>
-                <div className="channel-card-brand">
-                  <div
-                    className="channel-logo-box"
-                    style={{
-                      color: "var(--accent)",
-                      background: "color-mix(in srgb, var(--accent) 8%, var(--wash-1))",
-                      borderColor: "color-mix(in srgb, var(--accent) 22%, var(--line-soft))",
-                    }}
-                  >
-                    <Icon name="mesh" size={17} />
-                  </div>
-                  <span className="channel-card-title truncate" title={displayName}>
-                    {displayName}
+            <article key={peer.node_id} className="chn-card">
+              <header className="chn-card-head">
+                <span className="chn-logo is-peer" aria-hidden>
+                  <Icon name="mesh" size={16} />
+                </span>
+                <div className="chn-names">
+                  <span className="chn-name truncate" title={peer.device_name}>
+                    {peer.device_name}
                   </span>
-                  <span className="channel-route-prefix mono" title={`${prefix}/*`}>
+                  <span className="chn-prefix mono truncate" title={`${prefix}/*`}>
                     {prefix}/*
                   </span>
                 </div>
-
-                <div className="channel-card-badges">
-                  <span className="pill pill-mesh-badge">Mesh 远端</span>
+                <div className="chn-badges">
                   {peer.pubkey ? (
-                    <span
-                      className="pill pill-mesh-badge"
-                      title="请求用配对时钉住的对端公钥端到端加密，协调服务器只能看到密文"
-                    >
-                      端到端加密
+                    <span className="chn-badge is-icon" aria-label="端到端加密" data-tip="端到端加密">
+                      <Icon name="lock" size={11} />
                     </span>
                   ) : null}
-                  {peer.latency_ms > 0 ? (
-                    <span className="pill pill-latency mono">
-                      <span className="pod-dot is-live" style={{ width: 5, height: 5 }} />
-                      {peer.latency_ms}ms
-                    </span>
-                  ) : null}
+                  {peer.latency_ms > 0 ? <span className="chn-badge is-ok mono">{peer.latency_ms} ms</span> : null}
                 </div>
+              </header>
+              <div className="chn-stats">
+                <div className="chn-stat" title={`节点 ${peer.node_id}${peer.fingerprint ? `\n公钥指纹 ${peer.fingerprint}` : ""}`}>
+                  <span className="chn-stat-k">{peer.fingerprint ? "公钥指纹" : "节点"}</span>
+                  <span className="chn-stat-v mono">{node}</span>
+                </div>
+                <button type="button" className="chn-stat is-link" onClick={() => onGo(go("models", { channel: prefix }))}>
+                  <span className="chn-stat-k">模型</span>
+                  <span className="chn-stat-v">
+                    {peer.remote_models.length > 0 ? `${peer.remote_models.length} 个` : "待同步"}
+                    <Icon name="chevron" size={11} className="chn-stat-go" />
+                  </span>
+                </button>
               </div>
-
-              {/* Source & Capacity Info */}
-              <div className="channel-detail-box" style={{ padding: 0, background: "transparent", border: "none" }}>
-                <div className="chan-metrics-grid">
-                  <div
-                    className="chan-metric-box"
-                    title={`远端设备: ${peer.device_name}\n节点 ID: ${peer.node_id}${peer.fingerprint ? `\n公钥指纹: ${peer.fingerprint}` : ""}`}
-                  >
-                    <div className="chan-metric-head-row">
-                      <span className="chan-metric-label">{peer.fingerprint ? "公钥指纹" : "远端节点"}</span>
-                    </div>
-                    <div className="chan-metric-content">
-                      <span className="pod-dot is-live" />
-                      <span className="chan-metric-val mono" title={peer.fingerprint || peer.node_id}>
-                        {peer.fingerprint
-                          ? peer.fingerprint.split("-").slice(0, 3).join("-")
-                          : /* 节点 id 自己就带 node_ 前缀，再拼一次就成了 node_node_xxx。 */
-                            `node_${peer.node_id.replace(/^node_/, "").slice(0, 8)}`}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div
-                    className="chan-metric-box chan-metric-clickable"
-                    onClick={() => onGo(go("models", { channel: prefix }))}
-                    title={`共 ${peer.remote_models.length} 款远端可用模型，点击前往模型广场查看`}
-                  >
-                    <div className="chan-metric-head-row">
-                      <span className="chan-metric-label">可用模型</span>
-                      <Icon name="arrow" size={11} className="chan-models-arrow faint" />
-                    </div>
-                    <div className="chan-metric-content">
-                      <span className="chan-metric-val">
-                        {peer.remote_models.length > 0 ? `${peer.remote_models.length} 款模型` : "待同步"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Card Foot */}
-              <div className="channel-card-foot">
-                <div className="chan-foot-left truncate">
-                  <span className="chan-foot-k">接入:</span>
-                  {(() => {
-                    const pid = peer.device_name.toLowerCase();
-                    const poweringList = poweringMap.get(pid) ?? poweringMap.get(peer.node_id) ?? [];
-                    if (poweringList.length > 0) {
-                      return (
-                        <div className="chan-foot-clients truncate">
-                          {poweringList.map((tool) => (
-                            <span key={tool} className="chan-client-tag is-mesh" title={`已作为 ${tool} 的路由通道`}>
-                              <span className="chan-client-name">{tool}</span>
-                            </span>
-                          ))}
-                        </div>
-                      );
-                    }
-                    return (
-                      <span className="chan-client-tag is-mesh" title="远端 Mesh 节点待命中">
-                        <Icon name="mesh" size={10} style={{ opacity: 0.8 }} />
-                        远端待命
-                      </span>
-                    );
-                  })()}
-                </div>
-                <div className="chan-foot-actions">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-soft text-bad"
-                    onClick={() => void handleUnpairPeer(peer.node_id)}
-                    title="断开与此远端节点的互联挂载"
-                  >
-                    断开连接
-                  </button>
-                </div>
-              </div>
-            </div>
+              <footer className="chn-card-foot">
+                <Clients list={clients} />
+                <button
+                  type="button"
+                  className="ti-key is-sm is-quiet is-danger"
+                  onClick={() => void handleUnpairPeer(peer.node_id)}
+                  title="断开与这台设备的连接"
+                >
+                  断开
+                </button>
+              </footer>
+            </article>
           );
         })}
 
-        {/* Local Channels as Cards */}
+        {/* 本地通道：某个厂商的一池账号。 */}
         {filteredLocals.map((ch) => {
           const isDefault = ch.id === defaultId;
           const allModels = modelsOf(ch);
           const isShared = sharedHostChannels.some((h) => h.channel_id === ch.id);
           const prefix = ch.prefixes[0]?.replace(/\/$/, "") || ch.id;
-          const poweringList = poweringMap.get(ch.id) ?? [];
-          const totalCandidates = ch.lane.candidates.length;
-          const readyCount = ch.lane.candidates.filter(usableCandidate).length;
-
+          const total = ch.lane.candidates.length;
+          const ready = ch.lane.candidates.filter(usableCandidate).length;
+          const tone = total === 0 ? "is-off" : ready === 0 ? "is-bad" : ready < total ? "is-warn" : "is-ok";
           return (
-            <div key={ch.id} className={`card channel-card${isDefault ? " is-default" : ""}`}>
-              {/* Card Head: 单行标题 + 前缀 + 标签 */}
-              <div className="channel-card-head" style={{ alignItems: "center" }}>
-                <div className="channel-card-brand">
-                  <div className="channel-logo-box">
-                    <ChannelLogo id={ch.id} size={20} />
-                  </div>
-                  <span className="channel-card-title">{ch.label}</span>
-                  {ch.id !== "cursor" ? (
-                    <span className="channel-route-prefix mono">{prefix}/*</span>
-                  ) : (
-                    <span className="channel-route-prefix mono">cursor/* (原生直通)</span>
-                  )}
+            <article key={ch.id} className={`chn-card${isDefault ? " is-default" : ""}`}>
+              <header className="chn-card-head">
+                <span className="chn-logo" aria-hidden>
+                  <ChannelLogo id={ch.id} size={18} />
+                </span>
+                <div className="chn-names">
+                  <span className="chn-name truncate">{ch.label}</span>
+                  <span className="chn-prefix mono truncate" title={ch.id === "cursor" ? "原生直通" : undefined}>
+                    {prefix}/*
+                  </span>
                 </div>
-
-                <div className="channel-card-badges">
-                  {ch.id === "cursor" ? (
-                    <span className="pill pill-mesh-badge" style={{ background: "rgba(59, 130, 246, 0.15)", color: "var(--accent)" }}>
-                      ● 原生直通
-                    </span>
-                  ) : null}
-                  {isDefault ? (
-                    <span className="pill pill-default-badge">★ 默认</span>
-                  ) : ch.id !== "cursor" ? (
-                    <button
-                      type="button"
-                      className="pill pill-set-default-btn"
-                      onClick={() => void handleSetDefault(ch.id)}
-                      title="设为全局默认路由通道"
-                    >
+                {/* 「设为默认」排在最前：它平时是透明的，排在后面会把看得见的徽记从右边缘推开。 */}
+                <div className="chn-badges">
+                  {isDefault ? null : ch.id !== "cursor" ? (
+                    <button type="button" className="chn-set-default" onClick={() => void handleSetDefault(ch.id)} title="裸模型名、没写前缀的请求走这条通道">
                       设为默认
                     </button>
                   ) : null}
-                  {isShared ? (
-                    <span className="pill pill-shared-badge">↗ 共享中</span>
+                  {isShared ? <span className="chn-badge">出借中</span> : null}
+                  {isDefault ? (
+                    <span className="chn-badge is-accent" title="裸模型名、没写前缀的请求走这条通道">
+                      默认
+                    </span>
                   ) : null}
                 </div>
+              </header>
+              <div className="chn-stats">
+                <button
+                  type="button"
+                  className="chn-stat is-link"
+                  onClick={() => onGo(go("accounts", { platform: ch.id as AccountPlatform }))}
+                  title={total > 0 ? `${total} 个账号，${ready} 个可用` : "还没有账号"}
+                >
+                  <span className="chn-stat-k">账号</span>
+                  <span className="chn-stat-v">
+                    <span className={`chn-dot ${tone}`} aria-hidden />
+                    {total > 0 ? `${total} 个` : "未添加"}
+                    {total > 0 && ready < total ? <span className="chn-stat-warn">{ready} 个可用</span> : null}
+                    <Icon name="chevron" size={11} className="chn-stat-go" />
+                  </span>
+                </button>
+                <button type="button" className="chn-stat is-link" onClick={() => onGo(go("models", { channel: ch.id }))}>
+                  <span className="chn-stat-k">模型</span>
+                  <span className="chn-stat-v">
+                    {allModels.length > 0 ? `${allModels.length} 个` : "全部可用"}
+                    <Icon name="chevron" size={11} className="chn-stat-go" />
+                  </span>
+                </button>
               </div>
-
-              {/* Metrics Grid: 账号数量（含前缀与策略）与可用模型 */}
-              <div className="channel-detail-box" style={{ padding: 0, background: "transparent", border: "none" }}>
-                <div className="chan-metrics-grid">
-                  <div
-                    className="chan-metric-box chan-metric-clickable"
-                    onClick={() => onGo(go("accounts", { platform: ch.id as any }))}
-                    title={
-                      totalCandidates > 0
-                        ? `共 ${totalCandidates} 个账号（${readyCount} 个就绪），点击前往账号库管理`
-                        : "暂未绑定账号，点击前往添加"
-                    }
-                  >
-                    <div className="chan-metric-head-row">
-                      <span className="chan-metric-label">调度账号</span>
-                    </div>
-                    <div className="chan-metric-content">
-                      <span className={`chan-acc-dot ${readyCount > 0 ? (readyCount < totalCandidates ? "is-warn" : "is-ok") : totalCandidates > 0 ? "is-err" : "is-off"}`} />
-                      <span className="chan-metric-val">
-                        {totalCandidates > 0 ? `${totalCandidates} 个账号` : "未配置账号"}
-                      </span>
-                      {readyCount < totalCandidates && totalCandidates > 0 && (
-                        <span className="pill-tag is-warn" style={{ marginLeft: "auto", fontSize: "10px" }}>
-                          {readyCount}/{totalCandidates} 可用
-                        </span>
-                      )}
-                    </div>
-                  </div>
-
-                  <div
-                    className="chan-metric-box chan-metric-clickable"
-                    onClick={() => onGo(go("models", { channel: ch.id }))}
-                    title={`共 ${allModels.length} 款可用模型，点击前往模型广场查看与调优`}
-                  >
-                    <div className="chan-metric-head-row">
-                      <span className="chan-metric-label">可用模型</span>
-                      <Icon name="arrow" size={11} className="chan-models-arrow faint" />
-                    </div>
-                    <div className="chan-metric-content">
-                      <span className="chan-metric-val">
-                        {allModels.length > 0 ? `${allModels.length} 款模型` : "全系可用"}
-                      </span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-
-              {/* Card Foot Actions: 单行合并展示接入客户端与操作按钮 */}
-              <div className="channel-card-foot">
-                <div className="chan-foot-left truncate">
-                  <span className="chan-foot-k">接入:</span>
-                  {poweringList.length > 0 ? (
-                    <div className="chan-foot-clients truncate">
-                      {poweringList.map((tool) => (
-                        <span key={tool} className="chan-client-tag" title={`已作为 ${tool} 的路由通道`}>
-                          <span className="chan-client-name">{tool}</span>
-                        </span>
-                      ))}
-                    </div>
-                  ) : isShared ? (
-                    <span className="chan-client-tag is-mesh" title="出借至 Mesh 远端节点">
-                      ☁️ Mesh 远端
-                    </span>
-                  ) : (
-                    <span className="chan-client-idle">未接入</span>
-                  )}
-                </div>
-
-                <div className="chan-foot-actions">
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-soft"
-                    onClick={() => onGo(go("accounts", { platform: ch.id as AccountPlatform }))}
-                  >
-                    账号
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-xs btn-soft"
-                    disabled={Boolean(ch.unavailableReason)}
-                    title={ch.unavailableReason ? "这条通道当前不可用，没有可出借的内容" : undefined}
-                    onClick={() => openShareModal(ch)}
-                  >
-                    {isShared ? "管理出借" : "↗ 出借"}
-                  </button>
-                </div>
-              </div>
-            </div>
+              <footer className="chn-card-foot">
+                <Clients list={poweringMap.get(ch.id) ?? []} />
+                <button
+                  type="button"
+                  className="ti-key is-sm is-quiet"
+                  disabled={Boolean(ch.unavailableReason)}
+                  title={ch.unavailableReason ? "这条通道当前不可用" : undefined}
+                  onClick={() => openShareModal(ch)}
+                >
+                  {isShared ? "管理出借" : "出借"}
+                </button>
+              </footer>
+            </article>
           );
         })}
       </div>
 
       {filteredPeers.length + filteredLocals.length === 0 && !relay.loading && !loadingMesh ? (
-        <div className="card card-pad" style={{ textAlign: "center", padding: "48px 24px", marginTop: 12 }}>
-          <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 6 }}>
-            {query || filter !== "all" ? "没有符合条件的通道" : "还没有通道"}
-          </div>
-          <p className="faint" style={{ margin: "0 auto 16px", maxWidth: 420, fontSize: 13, lineHeight: 1.6 }}>
-            {query || filter !== "all"
-              ? "换个关键词，或切回「全部」。"
-              : "通道就是某个厂商的一池账号。选一个厂商去添加账号，它就会出现在这里。"}
-          </p>
+        <div className="chn-empty">
+          <p className="chn-empty-title">{query || filter !== "all" ? "没有匹配的通道" : "还没有通道"}</p>
           {query || filter !== "all" ? null : (
-            <button type="button" className="btn btn-sm btn-primary" onClick={() => setNewChannelOpen(true)}>
-              <Icon name="plus" size={13} />
-              新建通道
-            </button>
+            <>
+              <p className="chn-empty-sub">选一个厂商添加账号，它就会出现在这里</p>
+              <button type="button" className="ti-key is-ink is-sm" onClick={() => setNewChannelOpen(true)}>
+                <Icon name="plus" size={13} />
+                新建通道
+              </button>
+            </>
           )}
         </div>
       ) : null}
 
-      {/* Two-Stage Mesh Sharing Modal */}
+      {/* 出借：先定并发上限，再显式点一下生成配对码。 */}
       {sharingModalChannel ? (
         <Modal
-          className="modal-mesh-dialog"
+          className="chn-modal"
           onClose={() => setSharingModalChannel(null)}
-          title={`Mesh 跨机共享 · ${sharingModalChannel.label}`}
+          title={`出借 · ${sharingModalChannel.label}`}
           footer={
             !activeInvite ? (
               <>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-soft"
-                  onClick={() => setSharingModalChannel(null)}
-                >
+                <button type="button" className="ti-key" onClick={() => setSharingModalChannel(null)}>
                   取消
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={sharingBusy}
-                  onClick={handleActivateShare}
-                >
-                  {sharingBusy ? "正在生成配对码…" : "开启共享并生成配对码"}
+                <button type="button" className="ti-key is-ink" disabled={sharingBusy} onClick={handleActivateShare}>
+                  {sharingBusy ? "正在生成…" : "开始出借并生成配对码"}
                 </button>
               </>
             ) : (
-              <div className="mesh-modal-foot-split">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet text-bad mesh-stop-btn"
-                  onClick={handleStopShare}
-                  title="停止对外共享此通道"
-                >
-                  停止共享
+              <>
+                <button type="button" className="ti-key is-quiet is-danger" onClick={handleStopShare}>
+                  停止出借
                 </button>
-
-                <div className="mesh-foot-right">
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    onClick={async () => {
-                      await navigator.clipboard.writeText(activeInvite.code);
-                      setCopiedInvite(true);
-                      setTimeout(() => setCopiedInvite(false), 2000);
-                    }}
-                  >
-                    <Icon name={copiedInvite ? "check" : "copy"} size={13} />
-                    <span>{copiedInvite ? "已复制配对码" : "复制配对码"}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-soft"
-                    onClick={() => setSharingModalChannel(null)}
-                  >
-                    完成
-                  </button>
-                </div>
-              </div>
+                <span className="grow" />
+                <button type="button" className="ti-key" onClick={() => setSharingModalChannel(null)}>
+                  完成
+                </button>
+                <button type="button" className="ti-key is-ink" onClick={() => void copyInvite(activeInvite.code)}>
+                  <Icon name={copiedInvite ? "check" : "copy"} size={13} />
+                  {copiedInvite ? "已复制" : "复制配对码"}
+                </button>
+              </>
             )
           }
         >
-          <div className="mesh-share-dialog">
-            {!activeInvite ? (
-              /* Stage 1: Read-Only Config & Explicit Confirmation */
-              <div className="share-stage-one">
-                <div className="mesh-connect-callout">
-                  <Icon name="mesh" size={15} />
-                  <div className="mesh-connect-callout-text">
-                    将通道作为 Mesh 跨机通道共享给另一台设备。<b>账号凭证只留在本机、绝不离开</b>，对方只发推理请求、拿走模型输出，上游调用由本机代发。请求与回复端到端加密，经协调服务器转发时它只能看到密文。
-                  </div>
+          {!activeInvite ? (
+            <div className="chn-dialog">
+              <p className="chn-dialog-lead">把这条通道借给另一台设备使用。账号凭证只留在本机，请求与回复端到端加密。</p>
+              <div className="chn-field">
+                <div className="chn-field-head">
+                  <span className="chn-field-k">远端并发上限</span>
+                  <span className="chn-field-hint">超出的请求排队，本机自用不受限</span>
                 </div>
-
-                <div className="mesh-field-group">
-                  <div className="mesh-field-head">
-                    <label className="mesh-field-label">最大远端并发限制</label>
-                    <span className="mesh-field-opt">防冲撞本机窗口</span>
-                  </div>
-                  <div className="mesh-concurrency-row">
-                    {[1, 2, 4, 8].map((c) => (
-                      <button
-                        key={c}
-                        type="button"
-                        className={`mesh-conc-btn${shareConcurrency === c ? " is-active" : ""}`}
-                        onClick={() => setShareConcurrency(c)}
-                      >
-                        {c} 路并发
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="mesh-field-group">
-                  <div className="mesh-field-head">
-                    <label className="mesh-field-label">本机保护</label>
-                  </div>
-                  <div className="mesh-field-desc">
-                    外部请求受上面的并发上限约束，满了就排队；本机自用不走这条限制，随时可发。
-                  </div>
+                <div className="ti-tabs" role="radiogroup" aria-label="远端并发上限">
+                  {[1, 2, 4, 8].map((c) => (
+                    <button
+                      key={c}
+                      type="button"
+                      role="radio"
+                      aria-checked={shareConcurrency === c}
+                      className={`ti-tab${shareConcurrency === c ? " is-active" : ""}`}
+                      onClick={() => setShareConcurrency(c)}
+                    >
+                      {c} 路
+                    </button>
+                  ))}
                 </div>
               </div>
-            ) : (
-              /* Stage 2: Active Pairing Code Display */
-              <div className="share-stage-two">
-                <div className="mesh-active-card">
-                  <div className="mesh-active-banner">
-                    <span className="pod-dot is-live" />
-                    <span className="mesh-active-status">配对广播已就绪 · 等待远端接入</span>
-                  </div>
-
-                  <div
-                    className="mesh-code-display-box"
-                    onClick={async () => {
-                      await navigator.clipboard.writeText(activeInvite.code);
-                      setCopiedInvite(true);
-                      setTimeout(() => setCopiedInvite(false), 2000);
-                    }}
-                    title="点击复制配对码"
-                  >
-                    <div className="mesh-code-num mono">{activeInvite.code}</div>
-                    <div className={`mesh-code-copy-pill mono${copiedInvite ? " is-copied" : ""}`}>
-                      <Icon name={copiedInvite ? "check" : "copy"} size={11} />
-                      <span>{copiedInvite ? "已复制" : "点击复制"}</span>
-                    </div>
-                  </div>
-
-                  <div className="mesh-active-meta-row">
-                    <div className="mesh-active-meta-item">
-                      <span className="mesh-meta-k">有效期剩余</span>
-                      <span className="mono bold tabular-nums mesh-meta-v">
-                        {Math.floor(inviteSecondsLeft / 60)
-                          .toString()
-                          .padStart(2, "0")}
-                        :
-                        {(inviteSecondsLeft % 60).toString().padStart(2, "0")}
-                      </span>
-                    </div>
-                    <div className="mesh-active-meta-sep" />
-                    <div className="mesh-active-meta-item">
-                      <span className="mesh-meta-k">并发上限</span>
-                      <span className="mono bold mesh-meta-v">{shareConcurrency} 路</span>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="mesh-active-hint">
-                  在另一台运行 Nexus 的设备上，进入<b>「通道 › 接入 Mesh」</b>填入此配对码。<b>码只能用一次</b>，10 分钟内有效；
-                  配对码只在你们两台设备之间使用，协调服务器看不到它，也看不到之后的对话内容。
-                </div>
+            </div>
+          ) : (
+            <div className="chn-dialog">
+              <button
+                type="button"
+                className={`chn-code${copiedInvite ? " is-copied" : ""}`}
+                onClick={() => void copyInvite(activeInvite.code)}
+                title="复制配对码"
+              >
+                <span className="chn-code-num mono">{activeInvite.code}</span>
+                <span className="chn-code-hint">{copiedInvite ? "已复制" : "点击复制"}</span>
+              </button>
+              <div className="chn-code-meta">
+                <span>
+                  剩余
+                  <b className="mono">
+                    {String(Math.floor(inviteSecondsLeft / 60)).padStart(2, "0")}:{String(inviteSecondsLeft % 60).padStart(2, "0")}
+                  </b>
+                </span>
+                <span>
+                  并发上限
+                  <b className="mono">{shareConcurrency} 路</b>
+                </span>
               </div>
-            )}
-          </div>
+              <p className="chn-dialog-lead">在另一台设备的「通道 › 接入 Mesh」里输入。配对码只能用一次。</p>
+            </div>
+          )}
         </Modal>
       ) : null}
 
-      {/* Connect Remote Peer Modal */}
+      {/* 接入 Mesh：填对方给的配对码。 */}
       {connectModalOpen ? (
         <Modal
-          className="modal-mesh-dialog"
+          className="chn-modal"
           onClose={() => setConnectModalOpen(false)}
-          title="接入 Mesh 云端通道"
+          title="接入 Mesh"
           footer={
             <>
-              <button
-                type="button"
-                className="btn btn-sm btn-soft"
-                onClick={() => setConnectModalOpen(false)}
-              >
+              <button type="button" className="ti-key" onClick={() => setConnectModalOpen(false)}>
                 取消
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="ti-key is-ink"
                 disabled={pairingBusy || normalizePairingCode(pairCode) === null}
                 onClick={handlePairRemote}
               >
-                {pairingBusy ? "连接配对中…" : "确认连接并挂载"}
+                {pairingBusy ? "连接中…" : "连接"}
               </button>
             </>
           }
         >
-          <div className="connect-mesh-dialog">
-            <div className="mesh-connect-callout">
-              <Icon name="mesh" size={15} />
-              <div className="mesh-connect-callout-text">
-                在另一台运行 Nexus 的设备上，点击通道卡片的<b>「出借」</b>生成配对码（16 位，只能用一次）。
-                配对时会交换设备密钥，之后的对话只有你们两台设备能读。本机指纹 <span className="mono">{meshStatus?.fingerprint ?? "…"}</span>
-              </div>
-            </div>
-
-            <div className="mesh-field-group">
-              <div className="mesh-field-head">
-                <label className="mesh-field-label">动态配对码</label>
-                <span className="mesh-field-badge">必填</span>
-              </div>
-              <div className="mesh-code-wrap">
-                <input
-                  className="mesh-code-input mono"
-                  value={pairCode}
-                  placeholder="NX-XXXX-XXXX-XXXX-XXXX"
-                  maxLength={32}
-                  spellCheck={false}
-                  autoComplete="off"
-                  onChange={(e) => setPairCode(cleanPairingInput(e.target.value))}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && normalizePairingCode(pairCode) !== null && !pairingBusy) {
-                      void handlePairRemote();
-                    }
-                  }}
-                  autoFocus
-                />
-                {pairCode.length > 0 ? (
-                  <span className="mesh-code-counter">{pairingProgress(pairCode)}/16</span>
-                ) : null}
-              </div>
-            </div>
-
-            <div className="mesh-field-group">
-              <div className="mesh-field-head">
-                <label className="mesh-field-label">通道别名</label>
-                <span className="mesh-field-opt">可选</span>
-              </div>
+          <div className="chn-dialog">
+            <p className="chn-dialog-lead">在另一台设备的通道卡片上点「出借」，把生成的配对码填在这里。</p>
+            <label className="chn-field">
+              <span className="chn-field-head">
+                <span className="chn-field-k">配对码</span>
+                {pairCode.length > 0 ? <span className="chn-field-hint mono">{pairingProgress(pairCode)} / 16</span> : null}
+              </span>
               <input
-                className="input mesh-alias-input"
-                value={pairAlias}
-                placeholder="例如：家里台式机 (home-pc)"
-                onChange={(e) => setPairAlias(e.target.value)}
+                className="chn-input chn-code-input mono"
+                value={pairCode}
+                placeholder="NX-XXXX-XXXX-XXXX-XXXX"
+                maxLength={32}
+                spellCheck={false}
+                autoComplete="off"
+                onChange={(e) => setPairCode(cleanPairingInput(e.target.value))}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && normalizePairingCode(pairCode) !== null && !pairingBusy) {
+                    void handlePairRemote();
+                  }
+                }}
+                autoFocus
               />
-            </div>
-
-            {pairingError ? (
-              <div className="dialog-error">
-                {pairingError}
-              </div>
-            ) : null}
+            </label>
+            <label className="chn-field">
+              <span className="chn-field-head">
+                <span className="chn-field-k">名称</span>
+                <span className="chn-field-hint">可选</span>
+              </span>
+              <input className="chn-input" value={pairAlias} placeholder="例如：家里的台式机" onChange={(e) => setPairAlias(e.target.value)} />
+            </label>
+            {pairingError ? <p className="chn-dialog-err">{pairingError}</p> : null}
+            <p className="chn-dialog-foot">
+              本机指纹 <span className="mono">{meshStatus?.fingerprint ?? "…"}</span>
+            </p>
           </div>
         </Modal>
       ) : null}
 
-      {/* New Channel: pick a vendor, then add a real account for it */}
+      {/* 新建通道：选厂商，去加号。加了号它才作为通道出现。 */}
       {newChannelOpen ? (
         <Modal
+          className="chn-modal is-wide"
           onClose={() => setNewChannelOpen(false)}
           title="新建通道"
           footer={
-            <button
-              type="button"
-              className="btn btn-sm btn-soft"
-              onClick={() => setNewChannelOpen(false)}
-            >
+            <button type="button" className="ti-key" onClick={() => setNewChannelOpen(false)}>
               取消
             </button>
           }
         >
-          <div style={{ padding: 2 }}>
-            <p className="faint" style={{ margin: "0 0 14px", fontSize: 13, lineHeight: 1.6 }}>
-              一条通道就是某个厂商的一池账号。选厂商去添加账号，添加后它就作为通道出现，可被各客户端路由（前缀 <code className="mono">厂商/*</code>）。
-            </p>
-            <div
-              style={{
-                display: "grid",
-                gridTemplateColumns: "repeat(auto-fill, minmax(150px, 1fr))",
-                gap: 10,
-              }}
-            >
+          <div className="chn-dialog">
+            <p className="chn-dialog-lead">选择厂商并添加账号，它就会作为一条通道出现。</p>
+            <div className="chn-vendors">
               {ACCOUNT_PLATFORMS.map((p) => (
                 <button
                   key={p.id}
                   type="button"
-                  className="card"
-                  style={{
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 10,
-                    padding: "12px 14px",
-                    cursor: "pointer",
-                    textAlign: "left",
-                  }}
+                  className="chn-vendor"
                   onClick={() => {
                     setNewChannelOpen(false);
                     onGo(go("accounts", { platform: p.id }));
                   }}
                 >
-                  <ChannelLogo id={p.id} size={20} />
-                  <span style={{ display: "flex", flexDirection: "column", gap: 2, minWidth: 0 }}>
-                    <span style={{ fontWeight: 600, fontSize: 13 }}>{p.label}</span>
-                    <span className="mono faint" style={{ fontSize: 11 }}>
-                      {p.id}/*
-                    </span>
+                  <span className="chn-logo is-sm" aria-hidden>
+                    <ChannelLogo id={p.id} size={16} />
+                  </span>
+                  <span className="chn-names">
+                    <span className="chn-vendor-name truncate">{p.label}</span>
+                    <span className="chn-prefix mono truncate">{p.id}/*</span>
                   </span>
                 </button>
               ))}
@@ -1102,8 +829,18 @@ function ChannelsMainView({
           </div>
         </Modal>
       ) : null}
-
     </div>
+  );
+}
+
+/** 卡片底栏左边：哪些客户端此刻把请求路由到这条通道。没有就一句淡淡的「未接入」。 */
+function Clients({ list }: { list: string[] }) {
+  if (!list.length) return <span className="chn-clients is-idle">未接入</span>;
+  return (
+    <span className="chn-clients truncate" title={list.join("、")}>
+      <span className="chn-clients-k">接入</span>
+      {list.join("、")}
+    </span>
   );
 }
 

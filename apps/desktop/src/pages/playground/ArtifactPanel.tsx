@@ -157,11 +157,7 @@ export function ArtifactPanel({
           artifact.open ? (
             <div className="pg-art-waiting">
               <Spinner />
-              <p>
-                还在生成，写完整篇就能预览。
-                <br />
-                <span className="pg-art-waiting-sub">等不及可以先看代码，正跟着写往下滚。</span>
-              </p>
+              <p>生成完成后可预览</p>
             </div>
           ) : url ? (
             <iframe

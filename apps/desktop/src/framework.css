@@ -279,6 +279,287 @@
   opacity: 0.3;
 }
 
+/* ── 钛白基元 ─────────────────────────────────────────────────────────────
+   页签、搜索框、键帽、下拉。不垫灰底：能按的、选中的是一枚浮起来的键帽（--ti-face + --ti-raise），
+   悬停只给一层 --ti-wash 的雾；搜索框是一道凹进去的细边，聚焦时边深一档，不描品牌色。
+   体验、模型、通道三页共用 —— 同一个东西在几页里看到该完全一样。 */
+
+/* 页签：不垫槽。没选中的只有字；字重不随选中变，变粗会把后面几枚往右挤半个字。 */
+.ti-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ti-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    box-shadow 0.14s ease,
+    color 0.14s ease;
+}
+
+.ti-tab > svg {
+  flex: none;
+  opacity: 0.8;
+}
+
+.ti-tab:hover:not(.is-active) {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.ti-tab.is-active {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+.ti-tab.is-active > svg {
+  opacity: 1;
+}
+
+/* 页签后面的计数：一句背景信息，弱一档；选中时跟着亮一点。 */
+.ti-tab-n {
+  font-size: 11px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-faint);
+}
+
+.ti-tab.is-active .ti-tab-n {
+  color: var(--color-muted);
+}
+
+.ti-tabs-sep {
+  flex: none;
+  width: 1px;
+  height: 14px;
+  margin: 0 6px;
+  background: var(--color-line);
+}
+
+.ti-tabs.is-sm .ti-tab {
+  height: 28px;
+  padding: 0 11px;
+  font-size: 12px;
+}
+
+/* 搜索框。 */
+.ti-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  height: 30px;
+  padding: 0 6px 0 9px;
+  border: 1px solid var(--ti-line);
+  border-radius: 8px;
+  background: var(--color-surface);
+  color: var(--color-faint);
+  transition:
+    border-color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.ti-search:hover:not(:focus-within) {
+  border-color: var(--line-strong);
+}
+
+.ti-search:focus-within {
+  border-color: var(--ti-line-focus);
+  box-shadow: 0 0 0 3px var(--ti-wash);
+  color: var(--color-muted);
+}
+
+.ti-search > svg {
+  flex: none;
+}
+
+.ti-search > input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.ti-search > input::placeholder {
+  color: var(--placeholder);
+}
+
+.ti-search-x {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--color-faint);
+  cursor: pointer;
+}
+
+.ti-search-x:hover {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+/* 键帽：次要动作的标准长相。主动作用 .is-ink（一页只放一枚）；卡片里排成一行的小动作用 .is-quiet，
+   常态只有字、悬停才浮起来。 */
+.ti-key {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    box-shadow 0.12s ease,
+    color 0.12s ease,
+    transform 0.08s ease;
+}
+
+.ti-key > svg {
+  flex: none;
+}
+
+.ti-key:hover:not(:disabled) {
+  box-shadow: var(--ti-raise-hover);
+  color: var(--color-ink);
+}
+
+.ti-key:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: var(--ti-raise);
+}
+
+.ti-key:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.ti-key.is-sm {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.ti-key.is-icon {
+  width: 30px;
+  padding: 0;
+}
+
+.ti-key.is-sm.is-icon {
+  width: 26px;
+}
+
+.ti-key.is-ink {
+  background: var(--color-ink);
+  box-shadow: var(--lift-1);
+  color: var(--color-paper);
+}
+
+.ti-key.is-ink:hover:not(:disabled) {
+  background: var(--color-ink-2);
+  box-shadow: var(--lift-1);
+  color: var(--color-paper);
+}
+
+.ti-key.is-quiet {
+  background: transparent;
+  box-shadow: none;
+  color: var(--color-muted);
+}
+
+.ti-key.is-quiet:hover:not(:disabled) {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+/* 会断东西的动作：常态和别的键一样安静，指上去才变红。 */
+.ti-key.is-danger:hover:not(:disabled) {
+  background: var(--bad-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 28%, transparent);
+  color: var(--bad);
+}
+
+/* 下拉：原生 select 套一枚键帽，右边画一枚箭头。系统的弹出菜单比自己画的更顺手，只换外壳。 */
+.ti-select {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+
+.ti-select > select {
+  height: 30px;
+  max-width: 220px;
+  padding: 0 28px 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: box-shadow 0.12s ease;
+}
+
+.ti-select > select:hover {
+  box-shadow: var(--ti-raise-hover);
+}
+
+.ti-select > select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.ti-select > svg {
+  position: absolute;
+  right: 10px;
+  color: var(--color-faint);
+  transform: rotate(90deg);
+  pointer-events: none;
+}
+
 /* 横向滚动：一行放不下就滑，不画滚动条；右缘渐隐让被切掉一半的芯片读作「右边还有」。 */
 /* 渐隐的坡度要短。28px 的坡会把停在边上那枚芯片的右描边和复制标记一起化掉，
    看着像这枚芯片坏了；14px 只吃掉最后一点点，"右边还有"照样读得出来。 */
@@ -304,11 +585,9 @@
 /* styles.css 的 `.card + .card { margin-top }` 是给竖着叠的卡用的；栅格里的卡靠 gap 分，
    这条要按同等特异度压回去，否则每行第二张卡都低 12px。 */
 .fw-grid-2 > .card,
-.mgrid > .card,
 .tools > .card,
 .stats > .card,
-.ov-kpis-grid > .card,
-.channels-grid > .card {
+.ov-kpis-grid > .card {
   margin: 0;
 }
 
@@ -1942,21 +2221,6 @@
   border-radius: 12px;
 }
 
-.chan-cap {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin: 0 0 9px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--color-muted);
-}
-
-.chan-cap-n {
-  font-variant-numeric: tabular-nums;
-  color: var(--color-faint);
-}
-
 /* 本地一排、云端一排。两排用同一套列定义（auto-fill 而不是 auto-fit），云端只有三张时右边
    空着，也不会被拉成比本地卡宽一倍的板子 —— 两排的卡上下对齐才像一套东西。
    最窄 150px 够放「Cursor · 默认」一行名字和「1/4 个号 · 可接」。 */
@@ -2086,31 +2350,6 @@
   font-size: 11px;
   color: var(--color-faint);
   white-space: nowrap;
-}
-
-.pick-band {
-  display: flex;
-  gap: 2px;
-  margin-top: 10px;
-}
-
-.pick-band > i,
-.mband-cells > span {
-  flex: 1;
-  min-width: 0;
-  height: 10px;
-  border-radius: 1.5px;
-  background: color-mix(in oklab, var(--color-muted) 22%, transparent);
-}
-
-.pick-band > i.is-unknown,
-.mband-cells > span.is-unknown {
-  background: color-mix(in oklab, var(--color-muted) 45%, transparent);
-}
-
-.pick-band > i.is-down,
-.mband-cells > span.is-down {
-  background: color-mix(in oklab, var(--bad) 80%, transparent);
 }
 
 /* ── 通道下拉选择器 (ChannelSelect) ────────────────────────────────────────── */
@@ -2270,79 +2509,12 @@
   color: var(--color-faint);
 }
 
-/* 广场工具条上的通道选择栏 */
-.plaza-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  margin-bottom: 14px;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-surface);
-}
-
-.plaza-toolbar-left {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex: 1;
-}
-
-.plaza-toolbar-label {
-  font-size: 12.5px;
-  font-weight: 550;
-  color: var(--color-muted);
-  white-space: nowrap;
-}
-
-.pick-band > i.is-degraded,
-.mband-cells > span.is-degraded {
-  background: var(--warn);
-}
-
-.pick-band > i.is-ok,
-.mband-cells > span.is-ok {
-  background: var(--ok);
-}
-
 /* ── 模型广场：内容列 + 右栏 ─────────────────────────────────────────────── */
 
 .plaza {
   display: flex;
   gap: 20px;
   align-items: flex-start;
-}
-
-.plaza-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
-.plaza-rail {
-  flex: none;
-  width: 184px;
-}
-
-.plaza-rail-in {
-  position: sticky;
-  top: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.rail-cap {
-  margin: 0 0 5px;
-  padding: 0 8px;
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--color-muted);
 }
 
 .rail-list {
@@ -2397,121 +2569,7 @@
   color: var(--color-faint);
 }
 
-.plaza-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  padding: 48px 20px;
-  text-align: center;
-  font-size: 13px;
-  color: var(--color-muted);
-}
-
-.plaza-empty > p {
-  margin: 0;
-}
-
-/* 两列从 1280 起，三列等到 1560：每张卡要放得下四个价格格。 */
-.mgrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-@media (min-width: 1560px) {
-  .mgrid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
 /* ── 模型卡 ─────────────────────────────────────────────────────────────── */
-
-.mcard {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  padding: 0;
-  margin: 0;
-}
-
-/* 标题行：标 · 名字 · 状态 …… 两个动作贴右。右内边距收窄，图标键自己带内边距。 */
-.mcard-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 46px;
-  padding: 8px 10px 8px 16px;
-}
-
-.mcard-logo {
-  opacity: 0.9;
-}
-
-.mcard-title {
-  min-width: 0;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--color-ink);
-}
-
-.mcard-title-btn {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-ink);
-  text-align: left;
-}
-
-.mcard-title-btn > svg {
-  flex: none;
-  opacity: 0.4;
-  transition: opacity 0.12s ease;
-}
-
-.mcard-title-btn:hover > svg {
-  opacity: 0.8;
-}
-
-.mcard-title-btn.is-on {
-  color: var(--accent);
-}
-
-.mcard-title-btn.is-on > svg {
-  opacity: 1;
-}
-
-/* 状态点跟在名字后面读作「这个模型现在是好的」。 */
-.mcard-dot {
-  flex: none;
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: color-mix(in oklab, var(--color-muted) 55%, transparent);
-}
-
-.mcard-dot.is-ok {
-  background: var(--ok);
-}
-
-.mcard-dot.is-busy {
-  background: var(--warn);
-}
-
-.mcard-dot.is-maintenance {
-  background: color-mix(in oklab, var(--color-muted) 85%, transparent);
-}
-
-/* 状态紧跟着名字走，不再推到最右 —— 它说的是这个模型的事，和名字是一句话。
-   最右那一格留给动作。 */
-.mcard-status {
-  flex: none;
-}
 
 /* 四格费率：标签在上、数字在下；官方价另起一行画删除线。 */
 .rates {
@@ -2586,126 +2644,6 @@
   color: var(--color-muted);
 }
 
-.mcard-tail {
-  margin-top: auto;
-}
-
-/* 近 24 小时格子 + 实测行。 */
-.mband {
-  padding: 10px 16px;
-  border-top: 1px solid var(--color-line);
-}
-
-.mband-cells {
-  display: flex;
-  gap: 2px;
-}
-
-.mband-cells > span {
-  height: 12px;
-}
-
-.mband-facts {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 0;
-  margin-top: 6px;
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
-.mband-sep {
-  margin: 0 8px;
-  opacity: 0.4;
-}
-
-.mband-samples {
-  opacity: 0.55;
-}
-
-/* 官方模型定价行：输入、输出、缓存与单位 */
-.mcard-pricing {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 14px 8px;
-  min-height: 28px;
-}
-
-.mcard-rates {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px 7px;
-  color: var(--color-ink-2);
-}
-
-.mcard-rate-item {
-  display: inline-flex;
-  align-items: baseline;
-  gap: 3.5px;
-}
-
-.mcard-rate-label {
-  font-size: 9.5px;
-  font-weight: 600;
-  color: var(--color-faint);
-  letter-spacing: 0.02em;
-}
-
-.mcard-rate-val {
-  font-size: 11.5px;
-  font-weight: 550;
-  color: var(--color-ink);
-  font-family: var(--font-mono, monospace);
-}
-
-.mcard-rate-sep {
-  color: var(--color-line);
-  font-size: 10px;
-}
-
-.mcard-rate-unit {
-  font-size: 10px;
-  color: var(--color-faint);
-  font-family: var(--font-mono, monospace);
-  margin-left: auto;
-  white-space: nowrap;
-}
-
-.mcard-note {
-  margin: 0;
-  padding: 6px 16px 10px;
-  font-size: 12px;
-  line-height: 1.5;
-  color: var(--color-muted);
-}
-
-.mcard-note.is-warn {
-  color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 6%, transparent);
-}
-
-/* 档位独占最后一行 —— 动作已经挪到标题行去了，这里整行都是它的。 */
-.mcard-tiers {
-  display: flex;
-  align-items: center;
-  padding: 8px 16px 10px;
-  border-top: 1px solid var(--color-line);
-}
-
-/**
- * 没有价目、没有可用性条、也没有说明的那种卡（本地网关的模型不计费）：
- * 只剩「名字」和「档位 + 两个键」两行，中间还横着一道线，读起来像一张缺了内容的表。
- * 这种时候把线去掉，两行合成一块 —— 卡片是短的，但它是完整的。
- */
-.mcard-head + .mcard-tail > .mcard-tiers:only-child {
-  padding-top: 0;
-  border-top: 0;
-}
-
 .tiers {
   display: flex;
   align-items: center;
@@ -2713,15 +2651,6 @@
   flex: 1;
   min-width: 0;
   min-height: 24px;
-}
-
-/* 贴着标题行的最右。auto 外边距整行只此一个，名字和状态才会老实待在左边。 */
-.mcard-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  margin-left: auto;
 }
 
 /* ── 接入 ───────────────────────────────────────────────────────────────── */
@@ -3741,21 +3670,14 @@
 
 /* ── 试一下 / 发送测试 的回字面板 ─────────────────────────────────────────── */
 
+/* 白面一道发丝线。通没通交给标题前那颗点，不再给整块描绿边、垫灰底。 */
 .tryout {
   padding: 12px 14px;
   border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-canvas);
+  border-radius: 12px;
+  background: var(--color-surface);
   max-height: 46vh;
   overflow-y: auto;
-}
-
-.tryout.is-ok {
-  border-color: var(--accent-line);
-}
-
-.tryout.is-bad {
-  border-color: color-mix(in srgb, var(--bad) 30%, transparent);
 }
 
 .tryout-head {
@@ -3820,11 +3742,11 @@
   color: var(--color-ink);
 }
 
+/* 思考：一条左界线说明「这是旁白」，和体验页的思考区同一种说法，不套底色。 */
 .tryout-thinking {
   margin-bottom: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  background: var(--wash-1);
+  padding: 0 0 0 12px;
+  border-left: 2px solid var(--color-line);
   color: var(--color-muted);
   font-size: 12px;
 }
@@ -4500,6 +4422,12 @@
   padding: 0;
   overflow: hidden;
   background: var(--color-paper);
+}
+
+/* macOS 那条给普通页面留的 18px 顶距（styles.css 的 `.main`）特异度更高，会在工作台头上
+   垫出一条颜色不一样的空带。工作台自己的页签条就是标题栏、本身可拖，这里归零。 */
+:root[data-platform="macos"]:not([data-fullscreen="true"]) .main.main-flush {
+  padding-top: 0;
 }
 
 .main-flush::before {

@@ -28,43 +28,94 @@
   margin: 0;
 }
 
+/* 示例永远只占一行：放不下就一起收窄、尾巴省略，不折成两排把输入框往下顶。 */
 .pg-samples {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
+  min-width: 0;
 }
 
+/* 示例：一排钛白小键帽。不是表单里的方块芯片，点一下就把这句填进输入框。 */
 .pg-samples .tier {
+  flex: 0 1 auto;
+  min-width: 0;
   max-width: 100%;
+  min-height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-muted);
+  font-size: 12px;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
 
-/* 盒子：一块比表面暗半档的实色 + 一道内高光。整条工具条都在它里面，所以是一个「控制台」，
-   不是一个输入框加一排按钮。 */
+.pg-samples .tier:hover {
+  border: 0;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise-hover);
+  color: var(--color-ink);
+}
+
+/* 输入区上的横幅（条件不齐、附件被拒）：白面一枚，只有那颗点带语气色 —— 整条琥珀底太吵。 */
+.pg-compose .banner {
+  align-items: center;
+  padding: 8px 8px 8px 12px;
+  border: 0;
+  border-radius: 12px;
+  background: var(--color-surface);
+  box-shadow: var(--ti-raise);
+}
+
+.pg-compose .banner-dot {
+  margin-top: 0;
+  opacity: 1;
+}
+
+.pg-compose .banner-warn .banner-dot {
+  background: var(--warn);
+  box-shadow: 0 0 0 3px var(--warn-soft);
+}
+
+.pg-compose .banner-bad .banner-dot {
+  background: var(--bad);
+  box-shadow: 0 0 0 3px var(--bad-soft);
+}
+
+.pg-compose .banner-hint {
+  margin-top: 1px;
+  color: var(--color-faint);
+}
+
+/* 盒子：钛白的一整块，一道细边 + 一层远影浮在消息上。整条工具条都在它里面，所以是一个「控制台」，
+   不是一个输入框加一排按钮。聚焦时边深一档、影近一点，不描品牌色的圈。 */
 .pg-box {
   position: relative;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 8px 8px 8px 12px;
-  border: 1px solid var(--field-line);
-  border-radius: 16px;
+  padding: 10px 10px 10px 14px;
+  border: 1px solid var(--ti-line);
+  border-radius: 18px;
   background: var(--field-bg);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    var(--float-shadow);
+  box-shadow: var(--ti-float);
   transition:
-    border-color 0.12s ease,
-    box-shadow 0.12s ease;
+    border-color 0.14s ease,
+    box-shadow 0.14s ease;
+}
+
+.pg-box:hover {
+  border-color: var(--line-strong);
 }
 
 .pg-box:focus-within {
-  border-color: var(--accent);
+  border-color: var(--ti-line-focus);
   box-shadow:
-    inset 0 1px 0 var(--hi),
-    0 0 0 3px var(--accent-soft),
-    var(--float-shadow);
+    var(--ti-float),
+    0 0 0 4px var(--ti-wash);
 }
 
 /* 文件拖到上面：整个盒子亮起来，落点是「这里」而不是某个小区域。 */
@@ -89,12 +140,13 @@
   touch-action: none;
 }
 
+/* 短横平时不画：常驻一道小杠会让人以为盒子上多了个零件。指到顶边才露面。 */
 .pg-grip > i {
   display: block;
   width: 36px;
   height: 3px;
   border-radius: 999px;
-  background: var(--color-line);
+  background: transparent;
   transition:
     background 0.12s ease,
     width 0.12s ease;
@@ -102,8 +154,8 @@
 
 .pg-grip:hover > i,
 .pg-box.is-resizing .pg-grip > i {
-  width: 48px;
-  background: var(--accent);
+  width: 44px;
+  background: var(--line-strong);
 }
 
 /* 拖动途中不让文字被选中、也不让过渡动画和手抢。 */
@@ -204,19 +256,31 @@
   gap: 6px;
 }
 
-/* 这一排药丸比工具条上的矮一档：它们是输入框的配件，不该跟正文抢高度。 */
+/* 这一排药丸不描边：盒子已经是一块边界了，里面再一圈圈描边就是框里套框。
+   字 + 一枚小箭头就读得出是个下拉，悬停才给一层雾。 */
 .pg-cbar .pg-pill-btn {
   height: 28px;
   max-width: 220px;
-  padding: 0 8px 0 9px;
+  padding: 0 7px 0 9px;
+  border: 0;
   border-radius: 999px;
   background: transparent;
-  font-size: 11.5px;
+  box-shadow: none;
+  color: var(--color-ink-2);
+  font-size: 12px;
 }
 
 .pg-cbar .pg-pill-btn:hover:not(:disabled),
 .pg-cbar .pg-pill.is-open .pg-pill-btn {
-  background: var(--field-bg-focus);
+  background: var(--ti-wash);
+  box-shadow: none;
+  color: var(--color-ink);
+}
+
+.pg-cbar .pg-pill-static,
+.pg-cbar .pg-pill-static:hover {
+  background: transparent;
+  color: var(--color-faint);
 }
 
 /* 弹层往上开：输入框在页面最底下，往下开会掉到窗口外面。 */
@@ -225,14 +289,17 @@
   bottom: calc(100% + 6px);
 }
 
-.pg-attach-btn {
+/* 「＋」是这一排里唯一一个圆：一圈发丝环，和右边的发送键首尾呼应。 */
+.pg-cbar .pg-attach-btn {
   width: 28px;
   padding: 0;
   justify-content: center;
+  box-shadow: inset 0 0 0 1px var(--ti-line);
   color: var(--color-muted);
 }
 
-.pg-attach-btn:hover:not(:disabled) {
+.pg-cbar .pg-attach-btn:hover:not(:disabled) {
+  box-shadow: inset 0 0 0 1px var(--line-strong);
   color: var(--color-ink);
 }
 
@@ -310,8 +377,8 @@
   flex: none;
   display: grid;
   place-items: center;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   padding: 0;
   border: 0;
   border-radius: 999px;
@@ -333,10 +400,11 @@
   filter: brightness(0.97);
 }
 
+/* 还发不出去：一枚平的钛白圆，只有一圈细边 —— 不浮起来（按不动），也不是一颗灰球。 */
 .pg-send:disabled {
-  background: var(--btn-off-bg);
-  color: var(--btn-off-ink);
-  box-shadow: none;
+  background: var(--color-surface);
+  color: var(--color-dim);
+  box-shadow: inset 0 0 0 1px var(--ti-line);
   cursor: not-allowed;
 }
 

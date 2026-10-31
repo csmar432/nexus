@@ -141,16 +141,17 @@ export function Workbench({
   const localCanDo = kind === "chat" || ids.length > 0;
   const ready = Boolean(relay.gateway?.running) && localCanDo;
 
+  // 一句话说清卡在哪 + 一个去处。只有「去哪儿补」不显然的时候才带第二行。
   const blocker: Blocker | null = useMemo(() => {
     if (!localCanDo && !relay.loading) {
       return kind === "video"
-        ? { text: "本地网关此刻出不了视频", hint: "生视频走 Grok 通道：在「账号 → Grok Build」加一个付费档订阅号或 xAI API Key。", fixLabel: "去加账号", fix: () => onGo(go("accounts", { platform: "grok" })) }
-        : { text: "本地网关此刻不出图", hint: "这台网关的目录里没有生图模型：接上能出图的账号（Cursor / ChatGPT）之后就有。", fixLabel: "去加账号", fix: () => onGo(go("accounts")) };
+        ? { text: "暂不能生成视频", hint: "需要在「账号 → Grok Build」添加付费订阅号或 xAI API Key", fixLabel: "去添加", fix: () => onGo(go("accounts", { platform: "grok" })) }
+        : { text: "暂不能出图", hint: "需要接入可出图的账号（Cursor / ChatGPT）", fixLabel: "去添加", fix: () => onGo(go("accounts")) };
     }
-    if (!relay.gateway?.running) return { text: "本地网关没开", hint: "游乐场走的就是网关自己的地址与口令，得先把它开起来。", fixLabel: "去开启", fix: () => onGo(go("gateway")) };
-    if (!relay.gateway.lane.candidates.length) return { text: "网关号池里没有可用的号", hint: "开着但没号可接力，请求会被拒。", fixLabel: "去看看", fix: () => onGo(go("gateway")) };
-    if (!ids.length && !relay.loading) return { text: kind === "chat" ? "没有可用的对话模型" : kind === "video" ? "没有可用的生视频模型" : "没有可用的生图模型", hint: "到模型广场看看网关此刻能映射哪些模型。", fixLabel: "模型广场", fix: () => onGo(go("models")) };
-    if (!target.model.trim()) return { text: "还没选模型", hint: "在下面的模型药丸里挑一个，或直接输入模型 id。", fixLabel: "模型广场", fix: () => onGo(go("models")) };
+    if (!relay.gateway?.running) return { text: "本地网关未开启", fixLabel: "去开启", fix: () => onGo(go("gateway")) };
+    if (!relay.gateway.lane.candidates.length) return { text: "号池里没有可用账号", fixLabel: "去查看", fix: () => onGo(go("gateway")) };
+    if (!ids.length && !relay.loading) return { text: kind === "chat" ? "没有可用的对话模型" : kind === "video" ? "没有可用的视频模型" : "没有可用的绘图模型", fixLabel: "模型广场", fix: () => onGo(go("models")) };
+    if (!target.model.trim()) return { text: "请先选择模型", fixLabel: "模型广场", fix: () => onGo(go("models")) };
     return null;
   }, [target, kind, localCanDo, relay.gateway, relay.loading, ids.length, onGo]);
 
@@ -265,8 +266,10 @@ export function Workbench({
   }
 
   const messages = detail && detail.thread.id === selectedId ? detail.messages : [];
-  const title = detail && selectedId ? threadTitle(detail.thread.title, detail.thread.kind) : threadTitle("", kind);
-  const imageCount = messages.reduce((n, m) => n + m.images.length, 0);
+  // 标题：全文还没回来时先用列表里那一份，点下去标题立刻就位，不闪一下「新对话」。
+  // 草稿（还没建）不写标题 —— 中间的空态已经说了这是一段新的。
+  const summary = selectedId ? threads?.find((t) => t.id === selectedId) : undefined;
+  const title = detail && selectedId ? threadTitle(detail.thread.title, detail.thread.kind) : summary ? threadTitle(summary.title, summary.kind) : null;
 
   /* ── artifact 预览区 ────────────────────────────────────────────────────
      列表分两半算：落库的那部分只在 messages 变时重算；流式那半跟着 run.text 逐帧走，
@@ -304,24 +307,20 @@ export function Workbench({
     <div className={`pg is-${kind}${currentArtifact ? " has-art" : ""}`}>
       <ThreadRail kind={kind} threads={threads} selectedId={selectedId} onSelect={pickThread} onNew={() => pickThread(null)} onDelete={removeThread} />
 
-      <section className="pg-main" aria-label={title}>
+      <section className="pg-main" aria-label={title ?? threadTitle("", kind)}>
         <header className="pg-head">
-          <TitleEditor
-            key={selectedId ?? "draft"}
-            title={title}
-            editable={Boolean(detail && selectedId)}
-            onRename={async (t) => {
-              if (!selectedId || !detail) return;
-              const thread = await playground.renameThread(selectedId, t);
-              setDetail({ ...detail, thread });
-              setThreads((list) => list?.map((s) => (s.id === thread.id ? { ...s, ...thread } : s)) ?? list);
-            }}
-          />
-          <span className="grow" />
-          {detail && selectedId ? (
-            <span className="pg-head-meta num">
-              {messages.length} 条{detail.thread.kind === "image" ? ` · ${imageCount} 张图` : detail.thread.kind === "video" ? ` · ${imageCount} 段视频` : ""}
-            </span>
+          {title != null ? (
+            <TitleEditor
+              key={selectedId ?? "draft"}
+              title={title}
+              editable={Boolean(detail && selectedId)}
+              onRename={async (t) => {
+                if (!selectedId || !detail) return;
+                const thread = await playground.renameThread(selectedId, t);
+                setDetail({ ...detail, thread });
+                setThreads((list) => list?.map((s) => (s.id === thread.id ? { ...s, ...thread } : s)) ?? list);
+              }}
+            />
           ) : null}
         </header>
 
@@ -360,7 +359,6 @@ export function Workbench({
           target={target}
           cat={cat}
           onTargetChange={onTargetChange}
-          localReady={Boolean(relay.gateway?.running) && localCanDo}
           blocker={blocker}
           disabled={!ready || Boolean(blocker)}
           busy={busy}
@@ -386,20 +384,13 @@ export function Workbench({
   );
 }
 
-/** 空会话的主区：一句话说清这是干什么的。示例提示词在输入区上方，离手更近。 */
+/** 空会话的主区：一枚标 + 一句话。怎么用不用解释，示例提示词就在输入区上方。 */
 function EmptyFeed({ kind }: { kind: Kind }) {
   return (
     <div className="pg-feed">
       <div className="pg-empty">
-        <span className="pg-empty-mark">{kind === "chat" ? <Mark size={26} /> : <PgIcon name="spark" size={22} />}</span>
-        <p className="pg-empty-title">{kind === "chat" ? "开始一段对话" : kind === "video" ? "描述这段视频" : "描述你想要的画面"}</p>
-        <p className="pg-empty-sub">
-          {kind === "chat"
-            ? "走的是和客户端相同的地址与钥匙。多轮历史、思考过程、首字与耗时都会留在本机。"
-            : kind === "video"
-              ? "走本地网关的 Grok 通道（xAI Imagine）出视频：文生视频，或带一张首帧图。成片落在本机、汇入「资产」。一段要一到三分钟。"
-              : "走本地网关出图，图片落在本机、汇入「资产」。同一个会话里可以反复改提示词对比效果。"}
-        </p>
+        <span className="pg-empty-mark">{kind === "chat" ? <Mark size={28} /> : <PgIcon name={kind === "video" ? "video" : "image"} size={22} />}</span>
+        <p className="pg-empty-title">{kind === "chat" ? "开始新对话" : kind === "video" ? "描述你想要的视频" : "描述你想要的画面"}</p>
       </div>
     </div>
   );

@@ -76,12 +76,10 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
       {/* 标题一行到底：标题 + 等宽计数在左，筛选与搜索在右。图标和第二行副标题都撤掉了——
           侧栏已经标着「资产」，这一行只需要回答「一共多少、怎么筛」。 */}
       <header className="pg-assets-head">
-        <div className="pg-assets-meta-badge">
-          {assets == null ? "读取中…" : assets.length ? `${assetCountLabel(counts)} · ${fmtBytes(totalBytes)}` : "暂无生成资产"}
-        </div>
+        <div className="pg-assets-meta-badge">{assets?.length ? `${assetCountLabel(counts)} · ${fmtBytes(totalBytes)}` : null}</div>
         <span className="grow" />
         {counts.image > 0 && counts.video > 0 ? (
-          <div className="tabs pg-assets-seg" role="tablist" aria-label="类型">
+          <div className="ti-tabs is-sm" role="tablist" aria-label="类型">
             {(
               [
                 ["all", "全部", counts.image + counts.video],
@@ -93,13 +91,12 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
                 key={id}
                 type="button"
                 role="tab"
-                className={`tab${kind === id ? " is-active" : ""}`}
+                className={`ti-tab${kind === id ? " is-active" : ""}`}
                 aria-selected={kind === id}
                 onClick={() => setKind(id)}
               >
-                {id !== "all" ? <PgIcon name={id === "video" ? "play" : "image"} size={12} /> : null}
                 <span>{label}</span>
-                <span className="pg-seg-n num">{n}</span>
+                <span className="ti-tab-n">{n}</span>
               </button>
             ))}
           </div>
@@ -118,12 +115,12 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
         ) : null}
         {/* 一张图都没有时不摆筛选和搜索：对着空墙给一排筛选器只是噪音。 */}
         {assets?.length ? (
-          <label className="search pg-search">
+          <label className="ti-search">
             <Icon name="search" size={13} />
-            <input value={q} placeholder="搜提示词 / 会话 / 模型" onChange={(e) => setQ(e.target.value)} />
+            <input value={q} placeholder="搜索提示词、会话或模型" spellCheck={false} onChange={(e) => setQ(e.target.value)} />
             {q ? (
-              <button type="button" className="search-clear" aria-label="清空" onClick={() => setQ("")}>
-                <Icon name="close" size={12} />
+              <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setQ("")}>
+                <Icon name="close" size={10} />
               </button>
             ) : null}
           </label>
@@ -148,17 +145,14 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
             <span className="pg-empty-mark">
               <PgIcon name="gallery" size={22} />
             </span>
-            <p className="pg-empty-title">这里会摆下你生成的每一张图</p>
-            <p className="pg-empty-sub">在「图片」里描述一个画面，出来的图会自动收进这面墙，连同提示词、模型和规格。</p>
-            <button type="button" className="btn btn-primary" style={{ marginTop: 10 }} onClick={onGoImages}>
-              <PgIcon name="spark" size={14} />
-              去出第一张图
+            <p className="pg-empty-title">还没有作品</p>
+            <button type="button" className="btn btn-sm" onClick={onGoImages}>
+              去绘图
             </button>
           </div>
         ) : shown.length === 0 ? (
           <div className="pg-empty">
-            <p className="pg-empty-title">{kind === "video" ? "没有匹配的视频" : kind === "image" ? "没有匹配的图" : "没有匹配的内容"}</p>
-            <p className="pg-empty-sub">换个词，或把类型 / 模型筛选放开。</p>
+            <p className="pg-empty-title">无匹配结果</p>
           </div>
         ) : (
           <div className="pg-wall">

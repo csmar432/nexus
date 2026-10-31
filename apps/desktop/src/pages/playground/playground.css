@@ -6,12 +6,63 @@
    而是**铺满整块内容区的工作台**：三根柱子从窗口顶通到底，滚动只发生在柱子内部，
    输入区永远浮在同一个位置，眼睛不用重新找。
 
-   层级全靠实色底的深浅，不靠边框和阴影（颜色一律走 tokens 的变量，两套主题各给各的值）：
-     应用侧栏 --color-sidebar → 会话列表 --color-sunken → 工作台 --color-surface / 资产墙 --color-paper。
+   大面靠实色底分层（颜色一律走 tokens 的变量，两套主题各给各的值）：
+     页签条 / 工作台 --color-surface → 会话列表 --color-sunken → 资产墙 --color-paper。
+   亮色里这几层都是白的。**小面积的「可按 / 被选中」不铺灰底**：选中的页签、选中的会话、
+   新建键、头像、示例都是一枚钛白键帽（--ti-face + --ti-raise），悬停只给一层 --ti-wash 的雾。
    留下的几处 rgba 都压在图片上（题注渐变、看大图的黑幕与翻页键）——那是相对于照片的，不随主题变。
-   整页只留一条发丝线（列表与工作台之间），头部、工具条、行与行之间一概不画线，靠间距分。
-   间距走 8 的倍数，控件统一 30px 高、8px 圆角。
+   竖向只留一条发丝线（列表与工作台之间），横向只有页签条底下一条；其余靠间距分。
+   控件统一 30px 高。
    ============================================================ */
+
+/* ── 外壳：页签条 + 内容区 ─────────────────────────────────────────────── */
+
+.playground-shell-wrap {
+  position: relative;
+  z-index: 10;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: var(--color-paper);
+}
+
+/**
+ * 页签条也是这一页的标题栏（整条可拖窗口）。里面只有一组页签，左内边距 10px 和会话列表对齐：
+ * 第一枚页签与搜索框的左缘落在同一条竖线上。
+ */
+.playground-subnav-bar {
+  position: relative;
+  z-index: 50;
+  display: flex;
+  flex: none;
+  align-items: center;
+  height: 48px;
+  padding: 0 10px;
+  border-bottom: 1px solid var(--color-line);
+  background: var(--color-surface);
+  user-select: none;
+}
+
+.playground-content-area {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* 工作台曾是独立页面，自己给 macOS 的拖拽带留过 34px；如今头上有页签条，这里归零。 */
+.playground-content-area .pg,
+.playground-content-area .pg-light {
+  --pg-top: 0px !important;
+}
+
+/* 页签用全局的 .ti-tabs（framework.css）。这里只补一条：点击要落在按钮本身上 ——
+   Tauri 的拖拽脚本按 event.target 判断要不要拖窗口。 */
+.playground-subnav-bar .ti-tab > * {
+  pointer-events: none;
+}
 
 .pg,
 .pg-light {
@@ -71,6 +122,19 @@
   }
 }
 
+/* 预览区打开、窗口又不够宽时，会话列表让位：三根柱子并排，1280 宽的窗口里对话只剩不到 200px，
+   一行成绩单折成四行、发送键被挤到第二排。关掉预览，列表就回来。
+   写在 1100 那条之后：两条都命中时这一条赢。 */
+@media (max-width: 1680px) {
+  .pg.has-art {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .pg.has-art > .pg-rail {
+    display: none;
+  }
+}
+
 /* ── 左栏 ───────────────────────────────────────────────────────────────── */
 
 .pg-rail {
@@ -78,155 +142,46 @@
   flex-direction: column;
   min-height: 0;
   min-width: 0;
-  /* 比应用侧栏暗半档：三根柱子并排时靠这半档读出层级。 */
+  /* 亮色里是白的；暗色里比工作台暗半档，三根柱子并排时靠这半档读出层级。 */
   background: var(--color-sunken);
-  /* 整页唯一的一条发丝线。 */
+  /* 整页唯一的一条竖向发丝线。 */
   border-right: 1px solid var(--color-line);
 }
 
 /**
- * 左栏的头：标题行 + 搜索，底下一条发丝线跟列表分开。
- *
- * 上一版是三层摞着 —— 标题、一整行的「新对话」实底按钮、再一个搜索框 —— 两块横条把列表
- * 往下顶了一大截，搜索夹在中间既不属于头也不属于列表，读起来就是「别扭」。现在新建收进
- * 标题行（它是这一栏唯一的动作，但不该比被它服务的列表还占地方），搜索紧贴列表：
- * 它是列表的筛子，该挨着被筛的东西。
+ * 头：搜索 + 新建，一行，同高。不画底线 —— 下面第一个段头就是列表的开始。
+ * 上一版是「对话 14 ＋」一行标题再加一行搜索：计数没人要看，标题顶上的页签已经说了。
  */
 .pg-rail-head {
   display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: calc(var(--pg-top) + 14px) 8px 8px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.pg-rail-cap {
-  display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 0 2px 0 6px;
-}
-
-.pg-rail-n {
-  font-family: var(--font-mono);
-  font-size: 10.5px;
-  font-variant-numeric: tabular-nums;
-  color: var(--color-faint);
-}
-
-/* 新建：一枚幽灵图标键，和消息上那排动作键同一副长相。 */
-.pg-new {
-  display: grid;
-  place-items: center;
+  gap: 6px;
   flex: none;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-muted);
-  cursor: pointer;
-  transition:
-    background 0.12s ease,
-    border-color 0.12s ease,
-    color 0.12s ease;
+  padding: 12px 10px 2px;
 }
 
-.pg-new:hover {
-  border-color: var(--color-line);
-  background: var(--color-canvas);
-  color: var(--color-ink);
-}
-
-/* 已经在新会话上：品牌色的淡底 + 描边，跟「选中了某一条」是同一种语气。 */
-.pg-new.is-on {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-}
-
-/* 搜索框：不用工具条上那身 32px 的 `.search`，那是给页面顶栏的。这里矮一档、
-   底色比栏底亮半档，聚焦时才描一圈品牌色 —— 常态它该是安静的。 */
-.pg-search {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 28px;
-  padding: 0 7px 0 9px;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  background: var(--color-canvas);
-  transition:
-    background 0.12s ease,
-    border-color 0.12s ease;
-}
-
-.pg-search:hover {
-  background: var(--field-bg);
-}
-
-.pg-search:focus-within {
-  border-color: var(--accent-line);
-  background: var(--field-bg-focus);
-}
-
-.pg-search-ico {
-  flex: none;
-  color: var(--color-faint);
-}
-
-.pg-search input {
+/* 搜索框和新建键用全局的 .ti-search / .ti-key。搜索吃掉这一行剩下的宽度。 */
+.pg-rail-head .ti-search {
   flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  color: var(--color-ink);
-  font: inherit;
-  font-size: 12px;
-  outline: none;
-}
-
-.pg-search input::placeholder {
-  color: var(--placeholder);
-}
-
-.pg-search-x {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 16px;
-  height: 16px;
-  padding: 0;
-  border: 0;
-  border-radius: 999px;
-  background: var(--chip);
-  color: var(--color-muted);
-  cursor: pointer;
-}
-
-.pg-search-x:hover {
-  background: var(--chip-hover);
-  color: var(--color-ink);
 }
 
 .pg-rail-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 0 8px 12px;
+  padding: 0 10px 12px;
 }
 
 /* 一天一段。段头吸在列表顶上，滚到下一段时被顶走 —— 长列表里始终知道自己在哪一天。 */
 .pg-rail-sect + .pg-rail-sect {
-  margin-top: 6px;
+  margin-top: 4px;
 }
 
 .pg-rail-sect-head {
   position: sticky;
   top: 0;
   z-index: 1;
-  padding: 12px 10px 5px;
+  padding: 14px 10px 6px;
   background: var(--color-sunken);
   font-size: 11px;
   font-weight: 500;
@@ -236,69 +191,93 @@
 
 .pg-rail-empty {
   margin: 0;
-  padding: 24px 12px;
+  padding: 28px 12px;
   text-align: center;
   color: var(--color-faint);
-  font-size: 11.5px;
-  line-height: 1.6;
+  font-size: 12px;
 }
 
 .pg-row-skeleton {
-  height: 44px;
-  margin: 0 0 4px;
+  height: 32px;
+  border-radius: 8px;
 }
 
+.pg-row-skeleton:first-child {
+  margin-top: 14px;
+}
+
+.pg-row-skeleton + .pg-row-skeleton {
+  margin-top: 4px;
+}
+
+/* 一行就是一个标题。悬停一层雾，选中是一枚浮起来的钛白键帽 —— 不铺灰块，也不再用品牌色：
+   品牌色已经用在应用侧栏「你在哪一页」上了，紧挨着的这一栏再来一块绿，两处高亮抢同一个注意力。 */
 .pg-row {
   position: relative;
   display: flex;
   align-items: center;
   border-radius: 8px;
-  transition: background 0.12s ease;
+  transition:
+    background 0.12s ease,
+    box-shadow 0.12s ease;
 }
 
 .pg-row + .pg-row {
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
 .pg-row:hover {
-  background: var(--wash-2);
+  background: var(--ti-wash);
 }
 
-/* 选中项：一层中性的底，标题提一档。品牌色已经用在侧栏「你在哪一页」上了，
-   紧挨着的这一栏再来一块绿底一道绿边，两处高亮抢同一个注意力。 */
 .pg-row.is-on,
 .pg-row.is-on:hover {
-  background: var(--wash-3);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
 }
 
 .pg-row-main {
   flex: 1;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
-  padding: 8px 10px;
+  height: 32px;
+  padding: 0 10px;
   border: 0;
+  border-radius: inherit;
   background: transparent;
-  color: var(--color-ink);
+  color: var(--color-ink-2);
   text-align: left;
+}
+
+/* 带封面的行（图片 / 视频）高一档，封面贴左边。 */
+.pg-row-main.has-cover {
+  height: 38px;
+  gap: 9px;
+  padding-left: 6px;
 }
 
 /* hover 出删除键时给它腾位置，标题不会被盖住半个字。 */
 .pg-row:hover .pg-row-main,
 .pg-row:focus-within .pg-row-main {
-  padding-right: 36px;
+  padding-right: 34px;
+}
+
+.pg-row.is-armed .pg-row-main {
+  padding-right: 6px;
 }
 
 .pg-row-cover {
   flex: none;
   display: grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 7px;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
   overflow: hidden;
-  background: var(--color-canvas);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-faint);
 }
 
@@ -309,29 +288,15 @@
   object-fit: cover;
 }
 
-.pg-row-text {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.pg-row-line {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-
-/* 标题用常规字重：一整列都是中黑体，读起来是一面墙；选中那一行才提到 500。 */
 .pg-row-title {
   flex: 1;
   min-width: 0;
   font-size: 13px;
-  font-weight: 400;
-  line-height: 1.35;
-  color: var(--color-ink-2);
+  line-height: 1.4;
+}
+
+.pg-row:hover .pg-row-title {
+  color: var(--color-ink);
 }
 
 .pg-row.is-on .pg-row-title {
@@ -339,67 +304,51 @@
   color: var(--color-ink);
 }
 
-/* 时间：正文字体 + 等宽数字。段头已经说了是哪天，这里只留钟点 / 星期 / 日期一种写法。 */
-.pg-row-time {
+/* 还在生成：行尾一颗呼吸的点。比一行「生成中…」安静，切走了也找得到它。 */
+.pg-row-live {
   flex: none;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--color-faint);
-}
-
-.pg-row:hover .pg-row-time,
-.pg-row:focus-within .pg-row-time {
-  visibility: hidden;
-}
-
-.pg-row-sub {
-  font-size: 11.5px;
-  color: var(--color-faint);
-  line-height: 1.4;
-}
-
-.pg-row-sub.is-live {
-  color: var(--accent);
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
   animation: breathe 1.6s ease-in-out infinite;
 }
 
-/* 只有一条报错的会话：错因淡红一行，前面一个小红点。 */
-.pg-row-sub.is-err {
-  color: color-mix(in srgb, var(--bad) 72%, var(--color-faint));
-}
-
-.pg-row-sub.is-err::before {
-  content: "";
-  display: inline-block;
-  width: 5px;
-  height: 5px;
-  margin: 0 6px 1px 0;
-  border-radius: 999px;
-  background: var(--bad);
-  vertical-align: middle;
-}
-
-.pg-row-del {
+/* 特异度要压过 styles.css 的 `.ibtn[aria-label]`（为挂提示气泡给了 position: relative）：
+   全局样式表在这一份之后加载，同特异度时它赢，垃圾桶会掉回文档流、贴在行的上沿。 */
+.pg-row > .ibtn.pg-row-del {
   position: absolute;
-  right: 5px;
+  right: 4px;
   top: 50%;
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   transform: translateY(-50%);
+  color: var(--color-faint);
   opacity: 0;
-  transition: opacity 0.12s ease;
+  transition:
+    opacity 0.12s ease,
+    background 0.12s ease,
+    color 0.12s ease;
 }
 
-.pg-row:hover .pg-row-del,
-.pg-row:focus-within .pg-row-del {
+.pg-row:hover > .ibtn.pg-row-del,
+.pg-row:focus-within > .ibtn.pg-row-del {
   opacity: 1;
+}
+
+/* 删除是红的，不是 `.ibtn` 默认那层品牌绿。 */
+.pg-row > .ibtn.pg-row-del:hover:not(:disabled) {
+  border-color: transparent;
+  background: var(--bad-soft);
+  color: var(--bad);
 }
 
 .pg-row-confirm {
   display: flex;
   flex: none;
-  gap: 4px;
-  padding-right: 6px;
+  gap: 2px;
+  padding-right: 4px;
   animation: fade 0.14s ease-out;
 }
 
@@ -437,6 +386,7 @@
  * 左栏的眉标也落在同一条水平线上（见 .pg-rail-head 的上内边距）。
  */
 .pg-head {
+  z-index: 2;
   display: flex;
   align-items: center;
   gap: 10px;
@@ -444,13 +394,27 @@
   width: 100%;
   max-width: var(--pg-wide);
   margin-inline: auto;
-  min-height: calc(var(--pg-top) + 46px);
+  /* 54：标题的中线和左栏搜索框的中线落在同一条水平线上（资产墙的头也是 54）。 */
+  min-height: calc(var(--pg-top) + 54px);
   padding: var(--pg-top) var(--pg-pad) 0;
+}
+
+/* 消息往上滚进标题行底下时化开，不在一条看不见的线上一刀切断。
+   不用 mask-image 压在 .pg-feed 上：看大图是 fixed 的、挂在消息流里，会被一起裁掉。 */
+.pg-head::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 100%;
+  height: 12px;
+  background: linear-gradient(var(--color-surface), transparent);
+  pointer-events: none;
 }
 
 .pg-title {
   margin: 0;
-  font-size: 14.5px;
+  font-size: 14px;
   font-weight: 600;
   letter-spacing: -0.01em;
   line-height: 1.35;
@@ -480,14 +444,6 @@
   font-weight: 600;
 }
 
-/* 计数：小字靠右。它是背景信息，不该和标题抢。 */
-.pg-head-meta {
-  flex: none;
-  font-size: 11px;
-  font-variant-numeric: tabular-nums;
-  color: var(--color-faint);
-}
-
 .pg-tools {
   display: flex;
   flex-direction: column;
@@ -508,82 +464,6 @@
   align-items: center;
   flex-wrap: wrap;
   gap: 8px;
-}
-
-/* 分段控件：号源。暗槽 + 亮滑块，圆角跟别的控件对齐，不做成药丸。 */
-.pg-seg {
-  display: inline-flex;
-  flex: none;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 9px;
-  background: var(--color-canvas);
-  box-shadow: inset 0 0 0 1px var(--color-line);
-}
-
-.pg-seg-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 26px;
-  padding: 0 11px 0 9px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-muted);
-  font-size: 12px;
-  font-weight: 500;
-  transition:
-    background 0.12s ease,
-    color 0.12s ease;
-}
-
-.pg-seg-btn:hover:not(:disabled) {
-  color: var(--color-ink);
-}
-
-.pg-seg-btn[aria-selected="true"] {
-  color: var(--color-ink);
-  background: var(--seg-on);
-  box-shadow: var(--seg-on-shadow);
-}
-
-.pg-seg-btn:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
-/* 分段后面的计数：弱一档，选中时跟着字色亮起来。 */
-.pg-seg-n {
-  margin-left: -1px;
-  font-size: 10.5px;
-  font-weight: 500;
-  color: var(--color-faint);
-}
-
-.pg-seg-btn[aria-selected="true"] .pg-seg-n {
-  color: var(--color-muted);
-}
-
-.pg-seg-btn > svg {
-  color: var(--color-faint);
-}
-
-.pg-seg-btn[aria-selected="true"] > svg {
-  color: var(--color-ink-2);
-}
-
-.pg-dot {
-  display: inline-block;
-  width: 6px;
-  height: 6px;
-  border-radius: 999px;
-  background: var(--dot-off);
-}
-
-.pg-dot.is-ok {
-  background: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
 /* 模型选择器占一段固定宽：它是工具条上最常动的控件，位置要稳。 */
@@ -615,7 +495,8 @@
   color: var(--color-faint);
 }
 
-/* 下拉：一个「标签：当前值 ▾」的键。和搜索框同高同圆角，一排控件才像一家人。 */
+/* 下拉：一个「标签：当前值 ▾」的键。和搜索框同高同圆角，一排控件才像一家人；
+   常态是一枚钛白键帽（输入区里那一排另有一副更轻的，见 composer.css）。 */
 .pg-pill {
   position: relative;
   flex: none;
@@ -628,20 +509,20 @@
   height: 30px;
   max-width: 260px;
   padding: 0 8px 0 10px;
-  border: 1px solid var(--field-line);
+  border: 0;
   border-radius: 8px;
-  background: var(--color-canvas);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-ink);
   font-size: 12px;
   transition:
-    border-color 0.12s ease,
+    box-shadow 0.12s ease,
     background 0.12s ease;
 }
 
 .pg-pill-btn:hover:not(:disabled),
 .pg-pill.is-open .pg-pill-btn {
-  border-color: var(--field-line-hover);
-  background: var(--field-bg);
+  box-shadow: var(--ti-raise-hover);
 }
 
 .pg-pill-btn:disabled {
@@ -800,6 +681,7 @@ button.pg-user-img:hover {
   animation: rise 0.16s ease-out;
 }
 
+/* 回复的标：一枚钛白小章，不是灰方块。 */
 .pg-avatar {
   display: grid;
   place-items: center;
@@ -807,14 +689,14 @@ button.pg-user-img:hover {
   height: 26px;
   margin-top: -1px;
   border-radius: 8px;
-  background: var(--color-canvas);
-  box-shadow: inset 0 1px 0 var(--hi);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
 }
 
 .pg-avatar.is-live {
   box-shadow:
-    inset 0 1px 0 var(--hi),
-    0 0 0 3px var(--accent-soft);
+    var(--ti-raise),
+    0 0 0 4px var(--accent-soft);
   animation: breathe 1.6s ease-in-out infinite;
 }
 
@@ -969,9 +851,9 @@ button.pg-user-img:hover {
   gap: 4px;
   height: 24px;
   padding: 0 10px;
-  border: 1px solid var(--color-line);
   border-radius: 999px;
-  background: var(--color-canvas);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
 }
 
 .pg-typing > i {
@@ -1016,15 +898,16 @@ button.pg-user-img:hover {
   animation: fade 0.2s ease-out;
 }
 
+/* 报错卡：白面上只带一丝红，红只留给标题那一行。一整块粉底比报错本身还吵。 */
 .pg-error-card {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  margin: 6px 0;
-  padding: 10px 13px;
-  border-radius: var(--radius-md, 8px);
-  background: color-mix(in srgb, var(--bad) 7%, transparent);
-  border: 1px solid color-mix(in srgb, var(--bad) 24%, transparent);
+  gap: 4px;
+  margin: 4px 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--bad) 3%, var(--color-surface));
+  border: 1px solid color-mix(in srgb, var(--bad) 16%, var(--color-line));
   color: var(--color-ink);
   font-size: 13px;
   line-height: 1.5;
@@ -1050,36 +933,41 @@ button.pg-user-img:hover {
 .pg-error-tag {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
-  font-size: 11px;
+  padding: 0 6px;
+  font-size: 10.5px;
   font-family: var(--font-mono, monospace);
-  color: var(--bad);
-  background: color-mix(in srgb, var(--bad) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--bad) 20%, transparent);
-  border-radius: 4px;
+  line-height: 18px;
+  color: var(--color-muted);
+  background: var(--ti-wash);
+  border-radius: 5px;
 }
 
-.pg-error-retry {
+/* 重试：一枚中性的钛白小键。它是出口，不该再跟着整卡一起发红。
+   前面带 `.pg-error-card`：它同时挂着 `.btn`，全局样式表后加载，同特异度时会把这里盖掉。 */
+.pg-error-card .pg-error-retry {
   margin-left: auto;
-  color: var(--color-ink-2);
-  border-color: color-mix(in srgb, var(--bad) 30%, transparent);
-  background: var(--color-surface);
   gap: 4px;
-  height: 22px;
-  padding: 0 8px;
+  min-height: 24px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 7px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
 }
 
-.pg-error-retry:hover {
-  color: var(--bad);
-  border-color: var(--bad);
+.pg-error-card .pg-error-retry:hover:not(:disabled) {
+  border: 0;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise-hover);
+  color: var(--color-ink);
 }
 
 .pg-error-msg {
-  color: var(--color-ink-2);
+  color: var(--color-muted);
   font-size: 12.5px;
   word-break: break-word;
   line-height: 1.55;
-  padding-left: 2px;
 }
 
 .pg-error {
@@ -1295,11 +1183,6 @@ video.pg-img {
   color: var(--color-muted);
 }
 
-.pg-pill-static:hover {
-  border-color: var(--color-line);
-  background: var(--color-canvas);
-}
-
 .pg-fig-gone {
   display: grid;
   place-items: center;
@@ -1362,42 +1245,46 @@ video.pg-img {
 
 /* ── 空态 ───────────────────────────────────────────────────────────────── */
 
+/* 空态：一枚钛白的章 + 一句话。不再配一段说明 —— 示例就在输入框上面，看一眼就懂。 */
 .pg-empty {
   display: grid;
   place-items: center;
   align-content: center;
-  gap: 6px;
+  gap: 14px;
   height: 100%;
-  padding: 24px;
+  padding: 24px 24px 48px;
   text-align: center;
 }
 
 .pg-empty-mark {
   display: grid;
   place-items: center;
-  width: 48px;
-  height: 48px;
-  margin-bottom: 10px;
-  border-radius: 14px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
+  width: 52px;
+  height: 52px;
+  border-radius: 16px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
 }
 
 .pg-empty-title {
   margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-  color: var(--color-ink);
+  font-size: 14px;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  color: var(--color-ink-2);
 }
 
 .pg-empty-sub {
   max-width: 46ch;
-  margin: 0;
-  color: var(--color-muted);
-  font-size: 12.5px;
+  margin: -8px 0 0;
+  color: var(--color-faint);
+  font-size: 12px;
   line-height: 1.6;
+}
+
+.pg-empty .btn {
+  margin-top: 2px;
 }
 
 /* ── 看大图 ─────────────────────────────────────────────────────────────── */
@@ -1645,39 +1532,37 @@ video.pg-img {
   gap: 8px;
 }
 
-/* 分段控件与号源那一组（.pg-seg）同族：暗槽 + 抬起来的滑块。 */
+/* 和顶上的页签（.ti-tabs）同一副：不垫灰槽，选中的那一格是一枚钛白键帽。 */
 .pg-art-tabs {
   display: inline-flex;
   flex: none;
   gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--seg-bg);
-  box-shadow: inset 0 0 0 1px var(--seg-line);
 }
 
 .pg-art-tab {
-  height: 24px;
+  height: 26px;
   padding: 0 12px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
   color: var(--color-muted);
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 500;
   transition:
     background 0.12s ease,
+    box-shadow 0.12s ease,
     color 0.12s ease;
 }
 
-.pg-art-tab:hover {
-  color: var(--color-ink-2);
+.pg-art-tab:hover:not([aria-selected="true"]) {
+  background: var(--ti-wash);
+  color: var(--color-ink);
 }
 
 .pg-art-tab[aria-selected="true"] {
   color: var(--color-ink);
-  background: var(--seg-on);
-  box-shadow: var(--seg-on-shadow);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
 }
 
 .pg-art-body {
@@ -1735,11 +1620,6 @@ video.pg-img {
   margin: 0;
 }
 
-.pg-art-waiting-sub {
-  color: var(--color-faint);
-  font-size: 11.5px;
-}
-
 /* ── 资产 ───────────────────────────────────────────────────────────────── */
 
 /* 一整面墙，没有左栏。底色用最暗的一档：图片是这一页唯一的内容，底越暗它们越亮。 */
@@ -1753,10 +1633,10 @@ video.pg-img {
 .pg-assets-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   flex: none;
   min-height: calc(var(--pg-top) + 54px);
-  padding: var(--pg-top) var(--pg-pad) 8px;
+  padding: var(--pg-top) var(--pg-pad) 4px;
 }
 
 .pg-assets-sub {
@@ -1767,7 +1647,14 @@ video.pg-img {
   color: var(--color-faint);
 }
 
-.pg-assets-head .pg-search {
+/* 「8 张图 · 20 MB」：一句背景信息，正文字体 + 等宽数字，压在最弱一档。 */
+.pg-assets-meta-badge {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--color-faint);
+}
+
+.pg-assets-head .ti-search {
   flex: none;
   width: min(260px, 30vw);
 }
