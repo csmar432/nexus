@@ -160,7 +160,8 @@ function check(client, group, name, cond, detail, ledger) {
 }
 
 const weatherFiles = {
-  "data/numbers.txt": "3\n5\n8\n13\n21\n",
+  // 结尾不留换行：Claude Code 的 Read 会给每一行配行号，末尾多一个换行就多出一行空的「6」，小模型常把它也加进去。
+  "data/numbers.txt": "3\n5\n8\n13\n21",
   "README.md": "# demo\n这是一个用来测试编码助手的小目录。\n",
   "src/greet.py": "def greet(name):\n    return 'hello ' + name\n",
 };
