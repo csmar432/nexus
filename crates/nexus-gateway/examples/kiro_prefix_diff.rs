@@ -103,6 +103,7 @@ fn main() {
         }
         return;
     }
+    let mut replay = nexus_gateway::kiro::cache::Replay::new();
     let mut prev: Option<Vec<String>> = None;
     let mut prev_chars = 0usize;
     for (i, f) in files.iter().enumerate() {
@@ -127,6 +128,13 @@ fn main() {
                 let _ = std::fs::create_dir_all(&out);
                 let _ = std::fs::write(format!("{out}/kiro-{i:03}.json"), kiro_body.to_string());
             }
+        }
+        if std::env::args().any(|a| a == "--predict") {
+            let hit = replay.next(&kiro_body, 20);
+            println!(
+                "#{i:02} 预测命中 {:.0}%（按每个请求隔 20 秒算）",
+                hit * 100.0
+            );
         }
         let seq = sequence(&kiro_body);
         let chars: usize = seq.iter().map(|s| s.chars().count()).sum();

@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod cache;
 mod eventstream;
 mod image;
 mod invoke;
@@ -28,7 +29,7 @@ mod invoke;
 /// （两轮 12 个不同话题：5/12 和更高），其余模型 12 次里一次都没见到；同一个请求再发一次通常就有内容。
 ///
 /// 客户端拿到空回答只能当成「模型没话说」：Claude Code 空转一轮，批量任务记一次失败。
-/// 所以在这里重发，一共最多这么多次（含第一次）；用完仍是空的，就把它当成上游故障报 502，
+/// 所以在这里重发，一共最多这么多次（含第一次）；用完仍是空的，就按「模型过载」报 529 并带 `Retry-After`，
 /// 让客户端按自己的重试策略处理，而不是交一个看起来成功的空回答。
 ///
 /// 次数怎么定的：每次尝试空的概率按 0.4 算，连着 n 次都空的概率是 0.4ⁿ——3 次还剩 6%
@@ -165,14 +166,11 @@ impl KiroUpstream {
         let (body, names) = build_body(request, &model, profile.as_deref());
         let thinking_on = thinking_dir(request).is_on();
         let tool_policy = tool_policy(request, &names);
-        let cache_prefix_tokens = estimate_cacheable_prefix(request);
-        let is_multi_turn = request
-            .messages
-            .iter()
-            .filter(|m| m.role == Role::User)
-            .count()
-            > 1
-            || request.messages.len() > 2;
+        // 缓存命中是预测出来的（Kiro 不报），见 `cache` 模块。预测在发请求之前算：
+        // 它只看「之前发过什么」，不能把这次请求自己算进去。
+        let cache_chain = cache::Chain::of(&body);
+        let cache_scope = cache::scope_of(&credential.label, &model);
+        let cache_hit = cache::predict(&cache_scope, &cache_chain);
         let payload = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
                 UpstreamKind::BadRequest,
@@ -267,7 +265,7 @@ impl KiroUpstream {
             completion.routed_model = Some(model);
             return Ok(completion);
         }
-        read_eventstream(
+        let done = read_eventstream(
             res,
             first,
             started,
@@ -276,11 +274,15 @@ impl KiroUpstream {
             tool_policy,
             model,
             thinking_on,
-            cache_prefix_tokens,
-            is_multi_turn,
+            cache_hit,
             on_delta,
         )
-        .await
+        .await?;
+        // 只有真的出了内容的请求才算「发过」：空回答 / 失败的请求不会让上游记住这条前缀。
+        if !is_empty_reply(&done) {
+            cache::remember(&cache_scope, &cache_chain);
+        }
+        Ok(done)
     }
 }
 
@@ -1078,23 +1080,6 @@ fn injected_system(
     }
 }
 
-/// 估算静态前缀（系统提示词 + 工具声明）包含的 Token 数，用于 Prompt Cache 遥测补偿
-fn estimate_cacheable_prefix(request: &ChatRequest) -> u32 {
-    let mut total = 0u32;
-    for m in &request.messages {
-        if m.role == Role::System {
-            total = total.saturating_add(estimate_tokens(&m.text));
-        }
-    }
-    for t in &request.tools {
-        total = total.saturating_add(estimate_tokens(&t.name));
-        total = total.saturating_add(estimate_tokens(&t.description));
-        let params = serde_json::to_string(&t.parameters).unwrap_or_default();
-        total = total.saturating_add(estimate_tokens(&params));
-    }
-    total
-}
-
 /// `tool_choice` 的替代说法。Kiro 没有这个字段，只能用提示词转达。
 ///
 /// 两条实测教训：
@@ -1624,8 +1609,8 @@ struct Collected {
     stray_line: String,
     stray_run: u32,
     stray_tripped: bool,
-    cache_prefix_tokens: u32,
-    is_multi_turn: bool,
+    /// 预测这次请求有多大比例的输入命中上游缓存（0.0~1.0），见 `cache` 模块。
+    cache_hit: f32,
 }
 
 /// 响应体是 JSON 还是 eventstream 帧。帧以 4 字节大端总长开头（首字节恒为 0），
@@ -1648,8 +1633,7 @@ async fn read_eventstream(
     tool_policy: ToolPolicy,
     model: String,
     thinking_on: bool,
-    cache_prefix_tokens: u32,
-    is_multi_turn: bool,
+    cache_hit: f32,
     on_delta: DeltaSink<'_>,
 ) -> Result<Completion, UpstreamError> {
     let mut buf = prefix;
@@ -1660,8 +1644,7 @@ async fn read_eventstream(
         tool_requirement: tool_policy.requirement,
         model,
         thinking_on,
-        cache_prefix_tokens,
-        is_multi_turn,
+        cache_hit,
         ..Collected::default()
     };
     let mut bad_frames = 0u32;
@@ -1738,6 +1721,27 @@ async fn read_eventstream(
     Ok(finish(c, started))
 }
 
+/// 把预测的缓存命中比例套进用量。上游自己报了缓存（`cacheReadInputTokens`）就一个字不动。
+///
+/// 总输入不变，只是把它拆成「命中缓存的」和「没命中的」两份，口径是 Anthropic 的
+/// （`input_tokens` 不含缓存读）：Claude Code 按三项相加算上下文占用，拆开不会让它多算或少算。
+/// 写缓存（`cache_write`）Kiro 不收费也不报，不预测，恒为 0。
+fn apply_predicted_cache(usage: &mut Usage, hit: f32) {
+    if usage.cache_read_tokens != 0 || usage.cache_write_tokens != 0 || hit <= 0.0 {
+        return;
+    }
+    let total = usage.input_tokens;
+    let read = ((total as f32) * hit.clamp(0.0, 1.0)).round() as u32;
+    // 至少留 1 个没命中的：当前这条消息永远是新的。
+    let read = read.min(total.saturating_sub(1));
+    if read == 0 {
+        return;
+    }
+    usage.cache_read_tokens = read;
+    usage.input_tokens = total - read;
+    usage.input_basis = InputBasis::ExcludesCache;
+}
+
 fn finish(c: Collected, started: Instant) -> Completion {
     let mut out = done(c.text, started);
     out.routed_model = Some(c.model);
@@ -1745,25 +1749,7 @@ fn finish(c: Collected, started: Instant) -> Completion {
     out.ttft_ms = c.ttft;
     if c.saw_token_usage {
         if let Some(mut usage) = c.usage {
-            if usage.cache_read_tokens == 0
-                && usage.cache_write_tokens == 0
-                && c.cache_prefix_tokens > 0
-            {
-                let prefix = c
-                    .cache_prefix_tokens
-                    .min(usage.input_tokens.saturating_sub(1));
-                if prefix > 0 {
-                    if c.is_multi_turn {
-                        usage.cache_read_tokens = prefix;
-                        usage.input_tokens = usage.input_tokens.saturating_sub(prefix);
-                        usage.input_basis = InputBasis::ExcludesCache;
-                    } else {
-                        usage.cache_write_tokens = prefix;
-                        usage.input_tokens = usage.input_tokens.saturating_sub(prefix);
-                        usage.input_basis = InputBasis::ExcludesCache;
-                    }
-                }
-            }
+            apply_predicted_cache(&mut usage, c.cache_hit);
             out.usage = usage;
             out.usage_measured = true;
         }
@@ -1772,20 +1758,7 @@ fn finish(c: Collected, started: Instant) -> Completion {
             input_tokens: input,
             ..out.usage
         };
-        if c.cache_prefix_tokens > 0 {
-            let prefix = c.cache_prefix_tokens.min(input.saturating_sub(1));
-            if prefix > 0 {
-                if c.is_multi_turn {
-                    usage.cache_read_tokens = prefix;
-                    usage.input_tokens = input.saturating_sub(prefix);
-                    usage.input_basis = InputBasis::ExcludesCache;
-                } else {
-                    usage.cache_write_tokens = prefix;
-                    usage.input_tokens = input.saturating_sub(prefix);
-                    usage.input_basis = InputBasis::ExcludesCache;
-                }
-            }
-        }
+        apply_predicted_cache(&mut usage, c.cache_hit);
         out.usage = usage;
         out.usage_measured = true;
     }
@@ -3084,6 +3057,43 @@ mod tests {
         assert_eq!(head.replace("2026-11-01", "2026-11-02"), next);
     }
 
+    /// 预测器看的是 `build_body` 真正的产物：一个会话一轮一轮长下去，第二轮起应该预测到绝大部分命中；
+    /// 同时间隔超过缓存寿命，或者换了工具，就必须是冷的。预测器和请求构造对不上的话，这里会一直是 0。
+    #[test]
+    fn the_predictor_follows_what_build_body_really_sends() {
+        let now = at((2026, 11, 1), (9, 0, 0));
+        let build =
+            |rounds: usize| build_body_at(&agent_turns(rounds), "claude-sonnet-4.5", None, now).0;
+        let mut memory = cache::Memory::default();
+        let t0 = std::time::Instant::now();
+        let first = cache::Chain::of(&build(3));
+        assert_eq!(
+            memory.predict(t0, "acct|m", &first),
+            0.0,
+            "第一个请求是冷的"
+        );
+        memory.remember(t0, "acct|m", &first);
+
+        let second = cache::Chain::of(&build(4));
+        let hit = memory.predict(t0 + Duration::from_secs(20), "acct|m", &second);
+        assert!(hit > 0.9, "绝大部分前缀是上一个请求发过的：{hit}");
+        assert_eq!(
+            memory.predict(t0 + Duration::from_secs(20 * 60), "acct|m", &second),
+            0.0,
+            "空闲 20 分钟，上游早就丢了"
+        );
+
+        // 工具变了：整条前缀都用不上（实测：全部改名后和冷请求一个价）。
+        let mut other_tools = agent_turns(4);
+        other_tools.tools.pop();
+        let changed =
+            cache::Chain::of(&build_body_at(&other_tools, "claude-sonnet-4.5", None, now).0);
+        assert_eq!(
+            memory.predict(t0 + Duration::from_secs(20), "acct|m", &changed),
+            0.0
+        );
+    }
+
     /// 对话每多一轮，之前发过的所有消息都得原样还在原位，缓存才用得上。
     #[test]
     fn earlier_messages_stay_put_as_the_conversation_grows() {
@@ -3740,9 +3750,13 @@ mod tests {
         assert!(!classify_kiro(524, "524").kind.blames_account());
     }
 
+    /// 每次一个新的账号标签。预测缓存的记忆在进程里只有一份、按（账号, 模型）分，
+    /// 测试要是共用一个标签，后跑的就会被先跑的「热」过（用量里凭空多出 cache_read），结果取决于调度顺序。
     fn probe_credential() -> Credential {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         Credential {
-            label: "ada".into(),
+            label: format!("ada-{}", NEXT.fetch_add(1, Ordering::Relaxed)),
             access_token: "kiro-test".into(),
             identity: crate::identity::DeviceIdentity::derived("kiro-test"),
         }
@@ -4093,8 +4107,74 @@ mod tests {
         assert_eq!(done.text, "from json");
     }
 
+    /// 第一问是一大段背景；`turns` 为 2 时是接在第一问和它的回答后面的第二问。
+    fn conversation(turns: usize) -> ChatRequest {
+        let mut messages = vec![Message::text(Role::User, "背景资料 ".repeat(300))];
+        if turns > 1 {
+            messages.push(Message::text(Role::Assistant, "PONG"));
+            messages.push(Message::text(Role::User, "接着问一个"));
+        }
+        ChatRequest {
+            model: "kiro-claude-sonnet-5".into(),
+            messages,
+            ..ChatRequest::default()
+        }
+    }
+
+    /// 接线：同一个账号连着发两轮，第二轮的用量里要有 cache_read（总数不变）；
+    /// 换一个账号发一样的内容是冷的——缓存是上游按账号维护的。
+    #[tokio::test]
+    async fn the_second_turn_reports_a_cache_read_and_another_account_does_not_get_it() {
+        let (upstream, _) = serve_sequence(vec![text_reply("PONG")]).await;
+        let account = probe_credential();
+        let first = upstream
+            .stream(&account, &conversation(1), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first.usage.cache_read_tokens, 0, "第一轮是冷的");
+
+        let second = upstream
+            .stream(&account, &conversation(2), &mut |_| {})
+            .await
+            .unwrap();
+        assert!(
+            second.usage.cache_read_tokens > 0,
+            "第二轮的前缀是上一轮发过的：{:?}",
+            second.usage
+        );
+        assert_eq!(
+            second.usage.total_input(),
+            first.usage.total_input(),
+            "拆出 cache_read 不改输入总数（两次上游报的占比一样）"
+        );
+
+        let stranger = upstream
+            .stream(&probe_credential(), &conversation(2), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(stranger.usage.cache_read_tokens, 0, "换账号就是冷的");
+    }
+
+    /// 一轮没出内容（五次都空回答）不算「发过」：上游没有处理它，下一轮不能被预测成热的。
+    #[tokio::test]
+    async fn a_turn_that_ended_in_an_error_is_not_remembered_as_sent() {
+        let mut bodies = vec![empty_reply(); EMPTY_REPLY_ATTEMPTS as usize];
+        bodies.push(text_reply("PONG"));
+        let (upstream, _) = serve_sequence(bodies).await;
+        let account = probe_credential();
+        upstream
+            .stream(&account, &conversation(1), &mut |_| {})
+            .await
+            .expect_err("五次都是空回答");
+        let next = upstream
+            .stream(&account, &conversation(2), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(next.usage.cache_read_tokens, 0);
+    }
+
     #[test]
-    fn multi_turn_with_static_prefix_compensates_cache_read_tokens() {
+    fn the_predicted_cache_share_splits_the_input_without_changing_its_total() {
         let started = Instant::now();
         let c = Collected {
             saw_token_usage: true,
@@ -4103,15 +4183,86 @@ mod tests {
                 output_tokens: 200,
                 ..Default::default()
             }),
-            cache_prefix_tokens: 6_000,
-            is_multi_turn: true,
+            cache_hit: 0.8,
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };
         let out = finish(c, started);
-        assert_eq!(out.usage.cache_read_tokens, 6_000);
-        assert_eq!(out.usage.input_tokens, 4_000);
+        assert_eq!(out.usage.cache_read_tokens, 8_000);
+        assert_eq!(out.usage.input_tokens, 2_000);
+        assert_eq!(out.usage.cache_write_tokens, 0, "Kiro 不报写缓存，不预测");
         assert_eq!(out.usage.input_basis, InputBasis::ExcludesCache);
+        // 拆开不改总数：Claude Code 按三项相加算上下文占用。
+        assert_eq!(out.usage.total_input(), 10_000);
+    }
+
+    #[test]
+    fn the_context_percentage_path_gets_the_same_split() {
+        // Kiro 通常只给上下文占比，输入 token 数是从占比反推的；这条路径和上面一样要拆。
+        let started = Instant::now();
+        let c = Collected {
+            context_input: Some(50_000),
+            cache_hit: 0.5,
+            model: "claude-sonnet-4.6".into(),
+            ..Collected::default()
+        };
+        let out = finish(c, started);
+        assert_eq!(out.usage.cache_read_tokens, 25_000);
+        assert_eq!(out.usage.input_tokens, 25_000);
+    }
+
+    #[test]
+    fn a_cold_request_reports_no_cache_and_the_current_message_is_never_a_hit() {
+        let started = Instant::now();
+        let cold = Collected {
+            context_input: Some(9_000),
+            cache_hit: 0.0,
+            model: "claude-sonnet-4.6".into(),
+            ..Collected::default()
+        };
+        let out = finish(cold, started);
+        assert_eq!(
+            (out.usage.input_tokens, out.usage.cache_read_tokens),
+            (9_000, 0)
+        );
+        // 预测到 100% 也要留下至少 1 个没命中的 token：当前这条消息永远是新的。
+        let all = Collected {
+            context_input: Some(9_000),
+            cache_hit: 1.0,
+            model: "claude-sonnet-4.6".into(),
+            ..Collected::default()
+        };
+        let out = finish(all, started);
+        assert_eq!(
+            (out.usage.input_tokens, out.usage.cache_read_tokens),
+            (1, 8_999)
+        );
+    }
+
+    #[test]
+    fn what_the_upstream_reports_is_never_overwritten() {
+        let started = Instant::now();
+        let c = Collected {
+            saw_token_usage: true,
+            usage: Some(Usage {
+                input_tokens: 500,
+                cache_read_tokens: 9_000,
+                cache_write_tokens: 100,
+                ..Default::default()
+            }),
+            cache_hit: 0.9,
+            model: "claude-sonnet-4.6".into(),
+            ..Collected::default()
+        };
+        let out = finish(c, started);
+        assert_eq!(
+            (
+                out.usage.input_tokens,
+                out.usage.cache_read_tokens,
+                out.usage.cache_write_tokens
+            ),
+            (500, 9_000, 100)
+        );
     }
 
     #[test]
