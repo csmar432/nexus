@@ -6,7 +6,7 @@
 // 网关是共享的，别人的批量任务可能正在用同一个号池。账本核对只看本脚本用到的模型。
 //
 //   node scripts/e2e/wire.mjs                 # 全部
-//   node scripts/e2e/wire.mjs --only models   # models | depth | errors
+//   node scripts/e2e/wire.mjs --only models   # models | depth | errors | cache
 //   node scripts/e2e/wire.mjs --fast          # 模型覆盖只测每个系列的代表
 //
 // 需要 Node 22（见 apps/desktop 的 vitest 说明；这里只用到 fetch，Node 20+ 也行）。
@@ -377,6 +377,58 @@ if (want("errors")) {
     const r = await http("/healthz", { timeoutMs: 5000 });
     const next = await call("anthropic", M);
     report.add("errors", "客户端中途断开后，网关仍可用", r.status === 200 && next.status === 200, `healthz ${r.status} · 下一个请求 ${next.status} ${next.ms} ms`);
+  }
+}
+
+// ======================================================================
+// D. 提示词缓存：Kiro 不报缓存，网关按实测的规则预测（crates/nexus-gateway/src/kiro/cache.rs）。
+//    这里核对预测接上了线：同一个会话的后几轮要报出 cache_read，开头改一个字就是冷的，账本记的
+//    和客户端看到的是同一组数。「空闲 5 分钟失效」要等太久，只在单元测试里测。
+//    gpt 系列的上游缓存按会话号路由，会话号是网关从开场白推出来的（inbound::parse::conversation_key），
+//    它要是跨轮不稳，这里第二轮就会是冷的。
+// ======================================================================
+if (want("cache")) {
+  console.log("\nD. 提示词缓存（预测）");
+  const startId = ledgerMaxId();
+  const models = ["kiro/kiro-claude-haiku-4.5", "kiro/kiro-gpt-5.6-luna"].filter((m) => allKiro.includes(m));
+  for (const model of models) {
+    // 每次跑都换一份内容：上一次跑留下的缓存不能让这次的第一轮变热。
+    const salt = Math.random().toString(36).slice(2, 10);
+    const log = (title) =>
+      `${title}\n${Array.from({ length: 300 }, (_, i) => `记录 ${salt}-${i}：设备 D${(i * 7919) % 1000} 状态 ${["正常", "告警", "离线", "恢复"][i % 4]}。`).join("\n")}`;
+    const ask = (...messages) => call("anthropic", model, { max_tokens: 20, messages });
+    // Anthropic 口径：input_tokens 只算没命中的，总输入 = 三项相加。
+    const share = (r) => {
+      const u = r.json?.usage ?? {};
+      const read = u.cache_read_input_tokens ?? 0;
+      const total = (u.input_tokens ?? 0) + read + (u.cache_creation_input_tokens ?? 0);
+      return { read, total, pct: total ? read / total : 0 };
+    };
+    const show = (r) => (r.status === 200 ? (({ read, total, pct }) => `读 ${read}/${total}（${Math.round(pct * 100)}%）`)(share(r)) : errText(r));
+
+    const q1 = { role: "user", content: `${log("下面是一份设备日志，请记住。")}\n\n只回答：收到` };
+    const r1 = await ask(q1);
+    const a1 = { role: "assistant", content: (r1.status === 200 && dialects.anthropic.text(r1.json).trim()) || "收到" };
+    const r2 = await ask(q1, a1, { role: "user", content: "第二个问题：只回答：好" });
+    const r3 = await ask(q1, a1, { role: "user", content: "第三个问题：只回答：行" });
+    // 第一条消息里改一个标点：这条和它后面的全部不命中，只剩网关自己写的开头。
+    const edited = { role: "user", content: `${log("下面是一份设备日志，请记住！")}\n\n只回答：收到` };
+    const r4 = await ask(edited, a1, { role: "user", content: "第四个问题：只回答：好" });
+
+    const bare = model.replace(/^kiro\//, "");
+    report.add("cache", `${bare}：第一轮是冷的`, r1.status === 200 && share(r1).read === 0, show(r1));
+    report.add("cache", `${bare}：对话长一轮，之前发过的绝大部分命中（>60%）`, r2.status === 200 && share(r2).pct > 0.6, show(r2));
+    report.add("cache", `${bare}：同一段历史换个新问题，照样命中（>60%）`, r3.status === 200 && share(r3).pct > 0.6, show(r3));
+    report.add("cache", `${bare}：开头改一个字，不再命中（<20%）`, r4.status === 200 && share(r4).pct < 0.2, show(r4));
+    const sums = [r1, r2, r3, r4].every((r) => r.status === 200 && share(r).total > 0);
+    report.add("cache", `${bare}：拆出缓存不改输入总数（四轮总数同一量级）`, sums && share(r2).total > share(r1).total * 0.9 && share(r2).total < share(r1).total * 1.3, [r1, r2, r3, r4].map((r) => share(r).total).join(" / "));
+  }
+  // 账本里记的就是客户端看到的：每个模型至少有两行带 cache_read，第一行是 0。
+  const rows = ledgerSince(startId, models);
+  for (const model of models) {
+    const mine = rows.filter((x) => x.model === model && x.ok);
+    const warm = mine.filter((x) => x.cache_read > 0).length;
+    report.add("cache", `账本：${model.replace(/^kiro\//, "")} 的第一行 cache_read=0，之后有命中的行`, mine.length >= 4 && mine[0].cache_read === 0 && warm >= 2, `${mine.length} 行 · cache_read=${mine.map((x) => x.cache_read).join("/")}`);
   }
 }
 
