@@ -190,7 +190,7 @@ async function scenarios(client) {
   // ---- 2. files：读文件 ----
   if (wantGroup("files")) {
     const cwd = sandbox(`${tag}-read`, weatherFiles);
-    const x = await exec(client, "读取 data/numbers.txt，把里面的数字加起来，只回答总和。", { cwd, name: `${tag}-read-sum`, tools: tools.read });
+    const x = await exec(client, "读取 data/numbers.txt。文件每行一个数；读文件的工具可能会在每行前面加行号，行号不是数据，不要算。把这些数加起来，只回答总和。", { cwd, name: `${tag}-read-sum`, tools: tools.read });
     check(client, "files", "读文件并计算（3+5+8+13+21=50）", x.p.ok && /\b50\b/.test(x.p.text), JSON.stringify(x.p.text.slice(0, 60)) + ` · ${x.r.ms} ms`, x.ledger);
   }
 

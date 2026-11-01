@@ -296,6 +296,11 @@ impl Upstream for KiroUpstream {
     }
 }
 
+/// 上游给「没有可展示推理」时的占位：整条推理事件的正文就是一个省略号。
+fn is_reasoning_placeholder(piece: &str) -> bool {
+    matches!(piece.trim(), "..." | "…")
+}
+
 /// 一轮跑完却什么都没产出：没有正文、思考（含加密思考）、工具调用。
 /// 只认正常收尾（`Stop`）：上游明说因为长度或内容过滤而停的，重发也一样，不算这一类。
 fn is_empty_reply(done: &Completion) -> bool {
@@ -1581,6 +1586,8 @@ struct Collected {
     model: String,
     thinking_signature: Option<String>,
     redacted: Option<String>,
+    /// 这一轮里已经收到过有内容的推理文字。占位的 "..." 只在它之前才当占位丢掉。
+    reasoning_seen: bool,
     stray_line: String,
     stray_run: u32,
     stray_tripped: bool,
@@ -2039,10 +2046,16 @@ fn handle_event(ev: &Event, c: &mut Collected, started: Instant, on_delta: Delta
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
-                if c.thinking_on {
-                    emit_thinking(c, piece, started, on_delta);
+                if !c.reasoning_seen && is_reasoning_placeholder(piece) {
+                    // gpt-5.6 系列在答案之后补一个正文只有 "..." 的推理事件。没有信息，
+                    // 露出去的后果是「50...」，或者答案后面多出一个思考块、无界面模式取到空串。
                 } else {
-                    emit_text(c, piece, started, on_delta);
+                    c.reasoning_seen = true;
+                    if c.thinking_on {
+                        emit_thinking(c, piece, started, on_delta);
+                    } else {
+                        emit_text(c, piece, started, on_delta);
+                    }
                 }
             }
             if let Some(redacted) = body
@@ -3753,6 +3766,79 @@ mod tests {
         assert!(!sent
             .iter()
             .any(|d| matches!(d, Delta::Text(t) if t == "late")));
+    }
+
+    /// gpt-5.6 系列在答案之后会补一个 reasoningContentEvent，正文只是占位的 "..."，外加一个续接用的签名。
+    /// 思考没开时它被当成正文接在答案后面（"50..."）；思考开着时成了答案后面多出来的一个思考块，
+    /// Claude Code 的无界面模式取「最后一条」，结果就成了空串。占位没有信息，不该露给客户端。
+    #[test]
+    fn a_placeholder_reasoning_event_is_not_shown_as_text_or_thinking() {
+        for thinking_on in [false, true] {
+            let started = Instant::now();
+            let mut c = Collected {
+                thinking_on,
+                ..Collected::default()
+            };
+            let mut deltas = Vec::new();
+            let mut buf = frame(Some("assistantResponseEvent"), br#"{"content":"50"}"#);
+            buf.extend(frame(
+                Some("reasoningContentEvent"),
+                br#"{"text":"...","signature":"sig-1"}"#,
+            ));
+            let mut off = 0;
+            while let Some((n, ev)) = next_event(&buf[off..]) {
+                off += n;
+                handle_event(&ev, &mut c, started, &mut |d| deltas.push(d));
+            }
+            flush_hold(&mut c, started, &mut |d| deltas.push(d), true);
+            assert_eq!(c.text, "50", "thinking_on={thinking_on}");
+            assert_eq!(c.thinking, "", "thinking_on={thinking_on}");
+            assert!(
+                !deltas.iter().any(|d| matches!(d, Delta::Thinking(_))
+                    || matches!(d, Delta::Text(t) if t.contains('.'))),
+                "占位不该作为思考或正文发出去：{deltas:?}"
+            );
+            // 签名照旧记下：它是上游的续接凭据，不是正文。
+            assert_eq!(c.thinking_signature.as_deref(), Some("sig-1"));
+        }
+    }
+
+    #[test]
+    fn an_ellipsis_in_real_reasoning_is_kept() {
+        let started = Instant::now();
+        let mut c = Collected {
+            thinking_on: true,
+            ..Collected::default()
+        };
+        let mut deltas = Vec::new();
+        let reasoning = |text: &str| {
+            frame(
+                Some("reasoningContentEvent"),
+                json!({ "text": text }).to_string().as_bytes(),
+            )
+        };
+        let mut buf = reasoning("先看第一步");
+        buf.extend(reasoning("..."));
+        buf.extend(reasoning("再看第二步"));
+        let mut off = 0;
+        while let Some((n, ev)) = next_event(&buf[off..]) {
+            off += n;
+            handle_event(&ev, &mut c, started, &mut |d| deltas.push(d));
+        }
+        assert_eq!(c.thinking, "先看第一步...再看第二步");
+    }
+
+    #[test]
+    fn a_reply_that_is_only_the_placeholder_is_an_empty_reply() {
+        let started = Instant::now();
+        let mut c = Collected::default();
+        let buf = frame(Some("reasoningContentEvent"), br#"{"text":"..."}"#);
+        let mut off = 0;
+        while let Some((n, ev)) = next_event(&buf[off..]) {
+            off += n;
+            handle_event(&ev, &mut c, started, &mut |_| {});
+        }
+        assert!(is_empty_reply(&finish(c, started)));
     }
 
     #[test]
