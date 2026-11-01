@@ -106,6 +106,25 @@ impl ChannelGate for MeshGate {
     }
 }
 
+/// 一条消息（或一条工具结果）的 `content`。没有图就是字符串，有图就是 OpenAI 的内容块数组：
+/// 出借方的解析器认这种写法，图跟着各自的消息 / 工具结果走。
+fn content_with_images(text: &str, images: &[crate::normalized::ImageInput]) -> serde_json::Value {
+    if images.is_empty() {
+        return serde_json::Value::String(text.to_string());
+    }
+    let mut parts = Vec::with_capacity(images.len() + 1);
+    if !text.is_empty() {
+        parts.push(serde_json::json!({ "type": "text", "text": text }));
+    }
+    for img in images {
+        parts.push(serde_json::json!({
+            "type": "image_url",
+            "image_url": { "url": format!("data:{};base64,{}", img.mime_type, img.data) },
+        }));
+    }
+    serde_json::Value::Array(parts)
+}
+
 pub fn serialize_chat_request_to_mesh_payload(
     request: &ChatRequest,
     model: &str,
@@ -122,7 +141,7 @@ pub fn serialize_chat_request_to_mesh_payload(
             crate::normalized::Role::User => {
                 messages_json.push(serde_json::json!({
                     "role": "user",
-                    "content": m.text,
+                    "content": content_with_images(&m.text, &m.images),
                 }));
             }
             crate::normalized::Role::Assistant => {
@@ -155,13 +174,13 @@ pub fn serialize_chat_request_to_mesh_payload(
                             "role": "tool",
                             "tool_call_id": r.tool_call_id,
                             "name": r.tool_name,
-                            "content": r.text,
+                            "content": content_with_images(&r.text, &r.images),
                         }));
                     }
                 } else {
                     messages_json.push(serde_json::json!({
                         "role": "tool",
-                        "content": m.text,
+                        "content": content_with_images(&m.text, &m.images),
                     }));
                 }
             }
@@ -905,6 +924,46 @@ mod tests {
         );
     }
 
+    /// 整条链路上的回归：使用方请求里的图，经协调服务器和端到端加密，到出借方钩子手里还在。
+    /// 以前序列化只带文字，用户在 Claude Code 里贴的截图悄悄消失，出借方的模型对着空气作答，没有任何报错。
+    #[tokio::test]
+    async fn an_image_in_the_request_reaches_the_lender_through_the_encrypted_hop() {
+        use crate::inbound::{parse::parse_request, Dialect};
+        let seen_payload = Arc::new(std::sync::Mutex::new(String::new()));
+        let seen = Arc::clone(&seen_payload);
+        let hook: MeshInvokeHook = Arc::new(move |_c, _m, payload, tx, stream_id| {
+            let seen = Arc::clone(&seen);
+            Box::pin(async move {
+                *seen.lock().unwrap() = payload;
+                let _ = tx.send(delta(stream_id, "红色")).await;
+                let _ = tx.send(frame_finish(stream_id)).await;
+                Ok(())
+            })
+        });
+        let n = net(hook).await;
+        let mut request = remote_request();
+        request.messages[0].images = vec![crate::normalized::ImageInput {
+            data: "iVBORw0KGgo=".into(),
+            mime_type: "image/png".into(),
+        }];
+        let mut sink = |_d: Delta| {};
+        let done = n
+            .upstream
+            .stream(&cred(), &request, &mut sink)
+            .await
+            .expect("带图的请求应当成功");
+        assert_eq!(done.text, "红色");
+
+        // 用出借方自己的解析器读它收到的请求体：图要原样在。
+        let payload: serde_json::Value =
+            serde_json::from_str(&seen_payload.lock().unwrap()).unwrap();
+        let lender_view = parse_request(Dialect::OpenAiChat, &payload, None)
+            .expect("出借方必须能解析")
+            .request;
+        assert_eq!(lender_view.messages[0].images, request.messages[0].images);
+        assert_eq!(lender_view.messages[0].text, request.messages[0].text);
+    }
+
     #[tokio::test]
     async fn an_error_from_the_lender_is_an_error_not_a_truncated_success() {
         let hook: MeshInvokeHook = Arc::new(|_c, _m, _p, tx, stream_id| {
@@ -1076,6 +1135,66 @@ mod tests {
         }
         assert_eq!(invoke_error("出借节点当前离线，无法中继推理").status, 503);
         assert_eq!(invoke_error("请重新配对").status, 502);
+    }
+
+    /// 发给出借方的请求体要能被出借方原样解析回来：图是用户给模型的输入，丢了模型就对着空气作答，
+    /// 而且没有任何报错。用出借方自己的解析器往回读，两头对得上才算数。
+    #[test]
+    fn images_survive_the_trip_to_the_lender() {
+        use crate::inbound::{parse::parse_request, Dialect};
+        use crate::normalized::{ImageInput, Message, Role, ToolResult};
+
+        let shot = |data: &str| ImageInput {
+            data: data.to_string(),
+            mime_type: "image/png".to_string(),
+        };
+        let mut user = Message::text(Role::User, "这张图是什么颜色？");
+        user.images = vec![shot("AAAA"), shot("BBBB")];
+        let mut asked = Message::text(Role::Assistant, "");
+        asked.tool_calls = vec![crate::normalized::ToolCall {
+            id: "call_1".into(),
+            name: "screenshot".into(),
+            arguments: "{}".into(),
+        }];
+        let mut tool = Message::text(Role::Tool, "");
+        tool.tool_results = vec![ToolResult {
+            tool_call_id: "call_1".into(),
+            tool_name: "screenshot".into(),
+            text: "已截图".into(),
+            is_error: false,
+            images: vec![shot("CCCC")],
+        }];
+        tool.images = vec![shot("CCCC")];
+        let req = ChatRequest {
+            model: "x".into(),
+            messages: vec![user, asked, tool],
+            ..Default::default()
+        };
+
+        let payload = serialize_chat_request_to_mesh_payload(&req, "kiro-claude-sonnet-5");
+        let back = parse_request(Dialect::OpenAiChat, &payload, None)
+            .expect("出借方必须能解析这份请求体")
+            .request;
+
+        assert_eq!(back.messages[0].text, "这张图是什么颜色？");
+        assert_eq!(back.messages[0].images, vec![shot("AAAA"), shot("BBBB")]);
+        let result = &back.messages[2].tool_results[0];
+        assert_eq!(result.text, "已截图");
+        assert_eq!(result.images, vec![shot("CCCC")]);
+    }
+
+    #[test]
+    fn plain_text_messages_stay_plain_strings() {
+        // 没有图的消息继续发字符串：老版本的出借方、以及按字符串读 content 的地方都不用改。
+        let req = ChatRequest {
+            messages: vec![crate::normalized::Message::text(
+                crate::normalized::Role::User,
+                "hi",
+            )],
+            ..Default::default()
+        };
+        let payload = serialize_chat_request_to_mesh_payload(&req, "m");
+        assert_eq!(payload["messages"][0]["content"], "hi");
     }
 
     #[tokio::test]
