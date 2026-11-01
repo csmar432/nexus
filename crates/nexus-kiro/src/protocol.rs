@@ -260,9 +260,17 @@ pub fn upstream_model(model: &str) -> String {
     bare
 }
 
-/// 1M 上下文的型号。`contextUsageEvent` 只给百分比，漏配会把进度条缩小五倍。
+/// 上下文窗口。`contextUsageEvent` 只给百分比，换算成 token 要乘上它除的那个窗口，配错就是整体偏几倍：
+/// 1M 的型号漏配会把进度条缩小五倍。
+///
+/// gpt-5.6 是 986,000，不是 OpenAI 公开的 272k 输入上限：上游 `ListAvailableModels` 给的 `maxInputTokens`
+/// 是 986000，2026-11-01 又拿真请求标定过——同一个号发 8k 和 48k 个 `" hello"`（每个 1 个 token），
+/// 两次百分比之差对应 40k token，算出来 985,704～986,000。按 272k 算的话，gpt-5.6 的输入 token 少报 3.6 倍。
 pub fn context_window(model: &str) -> u32 {
     let mapped = upstream_model(model).to_ascii_lowercase();
+    if mapped.starts_with("gpt-5.6") {
+        return 986_000;
+    }
     if mapped.starts_with("gpt") {
         return 272_000;
     }
@@ -575,7 +583,15 @@ mod tests {
         assert_eq!(upstream_model("kiro-gpt-5.6-sol"), "gpt-5.6-sol");
         assert_eq!(context_window("kiro-claude-opus-5.5"), 1_000_000);
         assert_eq!(context_window("kiro-claude-opus-4.7"), 1_000_000);
-        assert_eq!(context_window("kiro-gpt-5.6-luna"), 272_000);
+        for tier in ["sol", "terra", "luna"] {
+            assert_eq!(
+                context_window(&format!("kiro-gpt-5.6-{tier}")),
+                986_000,
+                "上游 maxInputTokens 与实测标定都是 986000"
+            );
+        }
+        // 没标定过的 gpt 仍按旧的 272k，不借 5.6 的值。
+        assert_eq!(context_window("kiro/gpt-5.5"), 272_000);
         assert_eq!(context_window("kiro-claude-haiku-4.5"), 200_000);
         assert!(wants_thinking("kiro-claude-opus-5.5-thinking"));
         assert!(!wants_thinking("kiro-claude-opus-5.5"));
