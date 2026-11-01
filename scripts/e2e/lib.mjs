@@ -174,7 +174,7 @@ export function ledgerMaxId() {
 export function ledgerSince(afterId, models) {
   const list = models.map((m) => `'${m.replace(/'/g, "''")}'`).join(",");
   return sqlite(
-    `select id, channel, model, routed, dialect, ok, status, kind, input_tokens, output_tokens, duration_ms
+    `select id, channel, account, model, routed, dialect, ok, status, kind, input_tokens, output_tokens, duration_ms
        from gateway_requests where id > ${Number(afterId)} and model in (${list}) order by id`,
   );
 }

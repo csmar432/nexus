@@ -30,6 +30,15 @@ pub struct Ledger {
     db: Arc<Db>,
 }
 
+/// 账本里 `dialect` 一栏记「这是别的设备借这台机器的号跑的请求」。
+pub const DIALECT_MESH: &str = "mesh";
+
+/// 出借出去的一次请求怎么收的尾。
+pub enum LentOutcome<'a> {
+    Served(&'a crate::normalized::Completion),
+    Failed(&'a crate::error::UpstreamError),
+}
+
 /// 一次请求的结果。字段都是借用：记账在响应发完之后，不值得为它再 clone 一遍。
 pub struct RequestRecord<'a> {
     /// 走的哪条通道（`cursor` / `chatgpt` / `grok` / `kiro`）。
@@ -87,6 +96,57 @@ impl Ledger {
     /// 记一行。失败只 warn：账本是给人看的，不该反过来影响请求。
     pub fn record(&self, r: RequestRecord<'_>) {
         self.record_at(now_ms(), r);
+    }
+
+    /// 记一次**出借**给别的设备的请求（Mesh 对端借这台机器的号跑的）。
+    ///
+    /// 这些请求花的是这台机器自己的号的额度，却从不经过网关的 HTTP 入口，以前账本里一行都没有：
+    /// 出借方在「概览」里看不到别人用掉了多少，号的额度莫名其妙往下掉。`dialect` 记成 `mesh`，
+    /// 和自己的请求区分得开；渠道 / 账号 / 模型照实记，所以按通道、按账号的合计里都算得上。
+    pub fn record_lent(
+        &self,
+        channel: &str,
+        account: &str,
+        model: &str,
+        outcome: LentOutcome<'_>,
+        duration_ms: u64,
+    ) {
+        let bare = model.strip_prefix(&format!("{channel}/")).unwrap_or(model);
+        let model = format!("{channel}/{bare}");
+        let (ok, status, kind, usage, measured, routed, ttft_ms) = match outcome {
+            LentOutcome::Served(c) => (
+                true,
+                200,
+                None,
+                c.usage,
+                c.usage_measured,
+                c.routed_model.as_deref(),
+                c.ttft_ms,
+            ),
+            LentOutcome::Failed(e) => (
+                false,
+                e.status,
+                Some(e.kind.as_str()),
+                Usage::default(),
+                false,
+                None,
+                None,
+            ),
+        };
+        self.record(RequestRecord {
+            channel,
+            account,
+            model: &model,
+            routed,
+            dialect: DIALECT_MESH,
+            ok,
+            status,
+            kind,
+            usage,
+            usage_measured: measured,
+            ttft_ms,
+            duration_ms,
+        });
     }
 
     fn record_at(&self, at_ms: i64, r: RequestRecord<'_>) {
@@ -285,7 +345,7 @@ impl Ledger {
             let recent = {
                 let mut stmt = c.prepare(
                     "SELECT at_ms, account, model, routed, ok, status, kind,
-                            input_tokens, output_tokens, ttft_ms, duration_ms, channel
+                            input_tokens, output_tokens, ttft_ms, duration_ms, channel, dialect
                      FROM gateway_requests WHERE 1 = 1 ORDER BY id DESC LIMIT 8",
                 )?;
                 let rows = stmt.query_map([], |r| {
@@ -303,6 +363,7 @@ impl Ledger {
                         ttft_ms: r.get(9)?,
                         duration_ms: r.get(10)?,
                         channel: r.get(11)?,
+                        dialect: r.get(12)?,
                     })
                 })?;
                 rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -445,6 +506,8 @@ pub struct RecentRequest {
     pub ttft_ms: Option<i64>,
     pub duration_ms: i64,
     pub channel: String,
+    /// 请求用的协议（`openai` / `anthropic` / `responses`）；别的设备借这台机器的号跑的是 `mesh`。
+    pub dialect: String,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -695,5 +758,103 @@ mod tests {
         assert_eq!(totals[0].name, "plus@example.com");
         assert_eq!(totals[0].tokens, 120);
         assert!(l.channel_account_totals("grok", 90).unwrap().is_empty());
+    }
+
+    fn served(text: &str) -> crate::normalized::Completion {
+        crate::normalized::Completion {
+            text: text.into(),
+            thinking: String::new(),
+            tool_calls: vec![],
+            finish_reason: crate::normalized::FinishReason::Stop,
+            usage: Usage {
+                input_tokens: 1200,
+                output_tokens: 34,
+                ..Default::default()
+            },
+            usage_measured: true,
+            routed_model: Some("claude-haiku-4.5".into()),
+            ttft_ms: Some(800),
+            turn_ms: 2100,
+            raw_response: None,
+            thinking_signature: None,
+            redacted_thinking: None,
+        }
+    }
+
+    /// 别的设备借这台机器的号跑的请求，要和自己的请求一样出现在「概览」读的合计里，
+    /// 而且认得出是借出去的：以前这类请求一行都不记，号的额度莫名其妙往下掉。
+    #[test]
+    fn requests_lent_to_other_devices_show_up_in_the_totals_and_are_marked() {
+        let l = ledger();
+        l.record(ok_record("me@x.com", "kiro/own", 100, 10));
+        let done = served("好");
+        l.record_lent(
+            "kiro",
+            "Pool@X.com",
+            "kiro-claude-haiku-4.5",
+            LentOutcome::Served(&done),
+            2100,
+        );
+        // 对端带了通道前缀的写法也归一成同一个名字。
+        l.record_lent(
+            "kiro",
+            "pool@x.com",
+            "kiro/kiro-claude-haiku-4.5",
+            LentOutcome::Served(&done),
+            1900,
+        );
+        let boom =
+            crate::error::UpstreamError::new(crate::error::UpstreamKind::Quota, 402, "额度用完");
+        l.record_lent(
+            "kiro",
+            "pool@x.com",
+            "kiro-claude-haiku-4.5",
+            LentOutcome::Failed(&boom),
+            300,
+        );
+
+        let s = l.summary(1, 0).unwrap();
+        let pool = s
+            .by_account
+            .iter()
+            .find(|a| a.name == "pool@x.com")
+            .expect("借出的请求算在号头上");
+        assert_eq!(pool.calls, 3);
+        assert_eq!(pool.errors, 1);
+        assert_eq!(pool.tokens, 2 * (1200 + 34));
+        // 自己的那条记在 cursor 通道（夹具里写的），借出的 3 条记在它们真正用的 kiro 通道。
+        assert_eq!(
+            s.by_channel
+                .iter()
+                .find(|c| c.name == "kiro")
+                .unwrap()
+                .calls,
+            3
+        );
+        assert_eq!(
+            s.by_channel
+                .iter()
+                .find(|c| c.name == "cursor")
+                .unwrap()
+                .calls,
+            1
+        );
+
+        let lent: Vec<_> = s
+            .recent
+            .iter()
+            .filter(|r| r.dialect == DIALECT_MESH)
+            .collect();
+        assert_eq!(lent.len(), 3, "借出的请求认得出来");
+        assert!(
+            lent.iter().all(|r| r.model == "kiro/kiro-claude-haiku-4.5"),
+            "{:?}",
+            lent.iter().map(|r| &r.model).collect::<Vec<_>>()
+        );
+        let failed = lent.iter().find(|r| !r.ok).unwrap();
+        assert_eq!(
+            (failed.status, failed.kind.as_deref()),
+            (402, Some("quota"))
+        );
     }
 }

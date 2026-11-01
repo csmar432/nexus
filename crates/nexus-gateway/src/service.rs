@@ -512,6 +512,7 @@ impl GatewayService {
         // provider 通道（用户自己的 API Key，含领到的 OpenAI 赠送额度）也要能经 Mesh 出借。
         let provider_lane_hook = provider_lane.clone();
         let db_hook = db.clone();
+        let ledger_hook = ledger.clone();
         let mesh_invoke_hook: nexus_mesh::tunnel::client::MeshInvokeHook = Arc::new(
             move |channel_id, model, payload_json, outbound_tx, stream_id| {
                 let claude = claude_srv.clone();
@@ -525,6 +526,7 @@ impl GatewayService {
                 let lanes_map = channel_lanes_map.clone();
                 let provider_lane = provider_lane_hook.clone();
                 let db = db_hook.clone();
+                let ledger = ledger_hook.clone();
 
                 Box::pin(async move {
                     let run_impl = async {
@@ -680,7 +682,19 @@ impl GatewayService {
                                 }
                             };
 
+                            let started = std::time::Instant::now();
                             let result = upstream.stream(&cred, &chat_req, &mut sink).await;
+                            // 借出去的请求花的是这台机器自己的号的额度：照实记进账本，出借方才看得到别人用了多少。
+                            ledger.record_lent(
+                                &channel_id,
+                                &cred.label,
+                                &effective_model,
+                                match &result {
+                                    Ok(done) => crate::ledger::LentOutcome::Served(done),
+                                    Err(e) => crate::ledger::LentOutcome::Failed(e),
+                                },
+                                started.elapsed().as_millis() as u64,
+                            );
                             match &result {
                                 Ok(res) => {
                                     lane.report(

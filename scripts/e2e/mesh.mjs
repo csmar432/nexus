@@ -502,16 +502,21 @@ if (want("ledger")) {
   const model = "kiro-gpt-5.6-luna";
   if (info.models.includes(model)) {
     const before = ledgerMaxId();
-    const r = await one(chat(model, [user(PING)]), { model, timeout: 150 });
-    await sleep(1500);
-    const rows = ledgerSince(before, [`kiro/${model}`]);
-    if (!r.ok) note("ledger", "出借的请求会不会进出借方的账本", `这次调用没成功，无法判断：${errText(r)}`);
-    else
-      note(
-        "ledger",
-        "出借的请求会不会进出借方的账本",
-        rows.length ? `会：${rows.length} 行` : "不会：出借了 1 次，账本里没有对应的行（出借方在「概览」里看不到别人用掉的量）",
-      );
+    await scenario("ledger", "出借的请求记进出借方的账本（dialect=mesh）；被授权拦下的不记", async () => {
+      const r = await one(chat(model, [user(PING)]), { model, timeout: 150 });
+      need(r.ok, `这次调用没成功，无法判断：${errText(r)}`);
+      // 再来一次必然失败的：用一个出借方没开放的模型，在授权那一步就被拒，不会走到上游，也就不该有账本行。
+      await one(chat("kiro-claude-not-shared-probe", [user(PING)]), { model: "kiro-claude-not-shared-probe", channel: "kiro", timeout: 60 });
+      await sleep(1500);
+      const rows = ledgerSince(before, [`kiro/${model}`]);
+      need(rows.length === 1, `出借了 1 次，账本里有 ${rows.length} 行`);
+      const row = rows[0];
+      need(row.dialect === "mesh", `dialect=${row.dialect}（要能和自己的请求区分开）`);
+      need(row.ok === 1 && row.status === 200 && row.channel === "kiro", JSON.stringify(row));
+      need(row.input_tokens > 0 && row.output_tokens >= 0, `没有用量：${JSON.stringify(row)}`);
+      need(ledgerSince(before, ["kiro/kiro-claude-not-shared-probe"]).length === 0, "被拒绝的请求没到上游，不该进账本");
+      return `1 行：${row.model} · ${row.account.slice(0, 6)}*** · ${row.input_tokens}+${row.output_tokens} tokens · ${row.duration_ms} ms`;
+    });
   }
 }
 
