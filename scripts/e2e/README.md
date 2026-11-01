@@ -5,7 +5,7 @@
 
 | 脚本 | 测什么 |
 |---|---|
-| `wire.mjs` | 三种线协议（Anthropic Messages / OpenAI Chat / OpenAI Responses）× Kiro 全部模型 × 流式与非流式；工具调用往返、多轮、看图、错误路径；`cache` 组核对 Kiro 缓存预测（haiku 与 gpt-5.6：对话长一轮要报出 cache_read、开头改一字回到冷、账本与客户端一致） |
+| `wire.mjs` | 三种线协议（Anthropic Messages / OpenAI Chat / OpenAI Responses）× Kiro 全部模型 × 流式与非流式；工具调用往返、多轮、看图、错误路径；`cache` 组核对 Kiro 缓存预测（haiku 与 gpt-5.6：对话长一轮要报出大部分 cache_read、开头改一字回到基本冷、账本与客户端一致） |
 | `clients.mjs` | 四个真实的编码客户端（Claude Code / Codex / Pi / DeepSeek Harness）经本机网关打到 Kiro：问答、读文件、写文件、多步任务、续聊、思考、错误 |
 | `mesh.mjs` | 另一台机器当使用方，借本机应用（出借方）的 Kiro：经协调服务器、端到端加密、出借方真去调 Kiro |
 | `load.mjs` | 网关在持续并发流式负载下自己的响应：N 路小请求不停地发，同时每 100 ms 探 `/healthz`。复查「状态轮询把工作线程占满」那类问题 |
