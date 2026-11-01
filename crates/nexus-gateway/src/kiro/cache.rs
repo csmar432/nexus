@@ -8,9 +8,12 @@
 //! - 缓存键是「工具声明 + 按顺序的消息」这条前缀；工具变了，整条都不命中（改名全部工具后，
 //!   同样的历史照样按冷请求计费）。
 //! - 按消息整条匹配：一条消息里改一个字，这条和它后面的全部不命中；只改当前这条，前面照常命中。
+//!   只共用开头也算：新会话和别的会话共用同一份系统提示词 + 工具时，开头那一段照常便宜
+//!   （2026-11-01 haiku 上量过：只有第一条消息相同的新会话，价格是冷请求的 0.68）。
 //! - 上一次请求的「当前消息」下一次进了 history 也能命中（大的工具结果只在第一次按全价）。
 //! - 命中一次就续期，空闲约 5 分钟失效（4 分钟还命中，7 分钟没了；每 4 分钟碰一次可以一直活着）。
-//! - conversationId 不影响命中，所以这里也不看它。不同会话只在整条前缀一致时才命中，没有「只共用开头」。
+//! - Claude 只认内容，conversationId 换了照样命中；gpt 系列还要求 conversationId 一样，见 [`scope_of`]。
+//!   没量过的模型不预测。
 //!
 //! 这是**预测**，不是上游报的数：用一个进程里的小表记住最近发过什么，下一次请求和它比。
 //! 表按（账号, 模型）分开，因为缓存是上游按账号 / 模型维护的；进程重启后表是空的，
@@ -190,8 +193,21 @@ impl Memory {
 /// 缓存却是上游按账号维护的，所以预测用的记忆也得按账号在进程里共用。
 static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(|| Mutex::new(Memory::default()));
 
-pub(super) fn scope_of(account: &str, model: &str) -> String {
-    format!("{}|{}", account.trim().to_ascii_lowercase(), model)
+/// 缓存归在谁名下。`None` 表示这个模型没有量过缓存，不预测（账本里写 0 比写一个猜的数诚实）。
+///
+/// - Claude：只认内容。同一个号、同一个模型，换一个 conversationId 照样命中（实测）。
+/// - gpt：上游按 conversationId 路由缓存。同样的内容换一个会话号，一个 token 都命不中；
+///   会话号不变才有约 90% 的折扣（2026-11-01 用 meteringEvent 的 credits 量过）。
+///   网关给同一个会话每一轮算同一个会话号（见 `inbound::parse::conversation_key`），所以这里把它算进键里。
+pub(super) fn scope_of(account: &str, model: &str, conversation: &str) -> Option<String> {
+    let account = account.trim().to_ascii_lowercase();
+    if model.starts_with("claude-") {
+        Some(format!("{account}|{model}"))
+    } else if model.starts_with("gpt-") {
+        Some(format!("{account}|{model}|{conversation}"))
+    } else {
+        None
+    }
 }
 
 pub(super) fn predict(scope: &str, chain: &Chain) -> f32 {
@@ -439,6 +455,31 @@ mod tests {
         ));
         assert!(m.predict(t(2), "x|m", &a2) > 0.5);
         assert!(m.predict(t(2), "x|m", &b2) > 0.5);
+    }
+
+    #[test]
+    fn claude_ignores_the_conversation_id_gpt_does_not_and_unmeasured_models_get_no_scope() {
+        let claude = |account: &str, conv: &str| scope_of(account, "claude-sonnet-4.5", conv);
+        assert!(claude("a@x.com", "c1").is_some());
+        assert_eq!(claude("A@x.com", "c1"), claude(" a@x.com ", "c2"));
+        assert_ne!(claude("a@x.com", "c1"), claude("b@x.com", "c1"));
+
+        let gpt = |conv: &str| scope_of("a@x.com", "gpt-5.6-luna", conv);
+        assert!(gpt("c1").is_some());
+        assert_eq!(gpt("c1"), gpt("c1"));
+        assert_ne!(gpt("c1"), gpt("c2"));
+
+        // 上游明说不支持提示词缓存的，和没量过的（kimi-k3、auto），都不预测。
+        for model in [
+            "deepseek-3.2",
+            "glm-5",
+            "minimax-m2.5",
+            "qwen3-coder-next",
+            "kimi-k3",
+            "auto",
+        ] {
+            assert_eq!(scope_of("a@x.com", model, "c1"), None, "{model}");
+        }
     }
 
     #[test]

@@ -169,8 +169,16 @@ impl KiroUpstream {
         // 缓存命中是预测出来的（Kiro 不报），见 `cache` 模块。预测在发请求之前算：
         // 它只看「之前发过什么」，不能把这次请求自己算进去。
         let cache_chain = cache::Chain::of(&body);
-        let cache_scope = cache::scope_of(&credential.label, &model);
-        let cache_hit = cache::predict(&cache_scope, &cache_chain);
+        let cache_scope = cache::scope_of(
+            &credential.label,
+            &model,
+            body["conversationState"]["conversationId"]
+                .as_str()
+                .unwrap_or_default(),
+        );
+        let cache_hit = cache_scope
+            .as_deref()
+            .map_or(0.0, |scope| cache::predict(scope, &cache_chain));
         let payload = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
                 UpstreamKind::BadRequest,
@@ -279,8 +287,8 @@ impl KiroUpstream {
         )
         .await?;
         // 只有真的出了内容的请求才算「发过」：空回答 / 失败的请求不会让上游记住这条前缀。
-        if !is_empty_reply(&done) {
-            cache::remember(&cache_scope, &cache_chain);
+        if let (Some(scope), false) = (&cache_scope, is_empty_reply(&done)) {
+            cache::remember(scope, &cache_chain);
         }
         Ok(done)
     }
@@ -4171,6 +4179,55 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(next.usage.cache_read_tokens, 0);
+    }
+
+    /// gpt 系列的缓存上游按会话号路由：同样的内容换一个会话号就是冷的，会话号不变才热（实测）。
+    #[tokio::test]
+    async fn gpt_hits_the_cache_only_inside_the_same_conversation() {
+        let (upstream, _) = serve_sequence(vec![text_reply("PONG")]).await;
+        let account = probe_credential();
+        let turn = |turns: usize, id: &str| ChatRequest {
+            model: "kiro-gpt-5.6-luna".into(),
+            conversation_id: Some(id.into()),
+            ..conversation(turns)
+        };
+        let first = upstream
+            .stream(&account, &turn(1, "conv-a"), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(first.usage.cache_read_tokens, 0);
+        let same = upstream
+            .stream(&account, &turn(2, "conv-a"), &mut |_| {})
+            .await
+            .unwrap();
+        assert!(
+            same.usage.cache_read_tokens > 0,
+            "同一个会话的第二轮：{:?}",
+            same.usage
+        );
+        let other = upstream
+            .stream(&account, &turn(2, "conv-b"), &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(other.usage.cache_read_tokens, 0, "内容一样、会话号不同");
+    }
+
+    /// 没量过缓存的模型（包括上游明说不支持提示词缓存的）不给 cache_read：写 0 比写一个猜的数诚实。
+    #[tokio::test]
+    async fn a_model_nobody_measured_is_never_given_a_cache_read() {
+        let (upstream, _) = serve_sequence(vec![text_reply("PONG")]).await;
+        let account = probe_credential();
+        for turns in [1, 2] {
+            let request = ChatRequest {
+                model: "kiro/deepseek-3.2".into(),
+                ..conversation(turns)
+            };
+            let done = upstream
+                .stream(&account, &request, &mut |_| {})
+                .await
+                .unwrap();
+            assert_eq!(done.usage.cache_read_tokens, 0, "第 {turns} 轮");
+        }
     }
 
     #[test]
