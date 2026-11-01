@@ -1681,7 +1681,8 @@ mod tests {
         let info = st.running.clone().expect("在跑");
         let port: u16 = info.addr.rsplit(':').next().unwrap().parse().unwrap();
         assert_ne!(port, busy, "被占的端口该被跳过");
-        assert!(port > busy && port <= busy + PORT_PROBE_SPAN);
+        // 用 u32 算：系统分给占位者的临时端口偶尔很高，u16 上 `busy + SPAN` 会溢出（测试偶发 panic）。
+        assert!(port > busy && u32::from(port) <= u32::from(busy) + u32::from(PORT_PROBE_SPAN));
         // 换到的端口落库成了新设置，而且不算「设置已改需重启」。
         assert_eq!(svc.settings().port, port);
         assert!(!st.restart_needed);
