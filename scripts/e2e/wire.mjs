@@ -414,6 +414,12 @@ if (want("cache")) {
     // 第一条消息里改一个标点：这条和它后面的全部不命中，只剩网关自己写的开头。
     const edited = { role: "user", content: `${log("下面是一份设备日志，请记住！")}\n\n只回答：收到` };
     const r4 = await ask(edited, a1, { role: "user", content: "第四个问题：只回答：好" });
+    // 新来的一条有几千个 token（读了个大文件）：Claude 读缓存有尾部长度限制，这一轮一点也读不到；
+    // gpt 是普通的前缀缓存，照样读到前面的。下一轮新来的又小了，两家都把整段（连同那条大的）接上。
+    const big = { role: "user", content: `${" hello".repeat(3000)}\n\n只回答：好` };
+    const r5 = await ask(q1, a1, big);
+    const a2 = { role: "assistant", content: (r5.status === 200 && dialects.anthropic.text(r5.json).trim()) || "好" };
+    const r6 = await ask(q1, a1, big, a2, { role: "user", content: "第六个问题：只回答：行" });
 
     const bare = model.replace(/^kiro\//, "");
     // 内容是新的，所以基本是冷的。不要求恰好是 0：网关写的开头（日期那一条）各个会话共用，
@@ -422,6 +428,14 @@ if (want("cache")) {
     report.add("cache", `${bare}：对话长一轮，之前发过的绝大部分命中（>60%）`, r2.status === 200 && share(r2).pct > 0.6, show(r2));
     report.add("cache", `${bare}：同一段历史换个新问题，照样命中（>60%）`, r3.status === 200 && share(r3).pct > 0.6, show(r3));
     report.add("cache", `${bare}：开头改一个字，不再命中（<20%）`, r4.status === 200 && share(r4).pct < 0.2, show(r4));
+    const isClaude = model.includes("claude");
+    report.add(
+      "cache",
+      `${bare}：新来一条几千 token 的大消息，${isClaude ? "读不到缓存（<20%）" : "照样读到前面的（>50%）"}`,
+      r5.status === 200 && (isClaude ? share(r5).pct < 0.2 : share(r5).pct > 0.5),
+      show(r5),
+    );
+    report.add("cache", `${bare}：再下一轮新来的又小了，整段（连同那条大消息）接上（>60%）`, r6.status === 200 && share(r6).pct > 0.6, show(r6));
     const sums = [r1, r2, r3, r4].every((r) => r.status === 200 && share(r).total > 0);
     report.add("cache", `${bare}：拆出缓存不改输入总数（四轮总数同一量级）`, sums && share(r2).total > share(r1).total * 0.9 && share(r2).total < share(r1).total * 1.3, [r1, r2, r3, r4].map((r) => share(r).total).join(" / "));
   }
@@ -431,7 +445,7 @@ if (want("cache")) {
     const mine = rows.filter((x) => x.model === model && x.ok);
     const pct = (x) => x.cache_read / Math.max(1, x.input_tokens + x.cache_read + x.cache_write);
     const warm = mine.filter((x) => pct(x) > 0.6).length;
-    report.add("cache", `账本：${model.replace(/^kiro\//, "")} 第一行基本是冷的，之后有大部分命中的行`, mine.length >= 4 && pct(mine[0]) < 0.2 && warm >= 2, `${mine.length} 行 · cache_read=${mine.map((x) => x.cache_read).join("/")}`);
+    report.add("cache", `账本：${model.replace(/^kiro\//, "")} 第一行基本是冷的，之后有大部分命中的行`, mine.length >= 6 && pct(mine[0]) < 0.2 && warm >= 2, `${mine.length} 行 · cache_read=${mine.map((x) => x.cache_read).join("/")}`);
   }
 }
 

@@ -176,9 +176,11 @@ impl KiroUpstream {
                 .as_str()
                 .unwrap_or_default(),
         );
-        let cache_hit = cache_scope
-            .as_deref()
-            .map_or(0.0, |scope| cache::predict(scope, &cache_chain));
+        let cache_prediction = cache_scope
+            .as_ref()
+            .map_or_else(cache::Prediction::default, |scope| {
+                cache::predict(scope, &cache_chain)
+            });
         let payload = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
                 UpstreamKind::BadRequest,
@@ -282,7 +284,7 @@ impl KiroUpstream {
             tool_policy,
             model,
             thinking_on,
-            cache_hit,
+            cache_prediction,
             on_delta,
         )
         .await?;
@@ -1617,8 +1619,8 @@ struct Collected {
     stray_line: String,
     stray_run: u32,
     stray_tripped: bool,
-    /// 预测这次请求有多大比例的输入命中上游缓存（0.0~1.0），见 `cache` 模块。
-    cache_hit: f32,
+    /// 预测这次请求有多大比例的输入命中上游缓存，见 `cache` 模块。
+    cache: cache::Prediction,
 }
 
 /// 响应体是 JSON 还是 eventstream 帧。帧以 4 字节大端总长开头（首字节恒为 0），
@@ -1641,7 +1643,7 @@ async fn read_eventstream(
     tool_policy: ToolPolicy,
     model: String,
     thinking_on: bool,
-    cache_hit: f32,
+    cache: cache::Prediction,
     on_delta: DeltaSink<'_>,
 ) -> Result<Completion, UpstreamError> {
     let mut buf = prefix;
@@ -1652,7 +1654,7 @@ async fn read_eventstream(
         tool_requirement: tool_policy.requirement,
         model,
         thinking_on,
-        cache_hit,
+        cache,
         ..Collected::default()
     };
     let mut bad_frames = 0u32;
@@ -1729,19 +1731,18 @@ async fn read_eventstream(
     Ok(finish(c, started))
 }
 
-/// 把预测的缓存命中比例套进用量。上游自己报了缓存（`cacheReadInputTokens`）就一个字不动。
+/// 把预测的缓存命中套进用量。上游自己报了缓存（`cacheReadInputTokens`）就一个字不动。
 ///
 /// 总输入不变，只是把它拆成「命中缓存的」和「没命中的」两份，口径是 Anthropic 的
 /// （`input_tokens` 不含缓存读）：Claude Code 按三项相加算上下文占用，拆开不会让它多算或少算。
+/// 读到多少要等知道总输入才算得出（Claude 读缓存有尾部长度限制，见 [`cache::Prediction::read_tokens`]）。
 /// 写缓存（`cache_write`）Kiro 不收费也不报，不预测，恒为 0。
-fn apply_predicted_cache(usage: &mut Usage, hit: f32) {
-    if usage.cache_read_tokens != 0 || usage.cache_write_tokens != 0 || hit <= 0.0 {
+fn apply_predicted_cache(usage: &mut Usage, prediction: cache::Prediction) {
+    if usage.cache_read_tokens != 0 || usage.cache_write_tokens != 0 || prediction.share <= 0.0 {
         return;
     }
     let total = usage.input_tokens;
-    let read = ((total as f32) * hit.clamp(0.0, 1.0)).round() as u32;
-    // 至少留 1 个没命中的：当前这条消息永远是新的。
-    let read = read.min(total.saturating_sub(1));
+    let read = prediction.read_tokens(total);
     if read == 0 {
         return;
     }
@@ -1757,7 +1758,7 @@ fn finish(c: Collected, started: Instant) -> Completion {
     out.ttft_ms = c.ttft;
     if c.saw_token_usage {
         if let Some(mut usage) = c.usage {
-            apply_predicted_cache(&mut usage, c.cache_hit);
+            apply_predicted_cache(&mut usage, c.cache);
             out.usage = usage;
             out.usage_measured = true;
         }
@@ -1766,7 +1767,7 @@ fn finish(c: Collected, started: Instant) -> Completion {
             input_tokens: input,
             ..out.usage
         };
-        apply_predicted_cache(&mut usage, c.cache_hit);
+        apply_predicted_cache(&mut usage, c.cache);
         out.usage = usage;
         out.usage_measured = true;
     }
@@ -3070,23 +3071,24 @@ mod tests {
     #[test]
     fn the_predictor_follows_what_build_body_really_sends() {
         let now = at((2026, 11, 1), (9, 0, 0));
-        let build =
-            |rounds: usize| build_body_at(&agent_turns(rounds), "claude-sonnet-4.5", None, now).0;
+        // 真实的对话是这样长的：这一轮的当前消息，到下一轮就原样躺在 history 里。
+        let build = |rounds: usize| {
+            let mut request = agent_turns(rounds);
+            request.messages.last_mut().unwrap().text = format!("第 {rounds} 个问题");
+            build_body_at(&request, "claude-sonnet-4.5", None, now).0
+        };
+        let scope = cache::scope_of("acct", "claude-sonnet-4.5", "c").unwrap();
         let mut memory = cache::Memory::default();
         let t0 = std::time::Instant::now();
         let first = cache::Chain::of(&build(3));
-        assert_eq!(
-            memory.predict(t0, "acct|m", &first),
-            0.0,
-            "第一个请求是冷的"
-        );
-        memory.remember(t0, "acct|m", &first);
+        assert_eq!(memory.predict(t0, &scope, &first), 0.0, "第一个请求是冷的");
+        memory.remember(t0, &scope, &first);
 
         let second = cache::Chain::of(&build(4));
-        let hit = memory.predict(t0 + Duration::from_secs(20), "acct|m", &second);
+        let hit = memory.predict(t0 + Duration::from_secs(20), &scope, &second);
         assert!(hit > 0.9, "绝大部分前缀是上一个请求发过的：{hit}");
         assert_eq!(
-            memory.predict(t0 + Duration::from_secs(20 * 60), "acct|m", &second),
+            memory.predict(t0 + Duration::from_secs(20 * 60), &scope, &second),
             0.0,
             "空闲 20 分钟，上游早就丢了"
         );
@@ -3097,7 +3099,7 @@ mod tests {
         let changed =
             cache::Chain::of(&build_body_at(&other_tools, "claude-sonnet-4.5", None, now).0);
         assert_eq!(
-            memory.predict(t0 + Duration::from_secs(20), "acct|m", &changed),
+            memory.predict(t0 + Duration::from_secs(20), &scope, &changed),
             0.0
         );
     }
@@ -4240,7 +4242,10 @@ mod tests {
                 output_tokens: 200,
                 ..Default::default()
             }),
-            cache_hit: 0.8,
+            cache: cache::Prediction {
+                share: 0.8,
+                tail_limited: false,
+            },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };
@@ -4259,7 +4264,10 @@ mod tests {
         let started = Instant::now();
         let c = Collected {
             context_input: Some(50_000),
-            cache_hit: 0.5,
+            cache: cache::Prediction {
+                share: 0.5,
+                tail_limited: false,
+            },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };
@@ -4268,12 +4276,42 @@ mod tests {
         assert_eq!(out.usage.input_tokens, 25_000);
     }
 
+    /// Claude 读缓存有尾部长度限制（见 `cache` 模块）：上游报的总输入里，边界之后的尾部太长就一点也读不到，
+    /// 这时用量保持原样，不凭空多出 cache_read。
+    #[test]
+    fn a_claude_request_with_a_long_new_tail_reports_no_cache_read_at_all() {
+        let started = Instant::now();
+        let request = |input: u32, share: f32| {
+            finish(
+                Collected {
+                    context_input: Some(input),
+                    cache: cache::Prediction {
+                        share,
+                        tail_limited: true,
+                    },
+                    model: "claude-sonnet-4.6".into(),
+                    ..Collected::default()
+                },
+                started,
+            )
+        };
+        // 总输入 30000，新来的 5000 token（读了个大文件）：前缀按字符占 83%，但尾部太长，读不到。
+        let big = request(30_000, 25_000.0 / 30_000.0);
+        assert_eq!(big.usage.cache_read_tokens, 0);
+        assert_eq!(big.usage.input_tokens, 30_000, "用量原样，不改口径");
+        // 总输入 30000，新来的只有 100 token（一条短的工具结果）：整段前缀读到。
+        let small = request(30_000, 29_900.0 / 30_000.0);
+        assert_eq!(small.usage.cache_read_tokens, 29_900);
+        assert_eq!(small.usage.input_tokens, 100);
+        assert_eq!(small.usage.total_input(), 30_000);
+    }
+
     #[test]
     fn a_cold_request_reports_no_cache_and_the_current_message_is_never_a_hit() {
         let started = Instant::now();
         let cold = Collected {
             context_input: Some(9_000),
-            cache_hit: 0.0,
+            cache: cache::Prediction::default(),
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };
@@ -4285,7 +4323,10 @@ mod tests {
         // 预测到 100% 也要留下至少 1 个没命中的 token：当前这条消息永远是新的。
         let all = Collected {
             context_input: Some(9_000),
-            cache_hit: 1.0,
+            cache: cache::Prediction {
+                share: 1.0,
+                tail_limited: false,
+            },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };
@@ -4307,7 +4348,10 @@ mod tests {
                 cache_write_tokens: 100,
                 ..Default::default()
             }),
-            cache_hit: 0.9,
+            cache: cache::Prediction {
+                share: 0.9,
+                tail_limited: false,
+            },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
         };

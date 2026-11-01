@@ -103,7 +103,8 @@ fn main() {
         }
         return;
     }
-    let mut replay = nexus_gateway::kiro::cache::Replay::new();
+    // 按 Claude 的规则预测（读缓存有尾部长度限制）；gpt 的是普通前缀缓存，不受限。
+    let mut replay = nexus_gateway::kiro::cache::Replay::new(true);
     let mut prev: Option<Vec<String>> = None;
     let mut prev_chars = 0usize;
     for (i, f) in files.iter().enumerate() {
@@ -130,10 +131,13 @@ fn main() {
             }
         }
         if std::env::args().any(|a| a == "--predict") {
-            let hit = replay.next(&kiro_body, 20);
+            let (prefix, total_chars) = replay.next(&kiro_body, 20);
+            // 尾部 = 边界之后到请求末尾。字符数换成 token 只能粗估（中英文混排约 3 字符 1 个 token）；
+            // 尾部超过约 1600 token 上游就读不到，约 250 token 以内读满，见 cache 模块。
+            let tail_tokens = ((1.0 - prefix) * total_chars as f32 / 3.0) as u32;
             println!(
-                "#{i:02} 预测命中 {:.0}%（按每个请求隔 20 秒算）",
-                hit * 100.0
+                "#{i:02} 前缀占 {:.0}%，尾部约 {tail_tokens} token（按每个请求隔 20 秒算）",
+                prefix * 100.0
             );
         }
         let seq = sequence(&kiro_body);
