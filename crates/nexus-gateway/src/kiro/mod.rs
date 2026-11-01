@@ -37,6 +37,8 @@ mod invoke;
 const EMPTY_REPLY_ATTEMPTS: u32 = 5;
 /// 两次重发之间的间隔基数：第 n 次重发前等 n 倍。空回答不是限流，间隔只是不要紧贴着连发。
 const EMPTY_REPLY_BACKOFF: Duration = Duration::from_millis(300);
+/// 重试五次仍是空的，告诉客户端过多久再来（`Retry-After`）。
+const EMPTY_REPLY_RETRY_AFTER_MS: i64 = 10_000;
 
 pub struct KiroUpstream {
     client: reqwest::Client,
@@ -103,14 +105,24 @@ impl KiroUpstream {
             match result {
                 Ok(done) if !content_sent && is_empty_reply(&done) => {
                     if attempt >= EMPTY_REPLY_ATTEMPTS {
+                        // 按「这个模型现在过载」报：529 是官方 API 的过载状态，Claude Code 和各家 SDK 都认它，
+                        // 会照 Retry-After 退避再试，而不是当成网关坏了。上游整个模型下线的那种情况
+                        //（2026-11-01 实测 opus-5.5 两个号都只回空）也是这个处置——等，或者换模型。
+                        // 不记成限流冷却：偶发的空回答（五次都空，约 1%）不该把整个号对这个模型封一分钟。
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as i64)
+                            .unwrap_or(0);
                         return Err(UpstreamError::new(
-                            UpstreamKind::Upstream,
-                            502,
+                            UpstreamKind::Provider,
+                            529,
                             format!(
-                                "Kiro 连续 {EMPTY_REPLY_ATTEMPTS} 次返回空回答（200，但没有正文、\
-                                 思考和工具调用），已放弃。稍后重试，或换一个模型"
+                                "Kiro 连续 {EMPTY_REPLY_ATTEMPTS} 次对 {} 返回空回答（200，但没有正文、\
+                                 思考和工具调用），已放弃。这个模型此刻可能不可用，稍后重试，或换一个模型",
+                                request.model
                             ),
-                        ));
+                        )
+                        .with_reset_at_ms(now_ms + EMPTY_REPLY_RETRY_AFTER_MS));
                     }
                     tracing::info!(
                         account = %credential.label,
@@ -3842,7 +3854,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_replies_every_time_end_in_a_502_not_a_blank_success() {
+    async fn empty_replies_every_time_end_in_an_overloaded_error_not_a_blank_success() {
         use std::sync::atomic::Ordering;
         let (upstream, calls) = serve_sequence(vec![empty_reply()]).await;
         let err = upstream
@@ -3850,12 +3862,20 @@ mod tests {
             .await
             .expect_err("一直是空回答，不能交一个看起来成功的空结果");
         assert_eq!(calls.load(Ordering::SeqCst), EMPTY_REPLY_ATTEMPTS as usize);
-        assert_eq!((err.kind, err.status), (UpstreamKind::Upstream, 502));
+        // 529 overloaded：官方 API 的「过载，退避再试」，客户端现成就会处理。
+        assert_eq!((err.kind, err.status), (UpstreamKind::Provider, 529));
         assert!(
             !err.kind.blames_account(),
             "空回答不是这个号的错，不能罚号 / 触发换号"
         );
         assert!(err.message.contains("空回答"), "{}", err.message);
+        assert!(
+            err.message.contains("kiro-claude-sonnet-5"),
+            "报错里要说是哪个模型：{}",
+            err.message
+        );
+        let wait = err.retry_after_secs().expect("要带 Retry-After");
+        assert!((1..=10).contains(&wait), "{wait}");
     }
 
     #[tokio::test]

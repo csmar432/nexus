@@ -3071,6 +3071,53 @@ mod tests {
         (vec![], Err(UpstreamError::new(kind, status, msg)))
     }
 
+    /// 上游一个模型整个不出内容（Kiro 连续空回答）时，客户端要拿到官方的「过载」：HTTP 529 + `Retry-After`
+    /// + `overloaded_error`。Claude Code 和各家 SDK 现成就按它退避，而不是当成网关坏了。
+    /// 流式和非流式都一样：流式也在第一个字之前就用真实状态回，不先开一个 200 的流。
+    #[tokio::test]
+    async fn a_model_that_only_returns_empty_replies_surfaces_as_a_real_529_with_retry_after() {
+        let overloaded = || {
+            UpstreamError::new(UpstreamKind::Provider, 529, "Kiro 连续 5 次对 m 返回空回答")
+                .with_reset_at_ms(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64
+                        + 10_000,
+                )
+        };
+        // 测试用的号队每个号只供一次请求，所以每种请求各给一个号。
+        let (base, _, up) = spawn_relay(
+            &["plain@x", "streamed@x", "spare@x"],
+            vec![
+                ("plain@x", (vec![], Err(overloaded()))),
+                ("streamed@x", (vec![], Err(overloaded()))),
+                ("spare@x", (vec![], Ok(completion("never", vec![])))),
+            ],
+        )
+        .await;
+        for stream in [false, true] {
+            let res = http()
+                .post(format!("{base}/v1/messages"))
+                .json(&json!({ "model": "m", "max_tokens": 16, "stream": stream,
+                               "messages": [{ "role": "user", "content": "x" }] }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 529, "stream={stream}");
+            let wait: u64 = res.headers()["retry-after"]
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!((1..=10).contains(&wait), "stream={stream} {wait}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["error"]["type"], "overloaded_error", "{body}");
+        }
+        // 过载不是号的错：不换号（换了也一样），备用的那个号一次都没被碰。
+        assert_eq!(*up.seen.lock().unwrap(), ["plain@x", "streamed@x"]);
+    }
+
     async fn spawn_relay(
         labels: &[&'static str],
         scripts: Vec<(&'static str, Script)>,
