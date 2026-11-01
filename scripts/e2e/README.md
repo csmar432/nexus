@@ -36,8 +36,8 @@ node scripts/e2e/clients.mjs --client claude       # claude | codex | pi | dsh�
 cargo build -p nexus-connect --example apply_isolated
 # Pi 和 DeepSeek Harness 装在 $NEXUS_E2E_TOOLS（默认 /tmp/nx-e2e/tools）下，各一个目录，--ignore-scripts：
 mkdir -p /tmp/nx-e2e/tools/pi /tmp/nx-e2e/tools/dsh
-(cd /tmp/nx-e2e/tools/pi  && npm init -y >/dev/null && npm install --ignore-scripts <Pi 的 npm 包>)
-(cd /tmp/nx-e2e/tools/dsh && npm init -y >/dev/null && npm install --ignore-scripts <DeepSeek Harness 的 npm 包>)
+(cd /tmp/nx-e2e/tools/pi  && npm init -y >/dev/null && npm install --ignore-scripts @earendil-works/pi-coding-agent@1.4.0)
+(cd /tmp/nx-e2e/tools/dsh && npm init -y >/dev/null && npm install --ignore-scripts @deepseek-ai/dsh)
 ```
 
 已知、有意不测的（不是遗漏）：
