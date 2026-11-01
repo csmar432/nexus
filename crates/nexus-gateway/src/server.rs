@@ -882,7 +882,7 @@ async fn relay(
 /// 这一份增量会不会真往客户端写字节。不会的（响应头、思考签名、空串：序列化层对空串一帧都不发）
 /// 不算「出过字」，这之后失败仍然能换号。把它们也算上的话，上游先吐一个空 delta 再报额度用完，
 /// 这一轮就锁死在这个号上了。
-fn reaches_the_client(d: &Delta) -> bool {
+pub(crate) fn reaches_the_client(d: &Delta) -> bool {
     match d {
         Delta::Headers(_) | Delta::ThinkingSignature(_) => false,
         Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => !t.is_empty(),

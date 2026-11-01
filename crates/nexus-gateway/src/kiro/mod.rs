@@ -23,11 +23,23 @@ mod eventstream;
 mod image;
 mod invoke;
 
+/// Kiro 偶尔回一个 200 的「空回答」：流正常收尾，但没有正文、没有思考、没有工具调用，
+/// 用量里 `output_tokens` 是 0。实测 `kiro-claude-sonnet-5-thinking` 三五成的请求是这样，
+/// 其余模型 12 次里一次都没见到；同一个请求再发一次通常就有内容。
+///
+/// 客户端拿到空回答只能当成「模型没话说」：Claude Code 空转一轮，批量任务记一次失败。
+/// 所以在这里重发，一共最多这么多次（含第一次）；用完仍是空的，就把它当成上游故障报 502，
+/// 让客户端按自己的重试策略处理，而不是交一个看起来成功的空回答。
+const EMPTY_REPLY_ATTEMPTS: u32 = 3;
+/// 两次重发之间的间隔基数：第 n 次重发前等 n 倍。空回答不是限流，间隔只是不要紧贴着连发。
+const EMPTY_REPLY_BACKOFF: Duration = Duration::from_millis(200);
+
 pub struct KiroUpstream {
     client: reqwest::Client,
     endpoint: String,
     idle_timeout: Duration,
     max_turn: Duration,
+    empty_backoff: Duration,
     accounts: Option<Arc<KiroService>>,
 }
 
@@ -38,6 +50,7 @@ impl KiroUpstream {
             endpoint: Q_ENDPOINT.to_string(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
+            empty_backoff: EMPTY_REPLY_BACKOFF,
             accounts: Some(accounts),
         }
     }
@@ -49,7 +62,63 @@ impl KiroUpstream {
             endpoint,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
+            // 测试里重发不用等。
+            empty_backoff: Duration::ZERO,
             accounts: None,
+        }
+    }
+
+    /// `run` 加上「空回答就重发」，见 [`EMPTY_REPLY_ATTEMPTS`]。
+    ///
+    /// 只在**没有任何内容发往下游**时重发：空回答本来就没有内容，所以正常不会冲突；
+    /// 万一已经出了字（比如上游先吐一个空白再收尾），重发会让客户端看到两份开头，就不重发。
+    async fn run_retrying_empty(
+        &self,
+        credential: &Credential,
+        request: &ChatRequest,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<Completion, UpstreamError> {
+        // `Delta::Headers` 的约定是「至多一次」，重发时第二份不再往下游转。
+        let mut headers_sent = false;
+        let mut attempt = 1;
+        loop {
+            let mut content_sent = false;
+            let result = {
+                let mut sink = |d: Delta| {
+                    if matches!(d, Delta::Headers(_)) {
+                        if std::mem::replace(&mut headers_sent, true) {
+                            return;
+                        }
+                    } else if crate::server::reaches_the_client(&d) {
+                        content_sent = true;
+                    }
+                    on_delta(d);
+                };
+                self.run(credential, request, &mut sink).await
+            };
+            match result {
+                Ok(done) if !content_sent && is_empty_reply(&done) => {
+                    if attempt >= EMPTY_REPLY_ATTEMPTS {
+                        return Err(UpstreamError::new(
+                            UpstreamKind::Upstream,
+                            502,
+                            format!(
+                                "Kiro 连续 {EMPTY_REPLY_ATTEMPTS} 次返回空回答（200，但没有正文、\
+                                 思考和工具调用），已放弃。稍后重试，或换一个模型"
+                            ),
+                        ));
+                    }
+                    tracing::info!(
+                        account = %credential.label,
+                        model = %request.model,
+                        attempt,
+                        "Kiro 返回了空回答，重发"
+                    );
+                    tokio::time::sleep(self.empty_backoff * attempt).await;
+                    attempt += 1;
+                }
+                other => return other,
+            }
         }
     }
 
@@ -206,6 +275,7 @@ impl Default for KiroUpstream {
             endpoint: Q_ENDPOINT.to_string(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
+            empty_backoff: EMPTY_REPLY_BACKOFF,
             accounts: None,
         }
     }
@@ -218,8 +288,18 @@ impl Upstream for KiroUpstream {
         request: &'a ChatRequest,
         on_delta: DeltaSink<'a>,
     ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
-        Box::pin(self.run(credential, request, on_delta))
+        Box::pin(self.run_retrying_empty(credential, request, on_delta))
     }
+}
+
+/// 一轮跑完却什么都没产出：没有正文、思考（含加密思考）、工具调用。
+/// 只认正常收尾（`Stop`）：上游明说因为长度或内容过滤而停的，重发也一样，不算这一类。
+fn is_empty_reply(done: &Completion) -> bool {
+    done.finish_reason == FinishReason::Stop
+        && done.text.trim().is_empty()
+        && done.thinking.trim().is_empty()
+        && done.redacted_thinking.is_none()
+        && done.tool_calls.is_empty()
 }
 
 pub fn accepts(base_model: &str) -> bool {
@@ -3520,6 +3600,182 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         KiroUpstream::with_endpoint(format!("http://{addr}/generateAssistantResponse"))
+    }
+
+    /// 依次回放给定的响应体（用完了就一直回最后一份），并数收到了几次请求。
+    async fn serve_sequence(
+        bodies: Vec<Vec<u8>>,
+    ) -> (KiroUpstream, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(bodies);
+        let (seen, list) = (calls.clone(), bodies.clone());
+        let app = axum::Router::new().route(
+            "/generateAssistantResponse",
+            axum::routing::post(move || {
+                let (seen, list) = (seen.clone(), list.clone());
+                async move {
+                    let i = seen.fetch_add(1, Ordering::SeqCst);
+                    let body = list[i.min(list.len() - 1)].clone();
+                    axum::response::Response::builder()
+                        .header("content-type", "application/vnd.amazon.eventstream")
+                        .body(axum::body::Body::from(body))
+                        .unwrap()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (
+            KiroUpstream::with_endpoint(format!("http://{addr}/generateAssistantResponse")),
+            calls,
+        )
+    }
+
+    fn usage_frame() -> Vec<u8> {
+        frame(
+            Some("contextUsageEvent"),
+            br#"{"contextUsagePercentage":0.5}"#,
+        )
+    }
+
+    /// Kiro 的「空回答」：200，流正常收尾，只有用量帧，没有任何内容。
+    fn empty_reply() -> Vec<u8> {
+        usage_frame()
+    }
+
+    fn text_reply(text: &str) -> Vec<u8> {
+        let payload = json!({ "content": text, "modelId": "claude-sonnet-5" }).to_string();
+        let mut body = frame(Some("assistantResponseEvent"), payload.as_bytes());
+        body.extend(usage_frame());
+        body
+    }
+
+    fn ask() -> ChatRequest {
+        ChatRequest {
+            model: "kiro-claude-sonnet-5".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            ..ChatRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_reply_is_resent_and_downstream_sees_only_the_good_one() {
+        use std::sync::atomic::Ordering;
+        let (upstream, calls) = serve_sequence(vec![empty_reply(), text_reply("PONG")]).await;
+        let mut deltas = Vec::new();
+        let done = upstream
+            .stream(&probe_credential(), &ask(), &mut |d| deltas.push(d))
+            .await
+            .unwrap();
+        assert_eq!(done.text, "PONG");
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "第一次空，重发一次");
+        // 下游只见到一份响应头（约定「至多一次」）和一份正文，看不出中间重发过。
+        let headers = deltas
+            .iter()
+            .filter(|d| matches!(d, Delta::Headers(_)))
+            .count();
+        let texts: Vec<_> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Text(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(headers, 1);
+        assert_eq!(texts, ["PONG"]);
+    }
+
+    #[tokio::test]
+    async fn empty_replies_every_time_end_in_a_502_not_a_blank_success() {
+        use std::sync::atomic::Ordering;
+        let (upstream, calls) = serve_sequence(vec![empty_reply()]).await;
+        let err = upstream
+            .stream(&probe_credential(), &ask(), &mut |_| {})
+            .await
+            .expect_err("一直是空回答，不能交一个看起来成功的空结果");
+        assert_eq!(calls.load(Ordering::SeqCst), EMPTY_REPLY_ATTEMPTS as usize);
+        assert_eq!((err.kind, err.status), (UpstreamKind::Upstream, 502));
+        assert!(
+            !err.kind.blames_account(),
+            "空回答不是这个号的错，不能罚号 / 触发换号"
+        );
+        assert!(err.message.contains("空回答"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_is_only_a_tool_call_is_not_empty() {
+        use crate::normalized::ToolDef;
+        use std::sync::atomic::Ordering;
+        let mut body = frame(
+            Some("toolUseEvent"),
+            br#"{"toolUseId":"tu_1","name":"read_file","input":"{\"path\":\"a.rs\"}","stop":true}"#,
+        );
+        body.extend(usage_frame());
+        let (upstream, calls) = serve_sequence(vec![body]).await;
+        let mut request = ask();
+        request.tools = vec![ToolDef {
+            name: "read_file".into(),
+            description: "读文件".into(),
+            parameters: json!({ "type": "object" }),
+            ..ToolDef::default()
+        }];
+        let done = upstream
+            .stream(&probe_credential(), &request, &mut |_| {})
+            .await
+            .unwrap();
+        assert_eq!(done.tool_calls.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "工具调用是内容，不重发");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_resent_once_something_reached_the_client() {
+        use std::sync::atomic::Ordering;
+        // 上游先吐了一个换行再收尾：正文去掉空白后是空的，但那个换行已经发往下游了。
+        // 这时重发会让客户端看到两份开头，所以不重发。
+        let mut body = frame(Some("assistantResponseEvent"), br#"{"content":"\n"}"#);
+        body.extend(usage_frame());
+        let (upstream, calls) = serve_sequence(vec![body, text_reply("late")]).await;
+        let mut sent = Vec::new();
+        let done = upstream
+            .stream(&probe_credential(), &ask(), &mut |d| sent.push(d))
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(done.text.trim(), "");
+        assert!(!sent
+            .iter()
+            .any(|d| matches!(d, Delta::Text(t) if t == "late")));
+    }
+
+    #[test]
+    fn only_a_normal_stop_with_nothing_produced_counts_as_empty() {
+        let blank = || done(String::new(), Instant::now());
+        assert!(is_empty_reply(&blank()));
+        let mut whitespace = blank();
+        whitespace.text = " \n".into();
+        assert!(is_empty_reply(&whitespace));
+
+        let mut thinking = blank();
+        thinking.thinking = "先想一想".into();
+        assert!(!is_empty_reply(&thinking), "只有思考也是内容");
+        let mut redacted = blank();
+        redacted.redacted_thinking = Some("enc".into());
+        assert!(!is_empty_reply(&redacted));
+        let mut tool = blank();
+        tool.tool_calls = vec![ToolCall::default()];
+        assert!(!is_empty_reply(&tool));
+        for reason in [FinishReason::Length, FinishReason::ContentFilter] {
+            let mut stopped = blank();
+            stopped.finish_reason = reason;
+            assert!(
+                !is_empty_reply(&stopped),
+                "{reason:?}：上游明说为什么停的，重发一样"
+            );
+        }
     }
 
     /// 回归：Amazon Q 把 eventstream 响应标成 `content-type: application/json`。
