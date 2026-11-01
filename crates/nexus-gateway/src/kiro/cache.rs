@@ -26,6 +26,8 @@
 //! 没量过的模型不预测。显式的 `cachePoint` / `clientCacheConfig` 试过，上游不理，所以不发。
 //!
 //! 这是**预测**，不是上游报的数：用一个进程里的小表记住最近发过什么，下一次请求和它比。
+//! 前缀有多少 token，优先用那个请求发出去时上游报的总输入（对话长一轮时前缀就是它的整个），
+//! 没有才按字符数摊——中文一个字符约一个 token，英文代码四五个字符才一个，字符数摊出来的尾部会差好几倍。
 //! 表按（账号, 模型）分开，因为缓存是上游按账号 / 模型维护的；进程重启后表是空的，
 //! 第一个请求会被当成冷请求（真实的上游缓存可能还热着，所以重启后短时间内是低估）。
 use serde_json::Value;
@@ -158,11 +160,15 @@ pub(super) fn scope_of(account: &str, model: &str, conversation: &str) -> Option
     }
 }
 
-/// 一次请求的预测：边界之前的前缀占整个输入的比例，以及这个模型读缓存有没有尾部限制。
+/// 一次请求的预测：边界之前的前缀有多大，以及这个模型读缓存有没有尾部长度限制。
 /// 真正读到多少 token 要等知道总输入（`contextUsageEvent` 回来）才算得出，见 [`Prediction::read_tokens`]。
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub(super) struct Prediction {
+    /// 前缀占整个输入的比例，按字符数摊的（中文和英文的字符密度差好几倍，只在没有实测值时用）。
     pub(super) share: f32,
+    /// 前缀的 token 数。上一个请求上游报过总输入，前缀就是它的整个（或按它自己的字符比例切一段），
+    /// 比按字符摊准得多：新来的尾部是英文代码还是中文，都不会把尾部估歪。
+    pub(super) tokens: Option<u32>,
     pub(super) tail_limited: bool,
 }
 
@@ -180,7 +186,10 @@ fn tail_factor(tail_tokens: u32) -> f32 {
 impl Prediction {
     /// 总输入 `total` 个 token 里预计有多少读自缓存。至少留 1 个没命中的：当前这条消息永远是新的。
     pub(super) fn read_tokens(self, total: u32) -> u32 {
-        let prefix = (total as f32 * self.share.clamp(0.0, 1.0)).round() as u32;
+        let prefix = match self.tokens {
+            Some(t) => t.min(total),
+            None => (total as f32 * self.share.clamp(0.0, 1.0)).round() as u32,
+        };
         let read = if self.tail_limited {
             let tail = total.saturating_sub(prefix);
             (prefix as f32 * tail_factor(tail)).round() as u32
@@ -195,7 +204,28 @@ impl Prediction {
 struct Entry {
     tools: u64,
     messages: Vec<u64>,
+    /// 同 [`Chain`]：用来把这条请求自己的 token 数按字符比例切给它的前缀。
+    tools_weight: usize,
+    weights: Vec<usize>,
+    /// 这条请求发出去时上游报的总输入 token 数（没报过就是 `None`）。
+    tokens: Option<u32>,
     last_used: Instant,
+}
+
+impl Entry {
+    /// 这条请求自己的前 `n` 条消息（连同工具）占它整个请求的比例。
+    fn share_of_first(&self, n: usize) -> f32 {
+        let total = (self.tools_weight + self.weights.iter().sum::<usize>()).max(1);
+        let cached = self.tools_weight + self.weights.iter().take(n).sum::<usize>();
+        (cached as f32 / total as f32).clamp(0.0, 1.0)
+    }
+}
+
+/// 缓存的边界落在哪：占当前请求的比例，以及（上一个请求量过的话）它有多少 token。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub(super) struct Boundary {
+    pub(super) share: f32,
+    pub(super) tokens: Option<u32>,
 }
 
 fn common_prefix(a: &[u64], b: &[u64]) -> usize {
@@ -215,38 +245,62 @@ pub(super) struct Memory {
 impl Memory {
     /// 这次请求预计有多大比例的输入在缓存的边界之前（0.0~1.0，按字符数摊）。**不改表。**
     pub(super) fn predict(&self, now: Instant, scope: &Scope, chain: &Chain) -> f32 {
+        self.boundary(now, scope, chain).share
+    }
+
+    /// 缓存的边界落在哪。**不改表。**
+    pub(super) fn boundary(&self, now: Instant, scope: &Scope, chain: &Chain) -> Boundary {
         let Some(entries) = self.scopes.get(&scope.key) else {
-            return 0.0;
+            return Boundary::default();
         };
-        let mut live = entries.iter().filter(|e| {
+        let live = entries.iter().filter(|e| {
             e.tools == chain.tools && now.saturating_duration_since(e.last_used) <= scope.ttl
         });
-        let matched = if scope.tail_limited {
+        // （命中的那条记录，命中它的前几条消息）
+        let best: Option<(&Entry, usize)> = if scope.tail_limited {
             // 先看上一轮请求的整个前缀（对话长一轮）；没有，再看第一条消息（共用系统提示词）。
             let end = live
                 .clone()
                 .filter(|e| is_prefix(&e.messages, &chain.messages))
-                .map(|e| e.messages.len())
-                .max();
-            end.unwrap_or_else(|| {
-                let shares_head = !chain.messages.is_empty()
-                    && live.any(|e| e.messages.first() == chain.messages.first());
-                usize::from(shares_head)
+                .max_by_key(|e| (e.messages.len(), e.tokens.is_some(), e.last_used))
+                .map(|e| (e, e.messages.len()));
+            end.or_else(|| {
+                if chain.messages.is_empty() {
+                    return None;
+                }
+                live.filter(|e| e.messages.first() == chain.messages.first())
+                    .max_by_key(|e| (e.tokens.is_some(), e.last_used))
+                    .map(|e| (e, 1))
             })
         } else {
-            live.map(|e| common_prefix(&e.messages, &chain.messages))
-                .max()
-                .unwrap_or(0)
+            live.map(|e| (e, common_prefix(&e.messages, &chain.messages)))
+                .max_by_key(|(e, k)| (*k, e.tokens.is_some(), e.last_used))
         };
-        // 至少第一条消息要对上才算命中：命中的单位是消息。
-        if matched == 0 {
-            return 0.0;
+        match best {
+            // 至少第一条消息要对上才算命中：命中的单位是消息。
+            Some((e, k)) if k > 0 => Boundary {
+                share: chain.share_of_first(k),
+                tokens: e
+                    .tokens
+                    .map(|t| (t as f32 * e.share_of_first(k)).round() as u32),
+            },
+            _ => Boundary::default(),
         }
-        chain.share_of_first(matched)
     }
 
     /// 请求成功之后记下它发过什么，下一次请求拿来比。命中的那条前缀顺便续期。
     pub(super) fn remember(&mut self, now: Instant, scope: &Scope, chain: &Chain) {
+        self.remember_measured(now, scope, chain, None);
+    }
+
+    /// 同 [`Memory::remember`]，`tokens` 是上游为这个请求报的总输入 token 数。
+    pub(super) fn remember_measured(
+        &mut self,
+        now: Instant,
+        scope: &Scope,
+        chain: &Chain,
+        tokens: Option<u32>,
+    ) {
         if !self.scopes.contains_key(&scope.key) && self.scopes.len() >= MAX_SCOPES {
             // 挤掉最久没用的那个（账号 / 模型的组合有限，正常到不了这里）。
             if let Some(oldest) = self
@@ -269,7 +323,9 @@ impl Memory {
         {
             hit.last_used = now;
             if hit.messages.len() == chain.messages.len() {
-                return; // 同一个请求又发了一遍：已经有这一条了。
+                // 同一个请求又发了一遍：已经有这一条了。
+                hit.tokens = hit.tokens.or(tokens);
+                return;
             }
         }
         // 每个请求的末尾都是一个独立的边界，不合并进上一轮：下一轮之后又冒出一个从上一轮分叉的请求
@@ -287,6 +343,9 @@ impl Memory {
         entries.push(Entry {
             tools: chain.tools,
             messages: chain.messages.clone(),
+            tools_weight: chain.tools_weight,
+            weights: chain.weights.clone(),
+            tokens,
             last_used: now,
         });
     }
@@ -297,22 +356,23 @@ impl Memory {
 static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(|| Mutex::new(Memory::default()));
 
 pub(super) fn predict(scope: &Scope, chain: &Chain) -> Prediction {
-    let share =
-        MEMORY
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .predict(Instant::now(), scope, chain);
+    let b = MEMORY
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .boundary(Instant::now(), scope, chain);
     Prediction {
-        share,
+        share: b.share,
+        tokens: b.tokens,
         tail_limited: scope.tail_limited,
     }
 }
 
-pub(super) fn remember(scope: &Scope, chain: &Chain) {
+/// `tokens`：上游为这个请求报的总输入 token 数，没报就是 `None`。
+pub(super) fn remember(scope: &Scope, chain: &Chain, tokens: Option<u32>) {
     MEMORY
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .remember(Instant::now(), scope, chain);
+        .remember_measured(Instant::now(), scope, chain, tokens);
 }
 
 /// 给 `examples/kiro_prefix_diff` 用：按顺序喂请求体，看每个请求的预测。不碰进程里的那份记忆。
@@ -655,6 +715,66 @@ mod tests {
         assert_eq!(hit, fork.share_of_first(3));
     }
 
+    /// 前缀有多少 token，不靠把字符数摊过去估：上一个请求上游报过总输入，对话长一轮时前缀就是它的整个。
+    /// 新来的尾部是英文代码（4 个字符才 1 个 token）还是中文（1 个字符 1 个 token），都不会把尾部估歪。
+    #[test]
+    fn the_previous_requests_measured_tokens_are_the_prefix_whatever_the_new_tail_looks_like() {
+        let scope = claude("a|m");
+        let (h, c) = session(2);
+        let first = Chain::of(&body(h.clone(), c, &["Read"]));
+        let mut m = Memory::default();
+        m.remember_measured(t(0), &scope, &first, Some(10_000));
+
+        // 下一轮：新来的是 40 万个英文字符，字符数远远超过前缀；可上游报的总输入只多了 600 token
+        // （总输入 10600）。这里故意让两种口径对不上，看预测认哪个。
+        let mut h2 = h;
+        h2.push(user(c));
+        h2.push(assistant("好"));
+        let second = Chain::of(&body(h2, &"a".repeat(400_000), &["Read"]));
+        let b = m.boundary(t(30), &scope, &second);
+        assert!(b.share < 0.1, "按字符数看，新来的占了绝大部分：{}", b.share);
+        assert_eq!(
+            b.tokens,
+            Some(10_000),
+            "但上一个请求整个就是前缀，上游量过是 10000"
+        );
+
+        let p = Prediction {
+            share: b.share,
+            tokens: b.tokens,
+            tail_limited: true,
+        };
+        let read = p.read_tokens(10_600);
+        // 尾部 600 token：线性地读到 (1600-600)/1350 ≈ 74%。只按字符摊的话这里是 0。
+        assert!((7_300..=7_500).contains(&read), "{read}");
+        let without = Prediction { tokens: None, ..p };
+        assert_eq!(
+            without.read_tokens(10_600),
+            0,
+            "没有实测值时按字符摊，读不到"
+        );
+    }
+
+    /// 只命中第一条消息（共用系统提示词）时，前缀有多少 token 也用那条请求自己的字符比例切：
+    /// 它的 token 数是上游量的，第一条消息占它多大一份是从它自己的内容算的。
+    #[test]
+    fn a_head_only_boundary_takes_its_share_of_the_measured_total_of_that_request() {
+        let scope = claude("a|m");
+        let head = || vec![user(&"共用的系统提示 ".repeat(300)), assistant("好的")];
+        let mut m = Memory::default();
+        let other = Chain::of(&body(head(), "会话甲的问题", &["Read"]));
+        m.remember_measured(t(0), &scope, &other, Some(20_000));
+        let fresh = Chain::of(&body(head(), "会话乙的问题", &["Read"]));
+        let b = m.boundary(t(20), &scope, &fresh);
+        let expected = (20_000.0 * other_share_of_first(&m, &scope, 1)).round() as u32;
+        assert_eq!(b.tokens, Some(expected));
+        assert!(expected > 15_000, "系统提示词占了绝大部分：{expected}");
+    }
+
+    fn other_share_of_first(m: &Memory, scope: &Scope, n: usize) -> f32 {
+        m.scopes[&scope.key][0].share_of_first(n)
+    }
+
     #[test]
     fn a_retry_of_the_same_request_only_renews_it() {
         let mut m = Memory::default();
@@ -723,6 +843,7 @@ mod tests {
         let predicted = |share: f32, total: u32| {
             Prediction {
                 share,
+                tokens: None,
                 tail_limited: true,
             }
             .read_tokens(total)
@@ -752,6 +873,7 @@ mod tests {
     fn gpt_reads_the_prefix_however_long_the_tail_is() {
         let p = Prediction {
             share: 0.6,
+            tokens: None,
             tail_limited: false,
         };
         assert_eq!(p.read_tokens(100_000), 60_000);
@@ -763,6 +885,7 @@ mod tests {
     fn the_current_message_is_never_a_hit() {
         let p = Prediction {
             share: 1.0,
+            tokens: None,
             tail_limited: false,
         };
         assert_eq!(p.read_tokens(9_000), 8_999, "至少留 1 个没命中的 token");

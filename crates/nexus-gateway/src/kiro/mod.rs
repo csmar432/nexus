@@ -290,7 +290,12 @@ impl KiroUpstream {
         .await?;
         // 只有真的出了内容的请求才算「发过」：空回答 / 失败的请求不会让上游记住这条前缀。
         if let (Some(scope), false) = (&cache_scope, is_empty_reply(&done)) {
-            cache::remember(scope, &cache_chain);
+            // 上游报的总输入记下来：下一轮据此知道「上一轮整个请求有多少 token」，不靠按字符估。
+            let measured = done
+                .usage_measured
+                .then(|| done.usage.total_input())
+                .filter(|t| *t > 0);
+            cache::remember(scope, &cache_chain, measured);
         }
         Ok(done)
     }
@@ -4245,6 +4250,7 @@ mod tests {
             cache: cache::Prediction {
                 share: 0.8,
                 tail_limited: false,
+                ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
@@ -4267,6 +4273,7 @@ mod tests {
             cache: cache::Prediction {
                 share: 0.5,
                 tail_limited: false,
+                ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
@@ -4288,6 +4295,7 @@ mod tests {
                     cache: cache::Prediction {
                         share,
                         tail_limited: true,
+                        ..Default::default()
                     },
                     model: "claude-sonnet-4.6".into(),
                     ..Collected::default()
@@ -4326,6 +4334,7 @@ mod tests {
             cache: cache::Prediction {
                 share: 1.0,
                 tail_limited: false,
+                ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()
@@ -4351,6 +4360,7 @@ mod tests {
             cache: cache::Prediction {
                 share: 0.9,
                 tail_limited: false,
+                ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
             ..Collected::default()

@@ -27,7 +27,7 @@
 ```sh
 export NEXUS_E2E_KEY_FILE=/tmp/nx-e2e/gw.key       # 里面是网关口令
 node scripts/e2e/wire.mjs                          # 全部；--only models|depth|errors|cache；--fast 只测每个系列的代表
-node scripts/e2e/clients.mjs --client claude       # claude | codex | pi | dsh；--only basic,files,write,multistep,resume,thinking,errors
+node scripts/e2e/clients.mjs --client claude       # claude | codex | pi | dsh；--only basic,files,write,multistep,resume,thinking,errors,cache（cache 只对 claude 有效）
 ```
 
 `clients.mjs` 的准备（一次性）：

@@ -245,6 +245,28 @@ async function scenarios(client) {
     check(client, "thinking", `思考模型（${THINK_MODEL.replace("kiro/", "")}）带工具能完成（最大是 21）`, x.p.ok && /\b21\b/.test(x.p.text), JSON.stringify(x.p.text.slice(0, 50)) + ` · ${x.r.ms} ms`, x.ledger);
   }
 
+  // ---- 8. cache：读一个大文件之后的缓存（只跑 Claude Code）----
+  // Kiro 上 Claude 读缓存有尾部长度限制：新来的工具结果有几千个 token 时，这一轮读不到缓存；
+  // 续会话再问一句（新来的很小），整段前缀连同那个大结果又接上了。账本里记的是网关预测的数
+  // （kiro/cache.rs），所以这里核对的是预测接上了真实客户端的请求形状，不是上游报的数。
+  if (wantGroup("cache") && client === "claude") {
+    const lines = Array.from({ length: 260 }, (_, i) => `第 ${i + 1} 行：设备 D${(i * 7919) % 1000} 在 ${(i * 13) % 24} 点报告状态 ${["正常", "告警", "离线", "恢复"][i % 4]}，读数 ${((i * 37) % 997) / 7}。`);
+    const cwd = sandbox(`${tag}-cache`, { "data/big.txt": lines.join("\n") });
+    const share = (row) => row.cache_read / Math.max(1, row.input_tokens + row.cache_read + row.cache_write);
+    const x = await exec(client, "用 Read 工具读取 data/big.txt 的全部内容（不要用别的工具），然后只回答第一行写了什么。", { cwd, name: `${tag}-cache-bigread`, tools: tools.read });
+    const xs = x.ledger.filter((r) => r.model === MODEL && r.ok);
+    // 读完文件之后的那个请求：新来的就是整份文件（约 6k token），读不到缓存。
+    check(client, "cache", "读大文件后的请求读不到缓存（新来的结果太长）", x.p.ok && xs.length >= 2 && share(xs[xs.length - 1]) < 0.2, `cache_read 占比 ${xs.map((r) => Math.round(share(r) * 100) + "%").join(" / ")}`, x.ledger);
+    const sid = x.p.session;
+    if (!sid) {
+      report.add(`${client}/cache`, "续会话再问一句，整段前缀接上", false, "第一轮没拿到会话 id");
+    } else {
+      const y = await exec(client, "最后一行写了什么？（上面已经读过了，不用再读）只回答那一行的内容。", { cwd, home: x.home, name: `${tag}-cache-follow`, resume: sid, tools: tools.read });
+      const ys = y.ledger.filter((r) => r.model === MODEL && r.ok);
+      check(client, "cache", "续会话再问一句：新来的很小，整段前缀（连同大结果）接上（>60%）", y.p.ok && ys.length >= 1 && share(ys[0]) > 0.6, `cache_read 占比 ${ys.map((r) => Math.round(share(r) * 100) + "%").join(" / ")}`, y.ledger);
+    }
+  }
+
   // ---- 7. errors：口令错了，客户端要把原因说出来而不是挂住 ----
   if (wantGroup("errors")) {
     const cwd = sandbox(`${tag}-err`);
