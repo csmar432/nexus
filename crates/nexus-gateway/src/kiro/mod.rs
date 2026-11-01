@@ -24,15 +24,19 @@ mod image;
 mod invoke;
 
 /// Kiro 偶尔回一个 200 的「空回答」：流正常收尾，但没有正文、没有思考、没有工具调用，
-/// 用量里 `output_tokens` 是 0。实测 `kiro-claude-sonnet-5-thinking` 三五成的请求是这样，
-/// 其余模型 12 次里一次都没见到；同一个请求再发一次通常就有内容。
+/// 用量里 `output_tokens` 是 0。实测 `kiro-claude-sonnet-5-thinking` 每次尝试约四成是这样
+/// （两轮 12 个不同话题：5/12 和更高），其余模型 12 次里一次都没见到；同一个请求再发一次通常就有内容。
 ///
 /// 客户端拿到空回答只能当成「模型没话说」：Claude Code 空转一轮，批量任务记一次失败。
 /// 所以在这里重发，一共最多这么多次（含第一次）；用完仍是空的，就把它当成上游故障报 502，
 /// 让客户端按自己的重试策略处理，而不是交一个看起来成功的空回答。
-const EMPTY_REPLY_ATTEMPTS: u32 = 3;
+///
+/// 次数怎么定的：每次尝试空的概率按 0.4 算，连着 n 次都空的概率是 0.4ⁿ——3 次还剩 6%
+/// （上线后实测 24 个请求里 2 个），5 次剩 1%。一次空回答只花 2~3 秒，最坏情况多等十几秒，
+/// 比一次失败的任务便宜得多。
+const EMPTY_REPLY_ATTEMPTS: u32 = 5;
 /// 两次重发之间的间隔基数：第 n 次重发前等 n 倍。空回答不是限流，间隔只是不要紧贴着连发。
-const EMPTY_REPLY_BACKOFF: Duration = Duration::from_millis(200);
+const EMPTY_REPLY_BACKOFF: Duration = Duration::from_millis(300);
 
 pub struct KiroUpstream {
     client: reqwest::Client,
