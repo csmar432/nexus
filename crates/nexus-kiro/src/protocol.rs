@@ -124,7 +124,8 @@ pub const SOCIAL_PROFILE_ARN: &str =
 /// 这张表是**对真上游逐个打过的**（`cargo run -p nexus-gateway --example kiro_matrix -- models`，
 /// 2026-10-01，KIRO POWER 账号）。加新条目前先用那个探针问一遍：上游不认的名字会回
 /// `INVALID_MODEL_ID`，而前端把这张表当模型清单，写错就是给用户一个点下去必报错的选项。
-/// 已经确认上游**不认**、所以不在表里的：`claude-sonnet-4.8`、`claude-fable-5`、`claude-opus-4.1`。
+/// 已经确认上游**不认**、所以不在表里的：`claude-sonnet-4.8`、`claude-fable-5`、`claude-opus-4.1`，
+/// 以及 `claude-sonnet-4`（2026-10-01 还认，2026-11-01 起回 `INVALID_MODEL_ID`，上游已下线）。
 pub const KIRO_MODELS: &[(&str, &str)] = &[
     // ── 旗舰推理 (Opus 系列，深度思考优先) ──
     ("kiro-claude-opus-5.5", "claude-opus-5.5"),
@@ -146,7 +147,6 @@ pub const KIRO_MODELS: &[(&str, &str)] = &[
     ("kiro-claude-sonnet-4.6-thinking", "claude-sonnet-4.6"),
     ("kiro-claude-sonnet-4.5", "claude-sonnet-4.5"),
     ("kiro-claude-sonnet-4.5-thinking", "claude-sonnet-4.5"),
-    ("kiro-claude-sonnet-4", "claude-sonnet-4"),
     // ── 极速轻量 (Haiku 系列) ──
     ("kiro-claude-haiku-4.5", "claude-haiku-4.5"),
     // ── 通用基座 (GPT 系列) ──
@@ -177,12 +177,12 @@ const MODEL_ALIASES: &[(&str, &str)] = &[
     ("claude-sonnet-4-5-20250929", "claude-sonnet-4.5"),
     ("claude-sonnet-4-5", "claude-sonnet-4.5"),
     ("claude-sonnet-4.5", "claude-sonnet-4.5"),
-    ("claude-sonnet-4", "claude-sonnet-4"),
+    ("claude-sonnet-4", "claude-sonnet-4.5"),
     ("claude-3-7-sonnet", "claude-sonnet-4.5"),
     ("claude-3.7-sonnet", "claude-sonnet-4.5"),
     ("claude-3-5-sonnet", "claude-sonnet-4.5"),
     ("claude-3.5-sonnet", "claude-sonnet-4.5"),
-    ("claude-3-sonnet", "claude-sonnet-4"),
+    ("claude-3-sonnet", "claude-sonnet-4.5"),
     ("claude-haiku-4-5-20251001", "claude-haiku-4.5"),
     ("claude-haiku-4-5", "claude-haiku-4.5"),
     ("claude-haiku-4.5", "claude-haiku-4.5"),
@@ -592,6 +592,36 @@ mod tests {
         assert!(streaming_profile_arn(Some("api_key"), None).is_none());
         assert_eq!(token_type_header(Some("entra")), Some("EXTERNAL_IDP"));
         assert!(token_type_header(Some("IdC")).is_none());
+    }
+
+    /// 上游下线的模型不能再出现在对外清单里：前端把这张表当模型清单，列出来就是给用户一个
+    /// 点下去必报错（`INVALID_MODEL_ID`）的选项。`claude-sonnet-4` 在 2026-11-01 实测已被上游下线。
+    #[test]
+    fn a_model_the_upstream_dropped_is_not_offered_and_its_old_aliases_land_on_a_live_one() {
+        let offered: Vec<&str> = KIRO_MODELS.iter().map(|(ext, _)| *ext).collect();
+        assert!(
+            !offered
+                .iter()
+                .any(|m| m.eq_ignore_ascii_case("kiro-claude-sonnet-4")),
+            "kiro-claude-sonnet-4 已下线，不该再列出：{offered:?}"
+        );
+        // 表里每一条对应的上游名都得是「还活着」的那批：不能有哪条指向已确认下线的名字。
+        assert!(
+            KIRO_MODELS.iter().all(|(_, up)| *up != "claude-sonnet-4"),
+            "模型表里还有条目指向已下线的上游名 claude-sonnet-4"
+        );
+        // 旧写法不再发出一个必然被拒的上游名，而是落到最近的可用模型（和 3.x 的别名一个做法）。
+        assert_eq!(upstream_model("kiro/claude-sonnet-4"), "claude-sonnet-4.5");
+        assert_eq!(upstream_model("kiro/claude-3-sonnet"), "claude-sonnet-4.5");
+        // 4.5 / 4.6 不受影响。
+        assert_eq!(
+            upstream_model("kiro-claude-sonnet-4.5"),
+            "claude-sonnet-4.5"
+        );
+        assert_eq!(
+            upstream_model("kiro-claude-sonnet-4.6"),
+            "claude-sonnet-4.6"
+        );
     }
 
     #[test]
