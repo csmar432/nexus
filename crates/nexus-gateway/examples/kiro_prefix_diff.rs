@@ -82,7 +82,9 @@ fn main() {
         let build = || {
             let mut r = parse_request(dialect_of(url), &body, None).unwrap().request;
             r.model = model.clone();
-            sequence(&nexus_gateway::kiro::build_body(&r, &nexus_kiro::upstream_model(&model), None).0)
+            sequence(
+                &nexus_gateway::kiro::build_body(&r, &nexus_kiro::upstream_model(&model), None).0,
+            )
         };
         let a = build();
         std::thread::sleep(std::time::Duration::from_secs(3));
