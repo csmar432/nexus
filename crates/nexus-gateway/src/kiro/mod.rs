@@ -326,6 +326,17 @@ pub fn build_body(
     model: &str,
     profile_arn: Option<&str>,
 ) -> (Value, HashMap<String, String>) {
+    build_body_at(request, model, profile_arn, time::OffsetDateTime::now_utc())
+}
+
+/// [`build_body`]，时钟由调用方给。**同一个请求在同一天里构造多少次，结果必须一字不差**——
+/// Kiro 的提示词缓存按消息整条匹配，第一条消息有一个字不同，后面整段都用不上缓存。
+pub fn build_body_at(
+    request: &ChatRequest,
+    model: &str,
+    profile_arn: Option<&str>,
+    now: time::OffsetDateTime,
+) -> (Value, HashMap<String, String>) {
     // 末尾的 assistant 是 prefill。Kiro 不收，截到最后一条 user / tool。
     let mut messages = merge_adjacent(&request.messages);
     while messages.last().is_some_and(|m| m.role == Role::Assistant) {
@@ -483,7 +494,7 @@ pub fn build_body(
             &mut seen_images,
         )
     });
-    let system_text = injected_system(&system, request, model);
+    let system_text = injected_system(&system, request, model, now);
     if !system_text.is_empty() {
         let prefix = vec![
             user_message(
@@ -1015,18 +1026,28 @@ fn history_tool_names(history: &[Value]) -> Vec<String> {
     names
 }
 
-fn injected_system(system: &str, request: &ChatRequest, model: &str) -> String {
-    let now = time::OffsetDateTime::now_utc();
-    let stamp = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+/// 注入每次请求第一条消息的系统提示。
+///
+/// **这里只能放整天不变的东西，别再加时分秒。** 它是整段提示词的第一个字：Kiro 的提示词缓存
+/// 按消息整条匹配（实测，同一条消息里改一行，这条和它后面的全部缓存都失效），而这条消息每次请求
+/// 都会重新发。早先这里写的是精确到秒的时间，于是同一个会话里每次请求的第一条消息都不一样，
+/// 缓存一次都没命中过——账本里 Kiro haiku 的缓存命中率只有 0.5%。现在只写日期（UTC）：
+/// 同一天里所有会话共用同一个开头，连不同会话之间的系统提示词 + 工具都能共用一份缓存，
+/// 日期每天变一次（UTC 零点），那一次重新计价而已。
+/// 客户端自己通常也会告诉模型日期（Claude Code 的环境信息里就有），这里只是兜底。
+fn injected_system(
+    system: &str,
+    request: &ChatRequest,
+    model: &str,
+    now: time::OffsetDateTime,
+) -> String {
+    let today = format!(
+        "{:04}-{:02}-{:02}",
         now.year(),
         now.month() as u8,
-        now.day(),
-        now.hour(),
-        now.minute(),
-        now.second()
+        now.day()
     );
-    let mut text = format!("[Context: Current time is {stamp}]");
+    let mut text = format!("[Context: Today's date is {today} (UTC)]");
     if !system.trim().is_empty() {
         text.push_str("\n\n");
         text.push_str(system.trim());
@@ -2930,7 +2951,7 @@ mod tests {
             .unwrap();
         assert_eq!(hist.len(), 4);
         let system = hist[0]["userInputMessage"]["content"].as_str().unwrap();
-        assert!(system.contains("[Context: Current time is "));
+        assert!(system.contains("[Context: Today's date is "));
         assert!(system.contains("be brief"));
         assert_eq!(
             hist[1]["assistantResponseMessage"]["content"]
@@ -2948,6 +2969,120 @@ mod tests {
                 .unwrap(),
             "hello"
         );
+    }
+
+    fn at(date: (i32, u8, u8), hms: (u8, u8, u8)) -> time::OffsetDateTime {
+        let month = time::Month::try_from(date.1).unwrap();
+        time::Date::from_calendar_date(date.0, month, date.2)
+            .unwrap()
+            .with_hms(hms.0, hms.1, hms.2)
+            .unwrap()
+            .assume_utc()
+    }
+
+    /// 一个典型的编码助手会话：很长的系统提示词、一批工具，几轮来回。
+    fn agent_turns(rounds: usize) -> ChatRequest {
+        use crate::normalized::ToolDef;
+        let mut messages = vec![Message::text(
+            Role::System,
+            "You are a coding agent. ".repeat(400),
+        )];
+        for i in 0..rounds {
+            messages.push(Message::text(Role::User, format!("第 {i} 个问题")));
+            messages.push(Message::text(Role::Assistant, format!("第 {i} 个回答")));
+        }
+        messages.push(Message::text(Role::User, "最后一个问题"));
+        ChatRequest {
+            model: "kiro-claude-sonnet-4.5".into(),
+            messages,
+            tools: (0..6)
+                .map(|n| ToolDef {
+                    name: format!("tool_{n}"),
+                    description: "做一件事".into(),
+                    parameters: json!({ "type": "object", "properties": { "q": { "type": "string" } } }),
+                    ..ToolDef::default()
+                })
+                .collect(),
+            ..ChatRequest::default()
+        }
+    }
+
+    /// Kiro 的提示词缓存按消息整条匹配，第一条消息只要有一个字不同，后面整段都用不上缓存。
+    /// 所以同一个请求不管什么时候构造，发给 Kiro 的内容必须一字不差；变的只能是这一天的日期。
+    #[test]
+    fn the_same_request_built_at_different_times_of_day_is_byte_identical() {
+        let request = agent_turns(3);
+        let morning = build_body_at(
+            &request,
+            "claude-sonnet-4.5",
+            None,
+            at((2026, 11, 1), (0, 0, 1)),
+        );
+        let night = build_body_at(
+            &request,
+            "claude-sonnet-4.5",
+            None,
+            at((2026, 11, 1), (23, 59, 59)),
+        );
+        // conversationId 没给时每次随机，那一项不属于「内容」，对齐后再比。
+        let strip = |mut b: Value| {
+            b["conversationState"]["conversationId"] = json!("c");
+            b["conversationState"]["agentContinuationId"] = json!("k");
+            b
+        };
+        assert_eq!(
+            strip(morning.0),
+            strip(night.0),
+            "同一天里构造的请求必须一字不差"
+        );
+    }
+
+    #[test]
+    fn the_head_message_carries_the_date_but_never_the_time() {
+        let request = agent_turns(1);
+        let (body, _) = build_body_at(
+            &request,
+            "claude-sonnet-4.5",
+            None,
+            at((2026, 11, 1), (17, 3, 42)),
+        );
+        let head = body["conversationState"]["history"][0]["userInputMessage"]["content"]
+            .as_str()
+            .unwrap();
+        assert!(
+            head.contains("2026-11-01"),
+            "模型得知道今天几号：{}",
+            &head[..80]
+        );
+        assert!(
+            !head.contains("17:03") && !head.contains("42"),
+            "时分秒会让第一条消息每秒都不一样：{}",
+            &head[..80]
+        );
+        // 过了午夜日期才变（一天一次），别的一个字都不动。
+        let (next_day, _) = build_body_at(
+            &request,
+            "claude-sonnet-4.5",
+            None,
+            at((2026, 11, 2), (0, 0, 5)),
+        );
+        let next = next_day["conversationState"]["history"][0]["userInputMessage"]["content"]
+            .as_str()
+            .unwrap();
+        assert_eq!(head.replace("2026-11-01", "2026-11-02"), next);
+    }
+
+    /// 对话每多一轮，之前发过的所有消息都得原样还在原位，缓存才用得上。
+    #[test]
+    fn earlier_messages_stay_put_as_the_conversation_grows() {
+        let now = at((2026, 11, 1), (9, 0, 0));
+        let short = build_body_at(&agent_turns(3), "claude-sonnet-4.5", None, now).0;
+        let long = build_body_at(&agent_turns(4), "claude-sonnet-4.5", None, now).0;
+        let a = short["conversationState"]["history"].as_array().unwrap();
+        let b = long["conversationState"]["history"].as_array().unwrap();
+        assert!(b.len() > a.len());
+        // 上一轮的 history 整个是这一轮 history 的前缀（上一轮的「当前消息」这一轮才进 history，不在比较范围里）。
+        assert_eq!(a[..], b[..a.len()]);
     }
 
     fn frame(event_type: Option<&str>, payload: &[u8]) -> Vec<u8> {
