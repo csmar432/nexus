@@ -17,12 +17,20 @@ const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 /// 换票、开页这类一次性请求的总时长上限。生成请求只等到响应头，正文按 `STREAM_IDLE` 管。
 const QUICK_REQUEST: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// 进程里只建一次，之后都是同一个客户端的克隆（`reqwest::Client` 内部是 `Arc`）。建一个新的要把
+/// 系统根证书库读一遍，macOS 上每次 100~300 ms 且同步阻塞调用线程；网关每读一次状态都会装一遍通道，
+/// 这里不缓存就等于每次状态轮询白读一遍证书库。
 pub fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .http1_only()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
 }
 
 /// 只有 1PSID 时也去换一张短票。失败不阻断：有的浏览器导出会被设备绑定拒绝。

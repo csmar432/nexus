@@ -17,18 +17,28 @@ use reqwest::header::{HeaderName, HeaderValue as ReqHeaderValue};
 pub const DEFAULT_CURSOR_UPSTREAM: &str = "https://api2.cursor.sh";
 pub const AGENT_GLOBAL_UPSTREAM: &str = "https://agent.global.api5.cursor.sh";
 
+/// 分流用的客户端，进程里只建一次（原因见 `native_relay::relay_client`）。
+fn tunnel_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .no_proxy()
+                .http2_prior_knowledge()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 /// 透明代理分流转发给官方 Cursor 后端。
 pub async fn transparent_proxy_to_cursor(
     headers: HeaderMap,
     req_body: Bytes,
     path_and_query: &str,
 ) -> Response {
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .no_proxy()
-        .http2_prior_knowledge()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = tunnel_client();
 
     // 确定上游服务主机：agent.v1 路由到 api5，其余走 api2
     let base = if path_and_query.contains("agent.v1.") {

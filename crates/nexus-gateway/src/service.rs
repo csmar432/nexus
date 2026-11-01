@@ -200,9 +200,22 @@ pub struct GatewayService {
     routes: Arc<RwLock<ClientRoutes>>,
     /// 最近请求的明细（只在内存里）。跨启停同一份。
     log: Arc<RequestLog>,
+    /// 只读视角用的通道表（状态快照、模型目录），用默认的 Cursor 配置，第一次要时才装、之后复用。
+    ///
+    /// 界面每隔几秒就要一次状态，而装一遍通道会给每条通道的上游各建一个 HTTP 客户端，
+    /// 建客户端要把系统根证书库读一遍。通道里装的全是共享的 `Arc`（号队、门禁、账号服务），
+    /// 状态都是现查的，所以缓存这份表不会让读到的东西变旧。要换 Cursor 配置的 `start()`
+    /// 仍然自己装一份（见 [`GatewayService::registry`]）。
+    view: std::sync::OnceLock<ChannelRegistry>,
 }
 
 impl GatewayService {
+    /// 只读视角的通道表。见 `view` 字段。
+    fn view(&self) -> &ChannelRegistry {
+        self.view
+            .get_or_init(|| self.registry(StreamConfig::default()))
+    }
+
     fn parse_mesh_fallback_request(
         parsed: &serde_json::Value,
         effective_model: &str,
@@ -782,6 +795,7 @@ impl GatewayService {
             provider_lane,
             routes,
             log: Arc::new(RequestLog::new()),
+            view: std::sync::OnceLock::new(),
         }
     }
 
@@ -832,7 +846,7 @@ impl GatewayService {
 
     /// 通道视角的快照：谁在队里、能不能接、报哪些模型。
     fn channel_snapshots(&self) -> Vec<ChannelSnapshot> {
-        let reg = self.registry(StreamConfig::default());
+        let reg = self.view();
         reg.extras()
             .map(|ch| ChannelSnapshot {
                 id: ch.id,
@@ -880,7 +894,7 @@ impl GatewayService {
     /// 模型广场用的目录：每条通道各自报 `{通道}/{模型}`，同名不再互斥。
     /// 订阅通道只在有号可接时报——没号的通道写了前缀也会打到空队上，与其列出来骗人不如不列。
     pub fn catalog(&self) -> Vec<crate::models::CatalogEntry> {
-        let reg = self.registry(StreamConfig::default());
+        let reg = self.view();
         let chatgpt = reg.get(channel::CHATGPT).filter(|ch| ch.gate.ready());
         let mut out = match chatgpt {
             Some(ch) => crate::models::merged_catalog(Some(&ch.gate.models(Capability::Chat))),
@@ -1362,7 +1376,7 @@ impl GatewayService {
             restart_needed,
             api_key_set,
             cursor_inference_unavailable_reason: self
-                .registry(StreamConfig::default())
+                .view()
                 .get(channel::CURSOR)
                 .and_then(|cursor| cursor.gate.unavailable_reason()),
             settings,
@@ -1686,6 +1700,44 @@ mod tests {
             .expect("供应商通道在快照里");
         assert!(!provider.ready);
         assert_eq!(provider.prefixes, vec!["provider/"]);
+    }
+
+    /// 界面的侧栏小卡片每 5 秒要一次 `status()`，网关页、概览页也各自轮询。以前每调一次就把
+    /// 全部通道重新装一遍，而每条通道的上游都会新建一个 `reqwest::Client`——在 macOS 上这一步要把
+    /// 整个系统根证书库读一遍（实测每次 100~300 ms，且在 async 线程上同步阻塞）。几个轮询叠起来，
+    /// 工作线程被占满，连 `/healthz` 都得不到调度。
+    ///
+    /// 这里不数 `build()` 的次数（那是实现细节），只卡可观察的结果：反复读状态必须便宜。
+    /// 界限放得很宽（30 次 3 秒），正常实现是毫秒级，而旧实现在这台机器上是 20 秒以上。
+    #[test]
+    fn polling_status_is_cheap() {
+        let svc = service();
+        svc.status().unwrap(); // 热身：第一次可以慢一点。
+        let started = std::time::Instant::now();
+        for _ in 0..30 {
+            svc.status().unwrap();
+        }
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "30 次 status() 用了 {took:?}：读状态不该每次重新装通道（每条通道新建一个 HTTP 客户端）"
+        );
+    }
+
+    /// 同上，模型广场的目录也是轮询来的。
+    #[test]
+    fn building_the_catalog_is_cheap() {
+        let svc = service();
+        svc.catalog();
+        let started = std::time::Instant::now();
+        for _ in 0..30 {
+            svc.catalog();
+        }
+        let took = started.elapsed();
+        assert!(
+            took < std::time::Duration::from_secs(3),
+            "30 次 catalog() 用了 {took:?}：读目录不该每次重新装通道"
+        );
     }
 
     #[test]

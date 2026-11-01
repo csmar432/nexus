@@ -133,6 +133,21 @@ async fn execute_outbound_request(out_req: reqwest::RequestBuilder, target_url: 
     }
 }
 
+/// 转发用的客户端，进程里只建一次。每个请求都新建一个，就要把系统根证书库读一遍
+/// （macOS 上 100~300 ms，还同步阻塞调用线程），Cursor 一开就是高频请求。
+fn relay_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .no_proxy()
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
 /// 处理来自 Cursor IDE 的原生 Connect-RPC 请求（本地号池 / 云端 Mesh 透传）。
 pub async fn handle_native_relay(
     State(_gw): State<Arc<Gateway>>,
@@ -142,11 +157,7 @@ pub async fn handle_native_relay(
 ) -> Response {
     let target_url = format!("{DEFAULT_CURSOR_API2}{path_and_query}");
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = relay_client();
 
     let out_req = build_outbound_request(&client, &target_url, &headers).body(req_body);
     execute_outbound_request(out_req, &target_url).await
@@ -161,11 +172,7 @@ pub async fn handle_native_relay_body(
 ) -> Response {
     let target_url = format!("{DEFAULT_CURSOR_API2}{path_and_query}");
 
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .no_proxy()
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+    let client = relay_client();
 
     let out_req = build_outbound_request(&client, &target_url, &headers).body(reqwest_body);
     execute_outbound_request(out_req, &target_url).await
