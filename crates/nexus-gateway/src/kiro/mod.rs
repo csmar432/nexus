@@ -1423,6 +1423,16 @@ fn classify_kiro(status: u16, text: &str) -> UpstreamError {
             format!("Kiro 账号被临时限制：{head}"),
         );
     }
+    if is_invalid_model(text) {
+        // 号 × 模型的事，不是这轮请求的错：免费号出不了 Opus / Sonnet 5 / gpt-5.6，同一个请求换一个开着试用或付费
+        // 套餐的号就行。归 `ModelUnsupported`，lane 只冷却这一对、换号重来；这个号的 Haiku / Sonnet 4.5 照常用。
+        // HTTP 状态仍是 400，每个号都不行时客户端看到的和以前一样（上游的原话）。
+        return UpstreamError::new(
+            UpstreamKind::ModelUnsupported,
+            400,
+            format!("Kiro 这个号出不了这个模型（套餐不含，或模型名不对）：{head}"),
+        );
+    }
     if is_context_too_long(text) {
         // 措辞里保留上游原话（Input is too long）：入站层据此按客户端方言说「上下文超长」，
         // Claude Code / Codex 靠它提示压缩，而不是当成一个看不懂的 400。
@@ -1508,6 +1518,23 @@ fn is_quota_exhausted(body: &str) -> bool {
             .into_iter()
             .flatten()
             .any(|r| REASONS.contains(&r));
+    }
+    true
+}
+
+/// 上游说「Invalid model」：`reason: INVALID_MODEL_ID`。两种可能：这个号的套餐用不了这个模型
+/// （2026-11-04 实测免费号只开放 Auto、Sonnet 4.5、Haiku 4.5 和几个非 Claude 模型，要 Opus 4.5 以上、
+/// Sonnet 5、gpt-5.6 一律回这个），或者模型名对谁都不对（`claude-sonnet-4` 下线之后）。
+/// 前一种换个号就行；后一种换遍了也只是多试几个号（一次请求最多换 4 个，试过的号各冷却六小时）。
+fn is_invalid_model(body: &str) -> bool {
+    const REASON: &str = "INVALID_MODEL_ID";
+    if !body.contains(REASON) {
+        return false;
+    }
+    if let Ok(value) = serde_json::from_str::<Value>(body) {
+        let top = value.get("reason").and_then(Value::as_str);
+        let nested = value.pointer("/error/reason").and_then(Value::as_str);
+        return [top, nested].into_iter().flatten().any(|r| r == REASON);
     }
     true
 }
@@ -3764,6 +3791,32 @@ mod tests {
         );
         assert!(!classify_kiro(400, "bad schema").kind.blames_account());
         assert!(!classify_kiro(524, "524").kind.blames_account());
+    }
+
+    /// 2026-11-04 实测：免费号要 Opus 5.5 / Sonnet 5 / gpt-5.6 一律回 400 INVALID_MODEL_ID，Haiku 4.5 照常 200。
+    /// 那是「这个号 × 这个模型」的事，不是请求的错——得让 lane 换号，而不是原样甩给客户端。
+    #[test]
+    fn invalid_model_id_is_this_accounts_plan_not_the_request() {
+        let body = r#"{"message":"Invalid model. Please select a different model to continue.","reason":"INVALID_MODEL_ID"}"#;
+        let e = classify_kiro(400, body);
+        assert_eq!(e.kind, UpstreamKind::ModelUnsupported);
+        assert!(e.kind.blames_account(), "怪号才会换号");
+        assert_eq!(e.status, 400, "客户端看到的状态不变");
+        assert!(e.message.contains("INVALID_MODEL_ID"), "{}", e.message);
+        // 嵌套的 reason（流里的异常帧、包了一层 error）同样认。
+        let nested = r#"{"error":{"reason":"INVALID_MODEL_ID"}}"#;
+        assert_eq!(
+            classify_kiro(400, nested).kind,
+            UpstreamKind::ModelUnsupported
+        );
+        // 正文里只是提到这个词、reason 是别的：不算。
+        let mention = r#"{"message":"trace mentions INVALID_MODEL_ID","reason":"OTHER"}"#;
+        assert_eq!(classify_kiro(400, mention).kind, UpstreamKind::BadRequest);
+        // 不是它的 400 不受影响。
+        assert_eq!(
+            classify_kiro(400, r#"{"reason":"TOOL_SCHEMA_INVALID"}"#).kind,
+            UpstreamKind::BadRequest
+        );
     }
 
     /// 每次一个新的账号标签。预测缓存的记忆在进程里只有一份、按（账号, 模型）分，
