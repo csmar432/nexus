@@ -7,10 +7,12 @@
 //!
 //! **两家的规则不一样。**
 //!
-//! Claude（2026-11-01 量过 haiku-4.5、sonnet-4.5、sonnet-5、opus-4.8、opus-5，规则一样）：
+//! Claude（2026-11-01 量过 haiku-4.5、sonnet-4.5、sonnet-5、opus-4.8、opus-5、opus-5.5，规则一样、数不一样）：
 //! - 上游只在两种边界上存、读缓存：**整个请求的末尾**（下一轮请求把它整个当前缀）和**第一条消息之后**
-//!   （系统提示词那条）。读的时候，边界之后到请求末尾的这段「尾部」得足够短：
-//!   不超过约 250 token 才读得满，到约 1600 token 就一点也读不到，中间线性地少。
+//!   （系统提示词那条）。读的时候，边界之后到请求末尾的这段「尾部」得足够短，超过一个限度就一点也读不到，
+//!   中间线性地少。限度是每个型号自己的（单位是上游报的 token，见 [`TailLimit`]）：
+//!   haiku-4.5 / sonnet-4.5 约 250 读满、1600 读不到；sonnet-5 / opus-5 / opus-4.8 约 250 读满、3000 读不到；
+//!   opus-5.5 长得多，600 读满、10000 读不到（它读到时折扣也深得多：价格只有冷请求的 0.34~0.38，别的是 0.55~0.6）。
 //!   - 对话长一轮、尾部是一小条工具结果或追问：命中上一轮请求的整个前缀。
 //!   - 新来的那条工具结果有几千 token（读了个大文件）：**一点缓存都读不到**，整个请求按冷的计费；
 //!     下一轮结果又小了，再接上这一轮的末尾，整段前缀（连同那个大结果）照常命中。
@@ -45,10 +47,51 @@ pub(super) const GPT_TTL: Duration = Duration::from_secs(25 * 60);
 const ENTRIES_PER_SCOPE: usize = 48;
 /// 最多同时记这么多个（账号, 模型）。
 const MAX_SCOPES: usize = 64;
-/// Claude 的尾部不超过这么多 token，边界之前的前缀读得满。
-const TAIL_FULL_TOKENS: u32 = 250;
-/// Claude 的尾部到这么多 token，就一点也读不到了；中间线性地少。
-const TAIL_NONE_TOKENS: u32 = 1_600;
+
+/// Claude 读缓存的尾部长度限制（单位是上游报的 token）：尾部不超过 `full` 读满，到 `none` 一点也读不到，中间线性地少。
+/// 每个型号不一样，都是拿 credits 当尺子量的（" hello" 重复和中文日志两种填充得到同样的曲线）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TailLimit {
+    full: u32,
+    none: u32,
+}
+
+impl TailLimit {
+    /// haiku-4.5（量全了曲线）；sonnet-4.5 量过 50 对 5000 token。没量过的 Claude 型号也按这个最保守的。
+    pub(super) const OLD: TailLimit = TailLimit {
+        full: 250,
+        none: 1_600,
+    };
+    /// sonnet-5、opus-5、opus-4.8：250 token 以内读满，2k 多 token 只剩一小半，3k 以上读不到。
+    pub(super) const NEWER: TailLimit = TailLimit {
+        full: 250,
+        none: 3_000,
+    };
+    /// opus-5.5：长得多，600 token 以内读满，6k token 还读到三成多，11k 以上读不到。
+    pub(super) const OPUS_5_5: TailLimit = TailLimit {
+        full: 600,
+        none: 10_000,
+    };
+
+    /// 尾部有 `tail_tokens` 个 token 时，读得到的前缀占几成。
+    fn factor(self, tail_tokens: u32) -> f32 {
+        if tail_tokens <= self.full {
+            1.0
+        } else if tail_tokens >= self.none {
+            0.0
+        } else {
+            (self.none - tail_tokens) as f32 / (self.none - self.full) as f32
+        }
+    }
+
+    fn of(model: &str) -> TailLimit {
+        match model {
+            "claude-opus-5.5" => TailLimit::OPUS_5_5,
+            "claude-sonnet-5" | "claude-opus-5" | "claude-opus-4.8" => TailLimit::NEWER,
+            _ => TailLimit::OLD,
+        }
+    }
+}
 
 /// 一次请求发给 Kiro 的内容，按缓存键的顺序摊开。
 #[derive(Debug, Clone, PartialEq)]
@@ -129,8 +172,8 @@ impl Chain {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Scope {
     key: String,
-    /// Claude：只认两种边界，且尾部有长度限制（见模块文档）。gpt：普通的前缀缓存。
-    tail_limited: bool,
+    /// Claude：只认两种边界，且尾部有长度限制（见模块文档）。gpt：普通的前缀缓存，`None`。
+    tail: Option<TailLimit>,
     /// 空闲多久之后当缓存没了。
     ttl: Duration,
 }
@@ -146,13 +189,13 @@ pub(super) fn scope_of(account: &str, model: &str, conversation: &str) -> Option
     if model.starts_with("claude-") {
         Some(Scope {
             key: format!("{account}|{model}"),
-            tail_limited: true,
+            tail: Some(TailLimit::of(model)),
             ttl: CLAUDE_TTL,
         })
     } else if model.starts_with("gpt-") {
         Some(Scope {
             key: format!("{account}|{model}|{conversation}"),
-            tail_limited: false,
+            tail: None,
             ttl: GPT_TTL,
         })
     } else {
@@ -169,18 +212,7 @@ pub(super) struct Prediction {
     /// 前缀的 token 数。上一个请求上游报过总输入，前缀就是它的整个（或按它自己的字符比例切一段），
     /// 比按字符摊准得多：新来的尾部是英文代码还是中文，都不会把尾部估歪。
     pub(super) tokens: Option<u32>,
-    pub(super) tail_limited: bool,
-}
-
-/// 尾部有多长就读到多少：250 token 以内全读，1600 token 以上一点也读不到，中间线性地少。
-fn tail_factor(tail_tokens: u32) -> f32 {
-    if tail_tokens <= TAIL_FULL_TOKENS {
-        1.0
-    } else if tail_tokens >= TAIL_NONE_TOKENS {
-        0.0
-    } else {
-        (TAIL_NONE_TOKENS - tail_tokens) as f32 / (TAIL_NONE_TOKENS - TAIL_FULL_TOKENS) as f32
-    }
+    pub(super) tail: Option<TailLimit>,
 }
 
 impl Prediction {
@@ -190,11 +222,12 @@ impl Prediction {
             Some(t) => t.min(total),
             None => (total as f32 * self.share.clamp(0.0, 1.0)).round() as u32,
         };
-        let read = if self.tail_limited {
-            let tail = total.saturating_sub(prefix);
-            (prefix as f32 * tail_factor(tail)).round() as u32
-        } else {
-            prefix
+        let read = match self.tail {
+            Some(limit) => {
+                let tail = total.saturating_sub(prefix);
+                (prefix as f32 * limit.factor(tail)).round() as u32
+            }
+            None => prefix,
         };
         read.min(total.saturating_sub(1))
     }
@@ -257,7 +290,7 @@ impl Memory {
             e.tools == chain.tools && now.saturating_duration_since(e.last_used) <= scope.ttl
         });
         // （命中的那条记录，命中它的前几条消息）
-        let best: Option<(&Entry, usize)> = if scope.tail_limited {
+        let best: Option<(&Entry, usize)> = if scope.tail.is_some() {
             // 先看上一轮请求的整个前缀（对话长一轮）；没有，再看第一条消息（共用系统提示词）。
             let end = live
                 .clone()
@@ -363,7 +396,7 @@ pub(super) fn predict(scope: &Scope, chain: &Chain) -> Prediction {
     Prediction {
         share: b.share,
         tokens: b.tokens,
-        tail_limited: scope.tail_limited,
+        tail: scope.tail,
     }
 }
 
@@ -385,13 +418,13 @@ pub struct Replay {
 
 #[doc(hidden)]
 impl Replay {
-    /// `claude`：按 Claude 的规则（有尾部限制）预测，否则按 gpt 的（普通前缀缓存）。
+    /// `claude`：按 Claude 的规则（有尾部限制，示例里用最保守的那条）预测，否则按 gpt 的（普通前缀缓存）。
     pub fn new(claude: bool) -> Self {
         Self {
             memory: Memory::default(),
             scope: Scope {
                 key: "replay".into(),
-                tail_limited: claude,
+                tail: claude.then_some(TailLimit::OLD),
                 ttl: if claude { CLAUDE_TTL } else { GPT_TTL },
             },
             now: Instant::now(),
@@ -444,14 +477,14 @@ mod tests {
     fn claude(key: &str) -> Scope {
         Scope {
             key: key.into(),
-            tail_limited: true,
+            tail: Some(TailLimit::OLD),
             ttl: CLAUDE_TTL,
         }
     }
     fn gpt(key: &str) -> Scope {
         Scope {
             key: key.into(),
-            tail_limited: false,
+            tail: None,
             ttl: GPT_TTL,
         }
     }
@@ -742,7 +775,7 @@ mod tests {
         let p = Prediction {
             share: b.share,
             tokens: b.tokens,
-            tail_limited: true,
+            tail: Some(TailLimit::OLD),
         };
         let read = p.read_tokens(10_600);
         // 尾部 600 token：线性地读到 (1600-600)/1350 ≈ 74%。只按字符摊的话这里是 0。
@@ -844,7 +877,7 @@ mod tests {
             Prediction {
                 share,
                 tokens: None,
-                tail_limited: true,
+                tail: Some(TailLimit::OLD),
             }
             .read_tokens(total)
         };
@@ -869,12 +902,62 @@ mod tests {
         );
     }
 
+    /// 每个型号的限度不一样（拿 credits 量的，" hello" 重复和中文日志两种填充得到同一条曲线）：
+    /// 同一份历史后面跟一条 N 个 token 的新消息，价格是冷请求的多少——
+    /// haiku-4.5：0.58 (170 tok) / 0.66 (500) / 0.78 (1000) / 0.93 (1700) / 1.00 (3000)；
+    /// sonnet-5：0.58 (300 字) / 0.69 (1000 字) / 0.89 (2500 字) / 1.00 (5000 字)；
+    /// opus-5.5：0.34 (300 字) / 0.48 (1500 字) / 0.55 (4000 字) / 0.77 (8000 字) / 1.00 (14000 字)。
+    #[test]
+    fn tail_limits_differ_by_model() {
+        let limit = |m: &str| scope_of("a", m, "c").unwrap().tail.unwrap();
+        assert_eq!(limit("claude-haiku-4.5"), TailLimit::OLD);
+        assert_eq!(limit("claude-sonnet-4.5"), TailLimit::OLD);
+        assert_eq!(limit("claude-sonnet-5"), TailLimit::NEWER);
+        assert_eq!(limit("claude-opus-5"), TailLimit::NEWER);
+        assert_eq!(limit("claude-opus-4.8"), TailLimit::NEWER);
+        assert_eq!(limit("claude-opus-5.5"), TailLimit::OPUS_5_5);
+        assert_eq!(
+            limit("claude-opus-4.7"),
+            TailLimit::OLD,
+            "没量过的型号按最保守的"
+        );
+        assert!(scope_of("a", "gpt-5.6-luna", "c").unwrap().tail.is_none());
+    }
+
+    #[test]
+    fn the_same_tail_reads_differently_on_each_model() {
+        // 30000 token 的历史后面跟 3000 token 的新消息。
+        let read = |limit| {
+            Prediction {
+                share: 0.0,
+                tokens: Some(30_000),
+                tail: Some(limit),
+            }
+            .read_tokens(33_000)
+        };
+        assert_eq!(read(TailLimit::OLD), 0, "haiku：1600 就读不到了");
+        assert_eq!(read(TailLimit::NEWER), 0, "sonnet-5：3000 刚好读不到");
+        let opus = read(TailLimit::OPUS_5_5);
+        assert!(
+            (22_000..=22_700).contains(&opus),
+            "opus-5.5：(10000-3000)/(10000-600) ≈ 74%：{opus}"
+        );
+        // 6000 token 的尾部：opus-5.5 还读到四成多（实测约四成），别的早就是 0。
+        let six = Prediction {
+            share: 0.0,
+            tokens: Some(30_000),
+            tail: Some(TailLimit::OPUS_5_5),
+        }
+        .read_tokens(36_000);
+        assert!((12_500..=13_200).contains(&six), "{six}");
+    }
+
     #[test]
     fn gpt_reads_the_prefix_however_long_the_tail_is() {
         let p = Prediction {
             share: 0.6,
             tokens: None,
-            tail_limited: false,
+            tail: None,
         };
         assert_eq!(p.read_tokens(100_000), 60_000);
         // 都冷着就是冷着，没有边界就没有命中。
@@ -886,7 +969,7 @@ mod tests {
         let p = Prediction {
             share: 1.0,
             tokens: None,
-            tail_limited: false,
+            tail: None,
         };
         assert_eq!(p.read_tokens(9_000), 8_999, "至少留 1 个没命中的 token");
         assert_eq!(p.read_tokens(0), 0);

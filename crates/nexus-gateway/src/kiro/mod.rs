@@ -4250,7 +4250,7 @@ mod tests {
             }),
             cache: cache::Prediction {
                 share: 0.8,
-                tail_limited: false,
+                tail: None,
                 ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
@@ -4273,7 +4273,7 @@ mod tests {
             context_input: Some(50_000),
             cache: cache::Prediction {
                 share: 0.5,
-                tail_limited: false,
+                tail: None,
                 ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
@@ -4295,7 +4295,7 @@ mod tests {
                     context_input: Some(input),
                     cache: cache::Prediction {
                         share,
-                        tail_limited: true,
+                        tail: Some(cache::TailLimit::OLD),
                         ..Default::default()
                     },
                     model: "claude-sonnet-4.6".into(),
@@ -4334,7 +4334,7 @@ mod tests {
             context_input: Some(9_000),
             cache: cache::Prediction {
                 share: 1.0,
-                tail_limited: false,
+                tail: None,
                 ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
@@ -4360,7 +4360,7 @@ mod tests {
             }),
             cache: cache::Prediction {
                 share: 0.9,
-                tail_limited: false,
+                tail: None,
                 ..Default::default()
             },
             model: "claude-sonnet-4.6".into(),
