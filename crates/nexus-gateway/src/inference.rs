@@ -2551,7 +2551,10 @@ mod tests {
         });
         let c = run(&req, vec![text("a"), extended], true).1.unwrap();
         assert_eq!(c.usage.input_basis, InputBasis::IncludesCache);
-        assert_eq!(c.usage.input_tokens, 67_385, "账本记的仍是总输入");
+        assert_eq!(
+            c.usage.input_tokens, 67_385,
+            "Completion 里仍是总输入；账本写入时才换算成没命中的部分"
+        );
         assert_eq!(c.usage.uncached_input(), 2);
     }
 

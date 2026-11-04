@@ -149,7 +149,14 @@ impl Ledger {
         });
     }
 
+    /// `input_tokens` 这一列记的**一律是没命中缓存的那部分**（Anthropic 口径），缓存读写各占自己的列。
+    /// 概览按「输入 + 缓存读 + 输出」加总、按 `缓存读 / (缓存读 + 输入)` 算命中率，都建立在这个口径上。
+    /// 通道报上来的口径不一样：Kiro、zcode 本来就是这个口径；Cursor、Antigravity、ChatGPT 的 `input_tokens`
+    /// 含缓存读写（OpenAI 口径，见 [`InputBasis`](crate::normalized::InputBasis)），照原样写进来的话，
+    /// 缓存被算两遍：antigravity 实测 44 个请求的命中率显示 41%（真实 70%），今日 token 总数也多出一份缓存。
+    /// 所以写之前统一换算；换算不了的（口径没声明）原样写。
     fn record_at(&self, at_ms: i64, r: RequestRecord<'_>) {
+        let uncached_input = r.usage.uncached_input();
         let result = self.db.with(|c| {
             c.execute(
                 "INSERT INTO gateway_requests
@@ -165,7 +172,7 @@ impl Ledger {
                     r.ok as i64,
                     i64::from(r.status),
                     r.kind,
-                    i64::from(r.usage.input_tokens),
+                    i64::from(uncached_input),
                     i64::from(r.usage.output_tokens),
                     i64::from(r.usage.cache_read_tokens),
                     i64::from(r.usage.cache_write_tokens),
@@ -582,6 +589,51 @@ mod tests {
     // 2026-09-03T12:00:00Z
     const NOW: i64 = 1_788_436_800_000;
     const UTC8: i32 = 480;
+
+    /// Cursor 的 `extended_usage`（OpenAI 口径）：input 含缓存读写。账本得换成没命中的那部分，
+    /// 否则概览的命中率 = 读 / (读 + 输入) 把缓存算了两遍。
+    #[test]
+    fn the_input_column_is_always_the_uncached_part() {
+        use crate::normalized::InputBasis;
+        let l = ledger();
+        let mut cursor = ok_record("a@x.com", "claude-sonnet-5", 0, 100);
+        cursor.usage = Usage {
+            input_tokens: 67_385,
+            output_tokens: 100,
+            cache_read_tokens: 67_194,
+            cache_write_tokens: 189,
+            input_basis: InputBasis::IncludesCache,
+            ..Default::default()
+        };
+        l.record_at(NOW - 1_000, cursor);
+        // Kiro / zcode：本来就只算没命中的，原样记。
+        let mut kiro = ok_record("b@x.com", "claude-haiku-4.5", 0, 50);
+        kiro.usage = Usage {
+            input_tokens: 800,
+            output_tokens: 50,
+            cache_read_tokens: 9_000,
+            input_basis: InputBasis::ExcludesCache,
+            ..Default::default()
+        };
+        l.record_at(NOW - 500, kiro);
+        // 没声明口径：原样记，不猜。
+        let mut plain = ok_record("c@x.com", "m", 0, 5);
+        plain.usage = Usage {
+            input_tokens: 300,
+            output_tokens: 5,
+            cache_read_tokens: 40,
+            ..Default::default()
+        };
+        l.record_at(NOW - 100, plain);
+
+        let s = l.summary_at(NOW, 1, UTC8).unwrap();
+        assert_eq!(s.today.input_tokens, 2 + 800 + 300);
+        assert_eq!(s.today.cache_read_tokens, 67_194 + 9_000 + 40);
+        // 概览的命中率：读 / (读 + 输入)。Cursor 那一行现在是 99.997%，不是 50%。
+        let hit = s.today.cache_read_tokens as f64
+            / (s.today.cache_read_tokens + s.today.input_tokens) as f64;
+        assert!(hit > 0.98, "{hit}");
+    }
 
     #[test]
     fn days_are_bucketed_in_the_users_timezone() {
