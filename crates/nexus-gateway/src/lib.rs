@@ -24,7 +24,9 @@
 //! server      127.0.0.1 HTTP：/v1/chat/completions /v1/messages /v1/responses /v1/models
 //!             /v1/images/generations（+ 别名）
 //!   ├─ inbound    OpenAI Chat / Responses / Anthropic Messages ⇄ 统一表示（parse + SSE serialize）
-//!   ├─ channel    通道注册表：`{通道}/{模型}` 选路，默认通道由用户指定
+//!   ├─ channel    通道注册表：`{通道}/{模型}` 选路，默认通道由用户指定；墓碑兜住不在了的前缀
+//!   ├─ channel_store  用户建的通道（平台 + 前缀 + 挑进来的号）落库
+//!   ├─ platform   能建通道的平台：前缀、别名、通道 id 的规矩
 //!   ├─ models     客户端模型名 → Cursor 模型名（不映射的话 Claude Code 直连必 400）+ force_model
 //!   ├─ lane       号从哪来：RelayLane 额度接力 + Source（Cursor 登录号 / nexus-accounts 托管号 /
 //!   │             订阅号——每条通道自己一条 lane）
@@ -55,6 +57,7 @@
 
 pub mod antigravity;
 pub mod channel;
+pub mod channel_store;
 pub mod claude;
 pub mod codex;
 pub mod connect;
@@ -74,6 +77,7 @@ pub mod media;
 pub mod mesh;
 pub mod models;
 pub mod normalized;
+pub mod platform;
 pub mod playground;
 pub mod proto;
 #[cfg(test)]
@@ -92,7 +96,9 @@ pub mod upstream;
 pub mod zcode;
 
 pub use antigravity::AntigravityUpstream;
-pub use channel::{Capability, Channel, ChannelGate, ChannelId, ChannelRegistry, OpenGate};
+pub use channel::{
+    Capability, Channel, ChannelGate, ChannelId, ChannelRegistry, Channels, OpenGate,
+};
 pub use codex::{CodexConfig, CodexUpstream};
 pub use error::{UpstreamError, UpstreamKind};
 pub use grok::GrokUpstream;
@@ -102,8 +108,8 @@ pub use images::{GeneratedImage, ImageRequest};
 pub use inference::{http_client, probe_routed_model, stream, RoutedModelProbe, StreamConfig};
 pub use kiro::KiroUpstream;
 pub use lane::{
-    Credential, CursorLoginSource, Lane, LaneSnapshot, Outcome, RelayLane, Roster, StaticLane,
-    StoredAccountsSource, SubscriptionAccounts, SubscriptionSource,
+    ChannelMembers, Credential, CursorLoginSource, Lane, LaneSnapshot, Member, Outcome, RelayLane,
+    Roster, StaticLane, StoredAccountsSource, SubscriptionAccounts, SubscriptionSource,
 };
 pub use ledger::{Ledger, NamedUsage, RequestRecord, UsageSummary};
 pub use media::{MediaJob, MediaJobs, VideoJob, VideoRequest, VideoStatus};
@@ -113,7 +119,7 @@ pub use normalized::{
 };
 pub use server::Gateway;
 pub use service::{
-    ChannelSnapshot, GatewayService, GatewaySettings, GatewayStatus, SettingsPatch,
-    SubscriptionServices,
+    ChannelInput, ChannelPatch, ChannelSnapshot, GatewayService, GatewaySettings, GatewayStatus,
+    PlatformAccountView, SettingsPatch, SubscriptionServices,
 };
 pub use upstream::{CursorUpstream, Upstream};

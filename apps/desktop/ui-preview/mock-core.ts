@@ -17,6 +17,7 @@ import type {
   ChatGptAccount,
   ChatGptBilling,
   ChatGptUsage,
+  ChannelMember,
   ChannelSnapshot,
   ClientRoute,
   ClientState,
@@ -27,6 +28,7 @@ import type {
   GatewayStatus,
   KeyProvider,
   LocalBackup,
+  PlatformAccountView,
   RequestLogEntry,
   Overview,
   RemoteOverview,
@@ -489,110 +491,8 @@ const GATEWAY: GatewayStatus = {
   restartNeeded: false,
   apiKeySet: true,
   lane: laneSnapshot(),
-  channels: [
-    {
-      id: "chatgpt",
-      label: "ChatGPT",
-      vendor: "openai",
-      ready: !EMPTY && CHATGPT_ACCOUNTS.length > 0,
-      mediaReady: false,
-      lane: EMPTY
-        ? { current: null, candidates: [], missing: [], available: [] }
-        : {
-            current: CHATGPT_ACCOUNTS[0]?.email ?? null,
-            candidates: CHATGPT_ACCOUNTS.filter((a) => a.enabled).map((a, i) => ({
-              label: a.email ?? a.accountRef,
-              source: "chatgpt",
-              pinned: false,
-              storedId: a.id,
-              percentUsed: a.usage?.primary?.usedPercent ?? null,
-              state: i === 0 ? { kind: "current" as const } : { kind: "ready" as const },
-            })),
-            missing: [],
-            available: [],
-          },
-      chatModels: ["chatgpt/gpt-5.4", "chatgpt/gpt-5.6-sol", "chatgpt/gpt-5.5"],
-      imageModels: ["chatgpt/gpt-image-2"],
-      videoModels: [],
-      prefixes: ["chatgpt/", "codex/"],
-    },
-    {
-      id: "grok",
-      label: "Grok Build",
-      vendor: "xai",
-      ready: !EMPTY,
-      mediaReady: !EMPTY,
-      lane: EMPTY
-        ? { current: null, candidates: [], missing: [], available: [] }
-        : {
-            current: "you@x.ai",
-            candidates: [{ label: "you@x.ai", source: "grok", pinned: false, storedId: "g1", percentUsed: 37, state: { kind: "current" } }],
-            missing: [],
-            available: [],
-          },
-      chatModels: ["grok/grok-4.6", "grok/grok-4.5"],
-      imageModels: ["grok/grok-imagine-image", "grok/grok-imagine-image-quality"],
-      videoModels: ["grok/grok-imagine-video-1.5"],
-      prefixes: ["grok/", "xai/"],
-    },
-    {
-      id: "kiro",
-      label: "Kiro",
-      vendor: "aws",
-      ready: !EMPTY,
-      mediaReady: false,
-      lane: EMPTY
-        ? { current: null, candidates: [], missing: [], available: [] }
-        : {
-            current: "ada@kiro.dev",
-            candidates: [{ label: "ada@kiro.dev", source: "kiro", pinned: false, storedId: "k1", percentUsed: 42, state: { kind: "current" } }],
-            missing: [],
-            available: [],
-          },
-      chatModels: ["kiro/kiro-claude-sonnet-4.5"],
-      imageModels: [],
-      videoModels: [],
-      prefixes: ["kiro/"],
-    },
-    {
-      id: "qoder",
-      label: "Qoder",
-      vendor: "qoder",
-      ready: !EMPTY,
-      mediaReady: false,
-      lane: EMPTY
-        ? { current: null, candidates: [], missing: [], available: [] }
-        : {
-            current: "ada@example.com · Qoder",
-            candidates: [
-              { label: "ada@example.com · Qoder", source: "qoder", pinned: false, storedId: "q1", percentUsed: 42, state: { kind: "current" } },
-              { label: "lin@studio.cn · Qoder CN", source: "qoder", pinned: false, storedId: "q2", percentUsed: 16, state: { kind: "ready" } },
-            ],
-            missing: [],
-            available: [],
-          },
-      chatModels: ["qoder/Qwen3.8-Max", "qoder/Auto"],
-      imageModels: [],
-      videoModels: [],
-      prefixes: ["qoder/", "qoder-cn/"],
-    },
-    {
-      id: "claude",
-      label: "Claude",
-      vendor: "anthropic",
-      ready: false,
-      mediaReady: false,
-      lane: { current: null, candidates: [], missing: [], available: [] },
-      chatModels: [
-        "claude/claude-opus-4-6",
-        "claude/claude-sonnet-4-6",
-        "claude/claude-haiku-4-5",
-      ],
-      imageModels: [],
-      videoModels: [],
-      prefixes: ["claude/"],
-    },
-  ],
+  // 用户建的通道在下面的 `channelSnapshots()` 里现算。
+  channels: [],
   mediaJobs: [],
   routes: EMPTY
     ? {}
@@ -640,30 +540,8 @@ const PROVIDER_STATE: Record<string, GatewayCandidate["state"]> = {
   Wasu: { kind: "cooled", models: ["deepseek-v4-flash"], secsLeft: 42 },
 };
 
-function providerChannel(): ChannelSnapshot {
-  const on = PROVIDERS.filter((p) => p.enabled);
-  const models = [...new Set(on.flatMap((p) => p.models))];
-  return {
-    id: "provider",
-    label: "供应商",
-    vendor: "provider",
-    ready: on.length > 0,
-    mediaReady: false,
-    lane: {
-      current: on.some((p) => p.name === "DeepSeek") ? "DeepSeek" : null,
-      candidates: on.map((p) => ({ label: p.name, source: "provider", pinned: false, storedId: p.id, percentUsed: null, state: PROVIDER_STATE[p.name] ?? { kind: "ready" as const } })),
-      missing: [],
-      available: PROVIDERS.filter((p) => !p.enabled).map((p) => ({ label: p.name, source: "provider", pinned: false, percentUsed: null })),
-    },
-    chatModels: models.map((m) => `provider/${m}`),
-    imageModels: [],
-    videoModels: [],
-    prefixes: ["provider/"],
-  };
-}
-
 function gatewayStatus(): GatewayStatus {
-  return { ...GATEWAY, lane: laneSnapshot(), channels: [...GATEWAY.channels, providerChannel()] };
+  return { ...GATEWAY, lane: laneSnapshot(), channels: channelSnapshots() };
 }
 
 /** 最近请求明细：一次按路由换了模型的 Claude Code、一次供应商接力、一次口令不对的 Codex。 */
@@ -908,6 +786,134 @@ const QODER_ACCOUNTS: DeviceAccount[] = EMPTY
         updatedAt: iso(3 * D),
       },
     ];
+
+// ── 用户建的通道（预览里能建 / 改 / 删，刷新页面就复原）─────────────────────
+
+type MockChannel = { id: string; platform: string; label: string; members: ChannelMember[] };
+
+const MOCK_PLATFORMS: Record<string, { vendor: string; prefixes: string[]; chat: string[]; image?: string[]; video?: string[] }> = {
+  chatgpt: { vendor: "openai", prefixes: ["chatgpt/", "codex/", "openai-oauth/"], chat: ["gpt-5.4", "gpt-5.6-sol", "gpt-5.5"], image: ["gpt-image-2"] },
+  grok: { vendor: "xai", prefixes: ["grok/", "xai/"], chat: ["grok-4.6", "grok-4.5"], image: ["grok-imagine-image", "grok-imagine-image-quality"], video: ["grok-imagine-video-1.5"] },
+  kiro: { vendor: "aws", prefixes: ["kiro/"], chat: ["kiro-claude-sonnet-4.5"] },
+  zcode: { vendor: "zhipu", prefixes: ["zcode/", "glm/"], chat: ["glm-5.2", "glm-4.7"] },
+  qoder: { vendor: "qoder", prefixes: ["qoder/"], chat: ["Qwen3.8-Max", "Auto"] },
+  claude: { vendor: "anthropic", prefixes: ["claude/"], chat: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"] },
+  antigravity: { vendor: "google", prefixes: ["antigravity/", "agy/", "google/"], chat: ["gemini-3.1-pro", "claude-sonnet-4-6"] },
+  provider: { vendor: "provider", prefixes: ["provider/"], chat: [] },
+};
+
+function platformAccounts(platform: string): Array<Omit<PlatformAccountView, "channels">> {
+  const dev = (list: DeviceAccount[]) =>
+    list.map((a) => ({ id: a.id, label: a.label || a.email || a.accountRef, enabled: a.enabled, usable: a.enabled && a.status === "active" }));
+  switch (platform) {
+    case "chatgpt":
+      return CHATGPT_ACCOUNTS.map((a) => ({ id: a.id, label: a.email ?? a.accountRef, enabled: a.enabled, usable: a.enabled && a.status === "active" }));
+    case "grok":
+      return dev(GROK_ACCOUNTS);
+    case "kiro":
+      return dev(KIRO_ACCOUNTS);
+    case "zcode":
+      return dev(ZCODE_ACCOUNTS);
+    case "qoder":
+      return dev(QODER_ACCOUNTS);
+    case "claude":
+      return dev(CLAUDE_ACCOUNTS);
+    case "antigravity":
+      return dev(AGY_ACCOUNTS);
+    case "provider":
+      return PROVIDERS.map((p) => ({ id: p.id, label: p.name, enabled: p.enabled, usable: p.enabled }));
+    default:
+      return [];
+  }
+}
+
+let CHANNEL_STORE: MockChannel[] | null = null;
+const RETIRED = new Set<string>();
+const CHANNEL_CURRENT: Record<string, string> = {};
+
+function channelStore(): MockChannel[] {
+  if (CHANNEL_STORE) return CHANNEL_STORE;
+  const all = (platform: string) => platformAccounts(platform).map((a) => ({ id: a.id, label: a.label }));
+  CHANNEL_STORE = EMPTY
+    ? []
+    : [
+        { id: "chatgpt", platform: "chatgpt", label: "ChatGPT", members: all("chatgpt") },
+        { id: "grok", platform: "grok", label: "Grok Build", members: all("grok") },
+        { id: "kiro", platform: "kiro", label: "Kiro", members: all("kiro") },
+        // Qoder 那个掉了登录的号（q3）没放进来：在编辑框里看得到它、能勾上。
+        { id: "qoder", platform: "qoder", label: "Qoder", members: all("qoder").slice(0, 2) },
+        { id: "claude-work", platform: "claude", label: "工作", members: all("claude") },
+        { id: "provider", platform: "provider", label: "供应商", members: all("provider") },
+      ];
+  return CHANNEL_STORE;
+}
+
+function channelSnapshot(ch: MockChannel, first: boolean, taken: Set<string>): ChannelSnapshot {
+  const info = MOCK_PLATFORMS[ch.platform] ?? { vendor: ch.platform, prefixes: [], chat: [] };
+  const accounts = platformAccounts(ch.platform);
+  const memberIds = new Set(ch.members.map((m) => m.id));
+  const usable = accounts.filter((a) => memberIds.has(a.id) && a.usable);
+  const current = CHANNEL_CURRENT[ch.id] ?? usable[0]?.label ?? null;
+  const candidates: GatewayCandidate[] = usable.map((a) => ({
+    label: a.label,
+    source: ch.platform,
+    pinned: false,
+    storedId: a.id,
+    percentUsed: null,
+    state:
+      a.label === current
+        ? { kind: "current" as const }
+        : ch.platform === "provider"
+          ? PROVIDER_STATE[a.label] ?? { kind: "ready" as const }
+          : { kind: "ready" as const },
+  }));
+  const chat =
+    ch.platform === "provider"
+      ? [...new Set(PROVIDERS.filter((p) => p.enabled && memberIds.has(p.id)).flatMap((p) => p.models))]
+      : info.chat;
+  const q = (m: string) => `${ch.id}/${m}`;
+  const ready = candidates.length > 0;
+  return {
+    id: ch.id,
+    platform: ch.platform,
+    label: ch.label,
+    vendor: info.vendor,
+    members: ch.members,
+    ready,
+    mediaReady: ready && Boolean((info.image?.length ?? 0) + (info.video?.length ?? 0)),
+    lane: {
+      current: ready ? current : null,
+      candidates,
+      missing: ch.members.filter((m) => !usable.some((a) => a.id === m.id)).map((m) => m.label.toLowerCase()),
+      available: accounts
+        .filter((a) => !memberIds.has(a.id) && a.usable)
+        .map((a) => ({ label: a.label, source: ch.platform, pinned: false, percentUsed: null })),
+    },
+    chatModels: chat.map(q),
+    imageModels: (info.image ?? []).map(q),
+    videoModels: (info.video ?? []).map(q),
+    prefixes: [`${ch.id}/`, ...(first ? info.prefixes.filter((p) => p !== `${ch.id}/` && !taken.has(p)) : [])],
+  };
+}
+
+function channelSnapshots(): ChannelSnapshot[] {
+  const store = channelStore();
+  const taken = new Set(store.map((c) => `${c.id}/`));
+  const seen = new Set<string>();
+  return store.map((ch) => {
+    const first = !seen.has(ch.platform);
+    seen.add(ch.platform);
+    return channelSnapshot(ch, first, taken);
+  });
+}
+
+function membersOf(platform: string, ids: string[]): ChannelMember[] {
+  const accounts = platformAccounts(platform);
+  return ids.flatMap((id) => {
+    const a = accounts.find((x) => x.id === id);
+    return a ? [{ id: a.id, label: a.label }] : [];
+  });
+}
 
 // ── 本地用量（网关请求账本）────────────────────────────────────────────────
 
@@ -1536,32 +1542,73 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "gateway_reset_lane":
       return v(gatewayStatus());
     case "gateway_channel_set_current": {
-      if (args?.channel === "qoder" && typeof args.label === "string") {
-        const ch = GATEWAY.channels.find((c) => c.id === "qoder");
-        if (ch) {
-          const label = args.label;
-          ch.lane.current = label;
-          ch.lane.candidates = ch.lane.candidates.map((c) => ({
-            ...c,
-            state: c.label.toLowerCase() === label.toLowerCase() ? { kind: "current" } : { kind: "ready" },
-          }));
-          if (!ch.lane.candidates.some((c) => c.label.toLowerCase() === label.toLowerCase())) {
-            ch.lane.candidates.unshift({
-              label,
-              source: "qoder",
-              pinned: false,
-              storedId: null,
-              percentUsed: null,
-              state: { kind: "current" },
-            });
-          }
-        }
+      if (typeof args?.channel === "string" && typeof args.label === "string") CHANNEL_CURRENT[args.channel] = args.label;
+      return v(gatewayStatus());
+    }
+    case "gateway_platform_set_current": {
+      const label = String(args?.label ?? "");
+      for (const ch of channelStore().filter((c) => c.platform === args?.platform)) {
+        if (ch.members.some((m) => m.label.toLowerCase() === label.toLowerCase())) CHANNEL_CURRENT[ch.id] = label;
       }
       return v(gatewayStatus());
     }
     case "gateway_channel_reset_lane":
-      if (args?.channel === "provider") for (const k of Object.keys(PROVIDER_STATE)) if (PROVIDER_STATE[k]?.kind !== "current") delete PROVIDER_STATE[k];
+    case "gateway_platform_reset_lane": {
+      const platform = args?.platform ?? channelStore().find((c) => c.id === args?.channel)?.platform;
+      if (platform === "provider") for (const k of Object.keys(PROVIDER_STATE)) if (PROVIDER_STATE[k]?.kind !== "current") delete PROVIDER_STATE[k];
       return v(gatewayStatus());
+    }
+    case "gateway_channel_accounts": {
+      const platform = String(args?.platform ?? "");
+      const store = channelStore();
+      return delay(
+        platformAccounts(platform).map((a) => ({
+          ...a,
+          channels: store.filter((c) => c.platform === platform && c.members.some((m) => m.id === a.id)).map((c) => c.id),
+        })) as T,
+        180,
+      );
+    }
+    case "gateway_channel_create": {
+      const input = (args?.input ?? {}) as { platform: string; id?: string | null; label?: string | null; members?: string[] };
+      const store = channelStore();
+      const id = String(input.id ?? input.platform).trim().toLowerCase();
+      if (!/^[a-z0-9-]+$/.test(id)) throw { code: "invalid_input", message: "通道前缀只能用小写字母、数字和连字符（-）。" };
+      if (store.some((c) => c.id === id)) throw { code: "invalid_input", message: `已经有一条叫「${id}」的通道了。` };
+      store.push({ id, platform: input.platform, label: input.label?.trim() || id, members: membersOf(input.platform, input.members ?? []) });
+      RETIRED.delete(id);
+      if (store.length === 1 && GATEWAY.settings.defaultChannel === "cursor") GATEWAY.settings.defaultChannel = id;
+      return delay(gatewayStatus() as T, 360);
+    }
+    case "gateway_channel_update": {
+      const ch = channelStore().find((c) => c.id === args?.id);
+      if (!ch) throw { code: "invalid_input", message: `没有这条通道：${String(args?.id)}` };
+      const patch = (args?.patch ?? {}) as { label?: string | null; members?: string[] | null };
+      if (patch.label?.trim()) ch.label = patch.label.trim();
+      if (patch.members) ch.members = membersOf(ch.platform, patch.members);
+      return delay(gatewayStatus() as T, 300);
+    }
+    case "gateway_channel_delete": {
+      const store = channelStore();
+      const i = store.findIndex((c) => c.id === args?.id);
+      if (i < 0) throw { code: "invalid_input", message: `没有这条通道：${String(args?.id)}` };
+      RETIRED.add(store[i]!.id);
+      store.splice(i, 1);
+      return delay(gatewayStatus() as T, 300);
+    }
+    case "gateway_account_channels": {
+      const platform = String(args?.platform ?? "");
+      const accountId = String(args?.accountId ?? "");
+      const wanted = new Set((args?.channels as string[]) ?? []);
+      const member = membersOf(platform, [accountId])[0];
+      if (!member) throw { code: "invalid_input", message: `这个平台没有这个号：${accountId}` };
+      for (const ch of channelStore().filter((c) => c.platform === platform)) {
+        const has = ch.members.some((m) => m.id === accountId);
+        if (wanted.has(ch.id) && !has) ch.members.push(member);
+        if (!wanted.has(ch.id) && has) ch.members = ch.members.filter((m) => m.id !== accountId);
+      }
+      return delay(gatewayStatus() as T, 240);
+    }
     case "gateway_start":
       GATEWAY.running = { addr: "127.0.0.1:8787", baseUrl: "http://127.0.0.1:8787", startedAt: new Date().toISOString() };
       return delay(gatewayStatus() as T, 400);

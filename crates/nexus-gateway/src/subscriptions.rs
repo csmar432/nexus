@@ -1,8 +1,13 @@
-//! 六个订阅平台（ChatGPT / Grok Build / Kiro / ZCode / Qoder / Claude）接进通道模型的地方。
+//! 订阅平台（ChatGPT / Grok Build / Kiro / ZCode / Qoder / Claude / Antigravity / Gemini Web）
+//! 接进通道模型的地方。
 //!
-//! 每个平台只回答两组问题：**号**（[`SubscriptionAccounts`]：谁能进队、给我 token）和
+//! 每个平台只回答两组问题：**号**（[`SubscriptionAccounts`]：有哪些号、谁能进队、给我 token）和
 //! **目录**（[`ChannelGate`]：这个名字归不归你、你此刻能不能接）。lane、选路、账本、状态快照
-//! 都不再认识具体平台——加第五个平台就是在这个文件里再写一对 impl 加一个 `*_channel()`。
+//! 都不再认识具体平台——加一个平台就是在这个文件里再写一对 impl 加一个 `*_channel()`，
+//! 再在 `platform::PLATFORMS` 里登记一行。
+//!
+//! `*_channel()` 造出来的是这个平台的「出厂样子」（id 就是平台 id）；用户建的通道由服务层
+//! 换上自己的 id / 名字 / 前缀，号队换成 [`channel_lane`]，门禁套一层 [`MemberGate`]。
 
 use crate::antigravity::AntigravityUpstream;
 use crate::channel::{
@@ -15,8 +20,8 @@ use crate::gemini_web::GeminiWebUpstream;
 use crate::grok::GrokUpstream;
 use crate::kiro::KiroUpstream;
 use crate::lane::{
-    chatgpt_quota_hint, BoxFuture, Lane, QuotaHint, SubscriptionAccounts, SubscriptionCandidate,
-    SubscriptionSource,
+    chatgpt_quota_hint, BoxFuture, ChannelMembers, Lane, PlatformAccount, QuotaHint, RelayLane,
+    Roster, SubscriptionAccounts, SubscriptionCandidate, SubscriptionSource,
 };
 use crate::qoder::{QoderRouting, QoderUpstream};
 use crate::zcode::{ZcodeRoute, ZcodeRouting, ZcodeUpstream};
@@ -41,6 +46,18 @@ pub fn channel_ready(accounts: &dyn SubscriptionAccounts) -> bool {
 impl SubscriptionAccounts for ChatGptService {
     fn channel(&self) -> &'static str {
         CHATGPT
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -150,6 +167,7 @@ impl ChannelGate for ChatGptGate {
 pub fn chatgpt_channel(lane: Arc<dyn Lane>, accounts: Arc<ChatGptService>) -> Channel {
     Channel {
         id: CHATGPT,
+        platform: CHATGPT,
         label: "ChatGPT",
         vendor: "openai",
         prefixes: crate::codex::protocol::ROUTE_PREFIXES,
@@ -168,6 +186,18 @@ pub fn chatgpt_channel(lane: Arc<dyn Lane>, accounts: Arc<ChatGptService>) -> Ch
 impl SubscriptionAccounts for GrokService {
     fn channel(&self) -> &'static str {
         GROK
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -264,6 +294,7 @@ impl ChannelGate for GrokGate {
 pub fn grok_channel(lane: Arc<dyn Lane>, accounts: Arc<GrokService>) -> Channel {
     Channel {
         id: GROK,
+        platform: GROK,
         label: "Grok Build",
         vendor: "xai",
         prefixes: nexus_grok::protocol::ROUTE_PREFIXES,
@@ -279,6 +310,18 @@ pub fn grok_channel(lane: Arc<dyn Lane>, accounts: Arc<GrokService>) -> Channel 
 impl SubscriptionAccounts for KiroService {
     fn channel(&self) -> &'static str {
         KIRO
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -339,6 +382,7 @@ impl ChannelGate for KiroGate {
 pub fn kiro_channel(lane: Arc<dyn Lane>, accounts: Arc<KiroService>) -> Channel {
     Channel {
         id: KIRO,
+        platform: KIRO,
         label: "Kiro",
         vendor: "aws",
         prefixes: nexus_kiro::protocol::ROUTE_PREFIXES,
@@ -354,6 +398,18 @@ pub fn kiro_channel(lane: Arc<dyn Lane>, accounts: Arc<KiroService>) -> Channel 
 impl SubscriptionAccounts for ZcodeService {
     fn channel(&self) -> &'static str {
         ZCODE
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -435,6 +491,7 @@ impl ChannelGate for ZcodeGate {
 pub fn zcode_channel(lane: Arc<dyn Lane>, accounts: Arc<ZcodeService>) -> Channel {
     Channel {
         id: ZCODE,
+        platform: ZCODE,
         label: "ZCode",
         vendor: "zhipu",
         prefixes: nexus_zcode::protocol::ROUTE_PREFIXES,
@@ -450,6 +507,18 @@ pub fn zcode_channel(lane: Arc<dyn Lane>, accounts: Arc<ZcodeService>) -> Channe
 impl SubscriptionAccounts for QoderService {
     fn channel(&self) -> &'static str {
         QODER
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -520,6 +589,7 @@ impl ChannelGate for QoderGate {
 pub fn qoder_channel(lane: Arc<dyn Lane>, accounts: Arc<QoderService>) -> Channel {
     Channel {
         id: QODER,
+        platform: QODER,
         label: "Qoder",
         vendor: "qoder",
         prefixes: nexus_qoder::ROUTE_PREFIXES,
@@ -533,6 +603,18 @@ pub fn qoder_channel(lane: Arc<dyn Lane>, accounts: Arc<QoderService>) -> Channe
 impl SubscriptionAccounts for ClaudeService {
     fn channel(&self) -> &'static str {
         CLAUDE
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label.clone(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -614,6 +696,7 @@ impl ChannelGate for ClaudeGate {
 pub fn claude_channel(lane: Arc<dyn Lane>, accounts: Arc<ClaudeService>) -> Channel {
     Channel {
         id: CLAUDE,
+        platform: CLAUDE,
         label: "Claude",
         vendor: "anthropic",
         prefixes: nexus_claude::ROUTE_PREFIXES,
@@ -629,6 +712,18 @@ pub fn claude_channel(lane: Arc<dyn Lane>, accounts: Arc<ClaudeService>) -> Chan
 impl SubscriptionAccounts for AntigravityService {
     fn channel(&self) -> &'static str {
         ANTIGRAVITY
+    }
+
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
@@ -696,6 +791,18 @@ impl SubscriptionAccounts for GeminiWebService {
         GEMINI_WEB
     }
 
+    fn accounts(&self) -> Vec<PlatformAccount> {
+        self.list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| PlatformAccount {
+                label: a.label.clone(),
+                enabled: a.enabled,
+                id: a.id.as_str().to_string(),
+            })
+            .collect()
+    }
+
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
         let list = match self.list() {
             Ok(l) => l,
@@ -750,6 +857,7 @@ impl ChannelGate for GeminiWebGate {
 pub fn gemini_web_channel(lane: Arc<dyn Lane>, accounts: Arc<GeminiWebService>) -> Channel {
     Channel {
         id: GEMINI_WEB,
+        platform: GEMINI_WEB,
         label: "Gemini Web",
         vendor: "google",
         prefixes: nexus_gemini_web::ROUTE_PREFIXES,
@@ -763,6 +871,7 @@ pub fn gemini_web_channel(lane: Arc<dyn Lane>, accounts: Arc<GeminiWebService>) 
 pub fn antigravity_channel(lane: Arc<dyn Lane>, accounts: Arc<AntigravityService>) -> Channel {
     Channel {
         id: ANTIGRAVITY,
+        platform: ANTIGRAVITY,
         label: "Antigravity",
         vendor: "google",
         prefixes: nexus_antigravity::ROUTE_PREFIXES,
@@ -773,12 +882,57 @@ pub fn antigravity_channel(lane: Arc<dyn Lane>, accounts: Arc<AntigravityService
     }
 }
 
-/// 一条订阅通道的接力队：只有这个平台自己的号，全部自动进队（它们在这个应用里只有这一个用途）。
-pub fn subscription_lane(accounts: Arc<dyn SubscriptionAccounts>) -> crate::lane::RelayLane {
-    crate::lane::RelayLane::new(
+/// 不挑号的接力队：平台里开着的号全部进队。只剩测试和探针在用——用户建的通道走 [`channel_lane`]。
+pub fn subscription_lane(accounts: Arc<dyn SubscriptionAccounts>) -> RelayLane {
+    RelayLane::new(
         vec![Arc::new(SubscriptionSource::new(accounts)) as Arc<dyn crate::lane::Source>],
-        Arc::new(crate::lane::Roster::open()),
+        Arc::new(Roster::open()),
     )
+}
+
+/// 用户建的一条通道的接力队：平台的号都是候选，只有挑进这条通道的那几个真进队。
+/// 名单和通道表共用一份，在界面上加号 / 移号立刻生效。
+pub fn channel_lane(
+    accounts: Arc<dyn SubscriptionAccounts>,
+    members: Arc<ChannelMembers>,
+) -> RelayLane {
+    RelayLane::new(
+        vec![Arc::new(SubscriptionSource::new(accounts)) as Arc<dyn crate::lane::Source>],
+        Arc::new(Roster::bound(members)),
+    )
+}
+
+/// 用户建的通道的门禁：目录、认领照平台的来，「此刻能不能接」看这条通道自己队里的号——
+/// 同平台另一条通道里有号，不代表这一条有。
+pub struct MemberGate {
+    pub inner: Arc<dyn ChannelGate>,
+    pub lane: Arc<RelayLane>,
+}
+
+impl ChannelGate for MemberGate {
+    fn ready(&self) -> bool {
+        self.lane.has_candidates()
+    }
+
+    fn owns(&self, cap: Capability, base_model: &str) -> bool {
+        self.inner.owns(cap, base_model)
+    }
+
+    fn models(&self, cap: Capability) -> Vec<String> {
+        self.inner.models(cap)
+    }
+
+    fn media_ready(&self) -> bool {
+        self.inner.media_ready() && self.lane.has_candidates()
+    }
+
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        self.inner.unavailable_reason()
+    }
+
+    fn claims_bare(&self, base_model: &str) -> bool {
+        self.inner.claims_bare(base_model)
+    }
 }
 
 #[cfg(test)]

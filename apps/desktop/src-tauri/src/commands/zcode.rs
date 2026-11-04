@@ -74,8 +74,10 @@ fn log_import(state: &State<'_, AppState>, report: &ImportReport, what: &str) {
 pub fn zcode_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let id = ZcodeAccountId::from_raw(id);
     let account = state.zcode.get(&id)?;
-    // 先让网关忘掉这个号，再删——顺序反了的话接力队会拿着一条已经没有凭证的 label 去发请求。
-    state.gateway.channel_forget("zcode", &account.label());
+    // 先让网关忘掉这个号（移出每条 ZCode 通道），再删——顺序反了的话接力队会拿着一条已经没有凭证的 label 去发请求。
+    state
+        .gateway
+        .forget_account("zcode", id.as_str(), &account.label());
     state.zcode.remove(&id)?;
     activity::info(
         &state.db,
@@ -95,14 +97,14 @@ pub fn zcode_set_enabled(
     let id = ZcodeAccountId::from_raw(id);
     let account = state.zcode.set_enabled(&id, enabled)?;
     if !enabled {
-        state.gateway.channel_forget("zcode", &account.label());
+        state.gateway.platform_forget("zcode", &account.label());
     }
     activity::info(
         &state.db,
         "zcode",
         Some(&account.label()),
         if enabled {
-            "ZCode 账号已加入网关"
+            "ZCode 账号已启用"
         } else {
             "ZCode 账号已暂停"
         },

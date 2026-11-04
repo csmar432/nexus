@@ -107,7 +107,7 @@ export function ZcodeDrawer({
     <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
         {/* 本地网关调度 */}
-        <GatewayLane enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
+        <GatewayLane platform="zcode" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
 
         <div className="dr-panel">
           <div className="strong small">套餐</div>

@@ -178,7 +178,7 @@ async fn gateway(
     .with(provider_channel(lane, db));
     let log = Arc::new(RequestLog::new());
     let gw = Arc::new(Gateway {
-        channels,
+        channels: channels.into(),
         api_key: api_key.map(str::to_string),
         ledger: None,
         media_jobs: None,

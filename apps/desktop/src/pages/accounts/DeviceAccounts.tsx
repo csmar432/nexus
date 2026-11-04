@@ -14,6 +14,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { laneOf } from "../../gateway/channels";
+import { ChannelHint } from "./ChannelHint";
 import {
   antigravity,
   claude,
@@ -570,6 +571,7 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
       </div>
 
       <ErrorNote error={error} onRetry={() => void reload()} />
+      <ChannelHint platform={spec.id} label={spec.title} status={status} accountIds={list.map((a) => a.id)} />
       {notice ? (
         <div style={{ marginBottom: 12 }}>
           <Banner
@@ -1070,7 +1072,7 @@ function AccountRow({
             {isCurrent ? "使用中" : "用这个"}
           </button>
         )}
-        <Switch checked={a.enabled} disabled={disabled} label={a.enabled ? "暂停这个号" : "加入网关"} onChange={onToggle} />
+        <Switch checked={a.enabled} disabled={disabled} label={a.enabled ? "暂停这个号" : "启用这个号"} onChange={onToggle} />
       </div>
     </div>
   );

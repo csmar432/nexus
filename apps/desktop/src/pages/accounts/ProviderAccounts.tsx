@@ -11,6 +11,8 @@ import type { ApiFormat, GatewayCandidateState, GatewayStatus, KeyProvider, Prov
 import { go, type Route } from "../../shell/nav";
 import { confirm } from "../../ui/confirm";
 import { Banner, Empty, Icon, Spinner } from "../../ui/primitives";
+import { laneOf } from "../../gateway/channels";
+import { ChannelHint } from "./ChannelHint";
 import { GatewayCard } from "./GatewayCard";
 import { KeyProviderModal } from "./KeyProviderModal";
 import { formatLabel, primaryModel } from "./keyModel";
@@ -61,7 +63,8 @@ export function ProviderAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Ro
     return () => window.clearInterval(t);
   }, [status?.running]);
 
-  const lane = status?.channels.find((c) => c.id === "provider")?.lane;
+  // 供应商可以分几条通道建：并成一份看每一家的状态。
+  const lane = laneOf(status, "provider");
   const stateOf = (name: string): GatewayCandidateState | null =>
     lane?.candidates.find((c) => c.label === name)?.state ?? null;
   const troubled = (lane?.candidates ?? []).some((c) => c.state.kind === "exhausted" || c.state.kind === "cooled");
@@ -166,6 +169,7 @@ export function ProviderAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Ro
       </div>
 
       {error ? <Banner tone="bad" title="出了点问题" hint={error} /> : null}
+      <ChannelHint platform="provider" label="供应商" status={status} accountIds={(list ?? []).map((p) => p.id)} />
 
       {list == null && !error ? (
         <div className="row" style={{ gap: 8, color: "var(--color-muted)", fontSize: 12.5 }}>

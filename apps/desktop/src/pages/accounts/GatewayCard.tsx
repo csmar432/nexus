@@ -2,9 +2,14 @@
  * 网关账号卡。和 ChatGPT 同一副骨架：身份、档位、用量行、重置、一枚刷新。
  * 启停、备注、删除都在抽屉里，卡片上不再各排一套按钮。
  */
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
+import { channelsOfPlatform } from "../../gateway/channels";
+import { gateway as gatewayApi } from "../../ipc/api";
+import { useRelay } from "../../relay/useRelay";
+import { ACCOUNT_PLATFORMS, go, routeHash } from "../../shell/nav";
 import { AccountLine, FootResets, QuotaRows, type RailTone } from "../../ui/AccountLine";
 import { Icon } from "../../ui/primitives";
+import "./membership.css";
 
 export type GatewayQuotaRow = {
   key: string;
@@ -188,7 +193,15 @@ export function GatewayCard({
   );
 }
 
-/** 抽屉里的「在不在本地网关」。各平台以前各写一份，边距和文案都不一样。 */
+/**
+ * 抽屉里的「这个号在网关里的样子」。各平台以前各写一份，边距和文案都不一样。
+ *
+ * 给了 `platform` + `accountId`（订阅平台、供应商）：两行——号自己的开关（暂停 / 启用），和它在这个
+ * 平台的哪几条通道里。通道是用户建的：一个号可以同时在几条通道里，也可以一条都不在（新加的号默认
+ * 不进任何通道）；暂停的号在哪条通道里都不接请求，但不会被移出通道。
+ *
+ * 没给（Cursor 号池这类老用法）：一行开关，照旧。
+ */
 export function GatewayLane({
   enabled,
   current: _current,
@@ -198,6 +211,8 @@ export function GatewayLane({
   active,
   join,
   leave,
+  platform,
+  accountId,
 }: {
   enabled: boolean;
   current: boolean;
@@ -207,7 +222,14 @@ export function GatewayLane({
   active?: string;
   join?: string;
   leave?: string;
+  /** 这个号所在的平台（`claude` / `provider` …）。给了就按通道说话。 */
+  platform?: string;
+  /** 平台账号表里的主键（供应商是供应商 id）。 */
+  accountId?: string;
 }) {
+  if (platform && accountId) {
+    return <ChannelMembership platform={platform} accountId={accountId} enabled={enabled} current={_current} onToggle={onToggle} />;
+  }
   return (
     <div className="usedin">
       <div className={`usedin-row${enabled ? " is-in" : ""}`}>
@@ -224,6 +246,101 @@ export function GatewayLane({
           {enabled ? (leave ?? "移出") : (join ?? "加入号池")}
         </button>
       </div>
+    </div>
+  );
+}
+
+function ChannelMembership({
+  platform,
+  accountId,
+  enabled,
+  current,
+  onToggle,
+}: {
+  platform: string;
+  accountId: string;
+  enabled: boolean;
+  current: boolean;
+  onToggle: (on: boolean) => void;
+}) {
+  const relay = useRelay();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const channels = channelsOfPlatform(relay.gateway, platform);
+  const mine = channels.filter((c) => c.members.some((m) => m.id === accountId)).map((c) => c.id);
+  const label = ACCOUNT_PLATFORMS.find((p) => p.id === platform)?.label ?? platform;
+  const provider = platform === "provider";
+
+  async function setChannels(next: string[]) {
+    setBusy(true);
+    setError(null);
+    try {
+      await gatewayApi.setAccountChannels(platform, accountId, next);
+      await relay.reload();
+    } catch (e) {
+      setError(e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="usedin">
+      <div className={`usedin-row${enabled ? " is-in" : ""}`}>
+        <span className="usedin-ico">
+          <Icon name="power" size={13} />
+        </span>
+        <span className="usedin-k">开关</span>
+        <span className="usedin-v">
+          {enabled ? (current ? "启用中 · 网关正在用它" : "启用中") : "已暂停：在哪条通道里都不接请求"}
+        </span>
+        <button type="button" className={`btn btn-sm${enabled ? " btn-quiet" : " btn-primary"}`} onClick={() => onToggle(!enabled)}>
+          {enabled ? "暂停" : "启用"}
+        </button>
+      </div>
+      <div className={`usedin-row${channels.length > 0 ? " is-wrap" : ""}${mine.length > 0 ? " is-in" : ""}`}>
+        <span className="usedin-ico">
+          <Icon name="channels" size={13} />
+        </span>
+        <span className="usedin-k">通道</span>
+        {relay.gateway === null ? (
+          <span className="usedin-v">…</span>
+        ) : channels.length === 0 ? (
+          <>
+            <span className="usedin-v">还没有 {label} 通道，网关不会用到这个{provider ? "供应商" : "号"}</span>
+            <button
+              type="button"
+              className="btn btn-sm btn-primary"
+              onClick={() => {
+                window.location.hash = routeHash(go("channels", { sub: "new", channel: platform }));
+              }}
+            >
+              新建通道
+            </button>
+          </>
+        ) : (
+          <span className="usedin-chips" aria-label="它在哪几条通道里">
+            {channels.map((c) => {
+              const on = mine.includes(c.id);
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  className={`usedin-chip${on ? " is-on" : ""}`}
+                  disabled={busy}
+                  aria-pressed={on}
+                  title={on ? `从「${c.label}」（${c.id}/）移出` : `放进「${c.label}」（${c.id}/）`}
+                  onClick={() => void setChannels(on ? mine.filter((x) => x !== c.id) : [...mine, c.id])}
+                >
+                  <Icon name={on ? "check" : "plus"} size={11} />
+                  {c.label}
+                </button>
+              );
+            })}
+          </span>
+        )}
+      </div>
+      {error ? <p className="usedin-err">{error}</p> : null}
     </div>
   );
 }

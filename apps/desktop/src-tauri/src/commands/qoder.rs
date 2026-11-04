@@ -44,7 +44,10 @@ pub async fn qoder_import_text(
 pub fn qoder_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let id = QoderAccountId::from_raw(id);
     let account = state.qoder.get(&id)?;
-    state.gateway.channel_forget("qoder", &account.label());
+    // 先从每条 qoder 通道里拿掉它、忘掉接力状态，再删——顺序反了的话接力队会拿着一条已经没有凭证的 label 去发请求。
+    state
+        .gateway
+        .forget_account("qoder", id.as_str(), &account.label());
     state.qoder.remove(&id)?;
     activity::info(
         &state.db,
@@ -64,14 +67,14 @@ pub fn qoder_set_enabled(
     let id = QoderAccountId::from_raw(id);
     let account = state.qoder.set_enabled(&id, enabled)?;
     if !enabled {
-        state.gateway.channel_forget("qoder", &account.label());
+        state.gateway.platform_forget("qoder", &account.label());
     }
     activity::info(
         &state.db,
         "qoder",
         Some(&account.label()),
         if enabled {
-            "Qoder 账号已加入网关"
+            "Qoder 账号已启用"
         } else {
             "Qoder 账号已暂停"
         },

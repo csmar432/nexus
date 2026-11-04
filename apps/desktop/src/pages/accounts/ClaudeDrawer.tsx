@@ -119,7 +119,7 @@ export function ClaudeDrawer({
       }
     >
       <div className="dr-body">
-        <GatewayLane enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
+        <GatewayLane platform="claude" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
         <div className="dr-panel">
           <div className="strong small">使用配额</div>
           {isApiKey ? (

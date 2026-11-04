@@ -282,7 +282,7 @@ export function KiroDrawer({
     <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
         {/* 本地网关调度 */}
-        <GatewayLane enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
+        <GatewayLane platform="kiro" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
 
         {/* 额度与用量明细 */}
         <div className="dr-panel">

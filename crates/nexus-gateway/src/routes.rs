@@ -207,6 +207,7 @@ mod tests {
     ) -> Channel {
         Channel {
             id,
+            platform: id,
             label: id,
             vendor: id,
             prefixes,

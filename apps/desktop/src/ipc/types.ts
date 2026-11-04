@@ -969,17 +969,33 @@ export interface GatewayLane {
 }
 
 /**
- * 网关里一条非 Cursor 通道的 id。与 Rust `channel::ChannelId` 的取值一致；也是账号页签的平台 id。
- * `provider` 是用户自己的 API Key 供应商——它和订阅通道并列，「号」是一家家供应商。
+ * 用户建的一条通道的 id，也就是 `{id}/{模型}` 里那一段（`claude`、`claude-work`）。
+ * 通道是用户建的，所以 id 随用户起；号和后端从哪来看 `ChannelSnapshot.platform`。
  */
-export type GatewayChannelId = "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "provider";
+export type GatewayChannelId = string;
 
-/** 一条订阅通道的快照。与 Rust `service::ChannelSnapshot` 对齐。 */
+/**
+ * 能建通道的平台。与 Rust `platform::PLATFORMS` 对齐；也是账号页签的平台 id。
+ * `provider` 是用户自己的 API Key 供应商——它的「号」是一家家供应商。
+ */
+export type ChannelPlatform = "chatgpt" | "grok" | "kiro" | "zcode" | "qoder" | "claude" | "antigravity" | "gemini-web" | "provider";
+
+/** 用户挑进一条通道的号。`id` 是平台账号表里的主键（供应商是供应商 id），`label` 是加进来时的显示名。 */
+export interface ChannelMember {
+  id: string;
+  label: string;
+}
+
+/** 一条用户建的通道的快照。与 Rust `service::ChannelSnapshot` 对齐。 */
 export interface ChannelSnapshot {
   id: GatewayChannelId;
+  /** 号和后端来自哪个平台。 */
+  platform: ChannelPlatform | (string & {});
   label: string;
   /** `/v1/models` 的 owned_by：openai / xai / aws。 */
   vendor: string;
+  /** 挑进来的号，按加进来的顺序。它们此刻的状态在 `lane` 里。 */
+  members: ChannelMember[];
   /** 有没有号能接聊天。 */
   ready: boolean;
   /** 有没有号能接媒体（生图 / 生视频）。没有媒体能力的通道恒为 false。 */
@@ -988,8 +1004,40 @@ export interface ChannelSnapshot {
   chatModels: string[];
   imageModels: string[];
   videoModels: string[];
-  /** 显式路由前缀（`grok/` 这类）。 */
+  /**
+   * 显式路由前缀。第一个是这条通道自己的（`claude-work/`）；这个平台排在最前的那条通道还带着
+   * 平台自己的前缀和别名（`claude/`、`codex/`、`xai/` …）。
+   */
   prefixes: string[];
+}
+
+/** 新建一条通道。与 Rust `service::ChannelInput` 对齐。 */
+export interface ChannelInput {
+  platform: string;
+  /** 前缀；空着由网关按平台名起一个没人用的。 */
+  id?: string | null;
+  label?: string | null;
+  /** 挑进来的号（账号 id）。 */
+  members: string[];
+}
+
+/** 改一条通道。前缀建好后不能改。与 Rust `service::ChannelPatch` 对齐。 */
+export interface ChannelPatch {
+  label?: string | null;
+  /** 整份换掉成员；缺省 = 不动。 */
+  members?: string[] | null;
+}
+
+/** 建通道、往通道里挑号时列的一个号。与 Rust `service::PlatformAccountView` 对齐。 */
+export interface PlatformAccountView {
+  id: string;
+  label: string;
+  /** 账号自己的开关：关掉 = 暂停，它在哪条通道里都不接请求。 */
+  enabled: boolean;
+  /** 此刻能不能出流量：开着、有凭证、没被判失效。 */
+  usable: boolean;
+  /** 已经在哪几条通道里。 */
+  channels: string[];
 }
 
 /** 一个异步媒体任务（生视频）。与 Rust `media::MediaJob` 对齐。 */
@@ -1017,7 +1065,7 @@ export interface GatewayStatus {
   /** Cursor 的 InferenceService/Stream 平台级停用原因；号池与账号状态仍原样保留。 */
   cursorInferenceUnavailableReason?: string | null;
   lane: GatewayLane;
-  /** 订阅通道（ChatGPT / Grok Build / Kiro …）与供应商通道，按选路顺序。号本身在各自的账号页签管。 */
+  /** 用户建的通道（订阅平台的、供应商的），按用户排的顺序。号本身在各自的账号页签管。 */
   channels: ChannelSnapshot[];
   /** 最近的异步媒体任务（生视频），新的在前。 */
   mediaJobs: MediaJob[];

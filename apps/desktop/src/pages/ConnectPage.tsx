@@ -96,8 +96,11 @@ const PREFERRED: Record<ClientId, string[]> = {
   dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon"],
 };
 
-/** 第一次配时先看哪条通道：Codex 天然配 ChatGPT 的号，Grok CLI 配 Grok 的号；有号才轮得到它。 */
-const HOME_CHANNEL: Partial<Record<ClientId, LocalChannelId>> = {
+/**
+ * 第一次配时先看哪个平台的通道：Codex 天然配 ChatGPT 的号，Grok CLI 配 Grok 的号；有号才轮得到它。
+ * 通道是用户建的，同一个平台可能有好几条，取这个平台排在最前、此刻能接的那条。
+ */
+const HOME_PLATFORM: Partial<Record<ClientId, string>> = {
   cursor: "cursor",
   codex: "chatgpt",
   grok: "grok",
@@ -495,7 +498,7 @@ function initialRoute(
 ): { route: ClientRoute; channel: LocalChannelId } {
   // 排除不可做网关标准推理的通道（如 Cursor）
   const validChannels = channels.filter((c) => !c.unavailableReason && c.id !== "cursor");
-  const fallback = defaultChannelId(gateway, validChannels) || validChannels[0]?.id || "claude";
+  const fallback = defaultChannelId(gateway, validChannels);
 
   if (preset.model) {
     const parsed = splitModelId(preset.model, channels).channel;
@@ -507,16 +510,16 @@ function initialRoute(
     const ch = (parsed && validChannels.some((c) => c.id === parsed)) ? parsed : fallback;
     if (!isChannelId(preset.channel, validChannels) || preset.channel === ch) return { route: saved, channel: ch };
   }
-  // 没配过：优先地址里带来的通道，其次这个客户端的「本家」通道（有号时），再其次默认通道、第一条有模型的可用通道
-  const home = HOME_CHANNEL[client];
+  // 没配过：优先地址里带来的通道，其次这个客户端的「本家」平台的通道（有号时），再其次默认通道、第一条有模型的可用通道
+  const homePlatform = HOME_PLATFORM[client];
+  const homes = homePlatform ? validChannels.filter((c) => c.platform === homePlatform) : [];
   const order: LocalChannelId[] = [
     ...(isChannelId(preset.channel, validChannels) ? [preset.channel] : []),
-    ...(home && validChannels.find((c) => c.id === home)?.ready ? [home] : []),
-    ...(home && validChannels.some((c) => c.id === home) ? [home] : []),
+    ...homes.filter((c) => c.ready).map((c) => c.id),
+    ...homes.map((c) => c.id),
     fallback,
     ...validChannels.filter((c) => c.ready).map((c) => c.id),
     ...validChannels.map((c) => c.id),
-    "claude",
   ];
   const ch = order.find((id) => channelModels(local, channels, id).length > 0) ?? order[0] ?? fallback;
   const inCh = channelModels(local, channels, ch);
@@ -540,7 +543,7 @@ function ClientPanel({
   peers,
   preset,
   onChanged,
-  onGo: _onGo,
+  onGo,
 }: {
   meta: ClientMeta;
   state: ClientState | undefined;
@@ -575,6 +578,8 @@ function ClientPanel({
   const live = health === "live";
   const dirty = !sameRoute(draft, saved);
   const inChannel = useMemo(() => channelModels(local, channels, channel), [local, channels, channel]);
+  /** 一条能接标准推理的通道都没有（全新安装、或都删了）：路由没处落脚，先去建一条。 */
+  const noChannels = !channels.some((c) => !c.unavailableReason && c.id !== "cursor");
   const channelLabel = (id: string | null) => channels.find((c) => c.id === id)?.label ?? id ?? "";
   const blockedRouteFields = [
     [client === "claude" ? "主模型" : "模型", draft.model],
@@ -852,6 +857,17 @@ function ClientPanel({
                     peers={peers}
                     filterUnavailable
                   />
+                  {noChannels ? (
+                    <p className="cfg-note">
+                      <i aria-hidden />
+                      <span>
+                        还没有能接入的通道：先到「通道」页新建一条，挑几个号放进去。
+                        <button type="button" className="linkish" onClick={() => onGo(go("channels", { sub: "new" }))}>
+                          新建通道
+                        </button>
+                      </span>
+                    </p>
+                  ) : null}
                 </div>
               </div>
 

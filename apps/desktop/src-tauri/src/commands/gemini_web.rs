@@ -22,7 +22,17 @@ pub fn gemini_web_import(
 
 #[tauri::command]
 pub fn gemini_web_remove(state: State<'_, AppState>, id: String) -> Result<()> {
-    state.gemini_web.remove(&id)
+    let label = state
+        .gemini_web
+        .list()?
+        .into_iter()
+        .find(|a| a.id.as_str() == id)
+        .map(|a| a.label);
+    state.gemini_web.remove(&id)?;
+    state
+        .gateway
+        .forget_account("gemini-web", &id, label.as_deref().unwrap_or(""));
+    Ok(())
 }
 
 #[tauri::command]

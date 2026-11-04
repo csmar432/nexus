@@ -136,11 +136,14 @@ pub fn connect_inspect_all(state: State<'_, AppState>) -> Result<Vec<ClientState
 
 /// 写进客户端配置的模型名：路由主模型去掉通道前缀。客户端作用域里裸名就走路由那条通道，
 /// 而 Codex 这类客户端要认得模型名才开得了对应的能力（`chatgpt/gpt-5.4` 它不认）。
-fn written_model(model: &str) -> String {
+///
+/// `is_channel` 问网关这一段是不是通道前缀：通道是用户建的（`claude-work/…`），不在任何固定的表里。
+fn written_model(model: &str, is_channel: impl Fn(&str) -> bool) -> String {
     let m = model.trim();
     match m.split_once('/') {
         Some((head, rest))
-            if nexus_gateway::channel::parse_id(head).is_some()
+            if is_channel(head)
+                || nexus_gateway::channel::parse_id(head).is_some()
                 || head == "codex"
                 || head == "xai" =>
         {
@@ -179,7 +182,8 @@ pub async fn connect_apply(
     if route.model.is_empty() {
         return Err(AppError::invalid("先选一个模型。"));
     }
-    let written = (tool != Tool::ClaudeCode).then(|| written_model(&route.model));
+    let written = (tool != Tool::ClaudeCode)
+        .then(|| written_model(&route.model, |h| state.gateway.claims_prefix(h)));
     state
         .gateway
         .set_route(tool.id(), Some(route.clone()), written.as_deref())?;
@@ -315,7 +319,7 @@ pub async fn connect_test(
         Tool::ClaudeCode => sonnet_alias(route.as_ref()),
         _ => route
             .as_ref()
-            .map(|r| written_model(&r.model))
+            .map(|r| written_model(&r.model, |h| state.gateway.claims_prefix(h)))
             .unwrap_or_default(),
     };
     let (url, body) = match tool {
@@ -469,14 +473,28 @@ mod tests {
 
     #[test]
     fn written_model_drops_only_channel_prefixes() {
-        assert_eq!(written_model("chatgpt/gpt-5.4"), "gpt-5.4");
-        assert_eq!(written_model("provider/deepseek-v4-pro"), "deepseek-v4-pro");
-        assert_eq!(written_model("codex/gpt-5.5"), "gpt-5.5");
+        let none = |_: &str| false;
+        assert_eq!(written_model("chatgpt/gpt-5.4", none), "gpt-5.4");
         assert_eq!(
-            written_model("openrouter/anthropic/claude"),
+            written_model("provider/deepseek-v4-pro", none),
+            "deepseek-v4-pro"
+        );
+        assert_eq!(written_model("codex/gpt-5.5", none), "gpt-5.5");
+        assert_eq!(
+            written_model("openrouter/anthropic/claude", none),
             "openrouter/anthropic/claude"
         );
-        assert_eq!(written_model("gpt-5.4"), "gpt-5.4");
+        assert_eq!(written_model("gpt-5.4", none), "gpt-5.4");
+        // 用户建的通道：前缀由网关说了算。
+        let user = |h: &str| h == "claude-work";
+        assert_eq!(
+            written_model("claude-work/claude-sonnet-5", user),
+            "claude-sonnet-5"
+        );
+        assert_eq!(
+            written_model("openrouter/anthropic/claude", user),
+            "openrouter/anthropic/claude"
+        );
     }
 
     #[test]

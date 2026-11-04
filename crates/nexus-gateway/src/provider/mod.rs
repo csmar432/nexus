@@ -18,15 +18,15 @@ use crate::channel::{Capability, Channel, ChannelGate, PROVIDER};
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::identity::DeviceIdentity;
 use crate::lane::{
-    AvailableView, BoxFuture, CandidateState, CandidateView, Credential, Lane, LaneSnapshot,
-    Outcome,
+    AvailableView, BoxFuture, CandidateState, CandidateView, ChannelMembers, Credential, Lane,
+    LaneSnapshot, Outcome,
 };
 use crate::normalized::{ChatRequest, Completion};
 use crate::upstream::{DeltaSink, Upstream};
 use nexus_store::key_providers::{self, bare_model, KeyProvider};
 use nexus_store::{Db, SecretStore};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const PREFIXES: &[&str] = &["provider/"];
@@ -42,19 +42,24 @@ const MODEL_HOLD: Duration = Duration::from_secs(30 * 60);
 /// 上游自己在抖。短一点：多半是一阵子的事。
 const UPSTREAM_HOLD: Duration = Duration::from_secs(30);
 
-/// lane 拿到的是路由后的全名（`provider/deepseek-v4-pro`）或裸名；比清单要的是上游 id。
-fn base_model(model: &str) -> &str {
+/// lane 拿到的是路由后的全名（`provider/deepseek-v4-pro`、`team-a/deepseek-v4-pro`）或裸名；
+/// 比清单要的是上游 id。`prefixes` 是这条通道自己的前缀。
+fn base_model<'m>(model: &'m str, prefixes: &[&str]) -> &'m str {
     let m = model.trim();
-    let stripped = PREFIXES.iter().find_map(|p| {
+    let stripped = prefixes.iter().chain(PREFIXES.iter()).find_map(|p| {
         (m.len() >= p.len() && m.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
             .then(|| &m[p.len()..])
     });
     bare_model(stripped.unwrap_or(m))
 }
 
-fn enabled(db: &Db) -> Vec<KeyProvider> {
+/// 这条通道此刻能派的供应商：开着的，且（用户建的通道）在成员里。顺序是供应商列表的顺序。
+fn enabled(db: &Db, members: Option<&ChannelMembers>) -> Vec<KeyProvider> {
     match key_providers::list(db) {
-        Ok(list) => list.into_iter().filter(|p| p.enabled).collect(),
+        Ok(list) => list
+            .into_iter()
+            .filter(|p| p.enabled && members.is_none_or(|m| m.contains_id(&p.id)))
+            .collect(),
         Err(err) => {
             tracing::warn!(%err, "读供应商列表失败");
             Vec::new()
@@ -64,15 +69,19 @@ fn enabled(db: &Db) -> Vec<KeyProvider> {
 
 pub struct ProviderGate {
     db: Arc<Db>,
+    members: Option<Arc<ChannelMembers>>,
 }
 
 impl ChannelGate for ProviderGate {
     fn ready(&self) -> bool {
-        !enabled(&self.db).is_empty()
+        !enabled(&self.db, self.members.as_deref()).is_empty()
     }
 
     fn owns(&self, cap: Capability, base_model: &str) -> bool {
-        cap == Capability::Chat && enabled(&self.db).iter().any(|p| p.serves(base_model))
+        cap == Capability::Chat
+            && enabled(&self.db, self.members.as_deref())
+                .iter()
+                .any(|p| p.serves(base_model))
     }
 
     fn models(&self, cap: Capability) -> Vec<String> {
@@ -80,7 +89,7 @@ impl ChannelGate for ProviderGate {
             return Vec::new();
         }
         let mut out: Vec<String> = Vec::new();
-        for p in enabled(&self.db) {
+        for p in enabled(&self.db, self.members.as_deref()) {
             for m in p.models {
                 if !out.iter().any(|e| e.eq_ignore_ascii_case(&m)) {
                     out.push(m);
@@ -127,6 +136,10 @@ pub struct ProviderLane {
     db: Arc<Db>,
     secrets: Arc<dyn SecretStore>,
     state: Mutex<LaneState>,
+    /// 用户建的通道：只派挑进来的那几家。`None` = 全部开着的供应商（测试、探针）。
+    members: Option<Arc<ChannelMembers>>,
+    /// 这条通道自己的前缀：请求带着 `team-a/…` 进来，比清单之前要先剥掉。换通道表时会更新。
+    prefixes: RwLock<&'static [&'static str]>,
 }
 
 impl ProviderLane {
@@ -135,7 +148,40 @@ impl ProviderLane {
             db,
             secrets,
             state: Mutex::new(LaneState::default()),
+            members: None,
+            prefixes: RwLock::new(PREFIXES),
         }
+    }
+
+    /// 用户建的一条供应商通道。
+    pub fn bound(db: Arc<Db>, secrets: Arc<dyn SecretStore>, members: Arc<ChannelMembers>) -> Self {
+        Self {
+            members: Some(members),
+            ..Self::new(db, secrets)
+        }
+    }
+
+    pub fn members(&self) -> Option<Arc<ChannelMembers>> {
+        self.members.clone()
+    }
+
+    pub fn set_prefixes(&self, prefixes: &'static [&'static str]) {
+        *self.prefixes.write().expect("provider prefixes") = prefixes;
+    }
+
+    fn strip<'m>(&self, model: &'m str) -> &'m str {
+        let prefixes = *self.prefixes.read().expect("provider prefixes");
+        base_model(model, prefixes)
+    }
+
+    /// 此刻能派的供应商。
+    fn serving_pool(&self) -> Vec<KeyProvider> {
+        enabled(&self.db, self.members.as_deref())
+    }
+
+    /// 队里有没有一家能接。
+    pub fn has_candidates(&self) -> bool {
+        !self.serving_pool().is_empty()
     }
 
     fn credential(&self, p: &KeyProvider) -> Result<Credential, UpstreamError> {
@@ -198,14 +244,37 @@ impl ProviderLane {
         st.prune(now);
         let mut candidates = Vec::new();
         let mut available = Vec::new();
+        let mut missing = Vec::new();
+        if let Some(members) = &self.members {
+            // 成员里有、但已经删掉的那几家：照样列出来，用户加过的不该悄悄少一行。
+            for m in members.list() {
+                if !all.iter().any(|p| p.id == m.id) {
+                    missing.push(m.label.to_lowercase());
+                }
+            }
+        }
         for p in all {
-            if !p.enabled {
+            let member = self.members.as_ref().is_none_or(|m| m.contains_id(&p.id));
+            if !member {
                 available.push(AvailableView {
                     label: p.name.clone(),
                     source: "provider",
                     pinned: false,
                     percent_used: None,
                 });
+                continue;
+            }
+            if !p.enabled {
+                if self.members.is_some() {
+                    missing.push(p.name.to_lowercase());
+                } else {
+                    available.push(AvailableView {
+                        label: p.name.clone(),
+                        source: "provider",
+                        pinned: false,
+                        percent_used: None,
+                    });
+                }
                 continue;
             }
             let key = p.name.to_ascii_lowercase();
@@ -253,7 +322,7 @@ impl ProviderLane {
         LaneSnapshot {
             current: st.last.clone(),
             candidates,
-            missing: Vec::new(),
+            missing,
             available,
         }
     }
@@ -262,13 +331,19 @@ impl ProviderLane {
 impl Lane for ProviderLane {
     fn acquire<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
         Box::pin(async move {
-            let want = base_model(model).to_string();
-            let providers = enabled(&self.db);
+            let want = self.strip(model).to_string();
+            let providers = self.serving_pool();
             if providers.is_empty() {
                 return Err(UpstreamError::new(
                     UpstreamKind::Upstream,
                     503,
-                    "供应商通道里还没有启用的供应商。去「账号 → 供应商」添加一家。",
+                    if self.members.as_ref().is_some_and(|m| m.is_empty()) {
+                        "这条供应商通道里还没有供应商：在「通道」页编辑它，把要用的供应商加进来。"
+                    } else if self.members.is_some() {
+                        "这条供应商通道里的供应商都停用或删掉了：到「账号 → 供应商」打开它们，或在「通道」页换几家进来。"
+                    } else {
+                        "供应商通道里还没有启用的供应商。去「账号 → 供应商」添加一家。"
+                    },
                 ));
             }
             let serving: Vec<&KeyProvider> = providers.iter().filter(|p| p.serves(&want)).collect();
@@ -359,7 +434,7 @@ impl Lane for ProviderLane {
 
     fn report(&self, credential: &Credential, model: &str, outcome: Outcome<'_>) {
         let key = credential.label.to_ascii_lowercase();
-        let m = base_model(model).to_ascii_lowercase();
+        let m = self.strip(model).to_ascii_lowercase();
         let now = Instant::now();
         let mut st = self.state.lock().expect("provider lane");
         match outcome {
@@ -445,7 +520,8 @@ impl Upstream for ProviderUpstream {
                 api_key: credential.access_token.clone(),
                 format: p.api_format,
                 auth: p.auth_field,
-                upstream_model: base_model(&request.model).to_string(),
+                // 选路已经剥掉了通道前缀；这里只防一手直接拿全名来的调用方。
+                upstream_model: base_model(&request.model, &[]).to_string(),
                 extra_headers: Vec::new(),
                 claude_oauth: None,
             };
@@ -454,16 +530,18 @@ impl Upstream for ProviderUpstream {
     }
 }
 
-/// 供应商通道。lane 单独交回去：服务层要拿它出状态快照、清冷却。
+/// 供应商通道。lane 单独交回去：服务层要拿它出状态快照、清冷却。门禁和号队看的是同一份成员。
 pub fn provider_channel(lane: Arc<ProviderLane>, db: Arc<Db>) -> Channel {
+    let members = lane.members();
     Channel {
         id: PROVIDER,
+        platform: PROVIDER,
         label: "供应商",
         vendor: "provider",
         prefixes: PREFIXES,
         lane,
         upstream: Arc::new(ProviderUpstream { db: db.clone() }),
-        gate: Arc::new(ProviderGate { db }),
+        gate: Arc::new(ProviderGate { db, members }),
         passthrough: false,
     }
 }
@@ -567,9 +645,49 @@ mod tests {
         let snap = lane.snapshot();
         assert_eq!(snap.candidates.len(), 1);
         assert_eq!(snap.available[0].label, "a-one");
-        let gate = ProviderGate { db: db.clone() };
+        let gate = ProviderGate {
+            db: db.clone(),
+            members: None,
+        };
         assert!(gate.claims_bare("M"));
         assert!(!gate.claims_bare("other"));
         assert_eq!(gate.models(Capability::Chat), vec!["m".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_provider_channel_only_dispatches_its_members_and_strips_its_own_prefix() {
+        use crate::lane::Member;
+        let (db, _) = setup(&[("a-one", &["m"]), ("b-two", &["m", "n"])]);
+        let b = key_providers::find_by_name(&db, "b-two").unwrap().unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+        let members = Arc::new(ChannelMembers::new(vec![
+            Member {
+                id: b.id.clone(),
+                label: "b-two".into(),
+            },
+            Member {
+                id: "deleted".into(),
+                label: "Gone".into(),
+            },
+        ]));
+        let lane = Arc::new(ProviderLane::bound(db.clone(), secrets, members.clone()));
+        lane.set_prefixes(crate::channel::intern_prefixes(&["team-a/".to_string()]));
+        assert_eq!(lane.acquire("team-a/m").await.unwrap().label, "b-two");
+        assert_eq!(
+            lane.acquire("m").await.unwrap().label,
+            "b-two",
+            "a-one 不在这条通道里"
+        );
+        let snap = lane.snapshot();
+        assert_eq!(snap.candidates.len(), 1);
+        assert_eq!(snap.available[0].label, "a-one");
+        assert_eq!(snap.missing, vec!["gone".to_string()]);
+
+        let ch = provider_channel(lane.clone(), db.clone());
+        assert!(ch.gate.claims_bare("n"));
+        members.replace(vec![]);
+        assert!(!ch.gate.ready(), "门禁和号队看同一份成员");
+        let e = lane.acquire("m").await.unwrap_err();
+        assert!(e.message.contains("还没有供应商"), "{}", e.message);
     }
 }

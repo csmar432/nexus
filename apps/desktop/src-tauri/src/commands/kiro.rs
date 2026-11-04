@@ -150,7 +150,10 @@ pub async fn kiro_import_text(
 pub fn kiro_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let id = KiroAccountId::from_raw(id);
     let account = state.kiro.get(&id)?;
-    state.gateway.channel_forget("kiro", &account.label());
+    // 先从每条 kiro 通道里拿掉它、忘掉接力状态，再删——顺序反了的话接力队会拿着一条已经没有凭证的 label 去发请求。
+    state
+        .gateway
+        .forget_account("kiro", id.as_str(), &account.label());
     state.kiro.remove(&id)?;
     activity::info(
         &state.db,
@@ -170,14 +173,14 @@ pub fn kiro_set_enabled(
     let id = KiroAccountId::from_raw(id);
     let account = state.kiro.set_enabled(&id, enabled)?;
     if !enabled {
-        state.gateway.channel_forget("kiro", &account.label());
+        state.gateway.platform_forget("kiro", &account.label());
     }
     activity::info(
         &state.db,
         "kiro",
         Some(&account.label()),
         if enabled {
-            "Kiro 账号已加入网关"
+            "Kiro 账号已启用"
         } else {
             "Kiro 账号已暂停"
         },

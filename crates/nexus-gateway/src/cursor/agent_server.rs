@@ -3206,36 +3206,10 @@ async fn drive_agent_turn(
     let resolved_model = gw.scoped_model(Some("cursor"), &chat_req.model);
     chat_req.model = resolved_model.clone();
 
-    // 自动补全通道前缀（若尚未带前缀且已有通道未直接认领）
+    // 自动补全通道前缀（若尚未带前缀且已有通道未直接认领）：落到这个平台排在最前的那条通道。
+    let reg = gw.registry();
     if !chat_req.model.contains('/') {
-        let m_lower = chat_req.model.to_ascii_lowercase();
-        if m_lower.starts_with("kiro-") {
-            if gw.channels.get("mesh").is_some_and(|c| {
-                c.gate
-                    .owns(crate::channel::Capability::Chat, &chat_req.model)
-            }) {
-                // 由 MeshGate 直接认领
-            } else if gw.channels.get("kiro").is_some() {
-                chat_req.model = format!("kiro/{}", chat_req.model);
-            }
-        } else if m_lower.contains("gpt-5")
-            || m_lower.contains("gpt-4")
-            || m_lower.starts_with("o1")
-            || m_lower.starts_with("o3")
-        {
-            if gw.channels.get("chatgpt").is_some() {
-                chat_req.model = format!("chatgpt/{}", chat_req.model);
-            }
-        } else if m_lower.contains("claude-") {
-            if gw.channels.get("mesh").is_some_and(|c| {
-                c.gate
-                    .owns(crate::channel::Capability::Chat, &chat_req.model)
-            }) {
-                // 由 MeshGate 直接认领
-            } else if gw.channels.get("claude").is_some() {
-                chat_req.model = format!("claude/{}", chat_req.model);
-            }
-        }
+        chat_req.model = crate::cursor::qualify_bare(&reg, &chat_req.model);
     }
 
     info!(
@@ -3251,7 +3225,7 @@ async fn drive_agent_turn(
     );
 
     // 3. 通道寻路与可用性门禁
-    let route = gw.route(&chat_req.model, Capability::Chat);
+    let route = reg.resolve(&chat_req.model, Capability::Chat);
     if let Some(reason) = route.channel.gate.unavailable_reason() {
         warn!(request_id = %request_id, reason = %reason, "Agent 目标通道不可用");
         let err_frame = encode_error_end_stream("unavailable", reason);

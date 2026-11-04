@@ -4,7 +4,8 @@
 //! 用完把结果告诉它。真正的策略都在实现里：
 //!
 //! - [`RelayLane`]：**额度接力**。候选号来自若干 [`Source`]（Cursor 里正登着的号钉真机码、
-//!   `nexus-accounts` 里的号派生机器码），但只有用户放进名单（[`Roster`]）的号才真进队；
+//!   `nexus-accounts` 里的号派生机器码、各订阅平台的号），但只有用户放进名单（[`Roster`]：
+//!   Cursor 号池，或用户建的通道里挑进来的号）的才真进队；
 //!   一直用当前号，额度耗尽才接力下一个；某个模型被限流只绕行不换号；冷却与耗尽都带 TTL 自愈。
 //! - [`StaticLane`]：固定一份凭证。给测试、给最简形态。
 //!
@@ -15,11 +16,11 @@ pub mod roster;
 pub mod sources;
 
 pub use relay::{AvailableView, CandidateState, CandidateView, LaneSnapshot, RelayLane};
-pub use roster::Roster;
+pub use roster::{ChannelMembers, Member, Roster};
 pub use sources::{
     chatgpt_quota_hint, quota_hint, Candidate, CandidateKind, CursorLogin, CursorLoginSource,
-    LoginReader, QuotaHint, ResolvedToken, Source, StoredAccountsSource, SubscriptionAccounts,
-    SubscriptionCandidate, SubscriptionSource,
+    LoginReader, PlatformAccount, QuotaHint, ResolvedToken, Source, StoredAccountsSource,
+    SubscriptionAccounts, SubscriptionCandidate, SubscriptionSource,
 };
 
 use crate::error::UpstreamError;

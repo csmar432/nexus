@@ -318,6 +318,7 @@ async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn 
     let channels =
         ChannelRegistry::new(channel::cursor_channel(cursor_lane, cursor.clone())).with(Channel {
             id: channel::CHATGPT,
+            platform: channel::CHATGPT,
             label: "ChatGPT",
             vendor: "openai",
             prefixes: super::protocol::ROUTE_PREFIXES,
@@ -334,7 +335,7 @@ async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn 
         channels.set_default(channel::CHATGPT).unwrap();
     }
     let gw = Arc::new(Gateway {
-        channels,
+        channels: channels.into(),
         api_key: None,
         ledger: None,
         media_jobs: None,

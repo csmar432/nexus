@@ -15,6 +15,7 @@ pub mod proto_bridge;
 pub mod router;
 pub mod split_tunnel;
 
+use crate::channel::{Capability, ChannelRegistry, CHATGPT, CLAUDE, KIRO, MESH};
 use crate::server::Gateway;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
@@ -22,6 +23,40 @@ use axum::middleware;
 use axum::routing::{any, post};
 use axum::Router;
 use std::sync::Arc;
+
+/// Cursor 发来的裸模型名补上通道前缀：`kiro-*` → Kiro、`gpt-4*` / `gpt-5*` / `o1` / `o3` → ChatGPT、
+/// `claude-*` → Claude，落到这个平台排在最前的那条通道。
+///
+/// Mesh 认领的（对端节点共享的模型）不动。对应平台一条通道都没有时补的是平台自己的前缀：
+/// 那是一块墓碑，会明确回「还没有 Kiro 通道」，而不是落到默认通道上拿别家的号去试。
+pub fn qualify_bare(reg: &ChannelRegistry, model: &str) -> String {
+    let m_lower = model.to_ascii_lowercase();
+    let mesh_owns = || {
+        reg.get(MESH)
+            .is_some_and(|c| c.gate.owns(Capability::Chat, model))
+    };
+    let platform = if m_lower.starts_with("kiro-") {
+        if mesh_owns() {
+            return model.to_string();
+        }
+        KIRO
+    } else if m_lower.contains("gpt-5")
+        || m_lower.contains("gpt-4")
+        || m_lower.starts_with("o1")
+        || m_lower.starts_with("o3")
+    {
+        CHATGPT
+    } else if m_lower.contains("claude-") {
+        if mesh_owns() {
+            return model.to_string();
+        }
+        CLAUDE
+    } else {
+        return model.to_string();
+    };
+    let head = reg.first_of_platform(platform).map_or(platform, |ch| ch.id);
+    format!("{head}/{model}")
+}
 
 /// 构建 Cursor 专属路由树。
 pub fn cursor_routes(gw: Arc<Gateway>) -> Router {

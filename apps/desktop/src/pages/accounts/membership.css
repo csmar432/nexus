@@ -1,0 +1,85 @@
+/* 抽屉里「这个号在哪几条通道里」：一枚枚小键，进了的带品牌色勾，没进的是一枚加号。
+   底下的 `.usedin*` 骨架在 styles.css 里，这里只补通道这一行要的几样。 */
+
+.usedin-row.is-wrap {
+  grid-template-columns: 22px 64px minmax(0, 1fr);
+  padding-top: 7px;
+  padding-bottom: 7px;
+}
+
+.usedin-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.usedin-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  height: 24px;
+  padding: 0 8px 0 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 7px;
+  background: var(--color-surface);
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    border-color 0.12s ease,
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.usedin-chip:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  color: var(--color-ink);
+}
+
+.usedin-chip.is-on {
+  border-color: var(--accent-line);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.usedin-chip:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.usedin-err {
+  margin: 0;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  color: var(--bad);
+}
+
+/* 账号页顶上那一句「有几个号还没进任何通道」。 */
+.chn-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink-2);
+}
+
+.chn-hint > svg {
+  flex: none;
+  color: var(--accent);
+}
+
+.chn-hint-text {
+  flex: 1;
+  min-width: 0;
+}

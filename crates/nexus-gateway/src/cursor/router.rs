@@ -89,15 +89,17 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
         .trim_end_matches("[nexus]")
         .trim();
 
-    // 2. 带有异构通道前缀，如 chatgpt/..., claude/..., kiro/..., mesh/... 且该通道在网关中存在
+    // 2. 带有异构通道前缀，如 chatgpt/..., claude-work/..., kiro/..., mesh/... 且网关认这个前缀
+    //    （用户建的通道、平台别名，或还没建通道的平台的墓碑——那种由网关明确拒绝，不交回 Cursor）
+    let reg = gw.registry();
     if let Some((channel, _)) = clean.split_once('/') {
-        if gw.channels.get(channel).is_some() || channel.starts_with("node_") {
+        if reg.claims_prefix(channel) || channel.starts_with("node_") {
             return true;
         }
     }
 
     // 3. 被网关就绪通道认领（如 MeshGate 认领的 kiro-claude-* 或其它对等节点共享模型）
-    for ch in gw.channels.extras() {
+    for ch in reg.extras() {
         if ch.gate.ready()
             && (ch.gate.claims_bare(clean) || ch.gate.owns(crate::channel::Capability::Chat, clean))
         {

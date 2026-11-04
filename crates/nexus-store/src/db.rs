@@ -501,6 +501,41 @@ CREATE TABLE gemini_web_accounts (
 );
 "#,
         ),
+        // v26：网关通道由用户自己建（ARCHITECTURE §6.2）。一条通道 = 一个平台 + 一个前缀 + 用户挑进来的号，
+        //  同一个平台可以建好几条。删掉的通道只打 `deleted_at`：前缀留作墓碑，客户端配置里还写着它的
+        //  请求会被明确拒绝，不会落到默认通道上去。成员按账号主键记；`label` 是加进来时的显示名，
+        //  号被删了界面上也说得出是谁。
+        //
+        //  老版本的通道是隐含的（每个平台恒有一条，id 就是平台名），这里不迁移它们：升级上来和全新安装
+        //  一样从零开始建。指着老通道的两样设置一并清掉。默认通道回到出厂值（Mesh 不是建出来的，留着），
+        //  第一条建好的通道会接过去。Mesh 出借清空：不清的话，新建一条和老通道同名的通道（第一条默认就叫
+        //  平台名），它会不声不响地被借出去。
+        M::up(
+            r#"
+CREATE TABLE gateway_channels (
+  id          TEXT PRIMARY KEY,
+  platform    TEXT NOT NULL,
+  label       TEXT NOT NULL,
+  position    INTEGER NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  updated_at  TEXT NOT NULL,
+  deleted_at  TEXT
+);
+CREATE TABLE gateway_channel_members (
+  channel_id  TEXT NOT NULL REFERENCES gateway_channels(id) ON DELETE CASCADE,
+  account_id  TEXT NOT NULL,
+  label       TEXT NOT NULL,
+  position    INTEGER NOT NULL DEFAULT 0,
+  added_at    TEXT NOT NULL,
+  PRIMARY KEY (channel_id, account_id)
+);
+CREATE INDEX gateway_channel_members_account ON gateway_channel_members(account_id);
+DELETE FROM settings
+ WHERE key = 'gateway.default_channel' AND lower(trim(value, '" ')) <> 'mesh';
+UPDATE settings SET value = json_set(value, '$.host_channels', json('[]'))
+ WHERE key = 'mesh.config' AND json_valid(value);
+"#,
+        ),
     ])
 }
 
@@ -884,6 +919,56 @@ mod tests {
                 ("b".into(), "nexus".into(), Some("nexus".into())),
                 ("c".into(), "manual".into(), None),
             ]
+        );
+    }
+
+    /// 一份停在 v25（通道还是隐含的那一版）的库，带上这些设置，再用当前版本打开。
+    fn upgraded_from_v25(rows: &[(&str, &str)]) -> (tempfile::TempDir, Db) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nexus.db");
+        {
+            let mut c = Connection::open(&path).unwrap();
+            migrations().to_version(&mut c, 25).unwrap();
+            for (k, v) in rows {
+                c.execute("INSERT INTO settings (key, value) VALUES (?1, ?2)", [k, v])
+                    .unwrap();
+            }
+        }
+        let db = Db::open(&path).unwrap();
+        (dir, db)
+    }
+
+    #[test]
+    fn upgrading_to_user_built_channels_drops_settings_that_pointed_at_the_old_ones() {
+        let routes = r#"{"claude":{"model":"claude/claude-sonnet-5"}}"#;
+        let (_dir, db) = upgraded_from_v25(&[
+            ("gateway.default_channel", r#""claude""#),
+            ("gateway.client_routes", routes),
+            (
+                "mesh.config",
+                r#"{"role":"provider","device_name":"mac","peers":[],
+                    "host_channels":[{"channel_id":"claude","enabled":true}]}"#,
+            ),
+        ]);
+        assert_eq!(setting(&db, "gateway.default_channel"), None);
+        // 客户端路由留着：`claude/…` 落到用户新建的 Claude 通道上，没建之前被明确拒绝。
+        assert_eq!(
+            setting(&db, "gateway.client_routes").as_deref(),
+            Some(routes)
+        );
+        let mesh: serde_json::Value =
+            serde_json::from_str(&setting(&db, "mesh.config").unwrap()).unwrap();
+        assert_eq!(mesh["host_channels"], serde_json::json!([]));
+        assert_eq!(mesh["device_name"], "mac", "Mesh 的其余配置不动");
+        assert_eq!(mesh["role"], "provider");
+    }
+
+    #[test]
+    fn upgrading_keeps_mesh_as_the_default_channel() {
+        let (_dir, db) = upgraded_from_v25(&[("gateway.default_channel", r#""mesh""#)]);
+        assert_eq!(
+            setting(&db, "gateway.default_channel").as_deref(),
+            Some(r#""mesh""#)
         );
     }
 

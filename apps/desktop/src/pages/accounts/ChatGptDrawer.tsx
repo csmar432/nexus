@@ -6,15 +6,14 @@
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ChatGptAccountView } from "../../accounts/model";
-import { GATEWAY_MEMBERSHIP_LABEL, inGatewayRoster } from "../../accounts/pools";
 import { chatgpt as chatgptApi } from "../../ipc/api";
 import type { ChatGptAccount, ChatGptBilling } from "../../ipc/types";
-import { confirm } from "../../ui/confirm";
 import { timeAgo, timeUntil } from "../../ui/format";
 import { shortDateTime } from "../../ui/usage";
 import { Banner, CopyButton, Drawer, ErrorNote, Gauge, Health, Icon, Reset, Spinner, Tag } from "../../ui/primitives";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { DeleteAccount, NoteLine } from "./AccountDrawer";
+import { GatewayLane } from "./GatewayCard";
 import {
   chatgptActiveText,
   chatgptExpiresMs,
@@ -30,7 +29,6 @@ import {
   chatgptTrafficText,
   chatgptUsable,
   chatgptWindowViews,
-  laneBadge,
   planClass,
 } from "./chatgpt";
 
@@ -72,7 +70,6 @@ export function ChatGptDrawer({
   const problem = chatgptProblem(account);
   const usable = chatgptUsable(account);
   const membership = chatgptGatewayMembership(account, view.lane);
-  const enrolled = inGatewayRoster(membership);
   const isCurrent = membership === "current";
   const plan = chatgptPlanLabel(account.planType);
   const planCls = planClass(account.planType);
@@ -146,13 +143,12 @@ export function ChatGptDrawer({
           <Banner tone="warn" title="上次操作出了错" hint={account.lastError} />
         ) : null}
 
-        <GatewayUsedIn
-          account={account}
-          membership={membership}
-          enrolled={enrolled}
-          isCurrent={isCurrent}
-          laneText={gatewayLineText(account, view, membership)}
-          onEnable={onEnable}
+        <GatewayLane
+          platform="chatgpt"
+          accountId={account.id}
+          enabled={account.enabled}
+          current={isCurrent}
+          onToggle={(on) => void onEnable(on)}
         />
 
         <IdentityPane account={account} />
@@ -169,94 +165,6 @@ export function ChatGptDrawer({
         {tab === "bill" ? <BillPane account={account} onReload={onReload} /> : null}
       </div>
     </Drawer>
-  );
-}
-
-function gatewayLineText(
-  account: ChatGptAccountView["managed"],
-  view: ChatGptAccountView,
-  membership: ReturnType<typeof chatgptGatewayMembership>,
-): string {
-  if (membership === "current" || membership === "available" || membership === "none") {
-    return GATEWAY_MEMBERSHIP_LABEL[membership];
-  }
-  const badge = laneBadge(view.lane, account.enabled);
-  return badge ? `已加入 · ${badge.text}` : GATEWAY_MEMBERSHIP_LABEL[membership];
-}
-
-function GatewayUsedIn({
-  account,
-  membership,
-  enrolled,
-  isCurrent,
-  laneText,
-  onEnable,
-}: {
-  account: ChatGptAccountView["managed"];
-  membership: ReturnType<typeof chatgptGatewayMembership>;
-  enrolled: boolean;
-  isCurrent: boolean;
-  laneText: string;
-  onEnable: (on: boolean) => Promise<void>;
-}) {
-  const [busy, setBusy] = useState(false);
-  const usable = chatgptUsable(account);
-
-  async function act(on: boolean) {
-    setBusy(true);
-    try {
-      await onEnable(on);
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <section>
-      <div className="usedin">
-        <div
-          className={`usedin-row${enrolled ? " is-in" : ""}${membership === "current" ? " is-live" : ""}${membership === "skipped" ? " is-warn" : ""}`}
-        >
-          <span className="usedin-ico">
-            <Icon name="gateway" size={13} />
-          </span>
-          <span className="usedin-k">本地网关</span>
-          <span className="usedin-v">{laneText}</span>
-          {enrolled ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet btn-danger"
-              disabled={busy}
-              onClick={() =>
-                void (async () => {
-                  if (isCurrent) {
-                    const ok = await confirm(`${account.email ?? "这个号"} 正在被网关使用。移出后下一个请求会换号，正在进行的对话会丢上游缓存。`, {
-                      title: "移出网关号池",
-                      okLabel: "移出",
-                      danger: true,
-                    });
-                    if (!ok) return;
-                  }
-                  await act(false);
-                })()
-              }
-            >
-              {busy ? <Spinner /> : "移出"}
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-sm btn-soft"
-              disabled={busy || !usable}
-              title={usable ? "交给网关，额度到线时接力用它" : account.status === "dead" ? "这个号已失效" : "需要先授权"}
-              onClick={() => void act(true)}
-            >
-              {busy ? <Spinner /> : "加入"}
-            </button>
-          )}
-        </div>
-      </div>
-    </section>
   );
 }
 

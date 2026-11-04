@@ -500,6 +500,7 @@ fn mesh_usage(
 pub fn mesh_channel(lane: Arc<dyn Lane>, service: Arc<MeshService>) -> Channel {
     Channel {
         id: MESH,
+        platform: MESH,
         label: "Mesh 共享网络",
         vendor: "nexus-mesh",
         prefixes: ROUTE_PREFIXES,

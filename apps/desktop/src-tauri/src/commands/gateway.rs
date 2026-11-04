@@ -9,7 +9,10 @@ use nexus_core::{AppError, Result};
 use nexus_gateway::models::CatalogEntry;
 use nexus_gateway::playground::{self, TryEvent};
 use nexus_gateway::reqlog::LogEntry;
-use nexus_gateway::{GatewaySettings, GatewayStatus, MediaJob, SettingsPatch, UsageSummary};
+use nexus_gateway::{
+    ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob, PlatformAccountView,
+    SettingsPatch, UsageSummary,
+};
 use nexus_playground::Endpoint;
 use nexus_store::activity;
 use serde::Serialize;
@@ -126,7 +129,7 @@ pub fn gateway_reset_lane(state: State<'_, AppState>) -> Result<GatewayStatus> {
     state.gateway.reset_lane()
 }
 
-/// 订阅通道（chatgpt / grok / kiro）：指定当前用哪个号。
+/// 用户建的一条通道：指定当前用哪个号。
 #[tauri::command(async)]
 pub fn gateway_channel_set_current(
     state: State<'_, AppState>,
@@ -142,13 +145,119 @@ pub fn gateway_channel_set_current(
     state.gateway.channel_set_current(&channel, &label)
 }
 
-/// 订阅通道：清掉耗尽 / 冷却记录。
+/// 用户建的一条通道：清掉耗尽 / 冷却记录。
 #[tauri::command(async)]
 pub fn gateway_channel_reset_lane(
     state: State<'_, AppState>,
     channel: String,
 ) -> Result<GatewayStatus> {
     state.gateway.channel_reset_lane(&channel)
+}
+
+/// 某个平台的全部号：开没开、能不能用、已经在哪几条通道里。建通道、往通道里挑号时列它。
+#[tauri::command(async)]
+pub fn gateway_channel_accounts(
+    state: State<'_, AppState>,
+    platform: String,
+) -> Result<Vec<PlatformAccountView>> {
+    state.gateway.channel_accounts(&platform)
+}
+
+/// 新建一条通道：选平台、起前缀、挑号。
+#[tauri::command(async)]
+pub fn gateway_channel_create(
+    state: State<'_, AppState>,
+    input: ChannelInput,
+) -> Result<GatewayStatus> {
+    let platform = input.platform.clone();
+    let members = input.members.len();
+    let status = state.gateway.create_channel(input)?;
+    if let Some(ch) = status.channels.last() {
+        activity::info(
+            &state.db,
+            "gateway",
+            None,
+            format!(
+                "新建通道「{}」（{}/，{platform}，{members} 个号）",
+                ch.label, ch.id
+            ),
+        );
+    }
+    Ok(status)
+}
+
+/// 改一条通道的名字、换它的成员。前缀不能改。
+#[tauri::command(async)]
+pub fn gateway_channel_update(
+    state: State<'_, AppState>,
+    id: String,
+    patch: ChannelPatch,
+) -> Result<GatewayStatus> {
+    let status = state.gateway.update_channel(&id, patch)?;
+    activity::info(&state.db, "gateway", None, format!("修改了通道 {id}/"));
+    Ok(status)
+}
+
+/// 删掉一条通道。它正借给 Mesh 设备的话一并停借：借出去的是这条通道，通道没了借约也该作废。
+#[tauri::command]
+pub async fn gateway_channel_delete(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<GatewayStatus> {
+    let key = id.trim().to_ascii_lowercase();
+    let status = state.gateway.delete_channel(&key)?;
+    let lent = state
+        .mesh
+        .get_status()
+        .await
+        .host_channels
+        .into_iter()
+        .find(|h| h.channel_id.eq_ignore_ascii_case(&key) && h.enabled);
+    if let Some(mut host) = lent {
+        host.enabled = false;
+        host.allowed_models.clear();
+        state.mesh.update_host_channel(host).await;
+    }
+    activity::info(&state.db, "gateway", None, format!("删除了通道 {key}/"));
+    Ok(status)
+}
+
+/// 一个号在这个平台的哪几条通道里（整份换掉）。账号详情里勾选通道用。
+#[tauri::command(async)]
+pub fn gateway_account_channels(
+    state: State<'_, AppState>,
+    platform: String,
+    account_id: String,
+    channels: Vec<String>,
+) -> Result<GatewayStatus> {
+    state
+        .gateway
+        .set_account_channels(&platform, &account_id, &channels)
+}
+
+/// 账号页「用这个」：它在这个平台的哪几条通道里，就在哪几条里当当前号。
+#[tauri::command(async)]
+pub fn gateway_platform_set_current(
+    state: State<'_, AppState>,
+    platform: String,
+    label: String,
+) -> Result<GatewayStatus> {
+    activity::info(
+        &state.db,
+        &platform,
+        Some(label.as_str()),
+        "手动指定通道当前号",
+    );
+    state.gateway.platform_set_current(&platform, &label)
+}
+
+/// 账号页「重置接力状态」：这个平台的每条通道都清掉耗尽 / 冷却。
+#[tauri::command(async)]
+pub fn gateway_platform_reset_lane(
+    state: State<'_, AppState>,
+    platform: String,
+) -> Result<GatewayStatus> {
+    state.gateway.platform_reset_lane(&platform)
 }
 
 /// 最近的异步媒体任务（生视频）。

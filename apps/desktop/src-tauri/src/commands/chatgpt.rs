@@ -24,7 +24,7 @@ pub fn chatgpt_list(state: State<'_, AppState>) -> Result<Vec<ChatGptAccount>> {
 
 /// 账本按邮箱记。对不上（还没走过网关、或导入时没邮箱）就空着，别编 0。
 fn attach_local_traffic(state: &AppState, list: &mut [ChatGptAccount]) {
-    let Ok(rows) = state.gateway.channel_account_totals("chatgpt", 90) else {
+    let Ok(rows) = state.gateway.platform_account_totals("chatgpt", 90) else {
         return;
     };
     if rows.is_empty() {
@@ -213,7 +213,8 @@ pub fn chatgpt_remove(state: State<'_, AppState>, id: String) -> Result<()> {
     let id = ChatGptAccountId::from_raw(id);
     let label = state.chatgpt.get(&id)?.label();
     state.chatgpt.remove(&id)?;
-    state.gateway.channel_forget("chatgpt", &label);
+    // 从每条 ChatGPT 通道里拿掉它，接力状态一起忘。
+    state.gateway.forget_account("chatgpt", id.as_str(), &label);
     activity::info(&state.db, "chatgpt", Some(&label), "已删除 ChatGPT 账号");
     Ok(())
 }
@@ -228,14 +229,14 @@ pub fn chatgpt_set_enabled(
     let id = ChatGptAccountId::from_raw(id);
     let account = state.chatgpt.set_enabled(&id, enabled)?;
     if !enabled {
-        state.gateway.channel_forget("chatgpt", &account.label());
+        state.gateway.platform_forget("chatgpt", &account.label());
     }
     activity::info(
         &state.db,
         "chatgpt",
         Some(&account.label()),
         if enabled {
-            "ChatGPT 账号已加入网关"
+            "ChatGPT 账号已启用"
         } else {
             "ChatGPT 账号已暂停"
         },

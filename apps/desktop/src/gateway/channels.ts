@@ -1,28 +1,35 @@
 /**
  * 网关通道的纯函数：从 `GatewayStatus` 里把所有通道摆成**同一种东西**，再算一句结论。
  *
- * 网关背后是好几队号：Cursor / ChatGPT / Grok Build / Kiro / ZCode / Qoder / Claude，外加用户自己的
- * API Key 供应商。Rust 侧把 Cursor 放在 `status.lane`、其余放在 `status.channels`——那是选路
- * 实现上的主次；对用户来说它们是并列的通道。这里把两处并成一份 `LocalChannel[]`，Cursor 永远
- * 排第一。默认通道由用户指定，不再写死 Cursor。
+ * 通道是用户建的：选一个平台、起一个前缀、挑几个号。同一个平台可以建好几条（`claude`、
+ * `claude-work`），所以通道 id 随用户起，号和后端从哪来看 `platform`。Rust 侧把 Cursor 放在
+ * `status.lane`、用户建的放在 `status.channels`——那是选路实现上的主次；对用户来说它们是
+ * 并列的通道。这里把两处（再加上 Mesh 远端节点）并成一份 `LocalChannel[]`，Cursor 永远排第一。
  */
 import type { LocalModel } from "../ipc/models";
-import type { ChannelSnapshot, GatewayCandidate, GatewayChannelId, GatewayLane, GatewayStatus } from "../ipc/types";
+import type { ChannelMember, ChannelSnapshot, GatewayCandidate, GatewayChannelId, GatewayLane, GatewayStatus } from "../ipc/types";
 import type { AccountPlatform } from "../shell/nav";
 
 const EMPTY_LANE: GatewayLane = { current: null, candidates: [], missing: [], available: [] };
 
-/** 本地通道的 id：账号页的平台 id 或是 Mesh 共享网络 / 远端节点。 */
-export type LocalChannelId = AccountPlatform | "mesh" | (string & {});
+/** 本地通道的 id：用户建的通道 id、`cursor`，或 Mesh 远端节点的设备名。 */
+export type LocalChannelId = string;
 
 export const CURSOR: LocalChannelId = "cursor";
+
+/** 号和后端来自哪里：账号页的平台，或 Mesh 远端节点。 */
+export type ChannelPlatformId = AccountPlatform | "mesh" | (string & {});
 
 export interface LocalChannel {
   id: LocalChannelId;
   label: string;
   /** `/v1/models` 的 owned_by：cursor / openai / xai / aws / zhipu / nexus-mesh。 */
   vendor: string;
-  /** 用户指定的默认通道：裸名 / 空模型走这里。Cursor 的号池仍在网关页管。 */
+  /** 号和后端来自哪个平台。图标、账号页签都按它，不按 id。 */
+  platform: ChannelPlatformId;
+  /** 用户挑进这条通道的号（Cursor 与 Mesh 节点没有）。 */
+  members: ChannelMember[];
+  /** 用户指定的默认通道：裸名 / 空模型走这里。 */
   isDefault: boolean;
   /** 平台级不可用原因；与某一个账号冷却/掉登录不同。 */
   unavailableReason: string | null;
@@ -35,27 +42,25 @@ export interface LocalChannel {
   imageModels: string[];
   videoModels: string[];
   prefixes: string[];
-  /** 通道类型：本机订阅 / API Key 供应商（local），或 Mesh 远端节点（mesh）。 */
+  /** 通道类型：本机（local），或 Mesh 远端节点（mesh）。 */
   kind?: "local" | "mesh";
   /** 到远端节点的延迟(ms)；0 / 缺省 = 没量过，界面不要显示。 */
   latencyMs?: number;
-  platform?: AccountPlatform;
   peerInfo?: { node_id: string; device_name: string; latency_ms: number };
 }
 
-/**
- * 把 `status.lane`（Cursor）和 `status.channels` 并成一份。
- *
- * Cursor 的模型清单不在快照里（它是静态表 + 兜底），给了 `local` 目录时按「不归任何就绪
- * 订阅通道」反推；没给就留空——网关页只关心号，不关心模型数。
- */
-const CHANNEL_IDS: readonly string[] = ["cursor", "chatgpt", "grok", "kiro", "zcode", "qoder", "claude", "antigravity", "provider"];
+/** 网关内置、不由用户建的 id，再加上能建通道的平台 id。没有通道列表时拿它认前缀。 */
+const KNOWN_IDS: readonly string[] = ["cursor", "mesh", "chatgpt", "grok", "kiro", "zcode", "qoder", "claude", "antigravity", "gemini-web", "provider"];
 
-/** 请求前缀（含别名）→ 通道。别名 `codex/` `xai/` `glm/` `agy/` `google/` `p2p/` 只认来源，不进目录。 */
+/**
+ * 平台自己的前缀与别名 → 平台 id。只在没有通道列表时用来切 `{前缀}/{模型}`；
+ * 有列表时以通道自己报的前缀为准（平台前缀落到这个平台排在最前的那条通道）。
+ */
 const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   cursor: "cursor",
   chatgpt: "chatgpt",
   codex: "chatgpt",
+  "openai-oauth": "chatgpt",
   grok: "grok",
   xai: "grok",
   kiro: "kiro",
@@ -74,67 +79,89 @@ const PREFIX_ALIASES: Record<string, LocalChannelId> = {
   p2p: "mesh",
 };
 
+const slug = (s: string) => s.toLowerCase().replace(/\s+/g, "-");
+
+/** 这条通道认不认 `head/…` 这样的前缀（自己的 id、报出来的前缀，Mesh 节点的设备名）。 */
+function claimsHead(c: LocalChannel, head: string): boolean {
+  const h = head.toLowerCase();
+  const cid = c.id.toLowerCase();
+  if (cid === h || slug(cid) === h) return true;
+  return c.prefixes.some((p) => {
+    const clean = p.toLowerCase().replace(/\/$/, "");
+    return clean === h || slug(clean) === h;
+  });
+}
+
 export function isChannelId(id: string | null | undefined, channels?: LocalChannel[]): id is LocalChannelId {
   if (!id) return false;
   const lower = id.toLowerCase();
-  if ((CHANNEL_IDS as readonly string[]).includes(lower)) return true;
-  if (channels && channels.some((c) => {
-    const cid = c.id.toLowerCase();
-    return cid === lower || cid.replace(/\s+/g, "-") === lower;
-  })) return true;
-  return false;
+  if (channels) return channels.some((c) => c.id.toLowerCase() === lower || slug(c.id) === lower);
+  return KNOWN_IDS.includes(lower);
 }
 
+/**
+ * 用户设的默认通道。给了通道列表时只认列表里有的那条；默认通道被删了（或从没建过）就退回
+ * 列表里的第一条，调用方要的是「一条能选的通道」。要知道默认通道本身还在不在，用 [`defaultChannelOf`]。
+ */
 export function defaultChannelId(status: GatewayStatus | null | undefined, channels?: LocalChannel[]): LocalChannelId {
-  const id = status?.settings.defaultChannel;
-  if (isChannelId(id, channels)) return id;
+  const id = status?.settings.defaultChannel?.toLowerCase();
+  if (id && (!channels || channels.some((c) => c.id.toLowerCase() === id))) return id;
   const first = channels?.[0]?.id;
   if (first) return first;
-  return CURSOR;
+  return id || CURSOR;
 }
 
-/** `{通道}/{模型}` 的第一段。对不上已知通道时当裸名（供应商的模型 id 自己也可能带斜杠）。 */
+/** 默认通道这条记录本身：设置里写的 id，以及它此刻还在不在列表里（被删了的话裸名请求会被拒）。 */
+export function defaultChannelOf(
+  status: GatewayStatus | null | undefined,
+  channels: LocalChannel[],
+): { id: LocalChannelId; channel: LocalChannel | null } {
+  const id = (status?.settings.defaultChannel || CURSOR).toLowerCase();
+  return { id, channel: channels.find((c) => c.id.toLowerCase() === id) ?? null };
+}
+
+/**
+ * `{通道}/{模型}` 的第一段。给了通道列表时按通道自己报的前缀认（用户建的 `claude-work/` 也认得）；
+ * 认不出再按平台前缀认。都对不上就当裸名（供应商的模型 id 自己也可能带斜杠）。
+ */
 export function splitModelId(id: string, channels?: LocalChannel[]): { channel: LocalChannelId | null; name: string } {
   const slash = id.indexOf("/");
   if (slash <= 0) return { channel: null, name: id };
-  const prefix = id.slice(0, slash).toLowerCase();
-  const channel = PREFIX_ALIASES[prefix] ?? null;
-  if (channel) return { channel, name: id.slice(slash + 1) };
-  if (channels) {
-    const ch = channels.find((c) => {
-      const cid = c.id.toLowerCase();
-      if (cid === prefix || cid.replace(/\s+/g, "-") === prefix) return true;
-      if (c.prefixes.some((p) => {
-        const clean = p.toLowerCase().replace(/\/$/, "");
-        return clean === prefix || clean.replace(/\s+/g, "-") === prefix;
-      })) return true;
-      return false;
-    });
-    if (ch) return { channel: ch.id, name: id.slice(slash + 1) };
-  }
+  const head = id.slice(0, slash);
+  const rest = id.slice(slash + 1);
+  const hit = channels?.find((c) => claimsHead(c, head));
+  if (hit) return { channel: hit.id, name: rest };
+  const alias = PREFIX_ALIASES[head.toLowerCase()] ?? null;
+  if (alias) return { channel: alias, name: rest };
   return { channel: null, name: id };
 }
 
-/** 通道里「号」的量词：供应商按家数，Mesh 按节点数，别的按号数。 */
-export function unitOf(id: LocalChannelId): string {
-  if (id === "provider") return "家";
-  if (id === "mesh") return "个节点";
+/** 通道里「号」的量词：供应商按家数，Mesh 按节点数，别的按号数。参数是平台。 */
+export function unitOf(platform: ChannelPlatformId): string {
+  if (platform === "provider") return "家";
+  if (platform === "mesh") return "个节点";
   return "个号";
 }
+
+/** 平台在界面上不露面的通道（老版本留下的 Gemini 网页协议）。号的页签也是藏着的。 */
+const HIDDEN_PLATFORMS = new Set<string>(["gemini-web"]);
 
 export function localChannels(
   status: GatewayStatus | null | undefined,
   local?: LocalModel[] | null,
   peers?: { node_id: string; device_name: string; remote_models: string[]; latency_ms: number }[] | null,
 ): LocalChannel[] {
-  const defaultId = defaultChannelId(status);
+  // 原样用设置里的 id：默认通道被删了的话谁都不标「默认」，界面会提示去另设一条。
+  const defaultId = (status?.settings.defaultChannel || CURSOR).toLowerCase();
   const extras: LocalChannel[] = (status?.channels ?? [])
-    .filter((ch) => (ch.id as string) !== "mesh" && (ch.id as string) !== "gemini-web")
+    .filter((ch) => ch.platform !== "mesh" && !HIDDEN_PLATFORMS.has(ch.platform))
     .map((ch) => ({
       id: ch.id,
       label: ch.label,
       vendor: ch.vendor,
-      isDefault: ch.id === defaultId,
+      platform: ch.platform,
+      members: ch.members ?? [],
+      isDefault: ch.id.toLowerCase() === defaultId,
       unavailableReason: null,
       ready: ch.ready,
       mediaReady: ch.mediaReady,
@@ -144,7 +171,6 @@ export function localChannels(
       videoModels: ch.videoModels,
       prefixes: ch.prefixes,
       kind: "local" as const,
-      platform: ch.id as AccountPlatform,
     }));
 
   const cursorModels = (local ?? []).filter((m) => splitModelId(m.id).channel === CURSOR);
@@ -154,6 +180,8 @@ export function localChannels(
     id: CURSOR,
     label: "Cursor",
     vendor: "cursor",
+    platform: "cursor",
+    members: [],
     isDefault: defaultId === CURSOR,
     unavailableReason: cursorUnavailable,
     ready: !cursorUnavailable && cursorLane.candidates.some(usableCandidate),
@@ -167,17 +195,18 @@ export function localChannels(
     videoModels: cursorModels.filter((m) => m.modality === "video").map((m) => m.id),
     prefixes: ["cursor/"],
     kind: "local" as const,
-    platform: "cursor",
   };
 
   if (peers && peers.length > 0) {
     for (const p of peers) {
       const pid = p.device_name.toLowerCase();
-      const pidSlug = pid.replace(/\s+/g, "-");
+      const pidSlug = slug(pid);
       extras.push({
         id: pid,
         label: p.device_name,
         vendor: "nexus-mesh",
+        platform: "mesh",
+        members: [],
         isDefault: false,
         unavailableReason: null,
         ready: true,
@@ -212,7 +241,7 @@ export function channelOfModel(channels: LocalChannel[], id: string): LocalChann
     if (lower.startsWith(`${ch.id.toLowerCase()}/`)) return ch.id;
     if (ch.prefixes.some((p) => lower.startsWith(p.toLowerCase()))) return ch.id;
   }
-  const split = splitModelId(id);
+  const split = splitModelId(id, channels);
   if (split.channel) {
     const matched = channels.find((c) => c.id.toLowerCase() === split.channel?.toLowerCase());
     if (matched) return matched.id;
@@ -224,8 +253,50 @@ export function channelOf(status: GatewayStatus | null | undefined, id: GatewayC
   return status?.channels.find((c) => c.id === id) ?? null;
 }
 
-export function laneOf(status: GatewayStatus | null | undefined, id: GatewayChannelId): GatewayLane {
-  return channelOf(status, id)?.lane ?? EMPTY_LANE;
+/** 一个平台建了哪几条通道（按用户排的顺序）。 */
+export function channelsOfPlatform(status: GatewayStatus | null | undefined, platform: string): ChannelSnapshot[] {
+  return (status?.channels ?? []).filter((c) => c.platform === platform);
+}
+
+/** 号在接力队里的状态，越靠前越值得在账号卡上说出来。 */
+const STATE_RANK: Record<GatewayCandidate["state"]["kind"], number> = {
+  current: 5,
+  exhausted: 4,
+  quota_line: 3,
+  cooled: 2,
+  ready: 1,
+};
+
+/**
+ * 一个平台的号在网关里的样子：把这个平台每条通道的接力队并成一份（账号卡用）。
+ * 同一个号可以同时在几条通道里，取最值得说的那个状态（正在用 > 耗尽 > 到线 > 冷却 > 待命）。
+ * `available` 只剩一条通道都没进的号。
+ */
+export function laneOf(status: GatewayStatus | null | undefined, platform: string): GatewayLane {
+  const lanes = channelsOfPlatform(status, platform).map((c) => c.lane);
+  if (lanes.length === 0) return EMPTY_LANE;
+  if (lanes.length === 1) return lanes[0]!;
+  const byLabel = new Map<string, GatewayCandidate>();
+  for (const lane of lanes) {
+    for (const c of lane.candidates) {
+      const key = c.label.toLowerCase();
+      const seen = byLabel.get(key);
+      if (!seen || STATE_RANK[c.state.kind] > STATE_RANK[seen.state.kind]) byLabel.set(key, c);
+    }
+  }
+  const candidates = [...byLabel.values()];
+  const inLane = new Set(candidates.map((c) => c.label.toLowerCase()));
+  const missing = [...new Set(lanes.flatMap((l) => l.missing))].filter((m) => !inLane.has(m.toLowerCase()));
+  const everywhere = new Set([...inLane, ...missing.map((m) => m.toLowerCase())]);
+  const available = lanes[0]!.available.filter(
+    (a) => !everywhere.has(a.label.toLowerCase()) && lanes.every((l) => l.available.some((x) => x.label === a.label)),
+  );
+  return {
+    current: candidates.find((c) => c.state.kind === "current")?.label ?? lanes.find((l) => l.current)?.current ?? null,
+    candidates,
+    missing,
+    available,
+  };
 }
 
 /** 能接请求的号：正在用、待接力、或只是对某个模型冷却。 */
@@ -262,6 +333,7 @@ export function laneCount(lane: GatewayLane): { usable: number; total: number; c
  */
 export function channelSummary(
   ch: Pick<LocalChannel, "id" | "label" | "lane" | "imageModels" | "videoModels" | "chatModels" | "mediaReady"> & {
+    platform?: ChannelPlatformId;
     isDefault?: boolean;
     unavailableReason?: string | null;
   },
@@ -270,6 +342,7 @@ export function channelSummary(
     const shortReason = ch.unavailableReason.length > 30 ? "暂不可用 · 请切换至其他通道" : ch.unavailableReason;
     return { text: shortReason, tone: "warn" };
   }
+  const platform = ch.platform ?? ch.id;
   const { usable, total, current } = laneCount(ch.lane);
   if (ch.isDefault) {
     if (total === 0) return { text: "未配置可用账号", tone: "warn" };
@@ -277,12 +350,12 @@ export function channelSummary(
     return { text: `${usable} / ${total} 可用${current ? ` · 当前：${current.label}` : ""}`, tone: "ok" };
   }
   const prefix = `${ch.id}/`;
-  if (ch.id === "provider") {
+  if (platform === "provider") {
     if (total === 0) return { text: `还没有供应商 · 前缀 ${prefix}`, tone: "default" };
     if (usable === 0) return { text: `${total} 家供应商不可用`, tone: "warn" };
     return { text: `${usable} / ${total} 可用${current ? ` · 当前：${current.label}` : ""}`, tone: "ok" };
   }
-  if (ch.id === "mesh") {
+  if (platform === "mesh") {
     if (total === 0) return { text: `去中心化网络 · 前缀 ${prefix}`, tone: "default" };
     return { text: `${usable} / ${total} 节点就绪 · 前缀 ${prefix}`, tone: "ok" };
   }

@@ -25,7 +25,10 @@ import type {
   ChatGptLoginState,
   ChatGptManifestModel,
   ChatGptUsage,
+  ChannelInput,
+  ChannelPatch,
   GatewayChannelId,
+  PlatformAccountView,
   ClientRoute,
   ClientState,
   ConnectResult,
@@ -401,10 +404,26 @@ export const gateway = {
   unenroll: (label: string) => call<GatewayStatus>("gateway_unenroll", { label }),
   setCurrent: (label: string) => call<GatewayStatus>("gateway_set_current", { label }),
   resetLane: () => call<GatewayStatus>("gateway_reset_lane"),
-  /** 订阅通道（chatgpt / grok / kiro / zcode）的接力队：指定当前号 / 清掉耗尽与冷却。 */
+  /** 用户建的一条通道的接力队：指定当前号 / 清掉耗尽与冷却。 */
   channelSetCurrent: (channel: GatewayChannelId, label: string) =>
     call<GatewayStatus>("gateway_channel_set_current", { channel, label }),
   channelResetLane: (channel: GatewayChannelId) => call<GatewayStatus>("gateway_channel_reset_lane", { channel }),
+  /** 某个平台的全部号：开没开、能不能用、已经在哪几条通道里。建通道、挑号时列它。 */
+  channelAccounts: (platform: string) => call<PlatformAccountView[]>("gateway_channel_accounts", { platform }),
+  /** 新建一条通道：选平台、起前缀、挑号。 */
+  createChannel: (input: ChannelInput) => call<GatewayStatus>("gateway_channel_create", { input }),
+  /** 改名、换成员。前缀不能改。 */
+  updateChannel: (id: GatewayChannelId, patch: ChannelPatch) => call<GatewayStatus>("gateway_channel_update", { id, patch }),
+  /** 删掉一条通道：前缀留作墓碑，写着它的请求会被明确拒绝；正借给 Mesh 设备的一并停借。 */
+  deleteChannel: (id: GatewayChannelId) => call<GatewayStatus>("gateway_channel_delete", { id }),
+  /** 一个号在这个平台的哪几条通道里（整份换掉）。 */
+  setAccountChannels: (platform: string, accountId: string, channels: GatewayChannelId[]) =>
+    call<GatewayStatus>("gateway_account_channels", { platform, accountId, channels }),
+  /** 账号页「用这个」：它在这个平台的哪几条通道里，就在哪几条里当当前号。 */
+  platformSetCurrent: (platform: string, label: string) =>
+    call<GatewayStatus>("gateway_platform_set_current", { platform, label }),
+  /** 账号页「重置接力状态」：这个平台的每条通道都清掉耗尽 / 冷却。 */
+  platformResetLane: (platform: string) => call<GatewayStatus>("gateway_platform_reset_lane", { platform }),
   /** 最近的异步媒体任务（生视频）。 */
   mediaJobs: (limit = 20) => call<MediaJob[]>("gateway_media_jobs", { limit }),
   /** 最近请求的明细（只在内存里，新的在前）。 */
@@ -444,9 +463,9 @@ export const chatgpt = {
     call<ChatGptAccount>("chatgpt_set_note", { id, note }),
   refreshUsage: (id: string) => call<ChatGptUsage>("chatgpt_refresh_usage", { id }),
   refreshBilling: (id: string) => call<ChatGptBilling>("chatgpt_refresh_billing", { id }),
-  /** ChatGPT 通道的接力队操作走网关的通道命令。 */
-  setCurrent: (label: string) => gateway.channelSetCurrent("chatgpt", label),
-  resetLane: () => gateway.channelResetLane("chatgpt"),
+  /** 接力队操作作用在这个平台的每条通道上（一个号可以同时在几条通道里）。 */
+  setCurrent: (label: string) => gateway.platformSetCurrent("chatgpt", label),
+  resetLane: () => gateway.platformResetLane("chatgpt"),
 };
 
 export const grok = {
@@ -468,8 +487,8 @@ export const grok = {
     call<DeviceAccount>("grok_set_media_override", { id, value }),
   models: () => call<GrokManifestModel[]>("grok_models"),
   refreshModels: () => call<GrokManifestModel[]>("grok_refresh_models"),
-  setCurrent: (label: string) => gateway.channelSetCurrent("grok", label),
-  resetLane: () => gateway.channelResetLane("grok"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("grok", label),
+  resetLane: () => gateway.platformResetLane("grok"),
 };
 
 export const kiro = {
@@ -492,8 +511,8 @@ export const kiro = {
   switchToClient: (id: string) => call<KiroSwitchOutcome>("kiro_switch_to_client", { id }),
   /** 获取本机 Kiro IDE 客户端当前激活账号信息。 */
   activeClient: () => call<KiroActiveInfo | null>("kiro_active_client"),
-  setCurrent: (label: string) => gateway.channelSetCurrent("kiro", label),
-  resetLane: () => gateway.channelResetLane("kiro"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("kiro", label),
+  resetLane: () => gateway.platformResetLane("kiro"),
 };
 
 /**
@@ -514,8 +533,8 @@ export const zcode = {
   remove: (id: string) => call<void>("zcode_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("zcode_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("zcode_set_note", { id, note }),
-  setCurrent: (label: string) => gateway.channelSetCurrent("zcode", label),
-  resetLane: () => gateway.channelResetLane("zcode"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("zcode", label),
+  resetLane: () => gateway.platformResetLane("zcode"),
 };
 
 /**
@@ -536,8 +555,8 @@ export const claude = {
   remove: (id: string) => call<void>("claude_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("claude_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("claude_set_note", { id, note }),
-  setCurrent: (label: string) => gateway.channelSetCurrent("claude", label),
-  resetLane: () => gateway.channelResetLane("claude"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("claude", label),
+  resetLane: () => gateway.platformResetLane("claude"),
 };
 
 /**
@@ -559,8 +578,8 @@ export const antigravity = {
   remove: (id: string) => call<void>("antigravity_remove", { id }),
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("antigravity_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("antigravity_set_note", { id, note }),
-  setCurrent: (label: string) => gateway.channelSetCurrent("antigravity", label),
-  resetLane: () => gateway.channelResetLane("antigravity"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("antigravity", label),
+  resetLane: () => gateway.platformResetLane("antigravity"),
 };
 
 /** Gemini 网页协议。Cookie 打 gemini.google.com，和反重力分开。 */
@@ -585,8 +604,8 @@ export const qoder = {
   setEnabled: (id: string, enabled: boolean) => call<DeviceAccount>("qoder_set_enabled", { id, enabled }),
   setNote: (id: string, note: string | null) => call<DeviceAccount>("qoder_set_note", { id, note }),
   refreshQuota: (id: string) => call<DeviceAccount>("qoder_refresh_usage", { id }),
-  setCurrent: (label: string) => gateway.channelSetCurrent("qoder", label),
-  resetLane: () => gateway.channelResetLane("qoder"),
+  setCurrent: (label: string) => gateway.platformSetCurrent("qoder", label),
+  resetLane: () => gateway.platformResetLane("qoder"),
 };
 
 // ── 一键接入 ─────────────────────────────────────────────────────────────────
@@ -627,8 +646,8 @@ export const keyProviders = {
   ping: (providerId: string, model?: string | null) =>
     call<ProviderPing>("key_providers_ping", { query: { providerId, model: model ?? null } }),
   /** 让这家排到它所有模型的最前面（网关「用这家」）。 */
-  prefer: (name: string) => gateway.channelSetCurrent("provider", name),
-  resetLane: () => gateway.channelResetLane("provider"),
+  prefer: (name: string) => gateway.platformSetCurrent("provider", name),
+  resetLane: () => gateway.platformResetLane("provider"),
 };
 
 // ── 权限预检 ────────────────────────────────────────────────────────────────

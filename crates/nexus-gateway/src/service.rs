@@ -7,19 +7,21 @@
 //! 顺手用你的号。第一次起服务时随机生成，
 //! 进 `SecretStore`，界面上显式点「显示」才给看——它不算上游凭证，但也没必要常驻在界面上。
 
-use crate::channel::{self, Capability, ChannelId, ChannelRegistry};
+use crate::channel::{self, Capability, Channel, ChannelId, ChannelRegistry, Channels};
+use crate::channel_store::{ChannelStore, StoredChannel};
 use crate::inference::StreamConfig;
 use crate::lane::{
-    CursorLoginSource, Lane, LaneSnapshot, LoginReader, RelayLane, Roster, Source,
-    StoredAccountsSource, SubscriptionAccounts,
+    ChannelMembers, CursorLoginSource, Lane, LaneSnapshot, LoginReader, Member, PlatformAccount,
+    RelayLane, Roster, Source, StoredAccountsSource, SubscriptionAccounts,
 };
 use crate::ledger::{Ledger, UsageSummary};
 use crate::media::{MediaJob, MediaJobs};
+use crate::platform::{self, PLATFORMS};
 use crate::provider::{self, ProviderLane};
 use crate::reqlog::{LogEntry, RequestLog};
 use crate::routes::{self, ClientRoute, ClientRoutes};
 use crate::server::{self, Gateway};
-use crate::subscriptions;
+use crate::subscriptions::{self, MemberGate};
 use crate::upstream::CursorUpstream;
 use nexus_accounts::AccountsService;
 use nexus_antigravity::AntigravityService;
@@ -34,8 +36,9 @@ use nexus_store::keys::SecretRef;
 use nexus_store::{settings, Db, SecretStore};
 use nexus_zcode::ZcodeService;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::SystemTime;
 use tokio::sync::oneshot;
 
@@ -102,13 +105,17 @@ pub struct RunningInfo {
     pub started_at: String,
 }
 
-/// 一条订阅通道在状态快照里的样子：谁在队里、此刻能不能接、报哪些模型。
+/// 一条用户建的通道在状态快照里的样子：谁在队里、此刻能不能接、报哪些模型。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelSnapshot {
     pub id: ChannelId,
+    /// 号和后端来自哪个平台：账号页的页签、通道卡上的图标都按它。
+    pub platform: &'static str,
     pub label: &'static str,
     pub vendor: &'static str,
+    /// 用户挑进这条通道的号（按加进来的顺序）。`lane` 说的是它们此刻的状态。
+    pub members: Vec<Member>,
     /// 有没有号能接聊天。
     pub ready: bool,
     /// 有没有号能接媒体（生图 / 生视频）。没有媒体能力的通道恒为 false。
@@ -132,7 +139,7 @@ pub struct GatewayStatus {
     pub cursor_inference_unavailable_reason: Option<&'static str>,
     /// Cursor 通道的接力队。
     pub lane: LaneSnapshot,
-    /// 订阅通道（ChatGPT / Grok Build / Kiro …）和供应商通道，按选路顺序。
+    /// 用户建的通道（订阅平台的、供应商的），按用户排的顺序。
     pub channels: Vec<ChannelSnapshot>,
     /// 最近的异步媒体任务（生视频），新的在前。
     pub media_jobs: Vec<MediaJob>,
@@ -147,6 +154,98 @@ struct Running {
     settings: GatewaySettings,
     stop: Option<oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+/// 新建一条通道。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelInput {
+    pub platform: String,
+    /// 前缀（`{id}/{模型}` 里那一段）。空着就按平台名起一个没人用的。
+    #[serde(default)]
+    pub id: Option<String>,
+    /// 给人看的名字。空着就用平台名。
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 挑进来的号（平台账号表里的主键；供应商是供应商 id）。可以一个都不挑，之后再加。
+    #[serde(default)]
+    pub members: Vec<String>,
+}
+
+/// 改一条通道。前缀建好之后不能改：客户端配置里写的就是它。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelPatch {
+    #[serde(default)]
+    pub label: Option<String>,
+    /// 整份换掉成员。`None` = 不动。
+    #[serde(default)]
+    pub members: Option<Vec<String>>,
+}
+
+/// 建通道、往通道里挑号时列的一个号。
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PlatformAccountView {
+    pub id: String,
+    pub label: String,
+    /// 账号自己的开关：关掉 = 暂停，它在哪条通道里都不接请求。
+    pub enabled: bool,
+    /// 此刻能不能出流量：开着、有凭证、没被判失效。
+    pub usable: bool,
+    /// 它已经在哪几条通道里。
+    pub channels: Vec<String>,
+}
+
+/// 号队表里的一格：号队本身，和造它时那条通道的平台、成员表（认出「同名但已经是另一条」用）。
+struct LaneSlot {
+    platform: String,
+    members: Arc<ChannelMembers>,
+    lane: ChannelLane,
+}
+
+/// 一条用户建的通道背后的号队。服务层要拿它出快照、指定当前号、清冷却。
+#[derive(Clone)]
+enum ChannelLane {
+    Relay(Arc<RelayLane>),
+    Provider(Arc<ProviderLane>),
+}
+
+impl ChannelLane {
+    fn snapshot(&self) -> LaneSnapshot {
+        match self {
+            ChannelLane::Relay(l) => l.snapshot(),
+            ChannelLane::Provider(l) => l.snapshot(),
+        }
+    }
+
+    fn set_current(&self, label: &str) {
+        match self {
+            ChannelLane::Relay(l) => l.set_current(label),
+            ChannelLane::Provider(l) => l.prefer(label),
+        }
+    }
+
+    fn reset(&self) {
+        match self {
+            ChannelLane::Relay(l) => l.reset(),
+            ChannelLane::Provider(l) => l.reset(),
+        }
+    }
+
+    fn forget(&self, label: &str) {
+        match self {
+            ChannelLane::Relay(l) => l.forget(label),
+            ChannelLane::Provider(l) => l.forget(label),
+        }
+    }
+
+    fn as_lane(&self) -> Arc<dyn Lane> {
+        match self {
+            ChannelLane::Relay(l) => l.clone(),
+            ChannelLane::Provider(l) => l.clone(),
+        }
+    }
 }
 
 /// 应用里那几份订阅号服务。
@@ -185,8 +284,12 @@ pub struct GatewayService {
     cursor_login: Arc<CursorLoginSource>,
     /// Cursor 通道的接力队。接力状态（当前号、冷却）跨启停保留。
     lane: Arc<RelayLane>,
-    /// 每条订阅通道自己的接力队，和 Cursor 的互不混。跨启停保留。顺序就是选路顺序。
-    channel_lanes: Vec<(ChannelId, Arc<RelayLane>)>,
+    /// 用户建的通道（平台 + 前缀 + 挑进来的号）。
+    store: Arc<ChannelStore>,
+    /// 每条用户建的通道自己的号队，按通道 id 记，和 Cursor 的互不混。跨启停、跨换表保留：
+    /// 「当前号 / 冷却」不因为用户又建了一条通道就丢掉。值里带着平台和成员表，同名通道删了
+    /// 重建（可能换了平台）时据此认出是另一条、换一个新号队。
+    lanes: Mutex<HashMap<String, LaneSlot>>,
     running: Mutex<Option<Running>>,
     /// 请求账本。跨启停同一份——它记的是历史，不是运行态。
     ledger: Arc<Ledger>,
@@ -194,26 +297,37 @@ pub struct GatewayService {
     media_jobs: Arc<MediaJobs>,
     /// 用户指定的默认通道。跟正在听的 `ChannelRegistry` 共用这一把锁。
     default_channel: Arc<RwLock<String>>,
-    /// 供应商通道的「号队」：几家供应商之间的接力与冷却。跨启停保留。
-    provider_lane: Arc<ProviderLane>,
     /// 按客户端的路由。跟正在听的网关共用这一把锁，改了不用重启。
     routes: Arc<RwLock<ClientRoutes>>,
     /// 最近请求的明细（只在内存里）。跨启停同一份。
     log: Arc<RequestLog>,
-    /// 只读视角用的通道表（状态快照、模型目录），用默认的 Cursor 配置，第一次要时才装、之后复用。
+    /// 通道表：状态快照、模型目录、正在听的网关、Mesh 出借共用这一张，第一次要时才装。
     ///
     /// 界面每隔几秒就要一次状态，而装一遍通道会给每条通道的上游各建一个 HTTP 客户端，
     /// 建客户端要把系统根证书库读一遍。通道里装的全是共享的 `Arc`（号队、门禁、账号服务），
-    /// 状态都是现查的，所以缓存这份表不会让读到的东西变旧。要换 Cursor 配置的 `start()`
-    /// 仍然自己装一份（见 [`GatewayService::registry`]）。
-    view: std::sync::OnceLock<ChannelRegistry>,
+    /// 状态都是现查的，所以缓存这张表不会让读到的东西变旧；只有建 / 改 / 删通道和起网关
+    /// 才整张重装一次（见 [`GatewayService::rebuild`]）。
+    channels: Arc<OnceLock<Channels>>,
+    /// 装 Cursor 通道用的配置：起网关时按当前设置更新。
+    cursor_cfg: RwLock<StreamConfig>,
 }
 
 impl GatewayService {
-    /// 只读视角的通道表。见 `view` 字段。
-    fn view(&self) -> &ChannelRegistry {
-        self.view
-            .get_or_init(|| self.registry(StreamConfig::default()))
+    /// 当前的通道表。见 `channels` 字段。
+    fn view(&self) -> Arc<ChannelRegistry> {
+        self.slot().load()
+    }
+
+    fn slot(&self) -> &Channels {
+        self.channels
+            .get_or_init(|| Channels::new(self.build_registry()))
+    }
+
+    /// 通道变了（建 / 改名 / 删 / 起网关换了配置）：整张重装。还没装过就等第一次要时再装。
+    fn rebuild(&self) {
+        if let Some(slot) = self.channels.get() {
+            slot.store(self.build_registry());
+        }
     }
 
     fn parse_mesh_fallback_request(
@@ -429,103 +543,27 @@ impl GatewayService {
         let settings = read_settings(&db);
         let roster = Arc::new(Roster::load(db.clone()));
         let (cursor_login, lane) = build_lane(cursor, accounts.clone(), roster.clone());
-        // 顺序只影响状态快照怎么排；裸名不再按「谁拥有」选路。
-        let channel_lanes: Vec<(ChannelId, Arc<RelayLane>)> = vec![
-            (
-                channel::CHATGPT,
-                Arc::new(subscriptions::subscription_lane(
-                    chatgpt.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::GROK,
-                Arc::new(subscriptions::subscription_lane(
-                    grok.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::KIRO,
-                Arc::new(subscriptions::subscription_lane(
-                    kiro.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::ZCODE,
-                Arc::new(subscriptions::subscription_lane(
-                    zcode.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::QODER,
-                Arc::new(subscriptions::subscription_lane(
-                    qoder.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::CLAUDE,
-                Arc::new(subscriptions::subscription_lane(
-                    claude.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::ANTIGRAVITY,
-                Arc::new(subscriptions::subscription_lane(
-                    antigravity.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-            (
-                channel::GEMINI_WEB,
-                Arc::new(subscriptions::subscription_lane(
-                    gemini_web.clone() as Arc<dyn SubscriptionAccounts>
-                )),
-            ),
-        ];
+        let store = Arc::new(ChannelStore::load(db.clone()));
         let ledger = Arc::new(Ledger::new(db.clone()));
         if let Err(err) = ledger.prune() {
             tracing::warn!(%err, "裁剪网关请求账本失败");
         }
         let media_jobs = Arc::new(MediaJobs::new(db.clone()));
         media_jobs.prune();
-        let default_channel = Arc::new(RwLock::new(
-            channel::parse_id(&settings.default_channel)
-                .unwrap_or(channel::CURSOR)
-                .to_string(),
-        ));
-        let provider_lane = Arc::new(ProviderLane::new(db.clone(), secrets.clone()));
+        let default_channel = Arc::new(RwLock::new(settings.default_channel.clone()));
         let routes = Arc::new(RwLock::new(read_routes(&db)));
+        // 通道表在第一次要时才装（见 `channels` 字段）；Mesh 钩子和服务层拿的是同一个槽。
+        let channels: Arc<OnceLock<Channels>> = Arc::new(OnceLock::new());
 
-        let channel_lanes_map: std::collections::HashMap<ChannelId, Arc<RelayLane>> =
-            channel_lanes.iter().cloned().collect();
-
-        // 注册 Mesh 真实调用执行钩子 (当外部对等节点通过隧道调用本机 Channel 时触发真实推理)
-        let (claude_srv, chatgpt_srv, antigravity_srv, grok_srv, kiro_srv, zcode_srv, qoder_srv) = (
-            claude.clone(),
-            chatgpt.clone(),
-            antigravity.clone(),
-            grok.clone(),
-            kiro.clone(),
-            zcode.clone(),
-            qoder.clone(),
-        );
-
+        // 注册 Mesh 真实调用执行钩子（外部对等节点经隧道调本机通道时触发真实推理）。
+        // 出借的是用户建的通道：按通道 id 在当前通道表里找号队和后端，平台不用一个个列。
         let mesh_for_hook = mesh.clone();
-        // provider 通道（用户自己的 API Key，含领到的 OpenAI 赠送额度）也要能经 Mesh 出借。
-        let provider_lane_hook = provider_lane.clone();
-        let db_hook = db.clone();
+        let channels_hook = channels.clone();
         let ledger_hook = ledger.clone();
         let mesh_invoke_hook: nexus_mesh::tunnel::client::MeshInvokeHook = Arc::new(
             move |channel_id, model, payload_json, outbound_tx, stream_id| {
-                let claude = claude_srv.clone();
-                let chatgpt = chatgpt_srv.clone();
-                let antigravity = antigravity_srv.clone();
-                let grok = grok_srv.clone();
-                let kiro = kiro_srv.clone();
-                let zcode = zcode_srv.clone();
-                let qoder = qoder_srv.clone();
                 let mesh_inst = mesh_for_hook.clone();
-                let lanes_map = channel_lanes_map.clone();
-                let provider_lane = provider_lane_hook.clone();
-                let db = db_hook.clone();
+                let channels = channels_hook.clone();
                 let ledger = ledger_hook.clone();
 
                 Box::pin(async move {
@@ -587,56 +625,22 @@ impl GatewayService {
                         };
                         chat_req.model = effective_model.clone();
 
-                        // provider 通道走独立号队（不在 channel_lanes_map 里），单独组装；
-                        // 其余订阅通道从 lanes_map 取号队，按 channel_id 选后端。
-                        let (lane, upstream): (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>) =
-                            if channel_id == channel::PROVIDER {
-                                let ch =
-                                    provider::provider_channel(provider_lane.clone(), db.clone());
-                                (ch.lane, ch.upstream)
-                            } else {
-                                let lane: Arc<dyn Lane> = lanes_map
-                                    .get(channel_id.as_str())
-                                    .cloned()
-                                    .map(|l| l as Arc<dyn Lane>)
-                                    .ok_or_else(|| {
-                                        format!("本地 Provider 未配置该通道: {channel_id}")
-                                    })?;
-                                let upstream: Arc<dyn crate::upstream::Upstream> = match channel_id
-                                    .as_str()
-                                {
-                                    channel::CLAUDE => {
-                                        subscriptions::claude_channel(lane.clone(), claude).upstream
-                                    }
-                                    channel::CHATGPT => {
-                                        subscriptions::chatgpt_channel(lane.clone(), chatgpt)
-                                            .upstream
-                                    }
-                                    channel::ANTIGRAVITY => {
-                                        subscriptions::antigravity_channel(
-                                            lane.clone(),
-                                            antigravity,
-                                        )
-                                        .upstream
-                                    }
-                                    channel::GROK => {
-                                        subscriptions::grok_channel(lane.clone(), grok).upstream
-                                    }
-                                    channel::KIRO => {
-                                        subscriptions::kiro_channel(lane.clone(), kiro).upstream
-                                    }
-                                    channel::ZCODE => {
-                                        subscriptions::zcode_channel(lane.clone(), zcode).upstream
-                                    }
-                                    channel::QODER => {
-                                        subscriptions::qoder_channel(lane.clone(), qoder).upstream
-                                    }
-                                    other => {
-                                        return Err(format!("本地 Provider 不支持该通道: {other}"))
-                                    }
-                                };
-                                (lane, upstream)
-                            };
+                        // 出借的是用户建的一条通道：在当前通道表里按 id 找它的号队和后端。
+                        // 通道被删了（或这台机器从没建过这条）就明确拒绝，不拿别的通道顶上。
+                        let (lane, upstream): (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>) = {
+                            let reg = channels
+                                .get()
+                                .map(Channels::load)
+                                .ok_or_else(|| "本机网关的通道表还没装好，稍后再试".to_string())?;
+                            let ch = reg
+                                .get(&channel_id.trim().to_ascii_lowercase())
+                                .filter(|ch| ch.id != channel::CURSOR && ch.id != channel::MESH)
+                                .ok_or_else(|| format!("本机没有这条通道：{channel_id}"))?;
+                            if let Some(reason) = ch.gate.unavailable_reason() {
+                                return Err(reason.to_string());
+                            }
+                            (ch.lane.clone(), ch.upstream.clone())
+                        };
 
                         let mut last_err: Option<String> = None;
                         let switch_on_upstream = lane.switch_helps_on_upstream_error();
@@ -801,125 +805,583 @@ impl GatewayService {
             roster,
             cursor_login,
             lane: Arc::new(lane),
-            channel_lanes,
+            store,
+            lanes: Mutex::new(HashMap::new()),
             running: Mutex::new(None),
             ledger,
             media_jobs,
             default_channel,
-            provider_lane,
             routes,
             log: Arc::new(RequestLog::new()),
-            view: std::sync::OnceLock::new(),
+            channels,
+            cursor_cfg: RwLock::new(StreamConfig::default()),
         }
     }
 
-    /// 网关的全部通道（默认 Cursor + 六条订阅通道 + 供应商 + Mesh 共享网络）。每次起服务时装一份；门禁现查，
-    /// 加号 / 关号 / 拉到新目录 / 加一家供应商都不用重启。
-    fn registry(&self, cursor_cfg: StreamConfig) -> ChannelRegistry {
+    // ---------- 通道表 ----------
+
+    /// 这个平台的账号服务（订阅平台）。供应商不走这里。
+    fn subscription(&self, platform_id: &str) -> Option<Arc<dyn SubscriptionAccounts>> {
+        let svc: Arc<dyn SubscriptionAccounts> = match platform_id {
+            channel::CHATGPT => self.chatgpt.clone(),
+            channel::GROK => self.grok.clone(),
+            channel::KIRO => self.kiro.clone(),
+            channel::ZCODE => self.zcode.clone(),
+            channel::QODER => self.qoder.clone(),
+            channel::CLAUDE => self.claude.clone(),
+            channel::ANTIGRAVITY => self.antigravity.clone(),
+            channel::GEMINI_WEB => self.gemini_web.clone(),
+            _ => return None,
+        };
+        Some(svc)
+    }
+
+    /// 平台出厂的那条通道（id、前缀都是平台的），号队用给的这一条。
+    fn platform_channel(&self, platform_id: &str, lane: &ChannelLane) -> Option<Channel> {
+        let dyn_lane = lane.as_lane();
+        let ch = match (platform_id, lane) {
+            (channel::CHATGPT, _) => subscriptions::chatgpt_channel(dyn_lane, self.chatgpt.clone()),
+            (channel::GROK, _) => subscriptions::grok_channel(dyn_lane, self.grok.clone()),
+            (channel::KIRO, _) => subscriptions::kiro_channel(dyn_lane, self.kiro.clone()),
+            (channel::ZCODE, _) => subscriptions::zcode_channel(dyn_lane, self.zcode.clone()),
+            (channel::QODER, _) => subscriptions::qoder_channel(dyn_lane, self.qoder.clone()),
+            (channel::CLAUDE, _) => subscriptions::claude_channel(dyn_lane, self.claude.clone()),
+            (channel::ANTIGRAVITY, _) => {
+                subscriptions::antigravity_channel(dyn_lane, self.antigravity.clone())
+            }
+            (channel::GEMINI_WEB, _) => {
+                subscriptions::gemini_web_channel(dyn_lane, self.gemini_web.clone())
+            }
+            (channel::PROVIDER, ChannelLane::Provider(l)) => {
+                provider::provider_channel(l.clone(), self.db.clone())
+            }
+            _ => return None,
+        };
+        Some(ch)
+    }
+
+    /// 这条通道的号队；没有就新建一条（同名通道删了重建、换了平台，也算新的）。
+    fn lane_for(&self, ch: &StoredChannel) -> Option<ChannelLane> {
+        let mut lanes = self.lanes.lock().expect("channel lanes");
+        if let Some(slot) = lanes.get(&ch.id) {
+            if slot.platform == ch.platform && Arc::ptr_eq(&slot.members, &ch.members) {
+                return Some(slot.lane.clone());
+            }
+        }
+        let lane = if ch.platform == channel::PROVIDER {
+            ChannelLane::Provider(Arc::new(ProviderLane::bound(
+                self.db.clone(),
+                self.secrets.clone(),
+                ch.members.clone(),
+            )))
+        } else {
+            let accounts = self.subscription(&ch.platform)?;
+            ChannelLane::Relay(Arc::new(subscriptions::channel_lane(
+                accounts,
+                ch.members.clone(),
+            )))
+        };
+        lanes.insert(
+            ch.id.clone(),
+            LaneSlot {
+                platform: ch.platform.clone(),
+                members: ch.members.clone(),
+                lane: lane.clone(),
+            },
+        );
+        Some(lane)
+    }
+
+    /// 装一整张通道表：Cursor（结构上的底）→ 用户建的通道（按用户排的顺序）→ Mesh；
+    /// 再给还没建通道的平台、删掉的通道各立一块墓碑。门禁和号队都是现查的，
+    /// 加号 / 关号 / 拉到新目录都不用重装，只有通道本身变了才重装。
+    fn build_registry(&self) -> ChannelRegistry {
+        let cfg = self.cursor_cfg.read().expect("cursor cfg").clone();
         let mut reg = ChannelRegistry::new(channel::unavailable_cursor_channel(
             self.lane(),
-            Arc::new(CursorUpstream::new(cursor_cfg)),
+            Arc::new(CursorUpstream::new(cfg)),
         ));
-        for (id, lane) in &self.channel_lanes {
-            let lane: Arc<dyn crate::lane::Lane> = lane.clone();
-            let ch = match *id {
-                channel::CHATGPT => subscriptions::chatgpt_channel(lane, self.chatgpt.clone()),
-                channel::GROK => subscriptions::grok_channel(lane, self.grok.clone()),
-                channel::KIRO => subscriptions::kiro_channel(lane, self.kiro.clone()),
-                channel::ZCODE => subscriptions::zcode_channel(lane, self.zcode.clone()),
-                channel::QODER => subscriptions::qoder_channel(lane, self.qoder.clone()),
-                channel::CLAUDE => subscriptions::claude_channel(lane, self.claude.clone()),
-                channel::ANTIGRAVITY => {
-                    subscriptions::antigravity_channel(lane, self.antigravity.clone())
-                }
-                channel::GEMINI_WEB => {
-                    subscriptions::gemini_web_channel(lane, self.gemini_web.clone())
-                }
-                other => unreachable!("未知通道 {other}"),
+        let stored = self.store.list();
+        // 用户建的通道 id 各占一个前缀。平台自己的前缀和别名给这个平台排在最前的那条，
+        // 但不跟任何一条通道自己的 id 抢（Claude 的第二条通道就叫 `claude` 时，`claude/` 归它）。
+        let own: Vec<String> = stored.iter().map(|c| format!("{}/", c.id)).collect();
+        let mut seen: Vec<&str> = Vec::new();
+        for ch in &stored {
+            let Some(lane) = self.lane_for(ch) else {
+                tracing::warn!(id = %ch.id, platform = %ch.platform, "认不出这条通道的平台，跳过");
+                continue;
             };
-            reg = reg.with(ch);
+            let mut prefixes = vec![format!("{}/", ch.id)];
+            if !seen.contains(&ch.platform.as_str()) {
+                seen.push(ch.platform.as_str());
+                if let Some(p) = platform::platform(&ch.platform) {
+                    for q in p.prefixes {
+                        let q = q.to_ascii_lowercase();
+                        if !own.contains(&q) && !prefixes.contains(&q) {
+                            prefixes.push(q);
+                        }
+                    }
+                }
+            }
+            let prefixes = channel::intern_prefixes(&prefixes);
+            let Some(mut built) = self.platform_channel(&ch.platform, &lane) else {
+                continue;
+            };
+            built.id = channel::intern(&ch.id);
+            built.label = channel::intern(&ch.label);
+            built.prefixes = prefixes;
+            match &lane {
+                ChannelLane::Relay(relay) => {
+                    built.gate = Arc::new(MemberGate {
+                        inner: built.gate,
+                        lane: relay.clone(),
+                    });
+                }
+                ChannelLane::Provider(provider) => provider.set_prefixes(prefixes),
+            }
+            reg = reg.with(built);
         }
-        reg.with(provider::provider_channel(
-            self.provider_lane.clone(),
-            self.db.clone(),
-        ))
-        .with(crate::mesh::mesh_channel(
+        // 号队跟着通道走：删掉的通道，它的号队也扔掉。
+        self.lanes
+            .lock()
+            .expect("channel lanes")
+            .retain(|id, _| stored.iter().any(|c| c.id == *id));
+
+        reg = reg.with(crate::mesh::mesh_channel(
             self.mesh_lane.clone(),
             self.mesh.clone(),
-        ))
-        .share_default(self.default_channel.clone())
+        ));
+        for p in PLATFORMS {
+            if seen.contains(&p.id) {
+                continue;
+            }
+            let reason = if p.id == channel::PROVIDER {
+                "还没有供应商通道：在「通道」页新建一条，把要用的供应商放进去。".to_string()
+            } else {
+                format!(
+                    "还没有 {} 通道：在「通道」页新建一条，把要用的 {} 账号放进去。",
+                    p.label, p.label
+                )
+            };
+            reg = reg.with_fallback(channel::tombstone_channel(
+                p.id, p.id, p.label, p.prefixes, &reason,
+            ));
+        }
+        for gone in self.store.retired() {
+            let prefixes = channel::intern_prefixes(&[format!("{}/", gone.id)]);
+            let reason = format!(
+                "通道「{}」（{}/）已经删掉了：在客户端里换一个模型，或在「通道」页重新建一条叫 {} 的通道。",
+                gone.label, gone.id, gone.id
+            );
+            reg = reg.with_fallback(channel::tombstone_channel(
+                &gone.id,
+                &gone.platform,
+                &gone.label,
+                prefixes,
+                &reason,
+            ));
+        }
+        reg.share_default(self.default_channel.clone())
     }
 
-    fn channel_lane(&self, id: &str) -> Result<&Arc<RelayLane>> {
-        self.channel_lanes
-            .iter()
-            .find(|(cid, _)| *cid == id)
-            .map(|(_, l)| l)
-            .ok_or_else(|| AppError::invalid(format!("没有这条通道：{id}")))
+    /// 某条用户建的通道的号队。
+    fn channel_lane(&self, id: &str) -> Result<ChannelLane> {
+        let id = id.trim().to_ascii_lowercase();
+        let ch = self
+            .store
+            .get(&id)
+            .ok_or_else(|| AppError::invalid(format!("没有这条通道：{id}")))?;
+        self.lane_for(&ch)
+            .ok_or_else(|| AppError::invalid(format!("认不出这条通道的平台：{}", ch.platform)))
     }
 
-    /// 通道视角的快照：谁在队里、能不能接、报哪些模型。
+    /// 通道视角的快照：谁在队里、能不能接、报哪些模型。只列用户建的通道（Cursor 在 `lane` 里，
+    /// Mesh 远端节点由 Mesh 自己报）。
     fn channel_snapshots(&self) -> Vec<ChannelSnapshot> {
         let reg = self.view();
-        reg.extras()
-            .map(|ch| ChannelSnapshot {
-                id: ch.id,
-                label: ch.label,
-                vendor: ch.vendor,
-                ready: ch.gate.ready(),
-                media_ready: ch.gate.media_ready()
-                    && (!ch.gate.models(Capability::Image).is_empty()
-                        || !ch.gate.models(Capability::Video).is_empty()),
-                lane: if ch.id == channel::PROVIDER {
-                    self.provider_lane.snapshot()
-                } else {
-                    self.channel_lane(ch.id)
-                        .map(|l| l.snapshot())
-                        .unwrap_or_else(|_| LaneSnapshot {
-                            current: None,
-                            candidates: vec![],
-                            missing: vec![],
-                            available: vec![],
-                        })
-                },
-                chat_models: ch
-                    .gate
-                    .models(Capability::Chat)
-                    .into_iter()
-                    .map(|id| channel::qualify(ch.id, &id))
-                    .collect(),
-                image_models: ch
-                    .gate
-                    .models(Capability::Image)
-                    .into_iter()
-                    .map(|id| channel::qualify(ch.id, &id))
-                    .collect(),
-                video_models: ch
-                    .gate
-                    .models(Capability::Video)
-                    .into_iter()
-                    .map(|id| channel::qualify(ch.id, &id))
-                    .collect(),
-                prefixes: ch.prefixes.to_vec(),
+        self.store
+            .list()
+            .into_iter()
+            .filter_map(|stored| {
+                let ch = reg.get(&stored.id)?;
+                let lane = self.lane_for(&stored)?;
+                Some(ChannelSnapshot {
+                    id: ch.id,
+                    platform: ch.platform,
+                    label: ch.label,
+                    vendor: ch.vendor,
+                    members: stored.members.list(),
+                    ready: ch.gate.ready(),
+                    media_ready: ch.gate.media_ready()
+                        && (!ch.gate.models(Capability::Image).is_empty()
+                            || !ch.gate.models(Capability::Video).is_empty()),
+                    lane: lane.snapshot(),
+                    chat_models: ch
+                        .gate
+                        .models(Capability::Chat)
+                        .into_iter()
+                        .map(|id| channel::qualify(ch.id, &id))
+                        .collect(),
+                    image_models: ch
+                        .gate
+                        .models(Capability::Image)
+                        .into_iter()
+                        .map(|id| channel::qualify(ch.id, &id))
+                        .collect(),
+                    video_models: ch
+                        .gate
+                        .models(Capability::Video)
+                        .into_iter()
+                        .map(|id| channel::qualify(ch.id, &id))
+                        .collect(),
+                    prefixes: ch.prefixes.to_vec(),
+                })
             })
             .collect()
+    }
+
+    // ---------- 用户建通道 ----------
+
+    /// 这个平台的全部号（不论开关），带上「它此刻能不能用、已经在哪几条通道里」。
+    pub fn channel_accounts(&self, platform_id: &str) -> Result<Vec<PlatformAccountView>> {
+        let platform_id = platform_id.trim().to_ascii_lowercase();
+        let rows = self.platform_accounts(&platform_id)?;
+        let stored = self.store.list();
+        Ok(rows
+            .into_iter()
+            .map(|(a, usable)| PlatformAccountView {
+                channels: stored
+                    .iter()
+                    .filter(|c| c.platform == platform_id && c.members.contains_id(&a.id))
+                    .map(|c| c.id.clone())
+                    .collect(),
+                id: a.id,
+                label: a.label,
+                enabled: a.enabled,
+                usable,
+            })
+            .collect())
+    }
+
+    /// 平台的号 + 能不能用。
+    fn platform_accounts(&self, platform_id: &str) -> Result<Vec<(PlatformAccount, bool)>> {
+        if platform_id == channel::PROVIDER {
+            return Ok(nexus_store::key_providers::list(&self.db)?
+                .into_iter()
+                .map(|p| {
+                    let usable = p.enabled;
+                    (
+                        PlatformAccount {
+                            id: p.id,
+                            label: p.name,
+                            enabled: p.enabled,
+                        },
+                        usable,
+                    )
+                })
+                .collect());
+        }
+        let accounts = self
+            .subscription(platform_id)
+            .ok_or_else(|| AppError::invalid(format!("没有这个平台：{platform_id}")))?;
+        let usable: Vec<String> = accounts.candidates().into_iter().map(|c| c.id).collect();
+        Ok(accounts
+            .accounts()
+            .into_iter()
+            .map(|a| {
+                let ok = usable.contains(&a.id);
+                (a, ok)
+            })
+            .collect())
+    }
+
+    /// 把一组账号 id 认成成员：认不出来的报错，显示名用账号此刻的。
+    fn resolve_members(&self, platform_id: &str, ids: &[String]) -> Result<Vec<Member>> {
+        let rows = self.platform_accounts(platform_id)?;
+        let mut out: Vec<Member> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let id = id.trim();
+            if id.is_empty() || out.iter().any(|m| m.id == id) {
+                continue;
+            }
+            let Some((a, _)) = rows.iter().find(|(a, _)| a.id == id) else {
+                return Err(AppError::invalid(format!("这个平台没有这个号：{id}")));
+            };
+            out.push(Member {
+                id: a.id.clone(),
+                label: a.label.clone(),
+            });
+        }
+        Ok(out)
+    }
+
+    fn platform_info(platform_id: &str) -> Result<&'static platform::PlatformInfo> {
+        platform::platform(platform_id)
+            .ok_or_else(|| AppError::invalid(format!("没有这个平台：{}", platform_id.trim())))
+    }
+
+    /// 新建一条通道。手上一条通道都没有、默认通道又是出厂的 Cursor（对话已经停用）或指着一条
+    /// 已经不在的通道时，顺手把它设成默认：留着那个默认，裸名请求只会被拒。
+    pub fn create_channel(&self, input: ChannelInput) -> Result<GatewayStatus> {
+        let info = Self::platform_info(&input.platform)?;
+        let taken: Vec<String> = self.store.list().into_iter().map(|c| c.id).collect();
+        let raw_id = input
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                // 这个平台已经有通道时，平台名本身是那条通道的别名：起名字不去抢它。
+                let mut avoid = taken.clone();
+                if self.store.list().iter().any(|c| c.platform == info.id) {
+                    avoid.push(info.id.to_string());
+                }
+                platform::suggest_slug(info.id, &avoid)
+            });
+        let id = platform::validate_slug(&raw_id, info.id).map_err(AppError::invalid)?;
+        if taken.contains(&id) {
+            return Err(AppError::invalid(format!("已经有一条叫「{id}」的通道了。")));
+        }
+        if self.mesh_claims_name(&id) {
+            return Err(AppError::invalid(format!(
+                "「{id}」和一台已配对的 Mesh 设备重名了，换一个名字。"
+            )));
+        }
+        let label = input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let same = self
+                    .store
+                    .list()
+                    .iter()
+                    .filter(|c| c.platform == info.id)
+                    .count();
+                if same == 0 {
+                    info.label.to_string()
+                } else {
+                    format!("{} {}", info.label, same + 1)
+                }
+            });
+        let members = self.resolve_members(info.id, &input.members)?;
+        // 第一条通道：默认通道还是出厂的 Cursor（对话已经停用）、或指着一条不存在的通道时，
+        // 裸名请求只会被拒——把它设成默认才是用户要的。已经有通道的不动，默认通道是用户自己定的。
+        let current = self.settings().default_channel;
+        let adopt_default = taken.is_empty()
+            && current != channel::MESH
+            && (current == channel::CURSOR || self.store.get(&current).is_none());
+        self.store.create(&id, info.id, &label, members)?;
+        if adopt_default {
+            self.write_default_channel(&id)?;
+        }
+        self.rebuild();
+        self.status()
+    }
+
+    /// 改名、换成员。前缀不能改：客户端配置里写的就是它。
+    pub fn update_channel(&self, id: &str, patch: ChannelPatch) -> Result<GatewayStatus> {
+        let id = id.trim().to_ascii_lowercase();
+        let ch = self
+            .store
+            .get(&id)
+            .ok_or_else(|| AppError::invalid(format!("没有这条通道：{id}")))?;
+        let mut relabel = false;
+        if let Some(label) = patch.label.as_deref() {
+            if label.trim() != ch.label {
+                self.store.rename(&id, label)?;
+                relabel = true;
+            }
+        }
+        if let Some(ids) = patch.members.as_deref() {
+            let before: Vec<Member> = ch.members.list();
+            let members = self.resolve_members(&ch.platform, ids)?;
+            self.store.set_members(&id, members.clone())?;
+            // 移出去的号：它在这条通道里的「当前号 / 冷却」一起忘掉，再加回来是干净状态。
+            if let Ok(lane) = self.channel_lane(&id) {
+                for gone in before
+                    .iter()
+                    .filter(|m| !members.iter().any(|x| x.id == m.id))
+                {
+                    lane.forget(&gone.label);
+                }
+            }
+        }
+        if relabel {
+            self.rebuild();
+        }
+        self.status()
+    }
+
+    /// 删掉一条通道：前缀留作墓碑，客户端配置里还写着它的请求会被明确拒绝。
+    /// 它要是默认通道，默认通道就空着（裸名会被拒），不替用户挑另一条要花钱的。
+    pub fn delete_channel(&self, id: &str) -> Result<GatewayStatus> {
+        let id = id.trim().to_ascii_lowercase();
+        self.store.delete(&id)?;
+        self.rebuild();
+        self.status()
+    }
+
+    /// 一个号在这个平台的哪几条通道里：整份换掉（账号卡上勾选通道用）。
+    pub fn set_account_channels(
+        &self,
+        platform_id: &str,
+        account_id: &str,
+        channel_ids: &[String],
+    ) -> Result<GatewayStatus> {
+        let platform_id = platform_id.trim().to_ascii_lowercase();
+        let wanted: Vec<String> = channel_ids
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .collect();
+        let member = self
+            .resolve_members(&platform_id, &[account_id.to_string()])?
+            .into_iter()
+            .next()
+            .ok_or_else(|| AppError::invalid("先选一个号。"))?;
+        for want in &wanted {
+            match self.store.get(want) {
+                Some(ch) if ch.platform == platform_id => {}
+                Some(_) => {
+                    return Err(AppError::invalid(format!(
+                        "通道「{want}」不是这个平台的，放不进这个号。"
+                    )))
+                }
+                None => return Err(AppError::invalid(format!("没有这条通道：{want}"))),
+            }
+        }
+        for ch in self
+            .store
+            .list()
+            .into_iter()
+            .filter(|c| c.platform == platform_id)
+        {
+            let has = ch.members.contains_id(&member.id);
+            let should = wanted.contains(&ch.id);
+            if has == should {
+                continue;
+            }
+            let mut list = ch.members.list();
+            if should {
+                list.push(member.clone());
+            } else {
+                list.retain(|m| m.id != member.id);
+                if let Ok(lane) = self.channel_lane(&ch.id) {
+                    lane.forget(&member.label);
+                }
+            }
+            self.store.set_members(&ch.id, list)?;
+        }
+        self.status()
+    }
+
+    /// 一个号被删掉了：从这个平台的每条通道里拿掉，接力状态一起忘。
+    pub fn forget_account(&self, platform_id: &str, account_id: &str, label: &str) {
+        if let Err(err) = self.store.remove_account(platform_id, account_id) {
+            tracing::warn!(%err, platform = platform_id, "把删掉的号移出通道失败");
+        }
+        self.platform_forget(platform_id, label);
+    }
+
+    /// 这个平台的每条通道都忘掉这个号的接力状态（号被关掉 / 删掉 / 换了钥匙）。
+    pub fn platform_forget(&self, platform_id: &str, label: &str) {
+        for ch in self
+            .store
+            .list()
+            .into_iter()
+            .filter(|c| c.platform == platform_id)
+        {
+            if let Some(lane) = self.lane_for(&ch) {
+                lane.forget(label);
+            }
+        }
+    }
+
+    /// 账号页「用这个」：它在这个平台的哪几条通道里，就在哪几条里当当前号。
+    ///
+    /// 认「在不在这条通道里」看两样：成员表里记的显示名，和接力队此刻报的标签——号改过名
+    /// （供应商改了名字、补上了邮箱）时成员表里那份是旧的，接力队里的是新的。
+    pub fn platform_set_current(&self, platform_id: &str, label: &str) -> Result<GatewayStatus> {
+        let key = label.trim().to_lowercase();
+        for ch in self
+            .store
+            .list()
+            .into_iter()
+            .filter(|c| c.platform == platform_id)
+        {
+            let Some(lane) = self.lane_for(&ch) else {
+                continue;
+            };
+            let member = ch
+                .members
+                .list()
+                .iter()
+                .any(|m| m.label.trim().to_lowercase() == key)
+                || lane
+                    .snapshot()
+                    .candidates
+                    .iter()
+                    .any(|c| c.label.trim().to_lowercase() == key);
+            if member {
+                lane.set_current(label);
+            }
+        }
+        self.status()
+    }
+
+    /// 账号页「重置接力状态」：这个平台的每条通道都清掉耗尽 / 冷却。
+    pub fn platform_reset_lane(&self, platform_id: &str) -> Result<GatewayStatus> {
+        for ch in self
+            .store
+            .list()
+            .into_iter()
+            .filter(|c| c.platform == platform_id)
+        {
+            if let Some(lane) = self.lane_for(&ch) {
+                lane.reset();
+            }
+        }
+        self.status()
+    }
+
+    /// `head/…` 这样写的模型名，`head` 是不是一条通道（或墓碑）的前缀。接入页往客户端配置里
+    /// 写模型名时要剥掉它。
+    pub fn claims_prefix(&self, head: &str) -> bool {
+        self.view().claims_prefix(head)
+    }
+
+    fn mesh_claims_name(&self, id: &str) -> bool {
+        self.mesh.blocking_peers().iter().any(|p| {
+            let name = p.device_name.trim().to_ascii_lowercase();
+            name == id || name.replace(' ', "-") == id || p.node_id.eq_ignore_ascii_case(id)
+        })
     }
 
     /// 模型广场用的目录：每条通道各自报 `{通道}/{模型}`，同名不再互斥。
     /// 订阅通道只在有号可接时报——没号的通道写了前缀也会打到空队上，与其列出来骗人不如不列。
     pub fn catalog(&self) -> Vec<crate::models::CatalogEntry> {
         let reg = self.view();
-        let chatgpt = reg.get(channel::CHATGPT).filter(|ch| ch.gate.ready());
-        let mut out = match chatgpt {
-            Some(ch) => crate::models::merged_catalog(Some(&ch.gate.models(Capability::Chat))),
-            None => crate::models::merged_catalog(None),
-        };
+        let mut out = crate::models::merged_catalog(None);
+        // ChatGPT 的目录带系列 / 档位 / 别名，单独一份；同平台建了几条通道就各报一份。
+        for ch in reg
+            .extras()
+            .filter(|ch| ch.platform == channel::CHATGPT && ch.gate.ready())
+        {
+            out.extend(
+                crate::models::chatgpt_catalog(&ch.gate.models(Capability::Chat))
+                    .into_iter()
+                    .map(|e| crate::models::qualify_entry(ch.id, e)),
+            );
+        }
         // Cursor 的生图是另一条 AiService RPC，保留；只有已经被上游关掉的 Stream 对话目录隐藏。
         out.retain(|entry| {
             !(entry.modality == "chat" && entry.id.strip_prefix("cursor/").is_some())
         });
-        for ch in reg.extras().filter(|ch| ch.id != channel::CHATGPT) {
-            let vendor_label: &'static str = match ch.id {
+        for ch in reg.extras().filter(|ch| ch.platform != channel::CHATGPT) {
+            let vendor_label: &'static str = match ch.platform {
                 channel::GROK => "xAI",
                 channel::KIRO => "Amazon",
                 channel::ZCODE => "智谱",
@@ -947,7 +1409,7 @@ impl GatewayService {
                     } else {
                         channel::qualify(ch.id, &series_id)
                     };
-                    let note = media_note.or_else(|| Self::channel_model_note(ch.id, &id));
+                    let note = media_note.or_else(|| Self::channel_model_note(ch.platform, &id));
                     out.push(crate::models::CatalogEntry {
                         id: qualified.clone(),
                         vendor: ch.vendor,
@@ -985,10 +1447,10 @@ impl GatewayService {
         out
     }
 
-    /// 模型广场展示用：根据通道和具体模型生成精炼的说明
-    fn channel_model_note(channel_id: &str, model_id: &str) -> Option<&'static str> {
+    /// 模型广场展示用：根据平台和具体模型生成精炼的说明
+    fn channel_model_note(platform_id: &str, model_id: &str) -> Option<&'static str> {
         let raw = model_id.to_ascii_lowercase();
-        match channel_id {
+        match platform_id {
             channel::ANTIGRAVITY => {
                 if raw.contains("gemini-3") || raw.contains("gemini-2.5") {
                     Some("Google 新一代多模态大模型，超长上下文与深度分析能力")
@@ -1040,33 +1502,16 @@ impl GatewayService {
         }
     }
 
-    /// 订阅通道：手动指定当前号（按账号标签）。供应商通道：把这一家排到它所有模型的最前面。
+    /// 用户建的一条通道：手动指定当前号（按账号标签）。供应商通道：把这一家排到它所有模型的最前面。
     pub fn channel_set_current(&self, channel: &str, label: &str) -> Result<GatewayStatus> {
-        if channel == channel::PROVIDER {
-            self.provider_lane.prefer(label);
-        } else {
-            self.channel_lane(channel)?.set_current(label);
-        }
+        self.channel_lane(channel)?.set_current(label);
         self.status()
     }
 
-    /// 订阅通道：清掉耗尽 / 冷却记录。
+    /// 用户建的一条通道：清掉耗尽 / 冷却记录。
     pub fn channel_reset_lane(&self, channel: &str) -> Result<GatewayStatus> {
-        if channel == channel::PROVIDER {
-            self.provider_lane.reset();
-        } else {
-            self.channel_lane(channel)?.reset();
-        }
+        self.channel_lane(channel)?.reset();
         self.status()
-    }
-
-    /// 账号被删 / 关掉：它不再是当前号，关于它的记录也一起忘。
-    pub fn channel_forget(&self, channel: &str, label: &str) {
-        if channel == channel::PROVIDER {
-            self.provider_lane.forget(label);
-        } else if let Ok(lane) = self.channel_lane(channel) {
-            lane.forget(label);
-        }
     }
 
     /// 按客户端的路由。
@@ -1133,13 +1578,32 @@ impl GatewayService {
         self.ledger.summary(days, tz_offset_min)
     }
 
-    /// 某条通道按账号的合计，给账号卡用。
-    pub fn channel_account_totals(
+    /// 某个平台按账号的合计，给账号卡用。账本按通道记；同一个平台建过几条通道（含删掉的）就把它们
+    /// 并起来——老版本只有一条、id 就是平台 id，那几年的账也算在内。
+    pub fn platform_account_totals(
         &self,
-        channel: &str,
+        platform_id: &str,
         days: u32,
     ) -> Result<Vec<crate::NamedUsage>> {
-        self.ledger.channel_account_totals(channel, days)
+        let mut ids = self.store.ids_ever(platform_id);
+        if !ids.iter().any(|i| i == platform_id) {
+            ids.push(platform_id.to_string());
+        }
+        let mut merged: Vec<crate::NamedUsage> = Vec::new();
+        for id in &ids {
+            for row in self.ledger.channel_account_totals(id, days)? {
+                match merged.iter_mut().find(|m| m.name == row.name) {
+                    Some(m) => {
+                        m.calls += row.calls;
+                        m.errors += row.errors;
+                        m.tokens += row.tokens;
+                    }
+                    None => merged.push(row),
+                }
+            }
+        }
+        merged.sort_by_key(|row| std::cmp::Reverse(row.calls));
+        Ok(merged)
     }
 
     /// 把号放进接力队。名单外的号网关一概不碰，所以这一步只能由用户点出来。
@@ -1187,19 +1651,14 @@ impl GatewayService {
             };
         }
         if let Some(dc) = patch.default_channel {
-            let Some(id) = channel::parse_id(&dc) else {
+            // 认用户建的通道（原样比），再认内置的 Cursor / Mesh 和平台别名。
+            let Some(id) = self.view().canonical_id(&dc) else {
                 return Err(AppError::invalid(format!(
-                    "默认通道只能是 {}，给的是 {dc}",
-                    channel::KNOWN_IDS
+                    "没有这条通道：{}。默认通道得是一条已经建好的通道。",
+                    dc.trim()
                 )));
             };
             s.default_channel = id.to_string();
-            *self.default_channel.write().expect("default channel") = id.to_string();
-            if let Ok(mut running) = self.running.lock() {
-                if let Some(r) = running.as_mut() {
-                    r.settings.default_channel = id.to_string();
-                }
-            }
         }
         settings::set(&self.db, SETTING_PORT, &s.port)?;
         settings::set(&self.db, SETTING_AUTOSTART, &s.autostart)?;
@@ -1208,8 +1667,20 @@ impl GatewayService {
             SETTING_FORCE_MODEL,
             &s.force_model.clone().unwrap_or_default(),
         )?;
-        settings::set(&self.db, SETTING_DEFAULT_CHANNEL, &s.default_channel)?;
+        self.write_default_channel(&s.default_channel)?;
         Ok(s)
+    }
+
+    /// 落库默认通道，并让正在听的网关下一发就照它走。
+    fn write_default_channel(&self, id: &str) -> Result<()> {
+        settings::set(&self.db, SETTING_DEFAULT_CHANNEL, &id)?;
+        *self.default_channel.write().expect("default channel") = id.to_string();
+        if let Ok(mut running) = self.running.lock() {
+            if let Some(r) = running.as_mut() {
+                r.settings.default_channel = id.to_string();
+            }
+        }
+        Ok(())
     }
 
     fn lane(&self) -> Arc<RelayLane> {
@@ -1264,8 +1735,11 @@ impl GatewayService {
             force_model: settings.force_model.clone(),
             ..StreamConfig::default()
         };
+        // Cursor 通道按这次的设置装；通道表整张重装，正在听的网关和状态快照用同一张。
+        *self.cursor_cfg.write().expect("cursor cfg") = cfg;
+        self.rebuild();
         let gw = Arc::new(Gateway {
-            channels: self.registry(cfg),
+            channels: self.slot().clone(),
             api_key: Some(api_key),
             ledger: Some(self.ledger.clone()),
             media_jobs: Some(self.media_jobs.clone()),
@@ -1445,13 +1919,17 @@ fn read_settings(db: &Db) -> GatewaySettings {
                 Some(t)
             }
         },
-        default_channel: channel::parse_id(&settings::get_or(
-            db,
-            SETTING_DEFAULT_CHANNEL,
-            d.default_channel,
-        ))
-        .unwrap_or(channel::CURSOR)
-        .to_string(),
+        // 原样读：用户建的通道 id 不在任何固定的表里。指着一条不存在的通道也照读，选路时会落到
+        // 「默认通道已经不在了」的墓碑上，而不是悄悄换成别的通道。
+        default_channel: {
+            let raw: String = settings::get_or(db, SETTING_DEFAULT_CHANNEL, d.default_channel);
+            let id = raw.trim().to_ascii_lowercase();
+            if id.is_empty() {
+                channel::CURSOR.to_string()
+            } else {
+                id
+            }
+        },
     }
 }
 
@@ -1559,24 +2037,267 @@ mod tests {
         assert_eq!(cleared.force_model, None);
     }
 
+    fn set_default(svc: &GatewayService, id: &str) -> Result<GatewaySettings> {
+        svc.update_settings(SettingsPatch {
+            default_channel: Some(id.into()),
+            ..Default::default()
+        })
+    }
+
+    fn create(svc: &GatewayService, platform: &str, id: Option<&str>, members: &[&str]) {
+        svc.create_channel(ChannelInput {
+            platform: platform.into(),
+            id: id.map(str::to_string),
+            label: None,
+            members: members.iter().map(|m| m.to_string()).collect(),
+        })
+        .unwrap();
+    }
+
     #[test]
     fn default_channel_persists_and_rejects_unknown() {
         let svc = service();
         assert_eq!(svc.settings().default_channel, "cursor");
-        let s = svc
-            .update_settings(SettingsPatch {
-                default_channel: Some(" ChatGPT ".into()),
-                ..Default::default()
-            })
+        assert!(
+            set_default(&svc, "chatgpt").is_err(),
+            "还没建的通道不能设成默认"
+        );
+
+        create(&svc, "chatgpt", None, &[]);
+        assert_eq!(
+            svc.settings().default_channel,
+            "chatgpt",
+            "第一条通道顺手成为默认：出厂的 Cursor 对话已经停用"
+        );
+        create(&svc, "claude", Some("claude-work"), &[]);
+        assert_eq!(
+            svc.settings().default_channel,
+            "chatgpt",
+            "之后建的不抢默认"
+        );
+
+        let s = set_default(&svc, " Claude-Work ").unwrap();
+        assert_eq!(s.default_channel, "claude-work");
+        assert_eq!(svc.settings().default_channel, "claude-work");
+        assert!(set_default(&svc, "openai").is_err());
+        assert_eq!(
+            set_default(&svc, "cursor").unwrap().default_channel,
+            "cursor"
+        );
+    }
+
+    async fn two_providers(p: &Parts) -> (String, String) {
+        use nexus_store::key_providers::{self, ApiFormat, AuthField, KeyProviderInput};
+        let mut ids = Vec::new();
+        for name in ["a-one", "b-two"] {
+            let saved = key_providers::save(
+                &p.db,
+                p.secrets.as_ref(),
+                KeyProviderInput {
+                    id: None,
+                    name: name.into(),
+                    website: None,
+                    base_url: "https://x.example/v1".into(),
+                    api_format: ApiFormat::OpenaiChat,
+                    auth_field: AuthField::AuthToken,
+                    models: vec!["m".into()],
+                    enabled: None,
+                    api_key: Some(format!("sk-{name}-0000")),
+                },
+            )
             .unwrap();
-        assert_eq!(s.default_channel, "chatgpt");
-        assert_eq!(svc.settings().default_channel, "chatgpt");
-        assert!(svc
-            .update_settings(SettingsPatch {
-                default_channel: Some("openai".into()),
+            ids.push(saved.id);
+        }
+        (ids[0].clone(), ids[1].clone())
+    }
+
+    #[tokio::test]
+    async fn user_channels_route_only_to_the_accounts_bound_to_them() {
+        let p = parts();
+        let svc = build(&p);
+        let (a, b) = two_providers(&p).await;
+        create(&svc, "provider", Some("team-a"), &[&a]);
+        create(&svc, "provider", Some("team-b"), &[&b]);
+        assert!(
+            svc.create_channel(ChannelInput {
+                platform: "provider".into(),
+                id: Some("team-b".into()),
                 ..Default::default()
             })
+            .is_err(),
+            "重名不行"
+        );
+        assert!(
+            svc.create_channel(ChannelInput {
+                platform: "provider".into(),
+                id: Some("kiro".into()),
+                ..Default::default()
+            })
+            .is_err(),
+            "别的平台的前缀不行"
+        );
+        assert!(
+            svc.create_channel(ChannelInput {
+                platform: "provider".into(),
+                members: vec!["nope".into()],
+                ..Default::default()
+            })
+            .is_err(),
+            "认不出来的号不行"
+        );
+
+        let st = svc.status().unwrap();
+        let ids: Vec<&str> = st.channels.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["team-a", "team-b"]);
+        assert_eq!(st.channels[0].platform, "provider");
+        assert_eq!(
+            st.channels[0].prefixes,
+            vec!["team-a/", "provider/"],
+            "平台前缀给第一条"
+        );
+        assert_eq!(st.channels[1].prefixes, vec!["team-b/"]);
+        assert_eq!(st.channels[0].members.len(), 1);
+        assert_eq!(st.channels[0].lane.candidates.len(), 1);
+        assert_eq!(st.channels[0].lane.candidates[0].label, "a-one");
+        assert_eq!(st.channels[0].lane.available[0].label, "b-two");
+        assert!(st.channels[1].ready);
+
+        let reg = svc.view();
+        let got = reg.resolve("team-b/m", Capability::Chat);
+        assert_eq!(got.channel.id, "team-b");
+        assert_eq!(
+            got.channel.lane.acquire("team-b/m").await.unwrap().label,
+            "b-two"
+        );
+        assert_eq!(
+            reg.resolve("provider/m", Capability::Chat).channel.id,
+            "team-a"
+        );
+        let kiro = reg.resolve("kiro/claude-sonnet-4.5", Capability::Chat);
+        assert!(
+            kiro.channel
+                .gate
+                .unavailable_reason()
+                .is_some_and(|r| r.contains("还没有 Kiro 通道")),
+            "没建通道的平台是墓碑，不落到默认通道"
+        );
+
+        // 账号卡上勾通道：b-two 也进 team-a。
+        svc.set_account_channels("provider", &b, &["team-a".into(), "team-b".into()])
+            .unwrap();
+        assert_eq!(svc.store.get("team-a").unwrap().members.len(), 2);
+        assert!(svc
+            .set_account_channels("provider", &b, &["ghost".into()])
             .is_err());
+        // 改名、换成员。
+        svc.update_channel(
+            "team-a",
+            ChannelPatch {
+                label: Some("A 组".into()),
+                members: Some(vec![b.clone()]),
+            },
+        )
+        .unwrap();
+        let st = svc.status().unwrap();
+        assert_eq!(st.channels[0].label, "A 组");
+        assert_eq!(st.channels[0].members[0].id, b);
+        // 号被删掉：从每条通道里拿掉。
+        svc.forget_account("provider", &b, "b-two");
+        assert!(svc.store.get("team-a").unwrap().members.is_empty());
+        assert!(svc.store.get("team-b").unwrap().members.is_empty());
+        assert!(!svc.status().unwrap().channels[0].ready);
+
+        // 删掉：前缀成了墓碑，第二条顶上来接平台前缀。
+        svc.delete_channel("team-a").unwrap();
+        let reg = svc.view();
+        assert!(reg
+            .resolve("team-a/m", Capability::Chat)
+            .channel
+            .gate
+            .unavailable_reason()
+            .is_some_and(|r| r.contains("已经删掉了")));
+        assert_eq!(
+            reg.resolve("provider/m", Capability::Chat).channel.id,
+            "team-b"
+        );
+        assert!(
+            svc.claims_prefix("team-a"),
+            "墓碑也算前缀：接入页写配置时照样剥掉"
+        );
+        assert!(!svc.claims_prefix("openrouter"));
+    }
+
+    #[test]
+    fn a_second_channel_does_not_take_the_platform_name_by_default() {
+        let svc = service();
+        create(&svc, "provider", Some("team-a"), &[]);
+        // `provider/…` 落在 team-a 上：不写前缀再建一条，起的名字不去抢它。
+        create(&svc, "provider", None, &[]);
+        let ids: Vec<String> = svc.store.list().into_iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec!["team-a", "provider-2"]);
+        assert_eq!(svc.store.get("provider-2").unwrap().label, "供应商 2");
+        // 明说要叫 provider 也行：它从此接管 `provider/…`。
+        create(&svc, "provider", Some("provider"), &[]);
+        let reg = svc.view();
+        assert_eq!(
+            reg.resolve("provider/m", Capability::Chat).channel.id,
+            "provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn use_this_account_marks_it_current_in_every_channel_it_is_in() {
+        let p = parts();
+        let svc = build(&p);
+        let (a, b) = two_providers(&p).await;
+        create(&svc, "provider", Some("team-a"), &[&a, &b]);
+        create(&svc, "provider", Some("team-b"), &[&b]);
+        create(&svc, "provider", Some("team-c"), &[&a]);
+        let st = svc.platform_set_current("provider", "b-two").unwrap();
+        let current = |id: &str| {
+            st.channels
+                .iter()
+                .find(|c| c.id == id)
+                .and_then(|c| c.lane.current.clone())
+        };
+        assert_eq!(current("team-a").as_deref(), Some("b-two"));
+        assert_eq!(current("team-b").as_deref(), Some("b-two"));
+        assert_eq!(current("team-c"), None, "不在这条通道里的不动");
+    }
+
+    #[test]
+    fn deleting_the_default_channel_refuses_bare_names_instead_of_picking_another() {
+        let svc = service();
+        create(&svc, "provider", Some("team-a"), &[]);
+        create(&svc, "provider", Some("team-b"), &[]);
+        assert_eq!(svc.settings().default_channel, "team-a");
+        svc.delete_channel("team-a").unwrap();
+        assert_eq!(svc.settings().default_channel, "team-a", "不替用户挑另一条");
+        let reg = svc.view();
+        let bare = reg.resolve("m", Capability::Chat);
+        assert_eq!(
+            bare.channel.gate.unavailable_reason(),
+            Some(channel::MISSING_DEFAULT_REASON)
+        );
+    }
+
+    #[tokio::test]
+    async fn accounts_do_not_turn_into_channels_by_themselves() {
+        // 老版本每个平台恒有一条通道；现在不迁移、也不按号补建，号再多也是用户自己建了才有。
+        let p = parts();
+        two_providers(&p).await;
+        let svc = build(&p);
+        assert!(svc.status().unwrap().channels.is_empty());
+        assert_eq!(svc.channel_accounts("provider").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_fresh_install_starts_with_no_channels() {
+        let svc = service();
+        assert!(svc.status().unwrap().channels.is_empty());
+        let accounts = svc.channel_accounts("provider").unwrap();
+        assert!(accounts.is_empty());
+        assert!(svc.channel_accounts("nope").is_err());
     }
 
     #[test]
@@ -1707,14 +2428,7 @@ mod tests {
         assert!(st.lane.candidates.is_empty(), "没登录、没托管号");
         assert!(st.lane.available.is_empty());
         assert_eq!(st.settings.port, DEFAULT_PORT);
-        // 供应商是和订阅号并列的一条通道，没有供应商时也在快照里（只是没号）。
-        let provider = st
-            .channels
-            .iter()
-            .find(|c| c.id == channel::PROVIDER)
-            .expect("供应商通道在快照里");
-        assert!(!provider.ready);
-        assert_eq!(provider.prefixes, vec!["provider/"]);
+        assert!(st.channels.is_empty(), "通道是用户建的：一条都还没有");
     }
 
     /// 界面的侧栏小卡片每 5 秒要一次 `status()`，网关页、概览页也各自轮询。以前每调一次就把
@@ -1758,12 +2472,9 @@ mod tests {
     #[test]
     fn provider_can_be_the_default_channel() {
         let svc = service();
-        let s = svc
-            .update_settings(SettingsPatch {
-                default_channel: Some("provider".into()),
-                ..Default::default()
-            })
-            .unwrap();
+        create(&svc, "chatgpt", None, &[]);
+        create(&svc, "provider", None, &[]);
+        let s = set_default(&svc, "provider").unwrap();
         assert_eq!(s.default_channel, "provider");
     }
 

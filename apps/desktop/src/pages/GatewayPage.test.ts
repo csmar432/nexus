@@ -14,8 +14,10 @@ const base: GatewayStatus = {
   channels: [
     {
       id: "chatgpt",
+      platform: "chatgpt",
       label: "ChatGPT",
       vendor: "openai",
+      members: [],
       ready: false,
       mediaReady: false,
       lane: { current: null, candidates: [], missing: [], available: [] },

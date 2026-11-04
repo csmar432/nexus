@@ -32,9 +32,9 @@ pub fn key_providers_save(
         .and_then(|id| key_providers::get(&state.db, id).ok());
     let saved = key_providers::save(&state.db, state.secrets.as_ref(), input)?;
     if let Some(old) = &before {
-        state.gateway.channel_forget(PROVIDER, &old.name);
+        state.gateway.platform_forget(PROVIDER, &old.name);
     }
-    state.gateway.channel_forget(PROVIDER, &saved.name);
+    state.gateway.platform_forget(PROVIDER, &saved.name);
     activity::info(
         &state.db,
         "provider",
@@ -55,7 +55,7 @@ pub fn key_providers_set_enabled(
     enabled: bool,
 ) -> Result<KeyProvider> {
     let saved = key_providers::set_enabled(&state.db, &id, enabled)?;
-    state.gateway.channel_forget(PROVIDER, &saved.name);
+    state.gateway.platform_forget(PROVIDER, &saved.name);
     activity::info(
         &state.db,
         "provider",
@@ -73,9 +73,10 @@ pub fn key_providers_set_enabled(
 pub fn key_providers_delete(state: State<'_, AppState>, id: String) -> Result<()> {
     let name = key_providers::get(&state.db, &id).map(|p| p.name).ok();
     key_providers::delete(&state.db, state.secrets.as_ref(), &id)?;
-    if let Some(name) = &name {
-        state.gateway.channel_forget(PROVIDER, name);
-    }
+    // 从每条供应商通道里拿掉这一家，接力状态一起忘。
+    state
+        .gateway
+        .forget_account(PROVIDER, &id, name.as_deref().unwrap_or(""));
     activity::info(
         &state.db,
         "provider",
@@ -182,7 +183,7 @@ pub async fn key_providers_ping(
     let duration_ms = started.elapsed().as_millis() as u64;
     let reply =
         extract_text(provider.api_format, &text).unwrap_or_else(|| "（上游没有返回文本）".into());
-    state.gateway.channel_forget(PROVIDER, &provider.name);
+    state.gateway.platform_forget(PROVIDER, &provider.name);
     Ok(ProviderPing {
         text: reply.chars().take(2000).collect(),
         model,

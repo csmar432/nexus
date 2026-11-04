@@ -121,6 +121,9 @@ pub fn antigravity_remove(state: State<'_, AppState>, id: String) -> Result<()> 
         .find(|a| a.id.as_str() == id)
         .map(|a| a.label);
     state.antigravity.remove(&id)?;
+    state
+        .gateway
+        .forget_account("antigravity", &id, label.as_deref().unwrap_or(""));
     activity::info(
         &state.db,
         "antigravity",
@@ -136,7 +139,13 @@ pub fn antigravity_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<AntigravityAccount> {
-    state.antigravity.set_enabled(&id, enabled)
+    let account = state.antigravity.set_enabled(&id, enabled)?;
+    if !enabled {
+        state
+            .gateway
+            .platform_forget("antigravity", &account.label());
+    }
+    Ok(account)
 }
 
 #[tauri::command(async)]

@@ -10,7 +10,7 @@
 //! 另有按客户端的一组口：`/client/{claude|codex|opencode|grok|pi|dsh}/v1/…`。一键接入写进客户端的就是
 //! 这种地址，从这里进来的请求按那个客户端自己的路由选模型（见 [`crate::routes`]）。
 
-use crate::channel::{qualify, Capability, Channel, ChannelRegistry, Resolved};
+use crate::channel::{qualify, Capability, Channel, ChannelRegistry, Channels};
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::images::{self, GeneratedImage, ImageRequest};
 use crate::inbound::{
@@ -38,7 +38,8 @@ use tokio::sync::mpsc;
 
 pub struct Gateway {
     /// 全部通道。选路见 [`ChannelRegistry::resolve`]：前缀强制，裸名走用户默认通道。
-    pub channels: ChannelRegistry,
+    /// 用户建 / 删通道时整张换掉（见 [`Channels`]）：每个请求开头拿一份快照，跑完为止都用它。
+    pub channels: Channels,
     /// 可选的本地口令。Cursor local mode 的配置表单要求填一个 key；设了就校验
     /// （`Authorization: Bearer` 或 `x-api-key` 任一），没设就不管——只监听回环，
     /// 风险面是本机其他进程。
@@ -58,7 +59,7 @@ impl Gateway {
     /// 只有一条 Cursor 通道的网关。给测试与 examples。
     pub fn single(lane: Arc<dyn Lane>, upstream: Arc<dyn Upstream>) -> Self {
         Self {
-            channels: ChannelRegistry::new(crate::channel::cursor_channel(lane, upstream)),
+            channels: ChannelRegistry::new(crate::channel::cursor_channel(lane, upstream)).into(),
             api_key: None,
             ledger: None,
             media_jobs: None,
@@ -67,8 +68,9 @@ impl Gateway {
         }
     }
 
-    pub fn route(&self, model: &str, cap: Capability) -> Resolved<'_> {
-        self.channels.resolve(model, cap)
+    /// 此刻的通道表。一个请求从头到尾用同一份：中途用户删了通道，在途的这一发照旧跑完。
+    pub fn registry(&self) -> Arc<ChannelRegistry> {
+        self.channels.load()
     }
 
     /// 这个客户端的这次请求实际要的模型。不在客户端作用域里、或这个客户端没配路由，原样返回。
@@ -78,7 +80,7 @@ impl Gateway {
         };
         let routes = self.routes.read().expect("client routes");
         match routes.get(client) {
-            Some(route) => routes::resolve(route, client, model, &self.channels),
+            Some(route) => routes::resolve(route, client, model, &self.registry()),
             None => model.to_string(),
         }
     }
@@ -549,7 +551,8 @@ async fn handle(
     };
     let requested = parsed.request.model.clone();
     let target = gw.scoped_model(client, &requested);
-    let resolved = gw.route(&target, Capability::Chat);
+    let reg = gw.registry();
+    let resolved = reg.resolve(&target, Capability::Chat);
     let model_label = if target.trim().is_empty() {
         qualify(resolved.channel.id, &resolved.base_model)
     } else {
@@ -825,7 +828,8 @@ async fn relay(
     let model = ctx.model_label.as_str();
     let mut last: Option<UpstreamError> = None;
     let mut tried: Vec<String> = Vec::new();
-    let route = gw.route(model, Capability::Chat).channel;
+    let reg = gw.registry();
+    let route = reg.resolve(model, Capability::Chat).channel;
     if let Some(reason) = route.gate.unavailable_reason() {
         let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
         log_unserved(gw, ctx, route.id, &error);
@@ -999,7 +1003,8 @@ async fn run_images(
     mask: Option<String>,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    let resolved = gw.route(&req.model, Capability::Image);
+    let reg = gw.registry();
+    let resolved = reg.resolve(&req.model, Capability::Image);
     let model_label = if req.model.trim().is_empty() {
         crate::channel::qualify(resolved.channel.id, &resolved.base_model)
     } else {
@@ -1015,7 +1020,7 @@ async fn run_images(
         references,
         mask,
     };
-    let route = gw.route(&model_label, Capability::Image).channel;
+    let route = reg.resolve(&model_label, Capability::Image).channel;
 
     let mut out: Vec<GeneratedImage> = Vec::with_capacity(req.n as usize);
     let mut last_err: Option<UpstreamError> = None;
@@ -1089,8 +1094,9 @@ async fn count_tokens(
     }
     let asked = body.get("model").and_then(Value::as_str).unwrap_or("");
     let target = gw.scoped_model(scope.0, asked);
-    let resolved = gw.route(&target, Capability::Chat);
-    if resolved.channel.id == crate::channel::CLAUDE {
+    let reg = gw.registry();
+    let resolved = reg.resolve(&target, Capability::Chat);
+    if resolved.channel.platform == crate::channel::CLAUDE {
         let model_label = if target.trim().is_empty() {
             qualify(resolved.channel.id, &resolved.base_model)
         } else {
@@ -1196,8 +1202,8 @@ async fn models(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut data: Vec<Value> = Vec::new();
-    let cursor_chat_ready = gw
-        .channels
+    let reg = gw.registry();
+    let cursor_chat_ready = reg
         .get(crate::channel::CURSOR)
         .is_some_and(|channel| channel.gate.ready());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -1224,7 +1230,7 @@ async fn models(
             .get(client)
             .map(|r| r.model.clone());
         if let Some(home) = home.filter(|m| !m.trim().is_empty()) {
-            let ch = gw.channels.resolve(&home, Capability::Chat).channel;
+            let ch = reg.resolve(&home, Capability::Chat).channel;
             let ids: Vec<String> = if ch.id == crate::channel::CURSOR {
                 if cursor_chat_ready {
                     STATIC_MODELS.iter().map(|s| s.to_string()).collect()
@@ -1249,7 +1255,7 @@ async fn models(
         push_id(qualify(crate::channel::CURSOR, id), "cursor");
     }
     // 订阅通道有号才报。同名并列：`cursor/gpt-5.6-sol` 和 `chatgpt/gpt-5.6-sol` 都在。
-    for ch in gw.channels.extras() {
+    for ch in reg.extras() {
         if ch.gate.ready() {
             for id in ch.gate.models(Capability::Chat) {
                 push_id(qualify(ch.id, &id), ch.vendor);
@@ -1343,7 +1349,8 @@ async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::Vid
         Ok(r) => r,
         Err(m) => return err_json(dialect, 400, &m),
     };
-    let resolved = gw.route(&req.model, Capability::Video);
+    let reg = gw.registry();
+    let resolved = reg.resolve(&req.model, Capability::Video);
     let model_label = if req.model.trim().is_empty() {
         let base = if resolved.base_model.is_empty() {
             media::DEFAULT_VIDEO_MODEL.to_string()
@@ -1421,7 +1428,8 @@ async fn video_status(
     if !authorized(&gw, &headers) {
         return err_json(dialect, 401, "invalid api key");
     }
-    let Some((route, credential)) = video_owner(&gw, &request_id).await else {
+    let reg = gw.registry();
+    let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
         return err_json(dialect, 404, "video request not found");
     };
     let started = std::time::Instant::now();
@@ -1457,7 +1465,8 @@ async fn video_content(
     if !authorized(&gw, &headers) {
         return err_json(dialect, 401, "invalid api key");
     }
-    let Some((route, credential)) = video_owner(&gw, &request_id).await else {
+    let reg = gw.registry();
+    let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
         return err_json(dialect, 404, "video request not found");
     };
     let status = match route.upstream.video_status(&credential, &request_id).await {
@@ -1485,16 +1494,24 @@ async fn video_content(
 }
 
 /// 找到任务归属的通道与号。
-async fn video_owner<'a>(gw: &'a Gateway, request_id: &str) -> Option<(&'a Channel, Credential)> {
+///
+/// 任务登记的通道要是已经删了，就在同一个平台的另一条通道上按号取凭证：按号取不看
+/// 「这个号在不在这条通道里」，任务是号的，不是通道的。
+async fn video_owner<'a>(
+    gw: &Gateway,
+    reg: &'a ChannelRegistry,
+    request_id: &str,
+) -> Option<(&'a Channel, Credential)> {
     if let Some(job) = gw.media_jobs.as_ref().and_then(|j| j.get(request_id)) {
-        let ch = gw.channels.get(&job.channel)?;
+        let ch = reg
+            .get(&job.channel)
+            .or_else(|| reg.first_of_platform(crate::channel::GROK))?;
         let credential = ch.lane.acquire_label(&job.account).await.ok()?;
         return Some((ch, credential));
     }
-    let ch = gw
-        .channels
-        .get(crate::channel::GROK)
-        .unwrap_or_else(|| gw.channels.default_channel());
+    let ch = reg
+        .first_of_platform(crate::channel::GROK)
+        .unwrap_or_else(|| reg.default_channel());
     let credential = ch.lane.acquire(media::DEFAULT_VIDEO_MODEL).await.ok()?;
     Some((ch, credential))
 }
@@ -1711,9 +1728,10 @@ mod tests {
             nexus_store::Db::open_in_memory().unwrap(),
         )));
         let gw = Arc::new(Gateway {
-            channels: ChannelRegistry::new(crate::channel::cursor_channel(lane, cursor)).with(
-                Channel {
+            channels: ChannelRegistry::new(crate::channel::cursor_channel(lane, cursor))
+                .with(Channel {
                     id: crate::channel::GROK,
+                    platform: crate::channel::GROK,
                     label: "Grok",
                     vendor: "xai",
                     prefixes: &["grok/", "xai/"],
@@ -1721,8 +1739,8 @@ mod tests {
                     upstream: media.clone(),
                     gate: Arc::new(MediaGate { media: media_ready }),
                     passthrough: true,
-                },
-            ),
+                })
+                .into(),
             api_key: None,
             ledger: None,
             media_jobs: Some(jobs.clone()),
@@ -3164,6 +3182,7 @@ mod tests {
         });
         let provider = Channel {
             id: crate::channel::PROVIDER,
+            platform: crate::channel::PROVIDER,
             label: "供应商",
             vendor: "provider",
             prefixes: &["provider/"],
@@ -3177,7 +3196,8 @@ mod tests {
                 cursor_lane.clone(),
                 cursor_upstream.clone(),
             ))
-            .with(provider),
+            .with(provider)
+            .into(),
             api_key: None,
             ledger: None,
             media_jobs: None,

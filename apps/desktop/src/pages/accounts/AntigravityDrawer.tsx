@@ -251,7 +251,7 @@ export function AntigravityDrawer({
     <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
         {/* 本地网关：对齐 Cursor 抽屉的 usedin-row 结构 */}
-        <GatewayLane enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
+        <GatewayLane platform="antigravity" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
 
         <div className="dr-panel">
           <div className="strong small">使用配额</div>

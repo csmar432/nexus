@@ -1,15 +1,28 @@
 import { describe, expect, it } from "vitest";
 import type { LocalModel } from "../ipc/models";
 import type { ChannelSnapshot, GatewayCandidate, GatewayStatus } from "../ipc/types";
-import { channelOf, channelOfModel, channelSummary, defaultChannelId, laneOf, localChannels, splitModelId, starved } from "./channels";
+import {
+  channelOf,
+  channelOfModel,
+  channelSummary,
+  channelsOfPlatform,
+  defaultChannelId,
+  defaultChannelOf,
+  laneOf,
+  localChannels,
+  splitModelId,
+  starved,
+} from "./channels";
 
 const candidate = (label: string, state: GatewayCandidate["state"]): GatewayCandidate =>
   ({ label, state, pinned: false, percentUsed: null, source: "grok", storedId: "id" }) as GatewayCandidate;
 
 const channel = (over: Partial<ChannelSnapshot>): ChannelSnapshot => ({
   id: "grok",
+  platform: "grok",
   label: "Grok Build",
   vendor: "xai",
+  members: [],
   ready: false,
   mediaReady: false,
   lane: { current: null, candidates: [], missing: [], available: [] },
@@ -67,9 +80,15 @@ describe("channelSummary", () => {
   });
 
   it("does not say bare claude-* goes to Kiro", () => {
-    const s = channelSummary(channel({ id: "kiro", label: "Kiro", chatModels: ["kiro-claude-sonnet-4.5"], imageModels: [], videoModels: [] }));
+    const s = channelSummary(channel({ id: "kiro", platform: "kiro", label: "Kiro", chatModels: ["kiro-claude-sonnet-4.5"], imageModels: [], videoModels: [] }));
     expect(s.text).toContain("kiro/");
     expect(s.text).not.toMatch(/(?<!kiro-)claude-\*/);
+  });
+
+  it("speaks about providers by platform, whatever the channel is called", () => {
+    const s = channelSummary(channel({ id: "team-a", platform: "provider", label: "A 组", chatModels: [], imageModels: [], videoModels: [] }));
+    expect(s.text).toContain("还没有供应商");
+    expect(s.text).toContain("team-a/");
   });
 });
 
@@ -78,7 +97,7 @@ describe("channelOfModel / defaultChannelId", () => {
     const status = {
       ...base,
       settings: { ...base.settings, defaultChannel: "chatgpt" },
-      channels: [channel({ id: "chatgpt", label: "ChatGPT", vendor: "openai", prefixes: ["chatgpt/", "codex/"] }), channel({})],
+      channels: [channel({ id: "chatgpt", platform: "chatgpt", label: "ChatGPT", vendor: "openai", prefixes: ["chatgpt/", "codex/"] }), channel({})],
     };
     const channels = localChannels(status, []);
     expect(defaultChannelId(status)).toBe("chatgpt");
@@ -93,7 +112,7 @@ describe("channelOfModel / defaultChannelId", () => {
     const status = {
       ...base,
       settings: { ...base.settings, defaultChannel: "zcode" },
-      channels: [channel({ id: "zcode", label: "ZCode", vendor: "zhipu", prefixes: ["zcode/", "glm/"] })],
+      channels: [channel({ id: "zcode", platform: "zcode", label: "ZCode", vendor: "zhipu", prefixes: ["zcode/", "glm/"] })],
     };
     const channels = localChannels(status, []);
     expect(defaultChannelId(status)).toBe("zcode");
@@ -108,8 +127,8 @@ describe("channelOfModel / defaultChannelId", () => {
       ...base,
       settings: { ...base.settings, defaultChannel: "provider" },
       channels: [
-        channel({ id: "qoder", label: "Qoder", vendor: "qoder", prefixes: ["qoder/", "qoder-cn/"], chatModels: [], imageModels: [], videoModels: [] }),
-        channel({ id: "provider", label: "供应商", vendor: "provider", prefixes: ["provider/"], chatModels: ["provider/deepseek-v4-pro"], imageModels: [], videoModels: [] }),
+        channel({ id: "qoder", platform: "qoder", label: "Qoder", vendor: "qoder", prefixes: ["qoder/", "qoder-cn/"], chatModels: [], imageModels: [], videoModels: [] }),
+        channel({ id: "provider", platform: "provider", label: "供应商", vendor: "provider", prefixes: ["provider/"], chatModels: ["provider/deepseek-v4-pro"], imageModels: [], videoModels: [] }),
       ],
     };
     const channels = localChannels(status);
@@ -126,6 +145,37 @@ describe("channelOfModel / defaultChannelId", () => {
     expect(channelSummary({ ...channels[2]!, isDefault: false }).text).toContain("还没有供应商");
   });
 
+  it("knows user-named channels and sends platform aliases to the first one", () => {
+    const status: GatewayStatus = {
+      ...base,
+      settings: { ...base.settings, defaultChannel: "claude-home" },
+      channels: [
+        channel({ id: "claude-work", platform: "claude", label: "工作", vendor: "anthropic", prefixes: ["claude-work/", "claude/"] }),
+        channel({ id: "claude-home", platform: "claude", label: "个人", vendor: "anthropic", prefixes: ["claude-home/"] }),
+      ],
+    };
+    const channels = localChannels(status, []);
+    expect(splitModelId("claude-home/claude-sonnet-5", channels)).toEqual({ channel: "claude-home", name: "claude-sonnet-5" });
+    expect(splitModelId("claude/claude-sonnet-5", channels).channel).toBe("claude-work");
+    expect(channelOfModel(channels, "claude/claude-sonnet-5")).toBe("claude-work");
+    expect(channelOfModel(channels, "claude-sonnet-5")).toBe("claude-home");
+    expect(channels.find((c) => c.id === "claude-home")?.isDefault).toBe(true);
+    expect(channels.find((c) => c.id === "claude-work")?.platform).toBe("claude");
+    expect(channelsOfPlatform(status, "claude").map((c) => c.id)).toEqual(["claude-work", "claude-home"]);
+  });
+
+  it("does not pretend a deleted default channel is still there", () => {
+    const status: GatewayStatus = {
+      ...base,
+      settings: { ...base.settings, defaultChannel: "claude-gone" },
+      channels: [channel({ id: "claude", platform: "claude", prefixes: ["claude/"] })],
+    };
+    const channels = localChannels(status, []);
+    expect(channels.some((c) => c.isDefault)).toBe(false);
+    expect(defaultChannelOf(status, channels)).toEqual({ id: "claude-gone", channel: null });
+    expect(defaultChannelId(status, channels)).toBe("cursor");
+  });
+
   it("does not dump bare catalog names onto Cursor", () => {
     const local: LocalModel[] = [
       { id: "cursor/claude-sonnet-5", vendor: "anthropic", vendorLabel: "Anthropic", series: "cursor/claude-sonnet-5", variant: "standard", aliases: [], note: null },
@@ -137,9 +187,44 @@ describe("channelOfModel / defaultChannelId", () => {
 });
 
 describe("laneOf / starved", () => {
-  it("returns an empty lane for an unknown channel", () => {
+  it("returns an empty lane for a platform without channels", () => {
     expect(laneOf(base, "grok").candidates).toEqual([]);
     expect(channelOf(null, "grok")).toBeNull();
+  });
+
+  it("merges every channel of a platform for the account cards", () => {
+    const status: GatewayStatus = {
+      ...base,
+      channels: [
+        channel({
+          id: "claude-work",
+          platform: "claude",
+          lane: {
+            current: "a@x",
+            candidates: [candidate("a@x", { kind: "current" }), candidate("b@x", { kind: "ready" })],
+            missing: [],
+            available: [{ label: "c@x", source: "claude", pinned: false, percentUsed: null }, { label: "d@x", source: "claude", pinned: false, percentUsed: null }],
+          },
+        }),
+        channel({
+          id: "claude-home",
+          platform: "claude",
+          lane: {
+            current: null,
+            candidates: [candidate("b@x", { kind: "exhausted", reason: "额度", retryInSecs: 60 }), candidate("c@x", { kind: "ready" })],
+            missing: ["gone@x"],
+            available: [{ label: "a@x", source: "claude", pinned: false, percentUsed: null }, { label: "d@x", source: "claude", pinned: false, percentUsed: null }],
+          },
+        }),
+        channel({ id: "grok" }),
+      ],
+    };
+    const lane = laneOf(status, "claude");
+    const states = Object.fromEntries(lane.candidates.map((c) => [c.label, c.state.kind]));
+    expect(states).toEqual({ "a@x": "current", "b@x": "exhausted", "c@x": "ready" });
+    expect(lane.current).toBe("a@x");
+    expect(lane.missing).toEqual(["gone@x"]);
+    expect(lane.available.map((a) => a.label)).toEqual(["d@x"]);
   });
 
   it("is starved only when running and no channel has a usable account", () => {
@@ -159,6 +244,7 @@ describe("laneOf / starved", () => {
 
     const home = channels.find((c) => c.id === "home-pc");
     expect(home?.kind).toBe("mesh");
+    expect(home?.platform).toBe("mesh");
     expect(home?.latencyMs).toBe(22);
     expect(home?.chatModels).toEqual(["home-pc/gpt-6.1-sol", "home-pc/grok-4.7"]);
 
@@ -171,4 +257,3 @@ describe("laneOf / starved", () => {
     expect(office?.latencyMs).toBe(0);
   });
 });
-

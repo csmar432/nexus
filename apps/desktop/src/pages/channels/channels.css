@@ -668,3 +668,233 @@
   font-weight: 500;
   color: var(--color-ink);
 }
+
+.chn-vendor .chn-prefix {
+  font-family: inherit;
+}
+
+/* ── 新建 / 编辑通道 ────────────────────────────────────────────────────── */
+
+.chn-editor-platform {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.chn-editor-platform-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+
+.chn-field-hint.is-bad {
+  color: var(--bad);
+}
+
+.chn-input.is-bad,
+.chn-input.is-bad:focus {
+  border-color: var(--bad);
+}
+
+.chn-input[readonly] {
+  background: var(--ti-wash);
+  color: var(--color-muted);
+}
+
+/* 前缀框后面跟一截淡淡的「/模型名」：让人一眼看出这一段是写在模型名前面的。 */
+.chn-slug {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chn-slug .chn-input {
+  flex: 1;
+}
+
+.chn-slug-tail {
+  flex: none;
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+.chn-field-note {
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--color-faint);
+}
+
+.chn-field-note .linkish {
+  margin-left: 6px;
+}
+
+.chn-field-note.is-warn {
+  color: var(--warn);
+}
+
+.chn-field-count {
+  margin-left: 8px;
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--color-faint);
+}
+
+.chn-picks-all {
+  display: inline-flex;
+  gap: 12px;
+  font-size: 11.5px;
+}
+
+/* 挑号列表：一行一个号，勾上的那行有一道很淡的底。超过八九个就在框里滚。 */
+.chn-picks {
+  max-height: 264px;
+  margin: 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+}
+
+.chn-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.chn-pick:hover {
+  background: var(--ti-wash);
+}
+
+.chn-pick.is-on {
+  background: var(--accent-soft);
+}
+
+.chn-pick input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.chn-pick-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--color-ink);
+}
+
+.chn-pick-also {
+  flex: none;
+  max-width: 160px;
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.chn-pick-state {
+  flex: none;
+  font-size: 11.5px;
+}
+
+.chn-pick-state.is-ok {
+  color: var(--ok);
+}
+
+.chn-pick-state.is-warn {
+  color: var(--warn);
+}
+
+.chn-pick-state.is-muted {
+  color: var(--color-faint);
+}
+
+.chn-pick-state.is-bad {
+  color: var(--bad);
+}
+
+.chn-picks-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px;
+  border: 1px dashed var(--color-line);
+  border-radius: 10px;
+  font-size: 12.5px;
+  color: var(--color-muted);
+}
+
+.chn-confirm-list {
+  margin: 0;
+  padding-left: 18px;
+  line-height: 1.7;
+}
+
+/* 卡片右上角的「编辑」：和「设为默认」一样，平时藏着，指到卡片上才浮出来。 */
+.chn-card-edit {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-faint);
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 0.14s ease,
+    background 0.12s ease,
+    color 0.12s ease,
+    box-shadow 0.12s ease;
+}
+
+.chn-card:hover .chn-card-edit,
+.chn-card-edit:focus-visible {
+  opacity: 1;
+}
+
+.chn-card-edit:hover {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+/* 默认通道不在了：一条琥珀色的提示，不弹窗、不挡路。 */
+.chn-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid var(--color-line);
+  border-left: 3px solid var(--warn);
+  border-radius: 10px;
+  background: var(--color-surface);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--color-ink-2);
+}
+
+.chn-banner > svg {
+  flex: none;
+  color: var(--warn);
+}
+
+.chn-banner .grow {
+  flex: 1;
+}
+
+/* 接着 Mesh 设备、却还没有自己的通道：空态挤在网格下面，不占满一屏。 */
+.chn-empty.is-inline {
+  padding: 36px 24px;
+  border: 1px dashed var(--color-line);
+  border-radius: 12px;
+}

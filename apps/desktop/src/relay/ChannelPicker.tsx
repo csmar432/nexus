@@ -18,7 +18,10 @@ import { VendorLogo } from "./VendorLogo";
 
 type ToneKey = "live" | "uneven" | "down" | "none" | "off";
 
-/** 通道卡上的标。供应商画钥匙，Mesh 画网络节点。 */
+/**
+ * 通道卡上的标。供应商画钥匙，Mesh 画网络节点。按**平台**画：用户建的通道 id 随用户起
+ * （`claude-work`），平台才说明它是谁家的。
+ */
 export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
   if (id === "provider") return <Icon name="key" size={size} />;
   if (id === "mesh") return <Icon name="mesh" size={size} />;
@@ -118,7 +121,7 @@ function localCard(ch: LocalChannel, gateway: GatewayStatus | null, peer?: MeshP
     return { statusText: total > 0 ? `${total} 账号` : "未开启", tone: "off", aside };
   }
   if (total === 0) {
-    return { statusText: ch.id === "mesh" ? "未连接" : "未添加", tone: ch.isDefault ? "uneven" : "none", aside };
+    return { statusText: ch.platform === "mesh" ? "未连接" : "未挑号", tone: ch.isDefault ? "uneven" : "none", aside };
   }
   if (usable === 0) {
     return { statusText: `${total} 个不可用`, tone: "down", aside };
@@ -203,7 +206,7 @@ export function ChannelSelect({
         <div className="cselect-left">
           {current ? (
             <span className="cselect-logo">
-              <ChannelLogo id={current.id} size={15} />
+              <ChannelLogo id={current.platform} size={15} />
             </span>
           ) : null}
           <span className="cselect-title">{current?.label ?? "选择通道"}</span>
@@ -247,7 +250,7 @@ export function ChannelSelect({
                   >
                     <div className="cselect-opt-left">
                       <span className="cselect-logo">
-                        <ChannelLogo id={ch.id} size={14} />
+                        <ChannelLogo id={ch.platform} size={14} />
                       </span>
                       <span className="truncate">{ch.label}</span>
                       {ch.isDefault ? <span className="pill tiny">默认</span> : null}
@@ -284,7 +287,7 @@ export function ChannelSelect({
                   >
                     <div className="cselect-opt-left">
                       <span className="cselect-logo">
-                        <ChannelLogo id={ch.id} size={14} />
+                        <ChannelLogo id={ch.platform} size={14} />
                       </span>
                       <span className="truncate">{ch.label}</span>
                       <span className="pill pill-session tiny" style={{ color: "var(--accent)" }}>
@@ -356,7 +359,7 @@ export function ChannelPicker({
             </button>
           ) : onManageLocal && gateway && !ch.unavailableReason && total === 0 && !isPeer ? (
             <button type="button" className="btn btn-sm btn-quiet" onClick={(e) => { e.stopPropagation(); onManageLocal(ch.id); }}>
-              {ch.id === "provider" ? "添加" : ch.id === "mesh" ? "连接节点" : "添加号"}
+              {ch.platform === "provider" ? "添加" : ch.platform === "mesh" ? "连接节点" : "添加号"}
             </button>
           ) : null;
         const isSelected = Boolean(
@@ -366,7 +369,7 @@ export function ChannelPicker({
         return (
           <ChannelCard
             key={ch.id}
-            logo={<ChannelLogo id={ch.id} />}
+            logo={<ChannelLogo id={ch.platform} />}
             name={ch.label}
             pill={ch.isDefault ? "默认" : isPeer ? "Mesh 远端" : undefined}
             statusText={c.statusText}

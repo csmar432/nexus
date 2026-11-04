@@ -126,6 +126,8 @@ export function ProviderDrawer({
       <div className="dr-body">
         {/* 网关调度状态 */}
         <GatewayLane
+          platform="provider"
+          accountId={p.id}
           enabled={p.enabled}
           current={isCurrent}
           k="网关路由"

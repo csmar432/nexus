@@ -161,8 +161,14 @@ impl RelayLane {
     fn merged_candidates(&self) -> Vec<(Arc<dyn Source>, Candidate)> {
         self.all_candidates()
             .into_iter()
-            .filter(|(_, c)| self.roster.contains(&c.label))
+            .filter(|(_, c)| self.roster.admits(c))
             .collect()
+    }
+
+    /// 此刻队里有没有一个拿得出凭证的号。通道的「能不能接」就是这一句：
+    /// 平台别的通道里有号，不代表这一条有。
+    pub fn has_candidates(&self) -> bool {
+        !self.merged_candidates().is_empty()
     }
 
     fn block_for(
@@ -238,17 +244,12 @@ impl RelayLane {
 
     pub fn snapshot(&self) -> LaneSnapshot {
         let all = self.all_candidates();
-        let (cands, spare): (Vec<_>, Vec<_>) = all
-            .into_iter()
-            .partition(|(_, c)| self.roster.contains(&c.label));
+        let (cands, spare): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|(_, c)| self.roster.admits(c));
         // 名单里有、但此刻没有任何来源给出凭证的：退出了登录、丢了 refresh_token、被从号池删了。
         // 它们仍然要出现在界面上——用户明明加过，列表却短了一行，那比一个「不可用」标签吓人。
-        let missing: Vec<String> = self
-            .roster
-            .list()
-            .into_iter()
-            .filter(|m| !cands.iter().any(|(_, c)| c.label == *m))
-            .collect();
+        let present: Vec<&Candidate> = cands.iter().map(|(_, c)| c).collect();
+        let missing: Vec<String> = self.roster.missing(&present);
         let available = spare
             .iter()
             .map(|(src, c)| AvailableView {
@@ -326,6 +327,23 @@ fn no_account_error(
     if cands.is_empty() {
         // 两种「一个号都没有」要分开说：名单是空的，和名单里的号此刻都拿不到凭证，
         // 用户要做的事完全不同。
+        if roster.is_bound() {
+            if roster.is_empty() {
+                return UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    503,
+                    "这条通道里还没有账号：在「通道」页编辑它，把要用的号加进来",
+                );
+            }
+            return UpstreamError::new(
+                UpstreamKind::Upstream,
+                503,
+                format!(
+                    "这条通道里的 {} 个号此刻都用不了：已暂停、要重新登录，或者已经删掉了。到「账号」页把它们恢复，或在「通道」页换几个号进来",
+                    roster.list().len()
+                ),
+            );
+        }
         if roster.is_open() {
             return UpstreamError::new(
                 UpstreamKind::Upstream,
@@ -727,6 +745,48 @@ mod tests {
             ),
             "加回来是干净状态"
         );
+    }
+
+    #[tokio::test]
+    async fn a_channel_lane_only_relays_its_own_members() {
+        use crate::lane::roster::{ChannelMembers, Member};
+        let src = FakeSource::new("claude", &["a@x.com", "b@x.com", "c@x.com"]);
+        for (i, c) in src.candidates.lock().unwrap().iter_mut().enumerate() {
+            c.kind = CandidateKind::Subscription {
+                channel: "claude",
+                id: format!("acc-{i}"),
+            };
+        }
+        let members = Arc::new(ChannelMembers::new(vec![
+            Member {
+                id: "acc-1".into(),
+                label: "b@x.com".into(),
+            },
+            Member {
+                id: "acc-9".into(),
+                label: "Gone@x.com".into(),
+            },
+        ]));
+        let lane = RelayLane::new(vec![src], Arc::new(Roster::bound(members.clone())));
+        assert!(lane.has_candidates());
+        assert_eq!(lane.acquire("m").await.unwrap().label, "b@x.com");
+        let snap = lane.snapshot();
+        assert_eq!(snap.candidates.len(), 1);
+        assert_eq!(snap.missing, vec!["gone@x.com".to_string()]);
+        let avail: Vec<&str> = snap.available.iter().map(|a| a.label.as_str()).collect();
+        assert_eq!(avail, vec!["a@x.com", "c@x.com"], "平台里别的号列成可添加");
+
+        members.replace(vec![]);
+        assert!(!lane.has_candidates());
+        let e = lane.acquire("m").await.unwrap_err();
+        assert_eq!(e.status, 503);
+        assert!(e.message.contains("还没有账号"), "{}", e.message);
+        members.replace(vec![Member {
+            id: "acc-9".into(),
+            label: "gone@x.com".into(),
+        }]);
+        let e = lane.acquire("m").await.unwrap_err();
+        assert!(e.message.contains("1 个号此刻都用不了"), "{}", e.message);
     }
 
     #[tokio::test]

@@ -1,22 +1,33 @@
 //! 通道（Channel）：网关里「一种号源」的实体。
 //!
 //! ```text
-//! Channel = id + 前缀集合 + 一队号 (Lane) + 一个后端 (Upstream) + 门禁 (ChannelGate)
-//! ChannelRegistry = 若干通道 + 用户指定的默认通道
+//! Channel = id + 平台 + 前缀集合 + 一队号 (Lane) + 一个后端 (Upstream) + 门禁 (ChannelGate)
+//! ChannelRegistry = 若干通道 + 墓碑 + 用户指定的默认通道
 //! ```
 //!
+//! 除了 Cursor（结构上的底）和 Mesh，通道都是**用户建的**：选一个平台、起一个前缀、挑几个号
+//! （`channel_store`）。同一个平台可以建好几条，`id` 就是前缀里那一段（`claude-work/…`）。
+//! 平台自己的前缀和别名（`claude/` `codex/` `xai/` …）落到这个平台排在最前的那条通道。
+//!
 //! 选路只有两条，对聊天 / 生图 / 生视频一致，不按模型名猜该走谁：
-//! 1. 显式前缀（`chatgpt/` `grok/` `kiro/` `cursor/` `zcode/` `qoder/` `claude/`）→ 强制该通道，不看它有没有号；
+//! 1. 显式前缀 → 强制该通道，不看它有没有号；
 //! 2. 裸名或空模型 → 用户设的默认通道。空模型再填该通道此刻目录里的第一个。
 //!
-//! 对外目录的主键是 `{通道}/{模型}`（`cursor/claude-opus-5`）。裸名还能打进来，是因为
+//! 前缀对上的通道不存在（这个平台还没建通道、通道被删了、默认通道被删了）时落到**墓碑**：
+//! 明确拒绝并说清楚怎么办，绝不悄悄改投另一条要花钱的通道。
+//!
+//! 对外目录的主键是 `{通道}/{模型}`（`claude-work/claude-sonnet-5`）。裸名还能打进来，是因为
 //! 用户把某条通道设成默认之后，客户端可以继续写短名字。
 
-use crate::lane::Lane;
-use crate::upstream::Upstream;
+use crate::error::{UpstreamError, UpstreamKind};
+use crate::lane::{BoxFuture, Credential, Lane, Outcome};
+use crate::normalized::{ChatRequest, Completion};
+use crate::upstream::{DeltaSink, Upstream};
 use serde::Serialize;
-use std::sync::{Arc, RwLock};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+/// 通道 id。内置的几个是常量；用户建的通道 id 来自通道表，经 [`intern`] 变成 `'static`。
 pub type ChannelId = &'static str;
 
 pub const CURSOR: ChannelId = "cursor";
@@ -40,7 +51,10 @@ pub const PROVIDER: ChannelId = "provider";
 /// Nexus Mesh 去中心化共享网络（`mesh/`）。
 pub const MESH: ChannelId = "mesh";
 
-/// 规范通道 id。别名（`codex/` `xai/` `agy/` `google/`）只在请求前缀里认，不进这一张表。
+/// 内置的平台 / 通道 id（含几个写法上的别名：`glm` → `zcode`）。
+///
+/// 用户建的通道 id 不在这张表里——认它们要问 [`ChannelRegistry::canonical_id`]。
+/// 别名前缀（`codex/` `xai/` `agy/` `google/`）只在请求前缀里认，不进这一张表。
 pub fn parse_id(id: &str) -> Option<ChannelId> {
     match id.trim().to_ascii_lowercase().as_str() {
         "cursor" => Some(CURSOR),
@@ -138,6 +152,9 @@ impl ChannelGate for OpenGate {
 
 pub struct Channel {
     pub id: ChannelId,
+    /// 号和后端来自哪个平台（`claude` / `chatgpt` / `provider` …）。内置通道的平台就是自己的 id；
+    /// 用户建的通道 id 随用户起，平台才说明它是什么。
+    pub platform: &'static str,
     /// 给人看的名字（状态快照、日志）。
     pub label: &'static str,
     /// `/v1/models` 的 `owned_by`。
@@ -211,6 +228,7 @@ fn cursor_channel_with_gate(
 ) -> Channel {
     Channel {
         id: CURSOR,
+        platform: CURSOR,
         label: "Cursor",
         vendor: "cursor",
         prefixes: &["cursor/"],
@@ -220,6 +238,144 @@ fn cursor_channel_with_gate(
         passthrough: false,
     }
 }
+
+// ---------- 用户建的通道：把运行时的名字变成 `'static` ----------
+
+/// 把一个运行时的字符串变成 `&'static str`，同样的内容只留一份。
+///
+/// 通道的 id / 名字 / 前缀在整个网关里都是 `&'static str`（选路、账本、快照、日志到处在用）。
+/// 用户建的通道名字来自通道表，建 / 改 / 删都是用户亲手点的、一辈子几十次，所以按内容去重后
+/// 留在进程里的总量就是「用过的不同名字」那几十个短串——比把 `'static` 改成 `Arc<str>`
+/// 让半个 crate 跟着改动划算。
+pub fn intern(s: &str) -> &'static str {
+    static POOL: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut pool = POOL
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .expect("intern pool");
+    if let Some(hit) = pool.get(s).copied() {
+        return hit;
+    }
+    let leaked: &'static str = Box::leak(s.to_string().into_boxed_str());
+    pool.insert(leaked);
+    leaked
+}
+
+/// 同 [`intern`]，给一整组前缀用。
+pub fn intern_prefixes(list: &[String]) -> &'static [&'static str] {
+    static POOL: OnceLock<Mutex<HashMap<Vec<String>, &'static [&'static str]>>> = OnceLock::new();
+    let key: Vec<String> = list.to_vec();
+    let mut pool = POOL
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .expect("intern prefixes");
+    if let Some(hit) = pool.get(&key).copied() {
+        return hit;
+    }
+    let items: Vec<&'static str> = list.iter().map(|s| intern(s)).collect();
+    let leaked: &'static [&'static str] = Box::leak(items.into_boxed_slice());
+    pool.insert(key, leaked);
+    leaked
+}
+
+// ---------- 墓碑：前缀还认得，但这条通道不在了 ----------
+
+/// 一块墓碑：占住一组前缀，任何请求都明确拒绝。三种来路——
+///
+/// - 这个平台还没建通道：`kiro/…` 不能落到默认通道上去，得说「先建一条 Kiro 通道」；
+/// - 通道被删了：客户端配置里还写着 `claude-work/…`，同理；
+/// - 默认通道被删了：裸名不能随便找一条别的通道接。
+///
+/// 墓碑不进快照、不进目录，只在选路时出现。
+pub fn tombstone_channel(
+    id: &str,
+    platform: &str,
+    label: &str,
+    prefixes: &'static [&'static str],
+    reason: &str,
+) -> Channel {
+    let reason = intern(reason);
+    Channel {
+        id: intern(id),
+        platform: intern(platform),
+        label: intern(label),
+        vendor: "nexus",
+        prefixes,
+        lane: Arc::new(RefusingLane { reason }),
+        upstream: Arc::new(RefusingUpstream { reason }),
+        gate: Arc::new(TombstoneGate { reason }),
+        passthrough: false,
+    }
+}
+
+struct TombstoneGate {
+    reason: &'static str,
+}
+
+impl ChannelGate for TombstoneGate {
+    fn ready(&self) -> bool {
+        false
+    }
+
+    fn owns(&self, _cap: Capability, _base_model: &str) -> bool {
+        false
+    }
+
+    fn models(&self, _cap: Capability) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn media_ready(&self) -> bool {
+        false
+    }
+
+    fn unavailable_reason(&self) -> Option<&'static str> {
+        Some(self.reason)
+    }
+}
+
+/// 生图 / 生视频的路径不问门禁的停用原因（Cursor 的生图在对话停用之后仍然能用），
+/// 所以墓碑的号队自己也得拒绝。
+struct RefusingLane {
+    reason: &'static str,
+}
+
+impl Lane for RefusingLane {
+    fn acquire<'a>(&'a self, _model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        let reason = self.reason;
+        Box::pin(async move { Err(UpstreamError::new(UpstreamKind::Upstream, 503, reason)) })
+    }
+
+    fn acquire_label<'a>(
+        &'a self,
+        _label: &'a str,
+    ) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        let reason = self.reason;
+        Box::pin(async move { Err(UpstreamError::new(UpstreamKind::Upstream, 503, reason)) })
+    }
+
+    fn report(&self, _credential: &Credential, _model: &str, _outcome: Outcome<'_>) {}
+}
+
+struct RefusingUpstream {
+    reason: &'static str,
+}
+
+impl Upstream for RefusingUpstream {
+    fn stream<'a>(
+        &'a self,
+        _credential: &'a Credential,
+        _request: &'a ChatRequest,
+        _on_delta: DeltaSink<'a>,
+    ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
+        let reason = self.reason;
+        Box::pin(async move { Err(UpstreamError::new(UpstreamKind::Upstream, 503, reason)) })
+    }
+}
+
+/// 默认通道不存在（被删了，或设置里写的是一条从没建过的）时，裸名落到这里。
+pub const MISSING_DEFAULT_REASON: &str =
+    "默认通道已经不在了：在「通道」页把一条通道设为默认，或在模型名前写上通道前缀（例如 claude/…）。";
 
 /// 一次选路的结果。
 pub struct Resolved<'a> {
@@ -232,6 +388,10 @@ pub struct Resolved<'a> {
 
 pub struct ChannelRegistry {
     channels: Vec<Channel>,
+    /// 墓碑：只在选路时按前缀认，不进 `get` / `iter` / 快照。
+    fallbacks: Vec<Channel>,
+    /// 默认通道不存在时裸名落到这里。
+    missing_default: Channel,
     /// 用户指定的默认通道。和注册表分开一把锁，改设置不用重建通道、也不用重启网关。
     default_id: Arc<RwLock<String>>,
 }
@@ -241,6 +401,14 @@ impl ChannelRegistry {
     pub fn new(cursor: Channel) -> Self {
         Self {
             channels: vec![cursor],
+            fallbacks: Vec::new(),
+            missing_default: tombstone_channel(
+                "default",
+                "default",
+                "默认通道",
+                &[],
+                MISSING_DEFAULT_REASON,
+            ),
             default_id: Arc::new(RwLock::new(CURSOR.to_string())),
         }
     }
@@ -261,24 +429,57 @@ impl ChannelRegistry {
         self
     }
 
+    /// 加一块墓碑（见 [`tombstone_channel`]）。前缀和真通道撞了的不加：真通道优先。
+    pub fn with_fallback(mut self, tombstone: Channel) -> Self {
+        let clash = |p: &str| {
+            self.channels
+                .iter()
+                .chain(self.fallbacks.iter())
+                .any(|c| c.prefixes.iter().any(|q| q.eq_ignore_ascii_case(p)))
+        };
+        let prefixes: Vec<String> = tombstone
+            .prefixes
+            .iter()
+            .filter(|p| !clash(p))
+            .map(|p| p.to_string())
+            .collect();
+        if prefixes.is_empty() {
+            return self;
+        }
+        let tombstone = Channel {
+            prefixes: intern_prefixes(&prefixes),
+            ..tombstone
+        };
+        self.fallbacks.push(tombstone);
+        self
+    }
+
     pub fn default_id(&self) -> String {
         self.default_id.read().expect("default channel").clone()
     }
 
-    pub fn set_default(&self, id: &str) -> Result<(), String> {
-        let Some(parsed) = parse_id(id) else {
-            return Err(format!("默认通道只能是 {KNOWN_IDS}，给的是 {id}"));
-        };
-        if self.get(parsed).is_none() {
-            return Err(format!("没有这条通道：{parsed}"));
+    /// 把一个用户给的名字认成这张表里的通道 id：先按原样比，再按平台别名（`glm` → `zcode`）比。
+    pub fn canonical_id(&self, id: &str) -> Option<ChannelId> {
+        let raw = id.trim().to_ascii_lowercase();
+        if let Some(ch) = self.get(&raw) {
+            return Some(ch.id);
         }
-        *self.default_id.write().expect("default channel") = parsed.to_string();
+        parse_id(&raw)
+            .and_then(|alias| self.get(alias))
+            .map(|ch| ch.id)
+    }
+
+    pub fn set_default(&self, id: &str) -> Result<(), String> {
+        let Some(found) = self.canonical_id(id) else {
+            return Err(format!("没有这条通道：{}", id.trim()));
+        };
+        *self.default_id.write().expect("default channel") = found.to_string();
         Ok(())
     }
 
     pub fn default_channel(&self) -> &Channel {
         let id = self.default_id();
-        self.get(&id).unwrap_or(&self.channels[0])
+        self.get(&id).unwrap_or(&self.missing_default)
     }
 
     pub fn get(&self, id: &str) -> Option<&Channel> {
@@ -289,14 +490,28 @@ impl ChannelRegistry {
         self.channels.iter()
     }
 
-    /// 订阅通道（Cursor 之外的）。
+    /// Cursor 之外的通道（用户建的、Mesh）。墓碑不在里面。
     pub fn extras(&self) -> impl Iterator<Item = &Channel> {
         self.channels.iter().skip(1)
     }
 
+    /// 这个平台排在最前的那条通道：平台自己的前缀和别名落到它。
+    pub fn first_of_platform(&self, platform: &str) -> Option<&Channel> {
+        self.channels.iter().find(|c| c.platform == platform)
+    }
+
+    /// `head/…` 这样写的模型名有没有通道（或墓碑）认领。给「这是不是通道前缀」类的判断用。
+    pub fn claims_prefix(&self, head: &str) -> bool {
+        let p = format!("{}/", head.trim());
+        self.channels
+            .iter()
+            .chain(self.fallbacks.iter())
+            .any(|c| c.prefixes.iter().any(|q| q.eq_ignore_ascii_case(&p)))
+    }
+
     pub fn resolve(&self, model: &str, cap: Capability) -> Resolved<'_> {
         let model = model.trim();
-        for ch in &self.channels {
+        for ch in self.channels.iter().chain(self.fallbacks.iter()) {
             if let Some(rest) = ch.strip_prefix(model) {
                 let base = if rest.trim().is_empty() {
                     fallback_model(ch, cap)
@@ -350,6 +565,35 @@ impl ChannelRegistry {
             base_model: base,
             forced: false,
         }
+    }
+}
+
+/// 网关正在用的那张通道表。
+///
+/// 用户建 / 删通道时整张换掉：在途的请求手里拿着旧表跑完，下一发照新表走，网关不用重启、
+/// 端口不用重绑（重绑可能被别的程序抢走端口，客户端里抄过的地址就失效了）。
+/// 号队是跨表共享的 `Arc`，换表不丢「当前号 / 冷却」这些接力状态。
+#[derive(Clone)]
+pub struct Channels(Arc<RwLock<Arc<ChannelRegistry>>>);
+
+impl Channels {
+    pub fn new(registry: ChannelRegistry) -> Self {
+        Self(Arc::new(RwLock::new(Arc::new(registry))))
+    }
+
+    /// 此刻这张表。拿到的是一份快照：之后换表不影响它。
+    pub fn load(&self) -> Arc<ChannelRegistry> {
+        self.0.read().expect("channel registry").clone()
+    }
+
+    pub fn store(&self, registry: ChannelRegistry) {
+        *self.0.write().expect("channel registry") = Arc::new(registry);
+    }
+}
+
+impl From<ChannelRegistry> for Channels {
+    fn from(registry: ChannelRegistry) -> Self {
+        Self::new(registry)
     }
 }
 
@@ -438,6 +682,7 @@ mod tests {
     ) -> Channel {
         Channel {
             id,
+            platform: id,
             label: id,
             vendor: id,
             prefixes,
@@ -540,6 +785,122 @@ mod tests {
                 .id,
             CURSOR
         );
+    }
+
+    fn user_channel(id: &str, platform: &'static str, prefixes: &[&str]) -> Channel {
+        let prefixes: Vec<String> = prefixes.iter().map(|p| p.to_string()).collect();
+        Channel {
+            id: intern(id),
+            platform,
+            label: intern(id),
+            vendor: platform,
+            prefixes: intern_prefixes(&prefixes),
+            lane: lane(),
+            upstream: Arc::new(CursorUpstream::new(Default::default())),
+            gate: Arc::new(OpenGate),
+            passthrough: false,
+        }
+    }
+
+    #[test]
+    fn user_channels_route_by_their_own_prefix_and_platform_aliases_go_to_the_first() {
+        let r = ChannelRegistry::new(channel(CURSOR, &["cursor/"], Arc::new(OpenGate)))
+            .with(user_channel(
+                "claude-work",
+                CLAUDE,
+                &["claude-work/", "claude/"],
+            ))
+            .with(user_channel("claude-home", CLAUDE, &["claude-home/"]))
+            .with_fallback(tombstone_channel(
+                KIRO,
+                KIRO,
+                "Kiro",
+                &["kiro/"],
+                "还没有 Kiro 通道",
+            ));
+        let got = r.resolve("claude-home/claude-sonnet-5", Capability::Chat);
+        assert_eq!(got.channel.id, "claude-home");
+        assert_eq!(got.base_model, "claude-sonnet-5");
+        assert_eq!(
+            r.resolve("claude/claude-sonnet-5", Capability::Chat)
+                .channel
+                .id,
+            "claude-work",
+            "平台前缀落到排在最前的那条"
+        );
+        assert_eq!(r.first_of_platform(CLAUDE).unwrap().id, "claude-work");
+        assert!(r.first_of_platform(KIRO).is_none(), "墓碑不算通道");
+
+        let dead = r.resolve("kiro/claude-sonnet-4.5", Capability::Chat);
+        assert_eq!(
+            dead.channel.gate.unavailable_reason(),
+            Some("还没有 Kiro 通道")
+        );
+        assert!(dead.forced, "前缀认得，不落到默认通道");
+        assert!(r.get(KIRO).is_none(), "墓碑不进 get");
+        assert!(r.claims_prefix("kiro"));
+        assert!(r.claims_prefix("Claude-Work"));
+        assert!(!r.claims_prefix("openrouter"));
+        assert_eq!(r.extras().count(), 2);
+    }
+
+    #[test]
+    fn a_tombstone_never_shadows_a_real_channel() {
+        let r = ChannelRegistry::new(channel(CURSOR, &["cursor/"], Arc::new(OpenGate)))
+            .with(user_channel("kiro", KIRO, &["kiro/"]))
+            .with_fallback(tombstone_channel(KIRO, KIRO, "Kiro", &["kiro/"], "gone"));
+        assert_eq!(r.resolve("kiro/x", Capability::Chat).channel.id, "kiro");
+        assert!(r
+            .resolve("kiro/x", Capability::Chat)
+            .channel
+            .gate
+            .unavailable_reason()
+            .is_none());
+    }
+
+    #[test]
+    fn a_missing_default_refuses_bare_names_instead_of_picking_another_channel() {
+        let r = ChannelRegistry::new(channel(CURSOR, &["cursor/"], Arc::new(OpenGate)))
+            .with(user_channel("claude", CLAUDE, &["claude/"]))
+            .with(channel(PROVIDER, &["provider/"], Arc::new(BareClaimGate)));
+        *r.default_id.write().unwrap() = "claude-deleted".into();
+        let got = r.resolve("m", Capability::Chat);
+        assert_eq!(
+            got.channel.gate.unavailable_reason(),
+            Some(MISSING_DEFAULT_REASON)
+        );
+        assert!(!got.forced);
+        assert!(r.set_default("nope").is_err());
+        r.set_default(" Claude ").unwrap();
+        assert_eq!(r.default_id(), "claude");
+        assert_eq!(
+            r.resolve("m", Capability::Chat).channel.id,
+            PROVIDER,
+            "默认通道可用时供应商照旧认领裸名"
+        );
+    }
+
+    #[test]
+    fn the_shared_slot_swaps_whole_tables() {
+        let slot = Channels::new(registry(true, false));
+        let before = slot.load();
+        slot.store(
+            ChannelRegistry::new(channel(CURSOR, &["cursor/"], Arc::new(OpenGate)))
+                .with(user_channel("claude", CLAUDE, &["claude/"])),
+        );
+        assert!(before.get(GROK).is_some(), "手里的旧表不受影响");
+        assert!(slot.load().get(GROK).is_none());
+        assert!(slot.load().get("claude").is_some());
+    }
+
+    #[test]
+    fn interning_returns_the_same_slice_for_the_same_text() {
+        let a = intern(&String::from("claude-work"));
+        let b = intern("claude-work");
+        assert!(std::ptr::eq(a, b));
+        let p = intern_prefixes(&["x/".to_string()]);
+        let q = intern_prefixes(&["x/".to_string()]);
+        assert!(std::ptr::eq(p, q));
     }
 
     #[test]

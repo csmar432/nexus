@@ -27,8 +27,8 @@ use std::time::{Duration, Instant, SystemTime};
 pub enum CandidateKind {
     CursorLogin,
     Stored(AccountId),
-    /// 订阅通道（ChatGPT / Grok / Kiro …）里的账号。走各自的 lane 与后端，不和 Cursor 的号混队。
-    /// `channel` 是通道 id，`id` 是该平台账号表里的主键。
+    /// 订阅平台（ChatGPT / Grok / Kiro …）里的账号。走各自的 lane 与后端，不和 Cursor 的号混队。
+    /// `channel` 是**平台** id（同一个平台可以有好几条用户建的通道），`id` 是该平台账号表里的主键。
     Subscription {
         channel: &'static str,
         id: String,
@@ -345,10 +345,12 @@ impl Source for StoredAccountsSource {
 ///
 /// 机器码这里没有意义——这些协议的设备标识要么在请求体里、要么根本没有；一律按账号派生。
 pub trait SubscriptionAccounts: Send + Sync {
-    /// 通道 id（`chatgpt` / `grok` / `kiro`）。
+    /// 平台 id（`chatgpt` / `grok` / `kiro`）。
     fn channel(&self) -> &'static str;
     /// 此刻能进队的号：开着、有凭证、没被判失效。`label` 给人看也当键；`id` 是账号表主键。
     fn candidates(&self) -> Vec<SubscriptionCandidate>;
+    /// 这个平台的全部账号，不论开关和状态。建通道、往通道里挑号时列的是这一份。
+    fn accounts(&self) -> Vec<PlatformAccount>;
     /// 拿一份能用的 access token（可能联网续期）。
     fn access_token<'a>(
         &'a self,
@@ -363,6 +365,15 @@ pub struct SubscriptionCandidate {
     pub id: String,
     pub label: String,
     pub quota: QuotaHint,
+}
+
+/// 平台账号表里的一行，只留通道要的那几样。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlatformAccount {
+    pub id: String,
+    pub label: String,
+    /// 账号自己的开关。关掉 = 暂停：它在哪条通道里都不接请求，但不会被移出通道。
+    pub enabled: bool,
 }
 
 pub struct SubscriptionSource {

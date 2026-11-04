@@ -119,6 +119,9 @@ pub fn claude_remove(state: State<'_, AppState>, id: String) -> Result<()> {
         .find(|a| a.id == id)
         .map(|a| a.label);
     state.claude.remove(&id)?;
+    state
+        .gateway
+        .forget_account("claude", id.as_str(), label.as_deref().unwrap_or(""));
     activity::info(&state.db, "claude", label.as_deref(), "已删除 Claude 账号");
     Ok(())
 }
@@ -129,9 +132,13 @@ pub fn claude_set_enabled(
     id: String,
     enabled: bool,
 ) -> Result<ClaudeAccount> {
-    state
+    let account = state
         .claude
-        .set_enabled(&ClaudeAccountId::from_raw(id), enabled)
+        .set_enabled(&ClaudeAccountId::from_raw(id), enabled)?;
+    if !enabled {
+        state.gateway.platform_forget("claude", &account.label);
+    }
+    Ok(account)
 }
 
 #[tauri::command(async)]

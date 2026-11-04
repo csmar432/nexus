@@ -19,7 +19,7 @@ async fn main() {
         Arc::new(CursorUpstream::new(StreamConfig::default())),
     );
     let gateway = Arc::new(Gateway {
-        channels: ChannelRegistry::new(cursor),
+        channels: ChannelRegistry::new(cursor).into(),
         api_key: None,
         ledger: None,
         media_jobs: None,

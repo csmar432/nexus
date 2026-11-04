@@ -88,13 +88,26 @@ fn shared_models(cfg: &MeshConfig) -> Vec<String> {
     out
 }
 
-/// 由模型名推断该走哪条通道。对端只共享了一条通道时就是它；否则按模型名归类，
-/// 归到的通道不在对端共享的范围内时退回它的第一条通道（让对端给出清楚的拒绝原因）。
+/// 由模型名推断该走哪条通道。
+///
+/// 1. 模型名带着对端某条通道的前缀（`claude-work/claude-sonnet-5`）：就是那条；
+/// 2. 对端只共享了一条通道：就是它；
+/// 3. 按模型名归到平台：对端有一条 id 就叫这个平台的通道就用它，没有就用 id 以平台名开头的那条
+///    （通道是用户自己建的，`claude-work` 也是一条 Claude 通道）；
+/// 4. 都对不上就退回对端的第一条通道，让对端给出清楚的拒绝原因。
 pub fn guess_channel(shared_channels: &[String], model: &str) -> String {
+    let m = model.to_ascii_lowercase();
+    if let Some((head, _)) = m.split_once('/') {
+        if let Some(hit) = shared_channels
+            .iter()
+            .find(|s| s.eq_ignore_ascii_case(head))
+        {
+            return hit.clone();
+        }
+    }
     if shared_channels.len() == 1 {
         return shared_channels[0].clone();
     }
-    let m = model.to_ascii_lowercase();
     let by_name = if m.contains("kiro") {
         Some("kiro")
     } else if m.contains("claude") {
@@ -113,15 +126,22 @@ pub fn guess_channel(shared_channels: &[String], model: &str) -> String {
     } else {
         None
     };
-    match by_name {
-        Some(c) if shared_channels.is_empty() || shared_channels.iter().any(|s| s == c) => {
-            c.to_string()
+    if let Some(c) = by_name {
+        if shared_channels.is_empty() || shared_channels.iter().any(|s| s == c) {
+            return c.to_string();
         }
-        _ => shared_channels
-            .first()
-            .cloned()
-            .unwrap_or_else(|| by_name.unwrap_or("claude").to_string()),
+        let family = format!("{c}-");
+        if let Some(hit) = shared_channels
+            .iter()
+            .find(|s| s.to_ascii_lowercase().starts_with(&family))
+        {
+            return hit.clone();
+        }
     }
+    shared_channels
+        .first()
+        .cloned()
+        .unwrap_or_else(|| by_name.unwrap_or("claude").to_string())
 }
 
 /// 严格校验来自外部的通道与模型是否在本地开放共享配置中。
@@ -1129,6 +1149,15 @@ mod tests {
         assert_eq!(guess_channel(&[], "glm-5"), "zcode");
         assert_eq!(guess_channel(&[], "deepseek-v4"), "qoder");
         assert_eq!(guess_channel(&[], "mystery"), "claude");
+        // 用户自己建的通道:带着前缀就认前缀,不带就认同一个平台名开头的那条。
+        let custom = strs(&["chatgpt-alt", "claude-work"]);
+        assert_eq!(
+            guess_channel(&custom, "claude-work/claude-sonnet-5"),
+            "claude-work"
+        );
+        assert_eq!(guess_channel(&custom, "claude-sonnet-5"), "claude-work");
+        assert_eq!(guess_channel(&custom, "gpt-6.1-sol"), "chatgpt-alt");
+        assert_eq!(guess_channel(&custom, "mystery"), "chatgpt-alt");
     }
 
     #[test]

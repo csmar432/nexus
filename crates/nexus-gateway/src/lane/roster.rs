@@ -4,23 +4,102 @@
 //! 这类会自己跑很久的客户端，一个号被它悄悄用光，用户回到 IDE 才发现——所以进队必须是
 //! 用户自己点的：没点过的号，[`RelayLane`](super::RelayLane) 既不列也不选。
 //!
-//! 名单按小写邮箱记（和 Lane 内部的键一致），落在 `settings` 表的一个 JSON 数组里；
-//! 号从哪个来源来（Cursor 正登着 / 托管）不影响它在不在名单里。
+//! 三种名单：
+//!
+//! - **Cursor 号池**：按小写邮箱记，落在 `settings` 表的一个 JSON 数组里；号从哪个来源来
+//!   （Cursor 正登着 / 托管）不影响它在不在名单里。
+//! - **用户建的通道**（[`ChannelMembers`]）：按账号主键记，由通道表管（`channel_store`）。
+//!   同一个号可以同时在几条通道里。
+//! - **不过滤**：来源给什么就要什么。只剩测试和探针在用。
 
+use super::sources::{Candidate, CandidateKind};
 use nexus_core::Result;
 use nexus_store::{settings, Db};
+use serde::Serialize;
 use std::collections::BTreeSet;
 use std::sync::{Arc, RwLock};
 
 pub const SETTING_MEMBERS: &str = "gateway.members";
 
+/// 通道里的一个号。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Member {
+    /// 平台账号表里的主键（供应商通道是供应商的 id）。改了邮箱、换了显示名也认得。
+    pub id: String,
+    /// 加进来时的显示名。号被删了、拿不出凭证了，界面上还说得出是谁。
+    pub label: String,
+}
+
+/// 用户建的一条通道里放了哪些号，顺序是加进来的顺序。
+///
+/// 通道表和接力队共用同一份：在界面上加一个号、移一个号，正在听的网关下一发就照新的走，
+/// 不用重建通道。
+#[derive(Debug, Default)]
+pub struct ChannelMembers {
+    list: RwLock<Vec<Member>>,
+}
+
+impl ChannelMembers {
+    pub fn new(list: Vec<Member>) -> Self {
+        Self {
+            list: RwLock::new(dedupe(list)),
+        }
+    }
+
+    pub fn list(&self) -> Vec<Member> {
+        self.list.read().expect("channel members").clone()
+    }
+
+    pub fn ids(&self) -> Vec<String> {
+        self.list
+            .read()
+            .expect("channel members")
+            .iter()
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    pub fn contains_id(&self, id: &str) -> bool {
+        self.list
+            .read()
+            .expect("channel members")
+            .iter()
+            .any(|m| m.id == id)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.list.read().expect("channel members").is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.list.read().expect("channel members").len()
+    }
+
+    /// 整份换掉。只有通道表在落库之后调它。
+    pub fn replace(&self, list: Vec<Member>) {
+        *self.list.write().expect("channel members") = dedupe(list);
+    }
+}
+
+fn dedupe(list: Vec<Member>) -> Vec<Member> {
+    let mut out: Vec<Member> = Vec::with_capacity(list.len());
+    for m in list {
+        if !m.id.trim().is_empty() && !out.iter().any(|e| e.id == m.id) {
+            out.push(m);
+        }
+    }
+    out
+}
+
 pub struct Roster {
     /// `None` = 只在内存里（测试、探针）。
     db: Option<Arc<Db>>,
     members: RwLock<BTreeSet<String>>,
-    /// 「来源给什么就要什么」的名单：不过滤。给 ChatGPT 通道用——那些号在这个应用里只有
-    /// 网关这一个用途，进不进队由账号自己的 `enabled` 开关说了算，不必再点一次「添加」。
+    /// 「来源给什么就要什么」的名单：不过滤。
     open: bool,
+    /// 用户建的通道：名单是通道表里的那一份，按账号主键比。
+    bound: Option<Arc<ChannelMembers>>,
 }
 
 fn key(email: &str) -> String {
@@ -41,6 +120,7 @@ impl Roster {
                     .collect(),
             ),
             open: false,
+            bound: None,
         }
     }
 
@@ -50,6 +130,7 @@ impl Roster {
             db: None,
             members: RwLock::new(members.iter().map(|e| key(e.as_ref())).collect()),
             open: false,
+            bound: None,
         }
     }
 
@@ -59,6 +140,17 @@ impl Roster {
             db: None,
             members: RwLock::new(BTreeSet::new()),
             open: true,
+            bound: None,
+        }
+    }
+
+    /// 用户建的一条通道：只有挑进来的那几个号进队。
+    pub fn bound(members: Arc<ChannelMembers>) -> Self {
+        Self {
+            db: None,
+            members: RwLock::new(BTreeSet::new()),
+            open: false,
+            bound: Some(members),
         }
     }
 
@@ -66,15 +158,69 @@ impl Roster {
         self.open
     }
 
+    pub fn is_bound(&self) -> bool {
+        self.bound.is_some()
+    }
+
     pub fn contains(&self, email: &str) -> bool {
-        self.open || self.members.read().expect("roster").contains(&key(email))
+        if self.open {
+            return true;
+        }
+        if let Some(b) = &self.bound {
+            let k = key(email);
+            return b.list().iter().any(|m| key(&m.label) == k);
+        }
+        self.members.read().expect("roster").contains(&key(email))
+    }
+
+    /// 这个候选在不在队里。用户建的通道按账号主键认，别的按标签。
+    pub fn admits(&self, c: &Candidate) -> bool {
+        if self.open {
+            return true;
+        }
+        if let Some(b) = &self.bound {
+            return match &c.kind {
+                CandidateKind::Subscription { id, .. } => b.contains_id(id),
+                CandidateKind::Stored(id) => b.contains_id(id.as_str()),
+                CandidateKind::CursorLogin => false,
+            };
+        }
+        self.contains(&c.label)
+    }
+
+    /// 名单里有、但此刻没有任何来源给出凭证的号（小写标签）：暂停了、掉了登录、被删了。
+    pub fn missing(&self, present: &[&Candidate]) -> Vec<String> {
+        if let Some(b) = &self.bound {
+            return b
+                .list()
+                .into_iter()
+                .filter(|m| {
+                    !present.iter().any(|c| match &c.kind {
+                        CandidateKind::Subscription { id, .. } => *id == m.id,
+                        CandidateKind::Stored(id) => id.as_str() == m.id,
+                        CandidateKind::CursorLogin => false,
+                    })
+                })
+                .map(|m| key(&m.label))
+                .collect();
+        }
+        self.list()
+            .into_iter()
+            .filter(|m| !present.iter().any(|c| c.label == *m))
+            .collect()
     }
 
     pub fn is_empty(&self) -> bool {
+        if let Some(b) = &self.bound {
+            return b.is_empty();
+        }
         !self.open && self.members.read().expect("roster").is_empty()
     }
 
     pub fn list(&self) -> Vec<String> {
+        if let Some(b) = &self.bound {
+            return b.list().iter().map(|m| key(&m.label)).collect();
+        }
         self.members
             .read()
             .expect("roster")
@@ -83,8 +229,11 @@ impl Roster {
             .collect()
     }
 
-    /// 放进名单。返回是不是新加的。
+    /// 放进名单。返回是不是新加的。用户建的通道的名单由通道表管，这里不动它。
     pub fn add(&self, email: &str) -> Result<bool> {
+        if self.open || self.bound.is_some() {
+            return Ok(false);
+        }
         let k = key(email);
         if k.is_empty() {
             return Ok(false);
@@ -99,6 +248,9 @@ impl Roster {
 
     /// 移出名单。返回原来在不在。
     pub fn remove(&self, email: &str) -> Result<bool> {
+        if self.open || self.bound.is_some() {
+            return Ok(false);
+        }
         let mut m = self.members.write().expect("roster");
         let removed = m.remove(&key(email));
         if removed {
@@ -119,6 +271,7 @@ impl Roster {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lane::sources::QuotaHint;
 
     #[test]
     fn starts_empty_and_persists_across_loads() {
@@ -150,5 +303,53 @@ mod tests {
         let db = Arc::new(Db::open_in_memory().unwrap());
         settings::set_raw(&db, SETTING_MEMBERS, "not json").unwrap();
         assert!(Roster::load(db).is_empty());
+    }
+
+    fn sub(id: &str, label: &str) -> Candidate {
+        Candidate {
+            label: label.into(),
+            kind: CandidateKind::Subscription {
+                channel: "claude",
+                id: id.into(),
+            },
+            pinned_machine_id: None,
+            quota: QuotaHint::default(),
+        }
+    }
+
+    #[test]
+    fn a_bound_roster_admits_by_account_id_and_follows_the_shared_list() {
+        let members = Arc::new(ChannelMembers::new(vec![Member {
+            id: "acc-1".into(),
+            label: "A@x.com".into(),
+        }]));
+        let r = Roster::bound(members.clone());
+        assert!(r.is_bound());
+        assert!(
+            r.admits(&sub("acc-1", "renamed@x.com")),
+            "按主键认，不看标签"
+        );
+        assert!(!r.admits(&sub("acc-2", "a@x.com")), "标签撞上了也不算");
+        assert!(!r.add("b@x.com").unwrap(), "名单由通道表管");
+
+        let present = sub("acc-1", "a@x.com");
+        assert!(r.missing(&[&present]).is_empty());
+        assert_eq!(r.missing(&[]), vec!["a@x.com".to_string()]);
+
+        members.replace(vec![
+            Member {
+                id: "acc-2".into(),
+                label: "b@x.com".into(),
+            },
+            Member {
+                id: "acc-2".into(),
+                label: "dup".into(),
+            },
+        ]);
+        assert_eq!(members.len(), 1, "同一个号只记一次");
+        assert!(r.admits(&sub("acc-2", "b@x.com")), "换了名单立刻生效");
+        assert!(!r.admits(&sub("acc-1", "a@x.com")));
+        members.replace(vec![]);
+        assert!(r.is_empty());
     }
 }

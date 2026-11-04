@@ -171,7 +171,7 @@ export function QoderDrawer({
   return (
     <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
       <div className="dr-body">
-        <GatewayLane enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
+        <GatewayLane platform="qoder" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
 
         <div className="dr-panel">
           <div className="strong small">使用配额与 Credits</div>

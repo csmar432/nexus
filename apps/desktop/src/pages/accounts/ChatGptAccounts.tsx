@@ -22,6 +22,7 @@ import { AccountInspector } from "../../accounts/AccountInspector";
 import { createChatGptAccountView } from "../../accounts/model";
 import { PoolChips } from "../../accounts/PoolChips";
 import { laneOf } from "../../gateway/channels";
+import { ChannelHint } from "./ChannelHint";
 import { chatgpt, gateway, onChatGptLogin } from "../../ipc/api";
 import type {
   ChatGptAccount,
@@ -178,6 +179,7 @@ export function ChatGptAccounts({ tabs }: { tabs: ReactNode }) {
       </div>
 
       <ErrorNote error={error} onRetry={() => void reload()} />
+      <ChannelHint platform="chatgpt" label="ChatGPT" status={status} accountIds={list.map((a) => a.id)} />
 
       {accounts === null ? (
         <div className="accts">
