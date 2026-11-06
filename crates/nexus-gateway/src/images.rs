@@ -25,8 +25,8 @@
 //!    4K / 2K+16:9 / 不提），线上六次全部回 1536×1024。所以客户端传来的 `size` 只能如实忽略，
 //!    出图的真实尺寸从字节里量（[`measure`]）——报客户要的那个值等于拿愿望冒充事实。
 //! 3. **账号级门禁**。认证凑齐之后服务端回的是 `permission_denied`「Developer or Sand access
-//!    required」：生图是 Developer / Sand 计划才有的能力，普通号（能聊天）一律没有。代码是通的，
-//!    但要有带这个权限的号才出得了图。
+//!    required」：生图要账号自己带 Developer / Sand 权限（外加 Bot 额度），普通号（能聊天）一般
+//!    没有。代码是通的，但要有带这个权限的号才出得了图。
 
 use crate::connect;
 use crate::error::{UpstreamError, UpstreamKind};
@@ -296,8 +296,11 @@ fn clarify_permission(err: UpstreamError) -> UpstreamError {
     let mut out = UpstreamError::new(
         UpstreamKind::ModelUnsupported,
         403,
+        // 「上游原话：」放在最后、用这几个字领头：界面认得它，把原话退到置灰的副行。
+        // 不再写「或切到云端中转」：桌面端已经没有云端中转可切，那是一条走不通的路。
+        // 写「权限」不写「计划」：Developer / Sand 是账号上的访问权限，不是能买的套餐。
         format!(
-            "这个 Cursor 号没有生图权限（上游只对 Developer 或 Sand 通道放行，号还得有 Bot 额度）。换一个有 Bot 额度的号，或切到云端中转。上游原话：{}",
+            "这个 Cursor 号没有生图权限。Cursor 只让带 Developer / Sand 权限、且还有 Bot 额度的号出图，普通号一般没有；换一个有这项权限的号再试。上游原话：{}",
             err.message
         ),
     );
@@ -689,7 +692,14 @@ mod tests {
             UpstreamKind::ModelUnsupported,
             "lane 只该冷却这一对（号 × 生图模型），不该把号整个标掉——它还能聊天"
         );
-        assert!(mapped.message.contains("Developer 或 Sand"));
+        assert!(mapped.message.contains("Developer / Sand 权限"));
+        assert!(
+            mapped
+                .message
+                .ends_with("上游原话：Developer or Sand access required"),
+            "原话接在「上游原话：」后面，界面靠它拆成副行"
+        );
+        assert!(!mapped.message.contains("云端"), "桌面端没有云端中转可切");
 
         // 不是权限那一类的错原样带过去。
         let other = UpstreamError::new(UpstreamKind::RateLimit, 429, "slow down");

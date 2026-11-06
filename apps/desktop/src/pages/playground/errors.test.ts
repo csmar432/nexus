@@ -48,6 +48,17 @@ describe("formatErrorMessage", () => {
   it("网址里的冒号不算前缀", () => {
     expect(formatErrorMessage("https://api.example.com 连不上").title).toBe("请求失败");
   });
+
+  it("「上游原话：」后面的原文退到副行，前半句照常拆成标题和正文", () => {
+    const upstream = "ERROR_NOT_HIGH_ENOUGH_PERMISSIONS: Access Denied: Developer, Sand, training, or local agent loop access required";
+    expect(formatErrorMessage(`没有权限（403）：这个 Cursor 号没有生图权限。换一个有这项权限的号再试。上游原话：${upstream}`)).toEqual({
+      title: "没有权限（403）",
+      message: "这个 Cursor 号没有生图权限。换一个有这项权限的号再试。",
+      code: upstream,
+    });
+    // 后面什么都没有就不拆，原样当正文。
+    expect(formatErrorMessage("这个号出不了图。上游原话：")).toEqual({ title: "请求失败", message: "这个号出不了图。上游原话：" });
+  });
 });
 
 describe("looksLikeCode / codeTitle", () => {

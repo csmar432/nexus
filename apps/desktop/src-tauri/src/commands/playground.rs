@@ -144,7 +144,7 @@ pub fn playground_stop(state: State<'_, AppState>, request_id: String) -> Result
 /// 出一批图。同样等做完才返回；图片会话没有流式，进度只有「在跑 / 跑完」。
 ///
 /// 走 `{base}/v1/images/generations`：本地网关那条背后是 Cursor 的 `RunGenerateImage`
-/// （固定 1536×1024、账号要有 Developer / Sand 计划的生图权限），权限不够时网关会把原因
+/// （固定 1536×1024、账号要带 Developer / Sand 权限和 Bot 额度），权限不够时网关会把原因
 /// 写进错误体，这里照样落成一条带 `error` 的回复。
 #[tauri::command]
 pub async fn playground_image_generate(

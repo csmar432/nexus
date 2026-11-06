@@ -230,7 +230,11 @@ if (!EMPTY) {
   image(r4, "1728x2304", 2_988_002);
   image(r4, "1728x2304", 3_104_556);
   msg(d, "user", "再来一张夜景版");
-  msg(d, "assistant", "", { error: "没有权限（403）：这个 Cursor 号没有生图权限（上游只对 Developer 或 Sand 通道放行，号还得有 Bot 额度）。换一个有 Bot 额度的号，或切到云端中转。", durationMs: 1_100 });
+  msg(d, "assistant", "", {
+    error:
+      "没有权限（403）：这个 Cursor 号没有生图权限。Cursor 只让带 Developer / Sand 权限、且还有 Bot 额度的号出图，普通号一般没有；换一个有这项权限的号再试。上游原话：ERROR_NOT_HIGH_ENOUGH_PERMISSIONS: Access Denied: Developer, Sand, training, or local agent loop access required",
+    durationMs: 1_100,
+  });
 }
 
 function summary(t: Thread): ThreadSummary {

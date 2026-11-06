@@ -254,7 +254,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             variant: "standard".to_string(),
             aliases: aliases.to_vec(),
             note: Some(
-                "经 Cursor 出图，固定 1536×1024；账号需要 Developer 或 Sand 计划的生图权限。",
+                "固定 1536×1024。只有带 Developer / Sand 权限、且还有 Bot 额度的 Cursor 号出得了图，普通号一般没有这项权限。",
             ),
             fixed_size: Some("1536x1024"),
         }

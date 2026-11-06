@@ -155,8 +155,9 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, AppErr
     Ok(bytes.to_vec())
 }
 
-/// 网关拒绝时的正文是 `{"error":{"message":…}}`。这条路两种号源都走（本地网关 / 云端中转），
-/// 文案不能写死「中转」；最常见的几种换成人话并给下一步，其余把网关自己的话带出来——
+/// 网关拒绝时的正文是 `{"error":{"message":…}}`。`Source` 还留着云端那一支，文案不能写死
+/// 「中转」；但桌面端只接本地网关，下一步也不能指去「云端」——那是一条走不通的路。
+/// 最常见的几种换成人话并给下一步，其余把网关自己的话带出来——
 /// 本地网关的 403 / 400 已经是解释过的人话（没生图权限、提示词被内容策略拒），别再包一层。
 pub fn http_error_message(status: u16, body: &str) -> String {
     let upstream = serde_json::from_str::<serde_json::Value>(body)
@@ -170,13 +171,11 @@ pub fn http_error_message(status: u16, body: &str) -> String {
         })
         .filter(|m| !m.trim().is_empty());
     match (status, upstream) {
-        (401, _) => {
-            "钥匙被拒（401）。本地网关换过口令就重开这一页；云端密钥可能已停用或删除。".into()
-        }
+        (401, _) => "访问口令被拒（401）。网关换过口令的话，重开这一页再试。".into(),
         (402, _) => "积分不足（402）。充值后再试。".into(),
         (429, _) => "上游正忙（429），稍等几秒再试。".into(),
         (403, Some(m)) => format!("没有权限（403）：{m}"),
-        (403, None) => "没有权限（403）。这个号出不了图，换一个号或切到云端中转。".into(),
+        (403, None) => "没有权限（403）。这个号出不了图，换一个有出图权限的号再试。".into(),
         (400, Some(m)) => m,
         (_, Some(m)) => format!("网关返回 {status}：{m}"),
         (_, None) => format!("网关返回 {status}。"),
@@ -408,7 +407,7 @@ mod tests {
             http_error_message(403, r#"{"error":{"message":"这个 Cursor 号没有生图权限"}}"#),
             "没有权限（403）：这个 Cursor 号没有生图权限"
         );
-        assert!(http_error_message(403, "").contains("切到云端"));
+        assert!(http_error_message(403, "").contains("换一个有出图权限的号"));
         assert_eq!(
             http_error_message(500, r#"{"error":{"message":"boom"}}"#),
             "网关返回 500：boom"
@@ -423,6 +422,7 @@ mod tests {
                 !m.contains("中转返回"),
                 "两种号源共用这条路，别写死「中转」：{m}"
             );
+            assert!(!m.contains("云端"), "桌面端没有云端可切，别指过去：{m}");
         }
     }
 }

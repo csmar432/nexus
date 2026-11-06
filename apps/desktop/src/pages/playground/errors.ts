@@ -1,8 +1,9 @@
 /**
  * 回复里那条错误怎么说给人听。纯函数，不碰 DOM，好测。
  *
- * - 拆成三段：标题（一句人话）、正文（上游的原话）、原始码（小字置灰放副行，排障时对得上）。
+ * - 拆成三段：标题（一句人话）、正文（具体说明）、原始码（小字置灰放副行，排障时对得上）。
  * - 内部代号不当标题：`ERROR_RATE_LIMITED` 写成「请求被限流」，代号本身退到副行。
+ * - 网关已经翻成人话、又在末尾接了「上游原话：…」的，原话同样退到副行，正文只留人话。
  * - 用户自己按的停止不是错误：认出来，界面上画成一行中性的「已停止」，不是红卡。
  */
 
@@ -10,9 +11,12 @@ export interface FormattedError {
   /** 标题：一句人话。 */
   title: string;
   message: string;
-  /** 原始的内部码（有才给）。 */
+  /** 原始的内部码，或网关带回来的上游原话（有才给）。 */
   code?: string;
 }
+
+/** 网关把上游原文接在这几个字后面（nexus-gateway `images::clarify_permission`）。 */
+const UPSTREAM_RAW = "上游原话：";
 
 /**
  * 认得的内部码 → 人话。键一律小写；查表前去掉 `ERROR_` 前缀和网关的「 error」尾巴
@@ -114,6 +118,13 @@ export function formatErrorMessage(raw: string, isInterrupted = false): Formatte
   const fallback = isInterrupted ? "回复中断" : "请求失败";
   let text = (raw || "").trim();
   text = text.replace(/^\[网关错误\]\s*/, "");
+
+  // 「人话。上游原话：原文」：人话照常拆成标题和正文，原文退到副行。
+  const rawAt = text.indexOf(UPSTREAM_RAW);
+  if (rawAt > 0) {
+    const original = text.slice(rawAt + UPSTREAM_RAW.length).trim();
+    if (original) return { ...formatErrorMessage(text.slice(0, rawAt), isInterrupted), code: original };
+  }
 
   /** 前缀是人话就用它；是代号就查表；都不行用兜底。 */
   const titleOf = (prefix: string, code?: string) =>

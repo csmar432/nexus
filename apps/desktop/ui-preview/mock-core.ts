@@ -1231,7 +1231,7 @@ const LOCAL_MODELS: LocalModel[] = [
   local("cursor/grok-4.6", "cursor/grok-4.6", "standard", "xai", "xAI", ["grok-3", "grok-2"]),
   local("cursor/grok-4.5", "cursor/grok-4.5", "standard", "xai", "xAI"),
   local("cursor/gemini-3.7-flash", "cursor/gemini-3.7-flash", "standard", "google", "Google", ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5", "gemini-"]),
-  { ...local("cursor/nano-banana-2", "cursor/nano-banana-2", "standard", "google", "Google", ["gemini-3.1-flash-image"], "经 Cursor 出图，固定 1536×1024；账号需要 Developer 或 Sand 计划的生图权限。"), modality: "image" },
+  { ...local("cursor/nano-banana-2", "cursor/nano-banana-2", "standard", "google", "Google", ["gemini-3.1-flash-image"], "固定 1536×1024。只有带 Developer / Sand 权限、且还有 Bot 额度的 Cursor 号出得了图，普通号一般没有这项权限。"), modality: "image" },
   local("chatgpt/gpt-5.4", "chatgpt/gpt-5.4", "standard", "openai", "OpenAI"),
   local("chatgpt/gpt-5.5", "chatgpt/gpt-5.5", "standard", "openai", "OpenAI"),
   local("chatgpt/gpt-5.6-sol", "chatgpt/gpt-5.6-sol", "standard", "openai", "OpenAI"),

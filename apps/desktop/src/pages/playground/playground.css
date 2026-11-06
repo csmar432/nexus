@@ -1051,12 +1051,13 @@ button.pg-user-img:hover {
   line-height: 1.55;
 }
 
-/* 原始码：排障时对得上就行，压到最弱一档。 */
+/* 原始码：排障时对得上就行，压到最弱一档。副行也装上游原话（整句英文），
+   只在一个词长到放不下时才断，别把每个词都劈开。 */
 .pg-error-code {
   color: var(--color-faint);
   font-size: 10.5px;
   line-height: 1.6;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
 
 /* 用户自己按的停止：一行中性小字，和成绩单同一档，不是错误。后面跟着成绩单时用同一种「·」隔开。 */
