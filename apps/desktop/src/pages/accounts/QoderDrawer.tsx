@@ -9,6 +9,7 @@
 import type { DeviceAccount, QoderUsage } from "../../ipc/types";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { timeUntil } from "../../ui/format";
+import { qoderTier, tierClass } from "../../ui/tier";
 import { shortDateTime, untilText } from "../../ui/usage";
 import { DrawerSection } from "./ChatGptProviderParts";
 import {
@@ -54,7 +55,7 @@ export function QoderDrawer(base: DeviceDrawerBase) {
       title={title}
       logo={<VendorLogo vendor="qoder" size={18} />}
       plan={plan}
-      planClass={planClass(plan)}
+      planClass={planClass(plan, Boolean(usage))}
       tag={<span className="pill pill-quiet">{region}</span>}
       health={deviceHealth(a, pct, "需要更新 PAT")}
       checked={usageStamp(usage?.checkedAt)}
@@ -183,10 +184,7 @@ function accessText(a: DeviceAccount): string {
   return a.hasToken ? `${timeUntil(ms)}到期，到时用 PAT 再换` : `${timeUntil(ms)}到期`;
 }
 
-/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
-function planClass(plan: string): string {
-  const lower = plan.toLowerCase();
-  if (lower.includes("pro")) return "plan plan-pro";
-  if (lower.includes("team") || lower.includes("enterprise") || plan.includes("团队")) return "plan plan-team";
-  return "plan plan-free";
+/** 和卡片同一套档位配色，档位见 `ui/tier`。没拉过用量时徽章写「Qoder」，那不是一档：中性。 */
+function planClass(plan: string, known: boolean): string {
+  return known ? tierClass(qoderTier(plan)) : tierClass(null);
 }

@@ -7,6 +7,7 @@
  * 3. Gemini 4 Argon：部分旗舰 / 内测账号单独有一份 Argon 4 的用量桶。
  */
 import type { AntigravityUsage } from "../../ipc/types";
+import { googleTier, tierClass } from "../../ui/tier";
 
 export interface QuotaLimitItem {
   name: string;
@@ -215,10 +216,7 @@ export function antigravityQuotaRows(usage: AntigravityUsage | null | undefined)
   );
 }
 
+/** 档位徽章的样式类，档位见 `ui/tier`。读不到档位时是中性的（标签写「Google AI 订阅」）。 */
 export function planClassName(tier?: string | null): string {
-  if (!tier) return "plan plan-pro";
-  const lower = tier.toLowerCase();
-  if (lower.includes("ultra")) return "plan plan-team";
-  if (lower.includes("free")) return "plan plan-free";
-  return "plan plan-pro";
+  return tierClass(googleTier(tier));
 }

@@ -128,7 +128,7 @@ export function GeminiWebAccounts({ tabs }: { tabs: ReactNode; onGo: (r: Route) 
                 logo={<VendorLogo vendor="google" size={14} />}
                 title={account.label || account.email || account.accountRef}
                 plan="网页"
-                planClass="plan plan-free"
+                planClass="plan"
                 dimmed={!account.enabled || account.status !== "active"}
                 tone={account.status === "active" && account.enabled ? "ok" : "warn"}
                 blank={account.status === "active" ? "Cookie 已保存，请求时向网页换令牌" : "需要重新粘贴 Cookie"}

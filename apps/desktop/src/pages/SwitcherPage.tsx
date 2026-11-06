@@ -405,7 +405,7 @@ export function SwitcherPage({ route, onGo }: { route: Route; onGo: (r: Route) =
                 {planLabel(currentAccount.usage)}
               </span>
             ) : overview?.current?.membership ? (
-              <span className="plan plan-pro">{overview.current.membership}</span>
+              <span className={`plan ${planTone(overview.current.membership)}`}>{planLabel(overview.current.membership)}</span>
             ) : null}
             {currentAccount?.usage?.totalPercentUsed != null ? (
               <span className="cx-id-kv">

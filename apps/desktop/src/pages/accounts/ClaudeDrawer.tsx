@@ -10,6 +10,7 @@
  */
 import type { DeviceAccount, GrokQuota } from "../../ipc/types";
 import { VendorLogo } from "../../relay/VendorLogo";
+import { claudeTier, tierClass } from "../../ui/tier";
 import { resetInShort, shortDateTime, untilText } from "../../ui/usage";
 import { DrawerSection } from "./ChatGptProviderParts";
 import {
@@ -158,12 +159,7 @@ function isSetupToken(a: DeviceAccount): boolean {
   return mode ? mode === "setup_token" : !a.hasRefresh && Boolean(a.hasToken);
 }
 
-/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+/** 和卡片同一套档位配色，档位见 `ui/tier`。 */
 function planClass(plan: string, isApiKey: boolean): string {
-  if (isApiKey) return "plan pill-key";
-  const lower = plan.toLowerCase();
-  if (lower.includes("team")) return "plan plan-team";
-  if (lower.includes("max")) return "plan plan-ultra";
-  if (lower.includes("pro")) return "plan plan-pro";
-  return "plan plan-free";
+  return isApiKey ? "plan pill-key" : tierClass(claudeTier(plan));
 }

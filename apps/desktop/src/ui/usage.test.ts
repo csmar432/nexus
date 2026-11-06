@@ -47,6 +47,28 @@ describe("planLabel", () => {
     expect(planLabel(usage({ plan: "business" }))).toBe("Team");
   });
 
+  /// 2026-10-12 起 Cursor 并进 The X Subscription，档位整套换了名字；旧版套餐老客户还留着。
+  /// 两代的名字都得认得出、都得归到对的一档。
+  it("knows both the X Subscription ladder and the legacy Cursor plans", () => {
+    const label = (plan: string) => planLabel(usage({ plan }));
+    const group = (plan: string) => planGroup(usage({ plan }));
+
+    // 新版：Free / Plus / Premium / Super / Ultra。
+    expect(["free", "plus", "premium", "super", "ultra"].map(label)).toEqual([
+      "Free",
+      "Plus",
+      "Premium",
+      "Super",
+      "Ultra",
+    ]);
+    expect(["plus", "premium", "super"].map(group)).toEqual(["plus", "premium", "super"]);
+
+    // 旧版：Hobby 是免费档，和新版的 Free 同一档（筛选里不该分成两个）。
+    expect(label("hobby")).toBe("Hobby");
+    expect(group("hobby")).toBe("free");
+    expect(planTone(usage({ plan: "hobby" }))).toBe("plan-free");
+  });
+
   it("marks a trialing subscription because that plan can drop at any time", () => {
     expect(planLabel(usage({ plan: "pro", subscriptionStatus: "trialing" }))).toBe("Pro Trial");
     // 已经带 trial 字样的不要叠两遍。
@@ -61,11 +83,23 @@ describe("planLabel", () => {
     expect(planLabel(null)).toBe("未知");
   });
 
-  it("gives each tier a visually distinct tone", () => {
-    const tones = ["ultra", "super", "premium", "pro_plus", "pro", "plus", "team", "free"].map((p) =>
-      planTone(usage({ plan: p })),
-    );
-    expect(new Set(tones).size).toBe(8);
+  /// 两代套餐按价钱并到同一条梯子上（见 `ui/tier` 的表）：同一个颜色在两代之间是同一个意思。
+  it("puts every Cursor plan on one of the five badge tiers", () => {
+    const tone = (plan: string) => planTone(usage({ plan }));
+    expect(tone("ultra")).toBe("plan-ultra");
+    expect(["super", "premium", "pro_plus"].map(tone)).toEqual(["plan-max", "plan-max", "plan-max"]);
+    // 新版的 Plus $8 和旧版的 Pro $20 都是入门付费档。
+    expect(["pro", "plus"].map(tone)).toEqual(["plan-pro", "plan-pro"]);
+    expect(tone("enterprise")).toBe("plan-team");
+    expect(["free", "hobby"].map(tone)).toEqual(["plan-free", "plan-free"]);
+    // 五档各不相同：Ultra 和 Free 摆在一起不能只差一个字。
+    expect(new Set(["ultra", "pro_plus", "pro", "team", "free"].map(tone)).size).toBe(5);
+  });
+
+  it("marks a trial with a dashed outline on top of its tier", () => {
+    expect(planTone(usage({ plan: "pro", subscriptionStatus: "trialing" }))).toBe("plan-pro is-trial");
+    expect(planTone(usage({ plan: "free_trial" }))).toBe("plan-free is-trial");
+    expect(planTone("pro")).toBe("plan-pro");
   });
 });
 

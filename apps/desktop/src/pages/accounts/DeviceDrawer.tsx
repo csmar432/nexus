@@ -269,7 +269,7 @@ export function DeviceDrawer({
         <CopyButton value={title} icon label="复制账号" />
       </div>
       <div className="dr-badges">
-        {plan ? <span className={planClass ?? "plan plan-free"}>{plan}</span> : null}
+        {plan ? <span className={planClass ?? "plan"}>{plan}</span> : null}
         {tag}
         <span className="dr-meta">
           {health ? <Health tone={health.tone}>{health.label}</Health> : null}

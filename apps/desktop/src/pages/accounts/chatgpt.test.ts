@@ -79,9 +79,9 @@ describe("importSummary", () => {
 });
 
 describe("planClass", () => {
-  it("maps ChatGPT plan names onto the existing badge tones", () => {
-    expect(planClass("plus")).toBe("plan");
-    expect(planClass("pro")).toBe("plan plan-pro");
+  it("maps ChatGPT plans onto the badge tiers by rank, not by the word", () => {
+    expect(planClass("plus")).toBe("plan plan-pro");
+    expect(planClass("pro")).toBe("plan plan-ultra");
     expect(planClass("team")).toBe("plan plan-team");
     expect(planClass("free")).toBe("plan plan-free");
     expect(planClass(null)).toBeNull();

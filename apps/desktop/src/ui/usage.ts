@@ -9,14 +9,23 @@
  *   - 条子最小给 2% 宽度，否则「用了一点」和「完全没用」在视觉上一样。
  */
 import type { AccountUsage, BotQuota, Availability } from "../ipc/types";
+import { cursorTier } from "./tier";
 
 export const DAY_MS = 86_400_000;
 
 /* ── 订阅档 ───────────────────────────────────────────────────────────────── */
 
 /**
- * Cursor 的 Team 套餐在接口里叫 `enterprise`（旧写法 `business`）。用户买的、看到的都是「Team」，
+ * 档位名 → 徽章上那个词。两代套餐混在一张表里，因为库里两种号都有：
+ *
+ * - **The X Subscription**（2026-10-12 起的新客户，Grok + Cursor + X 一份订阅）：
+ *   Free / Plus $8 / Premium $30 / Super $100 / Ultra $200；Teams 的席位是 Premium / Super / Ultra。
+ * - **旧版 Cursor 套餐**（老客户还留着）：Hobby（免费）/ Start / Pro $20 / Pro+ $60 / Ultra $200，
+ *   Teams 的 Standard / Premium 席位。
+ *
+ * Team 套餐在接口里叫 `enterprise`（旧写法 `business`）。用户买的、看到的都是「Team」，
  * 徽章上写 Enterprise 只会让人对着筛选里的「Team」纳闷是不是两回事 —— 所以三种写法都落 Team。
+ * `hobby` 是旧版免费档的名字，和新版的 `free` 是一回事，但徽章照它自己的名字写。
  */
 const PLAN_LABEL: Record<string, string> = {
   ultra: "Ultra",
@@ -28,6 +37,8 @@ const PLAN_LABEL: Record<string, string> = {
   pro: "Pro",
   plus: "Plus",
   free: "Free",
+  hobby: "Hobby",
+  start: "Start",
   free_trial: "Pro Trial",
   enterprise: "Team",
   business: "Team",
@@ -77,15 +88,21 @@ export function planGroup(p: PlanLike): PlanGroup {
   if (raw.includes("pro")) return "pro";
   if (raw.includes("plus")) return "plus";
   // `credit-grant-churn-power-user-3p` 这类：订阅已退、靠 Cursor 赠的积分在用 —— 没有付费档，按 Free 归。
-  if (raw.includes("free") || raw.includes("trial") || raw.includes("credit-grant")) return "free";
+  // `hobby` 是旧版套餐里免费档的名字，和新版的 `free` 是同一档。
+  if (raw.includes("free") || raw.includes("hobby") || raw.includes("trial") || raw.includes("credit-grant")) {
+    return "free";
+  }
   return "unknown";
 }
 
-/** 档位的样式类。Ultra 和 Free 摆在一起不能只差一个字。 */
+/**
+ * 档位徽章的样式类（挂在 `.plan` 后面）：组归到五档（见 `ui/tier`），试用中的号多一个 `is-trial`。
+ * 认不出的档沿用 Free 那身灰：徽章配色不该多出一档没人见过的颜色。
+ */
 export function planTone(p: PlanLike): string {
-  const g = planGroup(p);
-  // 认不出的档沿用 Free 那身灰：徽章配色不该多出一档没人见过的颜色。
-  return g === "unknown" ? "plan-free" : `plan-${g}`;
+  const { plan, trialing } = planOf(p);
+  const tone = `plan-${cursorTier(planGroup(p))}`;
+  return trialing || /trial/i.test(plan) ? `${tone} is-trial` : tone;
 }
 
 /* ── 百分比与颜色 ─────────────────────────────────────────────────────────── */

@@ -14,6 +14,7 @@ import type { DeviceAccount, GrokQuota } from "../../ipc/types";
 import { gatewayChanged } from "../../relay/gatewayBus";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { Switch } from "../../ui/primitives";
+import { grokTier, tierClass } from "../../ui/tier";
 import { toast } from "../../ui/toast";
 import { resetInShort, shortDateTime, untilText } from "../../ui/usage";
 import { DrawerSection } from "./ChatGptProviderParts";
@@ -258,11 +259,7 @@ function rateLimitText(q: GrokQuota): string | null {
   return parts.length ? parts.join(" · ") : null;
 }
 
-/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+/** 和卡片同一套档位配色，档位见 `ui/tier`。 */
 function planClass(plan: string, isApiKey: boolean): string {
-  if (isApiKey) return "plan pill-key";
-  const lower = plan.toLowerCase();
-  if (lower.includes("super") || lower.includes("premium+")) return "plan plan-ultra";
-  if (lower.includes("premium") || lower.includes("pro")) return "plan plan-pro";
-  return "plan plan-free";
+  return isApiKey ? "plan pill-key" : tierClass(grokTier(plan));
 }

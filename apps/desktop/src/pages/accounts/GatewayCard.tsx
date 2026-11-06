@@ -101,7 +101,8 @@ export function GatewayCard({
 }) {
   const showRefresh = Boolean(onRefresh) && !needsLogin;
 
-  const planCls = planClass ?? (plan ? "plan plan-free" : undefined);
+  // 调用方没说是哪一档：中性的徽章，不冒充免费档。
+  const planCls = planClass ?? (plan ? "plan" : undefined);
   const headerBadges = (
     <>
       {logo ? <span className="acct-brand-logo">{logo}</span> : null}

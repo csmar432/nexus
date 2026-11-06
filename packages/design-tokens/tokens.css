@@ -59,6 +59,13 @@
   --info-text: #a5b4fc;
   --team: #0ea5e9;
   --team-text: #7dd3fc;
+  /* 订阅档徽章：入门档借 --info（靛），团队档借 --team（天蓝），加量档一道紫，最高档一条
+     三色渐变。都和三种状态色（绿 / 琥珀 / 红）错开：档位不能被读成「这个号出问题了」。 */
+  --tier-max: #a855f7;
+  --tier-max-text: #d8b4fe;
+  --tier-ultra-a: #f0abfc;
+  --tier-ultra-b: #a78bfa;
+  --tier-ultra-c: #fcd34d;
 
   /* ── 材质与光影 ───────────────────────────────────────────────────────── */
   --lift-1: 0 1px 2px rgba(0, 0, 0, 0.35), 0 2px 6px -1px rgba(0, 0, 0, 0.2);
@@ -299,6 +306,11 @@
   --info-text: #4f52c9;
   --team: #1a9dbf;
   --team-text: #0e7590;
+  --tier-max: #9333ea;
+  --tier-max-text: #7e22ce;
+  --tier-ultra-a: #d946ef;
+  --tier-ultra-b: #8b5cf6;
+  --tier-ultra-c: #d4920f;
 
   /* 近处一层硬影给边缘，远处一层软影给体积；两层都很淡、都是中性黑。 */
   --lift-1: 0 1px 2px rgba(0, 0, 0, 0.04), 0 2px 8px -2px rgba(0, 0, 0, 0.05);

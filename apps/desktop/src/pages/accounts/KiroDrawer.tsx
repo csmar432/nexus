@@ -11,6 +11,7 @@ import type { DeviceAccount, KiroUsage } from "../../ipc/types";
 import { kiro } from "../../ipc/api";
 import { VendorLogo } from "../../relay/VendorLogo";
 import { timeUntil } from "../../ui/format";
+import { kiroTier, tierClass } from "../../ui/tier";
 import { shortDateTime, untilText } from "../../ui/usage";
 import { DrawerSection } from "./ChatGptProviderParts";
 import {
@@ -179,14 +180,9 @@ function labelOf(a: Pick<DeviceAccount, "email" | "accountRef" | "label">, prefi
   return email ? email : `${prefix}…${a.accountRef.slice(-6)}`;
 }
 
-/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+/** 和卡片同一套档位配色，档位见 `ui/tier`。 */
 function planClass(plan: string): string {
-  const lower = plan.toLowerCase();
-  if (lower.includes("power")) return "plan plan-ultra";
-  if (lower.includes("pro+") || lower.includes("pro plus") || lower.includes("proplus")) return "plan plan-proplus";
-  if (lower.includes("pro")) return "plan plan-pro";
-  if (lower.includes("team") || lower.includes("enterprise")) return "plan plan-team";
-  return "plan plan-free";
+  return tierClass(kiroTier(plan));
 }
 
 function authLabel(method: string | null | undefined): string | null {

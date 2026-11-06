@@ -3,6 +3,7 @@
  * 卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`，这里只给用量那一块。
  */
 import { VendorLogo } from "../../relay/VendorLogo";
+import { qoderTier, tierClass } from "../../ui/tier";
 import { DeviceCard, deviceUsable, pct100, type DeviceCardBase } from "./DeviceListParts";
 import { bucketLabel, qoderPlan, qoderRegion, qoderTitle, usedPercent } from "./qoder";
 
@@ -18,12 +19,8 @@ export function QoderAccountCard(base: DeviceCardBase) {
       ? rawResetAt
       : null;
 
-  const lower = plan.toLowerCase();
-  const planClass = lower.includes("pro")
-    ? "plan plan-pro"
-    : lower.includes("team") || lower.includes("enterprise") || plan.includes("团队")
-      ? "plan plan-team"
-      : "plan plan-free";
+  // 没拉过用量时徽章上写的是「Qoder」不是一档：中性，不冒充免费档。
+  const planClass = usage ? tierClass(qoderTier(plan)) : tierClass(null);
 
   const rows =
     usage?.buckets

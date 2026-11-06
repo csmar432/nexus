@@ -3,6 +3,7 @@
  * 卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`，这里只给用量那一块。
  */
 import { VendorLogo } from "../../relay/VendorLogo";
+import { claudeTier, tierClass } from "../../ui/tier";
 import { DeviceCard, deviceIsApiKey, pct100, windowLabel, type DeviceCardBase } from "./DeviceListParts";
 
 export function ClaudeAccountCard({ prefix, ...base }: DeviceCardBase & { prefix: string }) {
@@ -15,16 +16,7 @@ export function ClaudeAccountCard({ prefix, ...base }: DeviceCardBase & { prefix
   const resetAt = quota?.periodEnd ? Date.parse(quota.periodEnd) : null;
   const label = `Claude ${windowLabel(quota?.periodType)}`;
 
-  const lower = plan.toLowerCase();
-  const planClass = isApiKey
-    ? "plan pill-key"
-    : lower.includes("team")
-      ? "plan plan-team"
-      : lower.includes("max")
-        ? "plan plan-ultra"
-        : lower.includes("pro")
-          ? "plan plan-pro"
-          : "plan plan-free";
+  const planClass = isApiKey ? "plan pill-key" : tierClass(claudeTier(plan));
 
   const kv = isApiKey ? (
     <>

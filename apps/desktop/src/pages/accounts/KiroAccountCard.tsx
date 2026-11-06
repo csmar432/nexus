@@ -3,6 +3,7 @@
  * 卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`，这里只给点数那一块。
  */
 import { VendorLogo } from "../../relay/VendorLogo";
+import { kiroTier, tierClass } from "../../ui/tier";
 import { meterColor, meterWidth, resetInShort, usageTone } from "../../ui/usage";
 import { DeviceCard, pct100, type DeviceCardBase } from "./DeviceListParts";
 
@@ -22,16 +23,7 @@ export function KiroAccountCard({
   const pct = usage ? pct100(usage.percent) : null;
   const resetAt = usage?.resetAt ? Date.parse(usage.resetAt) : null;
 
-  const lower = plan.toLowerCase();
-  const planClass = lower.includes("power")
-    ? "plan plan-ultra"
-    : lower.includes("pro+") || lower.includes("pro plus") || lower.includes("proplus")
-      ? "plan plan-proplus"
-      : lower.includes("pro")
-        ? "plan plan-pro"
-        : lower.includes("team") || lower.includes("enterprise")
-          ? "plan plan-team"
-          : "plan plan-free";
+  const planClass = tierClass(kiroTier(plan));
 
   const remaining = usage && usage.limit != null ? Math.max(0, usage.limit - usage.used) : null;
   // 数字过了阈值才染色，和别的用量行同一套（`usageTone`）：健康的号不点亮成绿。

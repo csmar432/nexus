@@ -14,6 +14,7 @@ import type {
 } from "../../ipc/types";
 import { compactNumber } from "../../ui/traffic";
 import type { RailTone } from "../../ui/AccountLine";
+import { chatgptTier, tierClass } from "../../ui/tier";
 import { resetInShort, usageTone } from "../../ui/usage";
 
 /** 给人看的名字：邮箱；没有就用 chatgpt_account_id 的尾巴（纯 access_token 导入时读不到邮箱）。 */
@@ -64,14 +65,10 @@ export function importSummary(o: Pick<ChatGptImportOutcome, "created" | "updated
   return bits.join(" · ") || "没有导入任何账号";
 }
 
-/** 套餐徽章的样式类。gpt 的套餐名和 Cursor 的不一样，只认三个词。 */
+/** 套餐徽章的样式类。ChatGPT 的 Pro 是最高档、Plus 才是入门档，档位见 `ui/tier`。 */
 export function planClass(plan: string | null | undefined): string | null {
   if (!plan) return null;
-  const p = plan.toLowerCase();
-  if (p.includes("pro")) return "plan plan-pro";
-  if (p.includes("team")) return "plan plan-team";
-  if (p.includes("free")) return "plan plan-free";
-  return "plan";
+  return tierClass(chatgptTier(plan));
 }
 
 /** 徽章上的词。Cursor 的 `planLabel` 会把 plus 收成 Pro+，这里不能借。 */
