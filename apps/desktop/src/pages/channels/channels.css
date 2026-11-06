@@ -1,15 +1,18 @@
 /* ============================================================
-   通道页。类名一律 `chn-` 前缀；页签、搜索、键帽用 framework.css 的 `.ti-*` 基元。
+   通道页。类名一律 `chn-` 前缀；页签、搜索、键帽用 framework.css 的 `.ti-*` 基元，
+   筛选和并发上限用 `ui/Segmented`，提示条用 `<Banner>`，操作结果走全局 toast。
 
-   和体验、模型两页同一套说法：卡片白面一道发丝线，悬停才给近影；能按的、选中的是钛白键帽；
-   不铺灰块（以前每张卡里两块灰底的指标格）、不用蓝色药丸（Mesh 的身份交给那枚网状标）。
-   颜色只留给状态：绿点 = 号都能用，琥珀 = 有号不能用，红 = 一个都不能用，品牌色 = 默认。
+   和概览、模型两页同一套说法：卡片白面一道发丝线，悬停才给近影；能按的、选中的是钛白键帽；
+   不铺灰块、不套框（出借区是一张只有横线的表，挑号列表也是）。
+   颜色只留给状态：绿点 = 号都能用，琥珀 = 有号不能用，红 = 一个都不能用；
+   品牌色只给默认通道（卡片一道描边 + 「默认」两个字）。标签一律中性灰。
+   页面样式表比全局的先加载：要压过全局类（.modal、.overlay）时挂在自己的类名下面提特异度。
    ============================================================ */
 
 .chn {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 16px;
   padding-bottom: 40px;
 }
 
@@ -33,64 +36,33 @@
   width: 200px;
 }
 
-/* 操作结果：浮在主区底部正中的一枚钛白小条，不把整页往下推。
-   108 = 应用侧栏 216 的一半：居中在主区里，而不是整个窗口里。 */
-.chn-toast {
-  position: fixed;
-  bottom: 24px;
-  left: calc(50% + 108px);
-  z-index: 30;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(520px, calc(100vw - 280px));
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: var(--color-surface);
-  box-shadow:
-    var(--ti-raise),
-    var(--lift-2);
-  color: var(--color-ink);
-  font-size: 12.5px;
-  font-weight: 500;
-  transform: translateX(-50%);
-  animation: rise 0.18s ease-out;
-}
-
-.chn-toast > svg {
-  flex: none;
-  color: var(--accent);
-}
-
-/* ── Mesh 出借 ──────────────────────────────────────────────────────────── */
+/* ── Mesh 出借：一行状态 + 一张只有横线的设备表，不套卡片 ───────────────── */
 
 .chn-lend {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--color-line);
-  border-radius: 12px;
-  background: var(--color-surface);
 }
 
 .chn-lend-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
-  padding: 12px 16px;
+  min-height: 24px;
+  padding-bottom: 8px;
 }
 
 .chn-lend-title {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   font-size: 13px;
   font-weight: 600;
   color: var(--color-ink);
 }
 
 .chn-lend-title > svg {
-  color: var(--accent);
+  color: var(--color-muted);
 }
 
 /* 连接状态：一颗点 + 一句话，不套药丸。 */
@@ -115,10 +87,6 @@
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
-.chn-state.is-bad {
-  color: var(--bad);
-}
-
 .chn-state.is-bad::before {
   background: var(--bad);
 }
@@ -133,30 +101,54 @@
 }
 
 .chn-lend-err {
-  margin: 0;
-  padding: 0 16px 12px;
+  margin: 0 0 8px;
   color: var(--bad);
   font-size: 12px;
   line-height: 1.5;
 }
 
+/* 行里的字和上面的标题、下面的卡片对齐在同一条左边线上：悬停的那层雾向两边各溢出 8px，
+   横线却画在内容宽度里（伪元素收进 8px），不比卡片网格宽。 */
 .chn-lend-list {
-  margin: 0;
-  padding: 0;
+  position: relative;
+  margin: 0 -8px;
+  padding: 1px 0 0;
   list-style: none;
-  border-top: 1px solid var(--line-soft);
+}
+
+.chn-lend-list::before,
+.chn-lend-row::after {
+  content: "";
+  position: absolute;
+  right: 8px;
+  left: 8px;
+  height: 1px;
+  background: var(--line-soft);
+  pointer-events: none;
+}
+
+.chn-lend-list::before {
+  top: 0;
+}
+
+.chn-lend-row::after {
+  bottom: 0;
 }
 
 .chn-lend-row {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 12px;
   min-width: 0;
-  padding: 8px 10px 8px 16px;
+  min-height: 40px;
+  padding: 4px 4px 4px 8px;
+  border-radius: 8px;
+  transition: background 0.12s ease;
 }
 
-.chn-lend-row + .chn-lend-row {
-  border-top: 1px solid var(--line-soft);
+.chn-lend-row:hover {
+  background: var(--ti-wash);
 }
 
 .chn-lend-name {
@@ -190,9 +182,9 @@
 .chn-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
-  padding: 14px 14px 10px 16px;
+  padding: 16px 12px 8px 16px;
   border: 1px solid var(--color-line);
   border-radius: 12px;
   background: var(--color-surface);
@@ -207,10 +199,17 @@
   box-shadow: var(--lift-1);
 }
 
+/* 默认通道：裸模型名都落在它上面，算「正在用的那一条」，给一道品牌色描边。 */
+.chn-card.is-default,
+.chn-card.is-default:hover,
+.chn-card.is-default:focus-within {
+  border-color: var(--accent-line);
+}
+
 .chn-card-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
 }
 
@@ -235,6 +234,12 @@
   width: 30px;
   height: 30px;
   border-radius: 9px;
+}
+
+.chn-logo.is-xs {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
 }
 
 /* 名字一行、路由前缀一行：以前两样挤在同一行里，「家中台式机 (Mac Stud…」和
@@ -265,18 +270,16 @@
   display: flex;
   flex: none;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
 }
 
-/* 徽记：小字 + 很淡的底，只有「默认」带品牌色。 */
+/* 徽记：一行小字，不垫底。「默认」写品牌色，延迟只有那颗点是绿的。 */
 .chn-badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 20px;
-  padding: 0 7px;
-  border-radius: 6px;
-  background: var(--ti-wash);
+  height: 22px;
+  padding: 0 4px;
   color: var(--color-muted);
   font-size: 11px;
   font-weight: 500;
@@ -284,15 +287,10 @@
 }
 
 .chn-badge.is-icon {
-  width: 20px;
+  width: 22px;
   padding: 0;
   justify-content: center;
-}
-
-.chn-badge.is-ok {
-  color: var(--ok);
-  background: transparent;
-  padding: 0 2px;
+  color: var(--color-faint);
 }
 
 .chn-badge.is-ok::before {
@@ -300,40 +298,49 @@
   width: 5px;
   height: 5px;
   border-radius: 999px;
-  background: currentColor;
+  background: var(--ok);
 }
 
 .chn-badge.is-accent {
-  background: var(--accent-soft);
   color: var(--accent);
 }
 
-/* 设为默认：常态藏着，指到卡片上才浮出来。 */
-.chn-set-default {
+/* 设为默认、编辑：一直看得见的轻键（以前透明到指上去才出来，不知道有这回事）。
+   常态只有淡字，指上去浮成一枚钛白键帽。 */
+.chn-set-default,
+.chn-card-edit {
+  display: inline-grid;
+  place-items: center;
   height: 22px;
   padding: 0 8px;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--color-faint);
+  font: inherit;
   font-size: 11px;
   font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  opacity: 0;
   transition:
-    opacity 0.14s ease,
     background 0.12s ease,
     color 0.12s ease,
     box-shadow 0.12s ease;
 }
 
-.chn-card:hover .chn-set-default,
-.chn-set-default:focus-visible {
-  opacity: 1;
+.chn-card-edit {
+  width: 22px;
+  padding: 0;
 }
 
-.chn-set-default:hover {
+.chn-card:hover .chn-set-default,
+.chn-card:hover .chn-card-edit {
+  color: var(--color-muted);
+}
+
+/* 写成 `.chn-card .x:hover`：要压过上面那条「指到卡片上」的颜色。 */
+.chn-card .chn-set-default:hover,
+.chn-card .chn-card-edit:hover {
   background: var(--ti-face);
   box-shadow: var(--ti-raise);
   color: var(--color-ink);
@@ -351,7 +358,7 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 3px;
+  gap: 4px;
   min-width: 0;
   padding: 6px 8px;
   border: 0;
@@ -394,10 +401,17 @@
   font-size: 12px;
 }
 
+/* 没有的东西（暂无模型、待同步）：说一声，不抢眼。 */
+.chn-stat-v.is-dim {
+  font-weight: 400;
+  color: var(--color-faint);
+}
+
+/* 「1 个可用」：颜色已经由前面那颗点说了，字回到中性灰。 */
 .chn-stat-warn {
   font-size: 11.5px;
   font-weight: 400;
-  color: var(--warn);
+  color: var(--color-muted);
 }
 
 /* 箭头紧跟在数字后面：贴到格子最右边时，左边那格的箭头会孤零零悬在卡片中间。 */
@@ -441,7 +455,7 @@
   gap: 8px;
   min-width: 0;
   margin-top: auto;
-  padding-top: 10px;
+  padding-top: 8px;
   border-top: 1px solid var(--line-soft);
 }
 
@@ -461,10 +475,12 @@
   color: var(--color-faint);
 }
 
+/* ── 空态 ───────────────────────────────────────────────────────────────── */
+
 .chn-empty {
   display: grid;
   place-items: center;
-  gap: 10px;
+  gap: 8px;
   padding: 72px 24px;
   text-align: center;
 }
@@ -480,21 +496,17 @@
 }
 
 .chn-empty-sub {
-  margin-top: -4px !important;
+  margin-bottom: 4px !important;
   font-size: 12.5px;
   color: var(--color-faint);
 }
 
+/* 接着 Mesh 设备、却还没有自己的通道：空态挤在网格下面，不占满一屏，也不再画虚线框。 */
+.chn-empty.is-inline {
+  padding: 24px;
+}
+
 /* ── 对话框 ─────────────────────────────────────────────────────────────── */
-
-/* 写成 `.modal.chn-modal`：全局样式表后加载，单写一个类压不过它的 `.modal` 宽度。 */
-.modal.chn-modal {
-  width: min(440px, 100%);
-}
-
-.modal.chn-modal.is-wide {
-  width: min(560px, 100%);
-}
 
 .chn-dialog {
   display: flex;
@@ -515,6 +527,10 @@
   font-size: 12px;
   line-height: 1.5;
   color: var(--bad);
+}
+
+.chn-dialog-err .linkish {
+  margin-left: 8px;
 }
 
 .chn-dialog-foot {
@@ -547,12 +563,21 @@
   color: var(--color-faint);
 }
 
+.chn-field-hint.is-bad {
+  color: var(--bad);
+}
+
+/* 分段控件在纵向排的字段里会被拉满一行（槽拉长、键挤在左边）：按内容宽。 */
+.chn-field > .seg {
+  align-self: flex-start;
+}
+
 .chn-input {
   width: 100%;
   height: 36px;
   padding: 0 12px;
   border: 1px solid var(--ti-line);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--color-surface);
   color: var(--color-ink);
   font: inherit;
@@ -576,6 +601,12 @@
   box-shadow: 0 0 0 3px var(--ti-wash);
 }
 
+.chn-input.is-bad,
+.chn-input.is-bad:focus,
+.chn-input.is-bad:hover {
+  border-color: var(--bad);
+}
+
 .chn-code-input {
   height: 44px;
   font-size: 16px;
@@ -583,23 +614,25 @@
   text-align: center;
 }
 
-/* 配对码：整块是一枚能点的键，点一下复制。 */
+/* 配对码：整块是一枚能点的键，点一下复制。过期了就压暗、划掉，不再能点。 */
 .chn-code {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   width: 100%;
   padding: 20px 12px 16px;
   border: 0;
   border-radius: 12px;
   background: var(--ti-face);
   box-shadow: var(--ti-raise);
+  color: inherit;
+  font: inherit;
   cursor: pointer;
   transition: box-shadow 0.12s ease;
 }
 
-.chn-code:hover {
+.chn-code:hover:not(:disabled) {
   box-shadow: var(--ti-raise-hover);
 }
 
@@ -619,10 +652,26 @@
   color: var(--accent);
 }
 
+.chn-code.is-expired {
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line-soft);
+  cursor: default;
+}
+
+.chn-code.is-expired .chn-code-num {
+  color: var(--color-faint);
+  text-decoration: line-through;
+  text-decoration-color: var(--color-dim);
+}
+
+.chn-code.is-expired .chn-code-hint {
+  color: var(--warn);
+}
+
 .chn-code-meta {
   display: flex;
   justify-content: center;
-  gap: 20px;
+  gap: 24px;
   font-size: 12px;
   color: var(--color-faint);
 }
@@ -633,75 +682,110 @@
   color: var(--color-ink-2);
 }
 
-/* 新建通道：一格一个厂商，钛白小键。 */
-.chn-vendors {
+/* ── 新建 / 编辑通道 ────────────────────────────────────────────────────── */
+
+
+
+/* 八个平台一格一个：没选的只有字，指上去一层雾；选中的浮成一枚钛白键帽（和页签、分段同一种「选中」）。 */
+.chn-platforms {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+  margin: 0 -8px;
 }
 
-.chn-vendor {
+.chn-platform {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
-  padding: 10px 12px 10px 10px;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-surface);
+  height: 48px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
   color: inherit;
   font: inherit;
   text-align: left;
   cursor: pointer;
   transition:
-    border-color 0.12s ease,
+    background 0.12s ease,
     box-shadow 0.12s ease;
 }
 
-.chn-vendor:hover {
-  border-color: var(--line-strong);
-  box-shadow: var(--lift-1);
+.chn-platform:hover:not(.is-on) {
+  background: var(--ti-wash);
 }
 
-.chn-vendor-name {
-  font-size: 13px;
+.chn-platform.is-on {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+}
+
+.chn-platform-name {
+  font-size: 12.5px;
   font-weight: 500;
+  line-height: 1.35;
+  color: var(--color-ink-2);
+}
+
+.chn-platform.is-on .chn-platform-name {
   color: var(--color-ink);
 }
 
-.chn-vendor .chn-prefix {
-  font-family: inherit;
+.chn-platform-meta {
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--color-faint);
 }
 
-/* ── 新建 / 编辑通道 ────────────────────────────────────────────────────── */
+/* 表单从无到有：行高从 0fr 展到 1fr，弹窗的下沿跟着平滑地往下走。里层裁掉溢出，
+   四周垫 4px 再用负边距吃回去，输入框和按钮的焦点环不会被裁。 */
+.chn-unfold {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.chn-unfold.is-unfolding {
+  animation: chn-unfold 0.26s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.chn-unfold-in {
+  min-height: 0;
+  margin: -4px;
+  padding: 4px;
+  overflow: hidden;
+}
+
+@keyframes chn-unfold {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+}
+
+/* 平台和表单之间一道发丝线，不再分两步。 */
+.chn-editor-form {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft);
+}
 
 .chn-editor-platform {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   min-width: 0;
 }
 
 .chn-editor-platform-name {
   flex: 1;
   min-width: 0;
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--color-ink);
-}
-
-.chn-field-hint.is-bad {
-  color: var(--bad);
-}
-
-.chn-input.is-bad,
-.chn-input.is-bad:focus {
-  border-color: var(--bad);
-}
-
-.chn-input[readonly] {
-  background: var(--ti-wash);
-  color: var(--color-muted);
 }
 
 /* 前缀框后面跟一截淡淡的「/模型名」：让人一眼看出这一段是写在模型名前面的。 */
@@ -719,6 +803,16 @@
   flex: none;
   font-size: 12px;
   color: var(--color-faint);
+}
+
+/* 编辑时的前缀：改不了，就不画成输入框，只是一行等宽字。 */
+.chn-slug-fixed {
+  font-size: 13px;
+  color: var(--color-ink);
+}
+
+.chn-slug-fixed .chn-slug-tail {
+  margin-left: 1px;
 }
 
 .chn-field-note {
@@ -748,34 +842,40 @@
   font-size: 11.5px;
 }
 
-/* 挑号列表：一行一个号，勾上的那行有一道很淡的底。超过八九个就在框里滚。 */
+/* 挑号列表：一行一个号，行间一道极淡的横线，不套框；勾没勾看复选框，不再给整行铺品牌色。
+   超过七八个就在这一段里滚。 */
 .chn-picks {
   max-height: 264px;
   margin: 0;
-  padding: 4px;
+  padding: 0;
   overflow-y: auto;
   list-style: none;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+}
+
+.chn-picks > li + li {
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-picks-skel {
+  height: 108px;
+  border-radius: 8px;
 }
 
 .chn-pick {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
   min-width: 0;
-  padding: 7px 8px;
-  border-radius: 7px;
+  min-height: 36px;
+  padding: 0 8px;
   cursor: pointer;
   transition: background 0.12s ease;
 }
 
 .chn-pick:hover {
   background: var(--ti-wash);
-}
-
-.chn-pick.is-on {
-  background: var(--accent-soft);
 }
 
 .chn-pick input {
@@ -799,24 +899,13 @@
 }
 
 .chn-pick-state {
+  display: inline-flex;
   flex: none;
+  align-items: center;
+  gap: 6px;
+  min-width: 52px;
   font-size: 11.5px;
-}
-
-.chn-pick-state.is-ok {
-  color: var(--ok);
-}
-
-.chn-pick-state.is-warn {
-  color: var(--warn);
-}
-
-.chn-pick-state.is-muted {
-  color: var(--color-faint);
-}
-
-.chn-pick-state.is-bad {
-  color: var(--bad);
+  color: var(--color-muted);
 }
 
 .chn-picks-empty {
@@ -824,9 +913,9 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 14px;
-  border: 1px dashed var(--color-line);
-  border-radius: 10px;
+  padding: 12px 0;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
   font-size: 12.5px;
   color: var(--color-muted);
 }
@@ -835,66 +924,5 @@
   margin: 0;
   padding-left: 18px;
   line-height: 1.7;
-}
-
-/* 卡片右上角的「编辑」：和「设为默认」一样，平时藏着，指到卡片上才浮出来。 */
-.chn-card-edit {
-  display: grid;
-  place-items: center;
-  width: 22px;
-  height: 22px;
-  padding: 0;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--color-faint);
-  cursor: pointer;
-  opacity: 0;
-  transition:
-    opacity 0.14s ease,
-    background 0.12s ease,
-    color 0.12s ease,
-    box-shadow 0.12s ease;
-}
-
-.chn-card:hover .chn-card-edit,
-.chn-card-edit:focus-visible {
-  opacity: 1;
-}
-
-.chn-card-edit:hover {
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
-  color: var(--color-ink);
-}
-
-/* 默认通道不在了：一条琥珀色的提示，不弹窗、不挡路。 */
-.chn-banner {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border: 1px solid var(--color-line);
-  border-left: 3px solid var(--warn);
-  border-radius: 10px;
-  background: var(--color-surface);
-  font-size: 12.5px;
-  line-height: 1.5;
-  color: var(--color-ink-2);
-}
-
-.chn-banner > svg {
-  flex: none;
-  color: var(--warn);
-}
-
-.chn-banner .grow {
-  flex: 1;
-}
-
-/* 接着 Mesh 设备、却还没有自己的通道：空态挤在网格下面，不占满一屏。 */
-.chn-empty.is-inline {
-  padding: 36px 24px;
-  border: 1px dashed var(--color-line);
-  border-radius: 12px;
+  white-space: normal;
 }

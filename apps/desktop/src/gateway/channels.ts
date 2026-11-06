@@ -81,6 +81,22 @@ const PREFIX_ALIASES: Record<string, LocalChannelId> = {
 
 const slug = (s: string) => s.toLowerCase().replace(/\s+/g, "-");
 
+/**
+ * Mesh 节点在模型 id 里的前缀：设备名去掉首尾空白、ASCII 字母转小写、每个半角空格换成一个连字符，
+ * 「家中台式机 (Mac Studio)」→ `家中台式机-(mac-studio)`。
+ *
+ * 网关原样的设备名和这种写法都认（`mesh/mod.rs` 的 `prefix_slug`），界面上只露这一种：
+ * 模型 id 和远端卡上的前缀都从这里出，用户照着卡片抄进客户端的就是模型列表里的那个。
+ * 所以要和网关逐字一致，不能多规整：网关只换半角空格、只转 ASCII 大小写，括号、全角空格、
+ * 连着的两个空格多处理一步，抄过去的前缀它就认不出来了。
+ */
+export function peerPrefix(deviceName: string): string {
+  return deviceName
+    .trim()
+    .replace(/[A-Z]/g, (c) => c.toLowerCase())
+    .replace(/ /g, "-");
+}
+
 /** 这条通道认不认 `head/…` 这样的前缀（自己的 id、报出来的前缀，Mesh 节点的设备名）。 */
 function claimsHead(c: LocalChannel, head: string): boolean {
   const h = head.toLowerCase();
@@ -200,7 +216,7 @@ export function localChannels(
   if (peers && peers.length > 0) {
     for (const p of peers) {
       const pid = p.device_name.toLowerCase();
-      const pidSlug = slug(pid);
+      const pidSlug = peerPrefix(p.device_name);
       extras.push({
         id: pid,
         label: p.device_name,
@@ -213,7 +229,7 @@ export function localChannels(
         mediaReady: false,
         lane: { current: null, candidates: [], missing: [], available: [] },
         chatModels: p.remote_models.map((m) => {
-          if (m.toLowerCase().startsWith(`${pid}/`) || m.toLowerCase().startsWith(`${pidSlug}/`)) return m;
+          if (m.toLowerCase().startsWith(`${pid}/`) || m.toLowerCase().startsWith(`${pidSlug.toLowerCase()}/`)) return m;
           return `${pidSlug}/${m}`;
         }),
         imageModels: [],

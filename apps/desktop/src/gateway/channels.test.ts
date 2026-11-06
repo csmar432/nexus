@@ -10,6 +10,7 @@ import {
   defaultChannelOf,
   laneOf,
   localChannels,
+  peerPrefix,
   splitModelId,
   starved,
 } from "./channels";
@@ -255,5 +256,22 @@ describe("laneOf / starved", () => {
     // 没量过延迟的节点照样可用，只是不带延迟。
     expect(office?.ready).toBe(true);
     expect(office?.latencyMs).toBe(0);
+  });
+
+  it("writes a peer's prefix the same way as its model ids", () => {
+    expect(peerPrefix("家中台式机 (Mac Studio)")).toBe("家中台式机-(mac-studio)");
+    // 网关认设备名时先去掉首尾空白：前后的空格不该变成连字符。
+    expect(peerPrefix("  Office Mac ")).toBe("office-mac");
+    expect(peerPrefix("home-pc")).toBe("home-pc");
+    // 和网关逐字一致：只换半角空格、只转 ASCII 大小写。连着的空格、全角空格再多规整一步，网关就对不上了。
+    expect(peerPrefix("Mac  Studio")).toBe("mac--studio");
+    expect(peerPrefix("张工的\u3000MacBook")).toBe("张工的\u3000macbook");
+
+    const [, studio] = localChannels(base, null, [
+      { node_id: "node_studio", device_name: "家中台式机 (Mac Studio)", remote_models: ["claude-sonnet-5"], latency_ms: 18 },
+    ]);
+    // 远端卡上显示的前缀就是模型 id 的头：照着卡片抄进客户端的写法能用。
+    expect(studio?.chatModels).toEqual([`${peerPrefix("家中台式机 (Mac Studio)")}/claude-sonnet-5`]);
+    expect(splitModelId("家中台式机-(mac-studio)/claude-sonnet-5", [studio!]).channel).toBe(studio?.id);
   });
 });

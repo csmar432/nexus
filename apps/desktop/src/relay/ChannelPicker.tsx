@@ -10,16 +10,29 @@
  * 地址、端口这类东西不在卡上：接入页的配置块里自然会写出来，用户不该在选通道的时候先看见 `:8787`。
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { defaultChannelId, laneCount, localChannels, modelsOf, type LocalChannel, type LocalChannelId } from "../gateway/channels";
+import { CURSOR, defaultChannelId, laneCount, localChannels, modelsOf, type LocalChannel, type LocalChannelId } from "../gateway/channels";
 import type { LocalModel } from "../ipc/models";
 import type { GatewayStatus, MeshPeer } from "../ipc/types";
-import { Icon } from "../ui/primitives";
+import { Icon, useEscapeLayer } from "../ui/primitives";
 import { VendorLogo } from "./VendorLogo";
 
 type ToneKey = "live" | "uneven" | "down" | "none" | "off";
 
 /**
- * 通道卡上的标。供应商画钥匙，Mesh 画网络节点。按**平台**画：用户建的通道 id 随用户起
+ * 这条通道为什么不能给客户端路由用；能用时为 `null`。
+ *
+ * 网关报了平台级停用原因就照原话说。Cursor 另算：它的标准对话中转（InferenceService/Stream）
+ * 在平台层停着，网关没报原因（旧版网关、预览数据）时也不让新路由落到它身上——和网关
+ * 「已有路由不静默改投别家」是一对：新的不往上放，旧的不偷偷挪走。
+ */
+export function routeBlockReason(c: LocalChannel): string | null {
+  if (c.unavailableReason) return c.unavailableReason;
+  if (c.id === CURSOR) return "Cursor 标准对话中转当前不可用；账号管理、切号和 Cursor IDE 接入不受影响。客户端路由请改到其他通道。";
+  return null;
+}
+
+/**
+ * 通道卡上的标。供应商画 key 图标，Mesh 画网络节点。按**平台**画：用户建的通道 id 随用户起
  * （`claude-work`），平台才说明它是谁家的。
  */
 export function ChannelLogo({ id, size = 13 }: { id: string; size?: number }) {
@@ -136,6 +149,10 @@ function localCard(ch: LocalChannel, gateway: GatewayStatus | null, peer?: MeshP
 /**
  * 精致的下拉通道选择器 (ChannelSelect)。
  * 可在接入页、模型广场工具栏中紧凑渲染，支持分组（本地通道 / Mesh 远端节点）。
+ *
+ * `filterUnavailable`：只列能给客户端路由用的通道（见 [`routeBlockReason`]）。**选中的那条例外**：
+ * 路由已经落在一条不可用的通道上时，它照样显示为选中、标上「不可用」——拿列表第一条顶替的话，
+ * 下拉写着 A、路由实际走 B，用户没法知道要改。
  */
 export function ChannelSelect({
   channel,
@@ -161,30 +178,26 @@ export function ChannelSelect({
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
+  // Esc 进 Esc 栈：只关这一层，外面的抽屉 / 弹窗留在原地。
+  useEscapeLayer(open, () => setOpen(false));
+
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
+    // 捕获阶段：Tauri 的拖拽区会在冒泡前吞掉 mousedown。
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onDown, true);
   }, [open]);
 
-  const locals = useMemo(() => {
-    const list = localChannels(gateway, local, peers);
-    if (!filterUnavailable) return list;
-    return list.filter((c) => !c.unavailableReason && c.id !== "cursor");
-  }, [gateway, local, peers, filterUnavailable]);
-
-  const selectedId = (channel ?? defaultChannelId(gateway, locals)).toLowerCase();
-  const current = locals.find((c) => c.id.toLowerCase() === selectedId) ?? locals[0];
+  const all = useMemo(() => localChannels(gateway, local, peers), [gateway, local, peers]);
+  const blockOf = (c: LocalChannel) => (filterUnavailable ? routeBlockReason(c) : null);
+  const selectedId = (channel ?? defaultChannelId(gateway, filterUnavailable ? all.filter((c) => !routeBlockReason(c)) : all)).toLowerCase();
+  const current = all.find((c) => c.id.toLowerCase() === selectedId) ?? null;
+  const currentBlocked = current ? blockOf(current) : null;
+  // 按原顺序列：能用的 + 选中的那条（哪怕它不可用）。
+  const locals = filterUnavailable ? all.filter((c) => c === current || !routeBlockReason(c)) : all;
   const activePeer = (peers ?? []).find(
     (p) => p.device_name.toLowerCase() === selectedId || p.node_id === channel,
   );
@@ -193,14 +206,27 @@ export function ChannelSelect({
   const localList = locals.filter((c) => c.vendor !== "nexus-mesh");
   const meshList = locals.filter((c) => c.vendor === "nexus-mesh");
 
+  /** 不可用的那条：压暗、右边写「不可用」，原因放在悬停提示里（下面的状态条会完整说）。 */
+  const optMeta = (ch: LocalChannel, c: { tone: ToneKey; statusText: string }, isSelected: boolean) => {
+    const blocked = blockOf(ch);
+    return (
+      <div className="cselect-opt-meta">
+        <span className={`pick-dot is-${blocked ? "down" : c.tone}`} />
+        <span>{blocked ? "不可用" : c.statusText}</span>
+        {isSelected ? <Icon name="check" size={13} style={{ color: "var(--accent)" }} /> : null}
+      </div>
+    );
+  };
+
   return (
     <div ref={box} className={`cselect${open ? " is-open" : ""}${className ? ` ${className}` : ""}`} style={style}>
       <button
         type="button"
-        className="cselect-btn"
+        className={`cselect-btn${currentBlocked || (!current && channel) ? " is-blocked" : ""}`}
         disabled={disabled || !locals.length}
         aria-haspopup="listbox"
         aria-expanded={open}
+        title={currentBlocked ?? (!current && channel ? `通道「${channel}」已不存在` : undefined)}
         onClick={() => setOpen((v) => !v)}
       >
         <div className="cselect-left">
@@ -209,16 +235,21 @@ export function ChannelSelect({
               <ChannelLogo id={current.platform} size={15} />
             </span>
           ) : null}
-          <span className="cselect-title">{current?.label ?? "选择通道"}</span>
+          <span className="cselect-title">{current?.label ?? channel ?? "选择通道"}</span>
           {current?.isDefault ? <span className="pill tiny">默认</span> : null}
           {activePeer ? (
-            <span className="pill pill-session tiny" style={{ color: "var(--accent)" }}>
+            <span className="pill tiny">
               Mesh{activePeer.latency_ms ? ` · ${activePeer.latency_ms}ms` : ""}
             </span>
           ) : null}
         </div>
         <div className="cselect-right">
-          {currentCard ? (
+          {currentBlocked || (!current && channel) ? (
+            <span className="row" style={{ gap: 6, alignItems: "center" }}>
+              <span className="pick-dot is-down" />
+              <span className="pick-status-text tiny">{current ? "不可用" : "已不存在"}</span>
+            </span>
+          ) : currentCard ? (
             <span className="row" style={{ gap: 6, alignItems: "center" }}>
               <span className={`pick-dot is-${currentCard.tone}`} />
               <span className="pick-status-text tiny">{currentCard.statusText}</span>
@@ -236,13 +267,15 @@ export function ChannelSelect({
               {localList.map((ch) => {
                 const c = localCard(ch, gateway);
                 const isSelected = ch.id.toLowerCase() === selectedId;
+                const blocked = blockOf(ch);
                 return (
                   <button
                     key={ch.id}
                     type="button"
                     role="option"
                     aria-selected={isSelected}
-                    className={`cselect-opt${isSelected ? " is-on" : ""}`}
+                    className={`cselect-opt${isSelected ? " is-on" : ""}${blocked ? " is-off" : ""}`}
+                    title={blocked ?? undefined}
                     onClick={() => {
                       onChange(ch.id);
                       setOpen(false);
@@ -255,11 +288,7 @@ export function ChannelSelect({
                       <span className="truncate">{ch.label}</span>
                       {ch.isDefault ? <span className="pill tiny">默认</span> : null}
                     </div>
-                    <div className="cselect-opt-meta">
-                      <span className={`pick-dot is-${c.tone}`} />
-                      <span>{c.statusText}</span>
-                      {isSelected ? <Icon name="check" size={13} style={{ color: "var(--accent)" }} /> : null}
-                    </div>
+                    {optMeta(ch, c, isSelected)}
                   </button>
                 );
               })}
@@ -272,7 +301,7 @@ export function ChannelSelect({
               {meshList.map((ch) => {
                 const peer = (peers ?? []).find((p) => p.device_name.toLowerCase() === ch.id.toLowerCase());
                 const c = localCard(ch, gateway, peer);
-                const isSelected = ch.id.toLowerCase() === selectedId || (peer && channel === peer.node_id);
+                const isSelected = ch.id.toLowerCase() === selectedId || Boolean(peer && channel === peer.node_id);
                 return (
                   <button
                     key={ch.id}
@@ -290,15 +319,11 @@ export function ChannelSelect({
                         <ChannelLogo id={ch.platform} size={14} />
                       </span>
                       <span className="truncate">{ch.label}</span>
-                      <span className="pill pill-session tiny" style={{ color: "var(--accent)" }}>
+                      <span className="pill tiny">
                         {peer?.latency_ms ? `${peer.latency_ms}ms` : "Mesh 远端"}
                       </span>
                     </div>
-                    <div className="cselect-opt-meta">
-                      <span className={`pick-dot is-${c.tone}`} />
-                      <span>{c.statusText}</span>
-                      {isSelected ? <Icon name="check" size={13} style={{ color: "var(--accent)" }} /> : null}
-                    </div>
+                    {optMeta(ch, c, isSelected)}
                   </button>
                 );
               })}
@@ -355,7 +380,7 @@ export function ChannelPicker({
         const cta =
           onStartGateway && gateway && !running && !isPeer ? (
             <button type="button" className="btn btn-sm btn-quiet" onClick={(e) => { e.stopPropagation(); onStartGateway(); }}>
-              去开启
+              开启网关
             </button>
           ) : onManageLocal && gateway && !ch.unavailableReason && total === 0 && !isPeer ? (
             <button type="button" className="btn btn-sm btn-quiet" onClick={(e) => { e.stopPropagation(); onManageLocal(ch.id); }}>

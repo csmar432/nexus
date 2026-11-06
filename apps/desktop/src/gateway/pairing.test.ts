@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { cleanPairingInput, formatPairingCode, normalizePairingCode, pairingProgress } from "./pairing";
+import {
+  cleanPairingInput,
+  concurrencyChoices,
+  countdownText,
+  formatPairingCode,
+  normalizePairingCode,
+  pairingProgress,
+  secondsLeft,
+} from "./pairing";
 
 describe("pairing code", () => {
   const secret = "CFGHJKMNPQRTVWXY";
@@ -38,5 +46,28 @@ describe("pairing code", () => {
     expect(pairingProgress("NX-CFGH-JK")).toBe(6);
     expect(pairingProgress("NX-CFGH-JKMN-PQRT-VWXY")).toBe(16);
     expect(pairingProgress("NX-CFGH-JKMN-PQRT-VWXYZZZ")).toBe(16);
+  });
+
+  it("counts down to zero and never below", () => {
+    expect(secondsLeft(1_000_600, 1_000_000)).toBe(600);
+    expect(secondsLeft(1_000_600, 1_000_600)).toBe(0);
+    expect(secondsLeft(1_000_600, 1_000_900)).toBe(0);
+    expect(countdownText(598)).toBe("09:58");
+    expect(countdownText(0)).toBe("00:00");
+  });
+});
+
+describe("lending concurrency", () => {
+  it("offers the usual steps", () => {
+    expect(concurrencyChoices(2)).toEqual([1, 2, 4, 8]);
+    expect(concurrencyChoices(null)).toEqual([1, 2, 4, 8]);
+  });
+
+  it("keeps a current value that is not one of the steps, so it shows as selected", () => {
+    expect(concurrencyChoices(3)).toEqual([1, 2, 3, 4, 8]);
+    expect(concurrencyChoices(16)).toEqual([1, 2, 4, 8, 16]);
+    // 不是正整数的值不当选项。
+    expect(concurrencyChoices(0)).toEqual([1, 2, 4, 8]);
+    expect(concurrencyChoices(2.5)).toEqual([1, 2, 4, 8]);
   });
 });

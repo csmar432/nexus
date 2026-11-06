@@ -79,6 +79,32 @@ export function suggestLabel(platformLabel: string, sameCount: number): string {
 }
 
 /**
+ * 选中（或改选）一个平台时建议的名字和前缀。`existing` 是本机已有的通道。
+ * 这个平台已经有通道时，平台名本身是那条通道的别名（`claude/…` 落在它上面）：默认前缀不去抢它，
+ * 从 `{平台}-2` 起。
+ */
+export function suggestChannel(
+  platform: string,
+  platformLabel: string,
+  existing: readonly { id: string; platform: string }[],
+): { label: string; slug: string } {
+  const same = existing.filter((c) => c.platform === platform).length;
+  const taken = existing.map((c) => c.id);
+  return {
+    label: suggestLabel(platformLabel, same),
+    slug: suggestSlug(platform, same > 0 ? [...taken, platform] : taken),
+  };
+}
+
+/**
+ * 号「也在」哪几条通道：写通道的名字（「工作」），不写 id（`claude-work`）。id 是写进客户端配置的，
+ * 挑号时人认的是自己起的名字。查不到的（刚删掉、列表还没刷新）照写 id。
+ */
+export function channelNames(ids: readonly string[], channels: readonly { id: string; label: string }[]): string[] {
+  return ids.map((id) => channels.find((c) => c.id.toLowerCase() === id.toLowerCase())?.label || id);
+}
+
+/**
  * 新建时默认勾上的号：能用的、还没进任何通道的。这个平台的第一条通道就是「全部能用的号」，
  * 和以前一个平台一池号的样子一样；再建一条时默认只勾新来的，不去抢已经分好的。
  */

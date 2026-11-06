@@ -1,5 +1,7 @@
 /**
- * Mesh 配对码的前端整理。规则与 Rust 一侧 `nexus_mesh::e2e::normalize_pairing_code` 完全一致：
+ * Mesh 出借与配对码的前端整理。
+ *
+ * 配对码的规则与 Rust 一侧 `nexus_mesh::e2e::normalize_pairing_code` 完全一致：
  * 16 个字符，来自 25 个不易看错的字母数字；大小写、空格、连字符、`NX` 前缀都容忍。
  *
  * 字母表去掉了 0/O、1/I/L、S、B、A、D、E、U。改这里必须同步改 Rust 那边。
@@ -35,4 +37,29 @@ export function pairingProgress(input: string): number {
   let s = raw.replace(/[\s_-]/g, "");
   if (s.length > PAIRING_LEN && s.startsWith("NX")) s = s.slice(2);
   return Math.min(s.length, PAIRING_LEN);
+}
+
+/** 出借时远端并发上限的常用档位。 */
+export const LEND_CONCURRENCY: readonly number[] = [1, 2, 4, 8];
+
+/**
+ * 并发上限的选项：常用的四档，再加上这条通道眼下的值。旧版本或手改配置留下的 3、6 这种不在四档里的数
+ * 也得作为一个选项摆出来、并且是选中的那个：不然打开「管理出借」看不出现在是几路，
+ * 再生成一次配对码就被悄悄改成了别的档。
+ */
+export function concurrencyChoices(current?: number | null): number[] {
+  const set = new Set(LEND_CONCURRENCY);
+  if (current != null && Number.isInteger(current) && current > 0) set.add(current);
+  return [...set].sort((a, b) => a - b);
+}
+
+/** 配对码还剩几秒（参数都是秒级时间戳）。过期了是 0，不会是负数。 */
+export function secondsLeft(expiresAt: number, nowSecs: number): number {
+  return Math.max(0, Math.floor(expiresAt - nowSecs));
+}
+
+/** 剩余秒数 → `09:58`。 */
+export function countdownText(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
 }
