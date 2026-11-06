@@ -6,26 +6,34 @@
  * 地址是 `#accounts` / `#accounts/chatgpt` / `#accounts/grok` / `#accounts/kiro`。
  *
  * Cursor 那一页签：一列账号卡负责「扫」，右侧抽屉负责「看」。几十个号的时候，用户进来通常带着一个
- * 具体问题 ——「哪个还能用」「哪个快重置了」「哪些掉了登录」—— 所以工具栏左边是一排按**可用性**
- * 分档的胶囊（每一枚既是计数也是筛子），右边是搜索和额度 / 档位 / 所在池 / 分组四个筛子加排序。
- * 数字不单独摆一排：它们长在各自的筛子上，数的都是「点下去会剩几个」（见 `applyFacets`）。
- * 筛选 / 排序的组合会记住，也能起名存成视图（`accounts/views.ts`），常问的问题一键就回到那一组筛子。
+ * 具体问题 ——「哪个还能用」「哪个快重置了」「哪些掉了登录」—— 所以工具栏（`AccountsToolbar`）左边是
+ * 一排按**可用性**分档的胶囊（每一枚既是计数也是筛子），右边是常驻的搜索和「筛选与排序」浮层
+ * （档位 / 所在池 / 分组 / 排序 / 视图）。数字不单独摆一排：它们长在各自的筛子上，数的都是
+ * 「点下去会剩几个」（见 `applyFacets`）。筛选 / 排序的组合会记住，也能起名存成视图
+ * （`accounts/views.ts`），常问的问题一键就回到那一组筛子。
  *
  * 归档：多选几个号「归档」，它们就从默认列表消失、不进网关候选；切到「已归档」还能看、
  * 能取回、也能刷用量。凭证一个字节不动。
+ *
+ * 动作的结果一律是 toast（归档 / 取回、放进网关号池都带 5 秒「撤销」）；页面上的横幅只留三种：
+ * 列表读不出来、刚导出的文件里是明文凭证、Grok Bot 登着一个库里没有的号。
  */
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AccountCard } from "../accounts/AccountCard";
 import { AccountInspector } from "../accounts/AccountInspector";
 import { createCursorAccountView } from "../accounts/model";
 import { PoolChips } from "../accounts/PoolChips";
 import {
   matchesPoolFilter,
+  POOL_FILTER_LABEL,
+  POOL_FILTER_ORDER,
   usePools,
+  type PoolFilter,
 } from "../accounts/pools";
 import {
   accounts,
   backup,
+  gateway,
   grokbot,
   onAccountProvisioned,
   onAccountRefreshed,
@@ -41,9 +49,7 @@ import type {
 } from "../ipc/types";
 import { ACCOUNT_PLATFORMS, go, type AccountPlatform, type Route } from "../shell/nav";
 import { ProviderAccounts } from "./accounts/ProviderAccounts";
-import { maskEmail } from "../ui/format";
 import {
-  BUILTIN_VIEWS,
   isDefaultView,
   loadSavedViews,
   loadSpec,
@@ -55,7 +61,7 @@ import {
   type ViewSpec,
 } from "../accounts/views";
 
-import { COPY_FORMATS, copyInfoMap, loadCopyChoice, saveCopyChoice, type CopyChoice } from "../accounts/copy";
+import { COPY_EXTRAS, COPY_FORMATS, copyInfoMap, loadCopyChoice, saveCopyChoice, type CopyChoice } from "../accounts/copy";
 import { loadProvisionPlan, saveProvisionPlan } from "../accounts/provision";
 import { looksLikeLookupPaste, matchLookup } from "../accounts/lookup";
 import {
@@ -64,18 +70,29 @@ import {
   AVAIL_LABEL,
   AVAIL_ORDER,
   canQueryUsage,
+  canServeTraffic,
   isPaidPlan,
   matchesQuery,
   PLAN_FILTER_LABEL,
   PLAN_FILTER_ORDER,
+  QUOTA_LABEL,
+  QUOTA_ORDER,
   SORT_LABEL,
   sortAccounts,
   summarize,
   type AccountFacets,
   type AccountSort,
+  type AvailFilter,
   type PlanFilter,
+  type QuotaFilter,
 } from "../ui/accounts";
-import { Banner, Empty, ErrorNote, Icon, Picker } from "../ui/primitives";
+import { Banner, Empty, ErrorNote, Icon, Spinner } from "../ui/primitives";
+import { Select } from "../ui/Select";
+import { toast } from "../ui/toast";
+import { gatewayChanged } from "../relay/gatewayBus";
+import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./accounts/AccountsToolbar";
+import { SkeletonCards } from "./accounts/ChatGptProviderParts";
+import { CursorSaveViewModal } from "./accounts/CursorSaveViewModal";
 import { AddAccountModal } from "./accounts/AddAccountModal";
 import { AuthorizeModal } from "./accounts/AuthorizeModal";
 import { CopySelectedModal } from "./accounts/CopySelectedModal";
@@ -85,33 +102,46 @@ import { ChatGptAccounts } from "./accounts/ChatGptAccounts";
 import { ClaudeAccounts, GrokAccounts, KiroAccounts, QoderAccounts, ZcodeAccounts } from "./accounts/DeviceAccounts";
 import { AntigravityAccounts } from "./accounts/AntigravityAccounts";
 import { GeminiWebAccounts } from "./accounts/GeminiWebAccounts";
+import { accountsChanged, usePlatformCounts } from "./accounts/platformCounts";
+import { Tabs } from "../ui/Segmented";
+import { shownEmail, useEmailMask } from "../ui/privacy";
+import "./accounts/accounts.css";
+import "./accounts/acct-cursor.css";
 
 const SORTS: AccountSort[] = ["added", "reset", "botReset", "checked"];
 
 /**
- * 页头只有一行：平台页签站在标题的位置，动作贴右。这一页叫什么侧栏里已经写着，再摆一个大标题
- * 只是把页签和动作挤成两行、三样东西三个高度 —— 页签本身就是这一页的名字。
+ * 页头只有一行：平台页签站在标题的位置，每枚带着这个平台有几个号（`usePlatformCounts`）；
+ * 右上角是全应用共用的那枚「隐藏邮箱」眼睛。这一页叫什么侧栏里已经写着，页签本身就是名字。
+ *
+ * 页头由这里画一次，九个平台共用；各平台自己只画下面那行工具栏（`AccountsToolbar`）和内容，
+ * 所以传给它们的 `tabs` 是空的（参数留着只为兼容）。
  */
 export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const platform: AccountPlatform = route.platform ?? "cursor";
-  const tabs = (
-    <div className="tabs" role="tablist" aria-label="账号平台">
-      {ACCOUNT_PLATFORMS.map((p) => (
-        <button
-          key={p.id}
-          type="button"
-          role="tab"
-          className="tab"
-          aria-selected={platform === p.id}
-          onClick={() => onGo(go("accounts", { platform: p.id === "cursor" ? undefined : p.id }))}
-        >
-          {p.label}
-        </button>
-      ))}
-    </div>
-  );
+  const counts = usePlatformCounts();
+  const [masked, setMasked] = useEmailMask();
+  const tabs = null;
   return (
-    <div>
+    <div className="acct-page">
+      <div className="page-head acct-head">
+        <Tabs<AccountPlatform>
+          value={platform}
+          label="账号平台"
+          items={ACCOUNT_PLATFORMS.map((p) => ({ value: p.id, label: p.label, count: counts[p.id] ?? null }))}
+          onChange={(id) => onGo(go("accounts", { platform: id === "cursor" ? undefined : id }))}
+        />
+        <button
+          type="button"
+          className="ti-key is-icon acct-mask"
+          aria-pressed={masked}
+          data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
+          aria-label={masked ? "显示邮箱" : "隐藏邮箱"}
+          onClick={() => setMasked(!masked)}
+        >
+          <Icon name={masked ? "eyeOff" : "eye"} size={15} />
+        </button>
+      </div>
       {platform === "chatgpt" ? (
         <ChatGptAccounts tabs={tabs} />
       ) : platform === "grok" ? (
@@ -137,19 +167,33 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
   );
 }
 
+
 let cachedCursorAccounts: Account[] | null = null;
 let cachedInCursor: string | null = null;
 
-function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+/** 状态胶囊的取值：可用性的几档，或者「已归档」那一堆。 */
+type StatusValue = AvailFilter | "archived";
+
+/**
+ * 一张查过用量的 Cursor 卡的高度：头一行、三条额度、末行三行（倒计时 / 按需 / 所在池与动作）。
+ * 骨架照它画，加载完不跳。
+ */
+const CARD_HEIGHT = 235;
+
+function CursorAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
+  // 打码是全应用一份开关（页头右上角那枚眼睛），这里只读。
+  const [masked] = useEmailMask();
   const [list, setList] = useState<Account[]>(() => cachedCursorAccounts ?? []);
+  /** 最新一次读到的列表。加号之后要拿刚读回来的那份找邮箱，等不到下一次渲染。 */
+  const listRef = useRef<Account[]>(list);
   /** Cursor 此刻登录的邮箱（小写）：卡片高亮「当前登录」，抽屉里禁用切号。 */
   const [inCursor, setInCursor] = useState<string | null>(() => cachedInCursor);
+  /** 只装「列表读不出来」：动作失败一律 toast，不再顶成一条页面级的红横幅。 */
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(() => cachedCursorAccounts === null);
   const [refreshing, setRefreshing] = useState<Set<string>>(new Set());
-  const [notice, setNotice] = useState<string | null>(null);
   const [exporting, setExporting] = useState(false);
-  /** 最近一次导出。不自动消失：这条横幅上写着「文件里是明文凭证」，得让人看见。 */
+  /** 最近一次导出。不自动消失：这条状态条上写着「文件里是明文凭证」，得让人看见。 */
   const [exported, setExported] = useState<ExportOutcome | null>(null);
 
   const [query, setQuery] = useState("");
@@ -158,11 +202,13 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
   const [lookingUp, setLookingUp] = useState<{ text: string } | null>(null);
   const [missingOpen, setMissingOpen] = useState(false);
   /**
-   * 筛选 + 排序的当前组合。四个筛子各管一维（可用性 / 额度 / 所在池 / 档位），互不相干，可以同时下；
+   * 筛选 + 排序的当前组合。几个筛子各管一维（可用性 / 额度 / 所在池 / 档位 / 分组），互不相干，可以同时下；
    * 整组落盘，下次进来还在原地。
    */
   const [spec, setSpecState] = useState<ViewSpec>(loadSpec);
   const [savedViews, setSavedViews] = useState<SavedView[]>(loadSavedViews);
+  /** 「存为视图」弹窗开着。 */
+  const [namingView, setNamingView] = useState(false);
   const { avail, quota, pool, plan, tag = "all", sort, archived } = spec;
   /** 多选：只在按下「选择」后出现，选完做一件事（归档 / 取回 / 刷新）就退出。 */
   const [selecting, setSelecting] = useState(false);
@@ -183,24 +229,6 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
   const [provisionReports, setProvisionReports] = useState<ProvisionReport[]>([]);
   const [provisionPlan, setProvisionPlan] = useState<ProvisionPlan>(loadProvisionPlan);
 
-  /** 账号打码开关：点击小眼睛切换明文 / 打码展示。 */
-  const [masked, setMasked] = useState(() => {
-    try {
-      return localStorage.getItem("nexus.accounts.masked") === "1";
-    } catch {
-      return false;
-    }
-  });
-
-  const toggleMasked = () => {
-    setMasked((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem("nexus.accounts.masked", next ? "1" : "0");
-      } catch {}
-      return next;
-    });
-  };
   const setSpec = useCallback((patch: Partial<ViewSpec>) => {
     setSpecState((prev) => {
       const next = { ...prev, ...patch };
@@ -208,28 +236,44 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
       return next;
     });
   }, []);
-  function saveCurrentView() {
-    const name = window.prompt("给这组筛选起个名字", "")?.trim();
-    if (!name) return;
-    if (BUILTIN_VIEWS.some((v) => v.label === name)) {
-      setError(new Error(`「${name}」是内建视图的名字，换一个。`));
-      return;
-    }
+
+  /** 名字在弹窗里已经核过（不空、不撞内建视图、不和已存的重名）。 */
+  function saveView(name: string) {
     const next = upsertView(savedViews, name, spec);
     persistSavedViews(next);
     setSavedViews(next);
+    setNamingView(false);
+    toast.ok(`已存为视图「${name}」`);
   }
-  function removeView(id: string) {
-    const next = savedViews.filter((v) => v.id !== id);
+
+  /** 删一个自己存的视图。删得太顺手，给 5 秒撤销：放回原来的位置。 */
+  function removeView(view: SavedView) {
+    const at = savedViews.findIndex((v) => v.id === view.id);
+    const next = savedViews.filter((v) => v.id !== view.id);
     persistSavedViews(next);
     setSavedViews(next);
+    toast.ok(`已删除视图「${view.label}」`, {
+      duration: 5000,
+      action: {
+        label: "撤销",
+        onClick: () => {
+          // 从盘上读：这 5 秒里别处也可能动过视图，以落盘的那份为准。
+          const cur = loadSavedViews();
+          if (cur.some((v) => v.id === view.id)) return;
+          const restored = [...cur];
+          restored.splice(Math.min(Math.max(at, 0), restored.length), 0, view);
+          persistSavedViews(restored);
+          setSavedViews(restored);
+        },
+      },
+    });
   }
 
   /** 抽屉里打开的那个号。存 id 不存对象 —— 刷完用量后抽屉要跟着更新。 */
   const [openId, setOpenId] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [authorizing, setAuthorizing] = useState<Account | null>(null);
-  /** 切号池 / 网关号池的名单：卡片上那两枚「所在池」小标靠它。 */
+  /** 切号池 / 网关号池的名单：卡片末行那几枚「所在池」小标靠它。 */
   const pools = usePools();
   /**
    * Grok Bot 客户端登着谁（只读缓存 / 凭证文件里的 email，不弹钥匙串）。它登的是 Cursor 账号——
@@ -240,8 +284,11 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
 
   const reload = useCallback(async () => {
     try {
-      const res = await accounts.list();
+      // 拷一份再放：同一个数组原地改过再递回来时（预览里的假后端就这样），setList 认不出变化，
+      // 归档、取回之后卡片会停在原地。
+      const res = [...(await accounts.list())];
       cachedCursorAccounts = res;
+      listRef.current = res;
       setList(res);
       setError(null);
     } catch (err) {
@@ -276,11 +323,11 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     setImportingGrok(true);
     try {
       const a = await grokbot.importActiveAccount();
-      setNotice(`已把 Grok Bot 登着的 ${a.email} 收进账号库。`);
-      setError(null);
       await reload();
+      accountsChanged();
+      toast.ok(`已把 Grok Bot 登着的 ${shownEmail(a.email, masked)} 收进账号库`);
     } catch (err) {
-      setError(err);
+      toast.error("没能收进账号库", { detail: err });
     } finally {
       setImportingGrok(false);
     }
@@ -319,12 +366,6 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     });
     return () => void off.then((fn) => fn());
   }, [reload]);
-
-  useEffect(() => {
-    if (!notice) return;
-    const timer = window.setTimeout(() => setNotice(null), 5000);
-    return () => window.clearTimeout(timer);
-  }, [notice]);
 
   /**
    * 这一页此刻在看的那一堆：没归档的（默认）或已归档的。两堆从不混在一列里 ——
@@ -390,9 +431,9 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
    * 每个筛子上的数都是「点下去会剩几个」：其余几维照旧下上，自己那一维跳过
    * （`applyFacets` 的 except）。这排数字以前数的是搜索之后、筛子之前的底数，
    * 于是下了额度或档位的筛子之后，顶上写着 40 个、眼前只剩 6 张卡 —— 对不上的数字没人信。
-  /**
-   * 活跃账号的搜索底集：不管当前是否正在看「已归档」，状态 Tab（全部、可用、仅会话等）
-   * 统计的始终是活跃账号库的数据，数值稳定不跳变。
+   *
+   * 状态胶囊数的始终是没归档的那一堆：不管此刻是不是正看着「已归档」，「全部 / 可用 / 仅会话」
+   * 这几枚上的数都稳定不跳。
    */
   const activeSearched = useMemo(() => {
     if (lookupResult) return lookupResult.found.filter((a) => !a.archivedAt);
@@ -411,21 +452,38 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     }
     const groups = PLAN_FILTER_ORDER.filter((g) => counts.has(g) || g === plan);
     return [
-      { id: "all" as PlanFilter, label: PLAN_FILTER_LABEL.all, meta: candidates.length },
-      { id: "paid" as PlanFilter, label: PLAN_FILTER_LABEL.paid, meta: paid },
-      ...groups.map((g) => ({ id: g as PlanFilter, label: PLAN_FILTER_LABEL[g], meta: counts.get(g) ?? 0 })),
+      { value: "all" as PlanFilter, label: PLAN_FILTER_LABEL.all, meta: candidates.length },
+      { value: "paid" as PlanFilter, label: PLAN_FILTER_LABEL.paid, meta: paid },
+      ...groups.map((g) => ({ value: g as PlanFilter, label: PLAN_FILTER_LABEL[g], meta: counts.get(g) ?? 0 })),
     ];
   }, [searched, facets, plan]);
+  const poolOptions = useMemo(() => {
+    const candidates = applyFacets(searched, facets, "pool");
+    return POOL_FILTER_ORDER.map((p) => ({
+      value: p,
+      // 面板里这一行左边已经写着「所在池」，不用再说一遍。
+      label: p === "any" ? "全部" : POOL_FILTER_LABEL[p],
+      meta: candidates.filter((a) => matchesPoolFilter(pools.membership(a.email), p)).length,
+    }));
+  }, [searched, facets, pools]);
+  const quotaOptions = useMemo(() => {
+    const candidates = applyFacets(searched, facets, "quota");
+    const by = summarize(candidates).quota;
+    return [
+      { value: "all" as QuotaFilter, label: "全部", meta: candidates.length },
+      ...QUOTA_ORDER.map((q) => ({ value: q as QuotaFilter, label: QUOTA_LABEL[q], meta: by[q] })),
+    ];
+  }, [searched, facets]);
   const tagOptions = useMemo(() => {
     const candidates = applyFacets(searched, facets, "tag");
     return [
-      { id: "all", label: "全部", meta: candidates.length },
+      { value: "all", label: "全部", meta: candidates.length },
       ...allTags.map((t) => ({
-        id: t,
+        value: t,
         label: t,
         meta: candidates.filter((a) => a.tags?.includes(t)).length,
       })),
-      { id: "_untagged", label: "未分组", meta: candidates.filter((a) => !a.tags || a.tags.length === 0).length },
+      { value: "_untagged", label: "未分组", meta: candidates.filter((a) => !a.tags || a.tags.length === 0).length },
     ];
   }, [searched, facets, allTags]);
   /**
@@ -437,7 +495,31 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     const box = list.filter((a) => Boolean(a.archivedAt) && matchesQuery(a, query));
     return applyFacets(box, facets, "avail").length;
   }, [list, query, facets, lookupResult]);
+
+  const statusItems = useMemo(() => {
+    const items: StatusPillItem<StatusValue>[] = [{ value: "all", label: "全部", count: stats.total }];
+    // 一档一枚，顺序照 AVAIL_ORDER（从好到坏）。「可用」总在；别的档有号才出现，正选着的那档数到 0 也留着。
+    for (const k of AVAIL_ORDER) {
+      if (stats.by[k] > 0 || k === "long_lived" || (!archived && avail === k)) {
+        items.push({ value: k, label: AVAIL_LABEL[k], count: stats.by[k], dot: k });
+      }
+    }
+    if (archivedCount > 0 || archived) {
+      items.push({
+        value: "archived",
+        label: "已归档",
+        count: archivedCount,
+        icon: "archive",
+        sep: true,
+        title: "归档的号不进网关候选，凭证原样留着，随时能取回",
+      });
+    }
+    return items;
+  }, [stats, archivedCount, archived, avail]);
+
   const activeView = useMemo(() => matchView(spec, savedViews), [spec, savedViews]);
+  /** 当前组合正好是一个自己存的视图：面板里给「删除这个视图」。 */
+  const customView = activeView && !activeView.builtin ? activeView : null;
   const openAccount = useMemo(() => list.find((a) => a.id === openId) ?? null, [list, openId]);
   const openView = useMemo(
     () =>
@@ -453,7 +535,18 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
   // 刷的是眼前这批：筛子 / 搜索 / 归档视图下只动看得见的号，别把别的档也带上。
   const refreshTargets = useMemo(() => visible.filter((a) => canQueryUsage(a)).map((a) => a.id), [visible]);
   const refreshable = refreshTargets.length;
-  const narrowed = query.trim() !== "" || lookup != null || !isDefaultView(spec);
+  /** 下了筛子没有（不算排序，也不算看的是哪一堆）。 */
+  const filtering =
+    query.trim() !== "" ||
+    lookup != null ||
+    avail !== "all" ||
+    quota !== "all" ||
+    pool !== "any" ||
+    plan !== "all" ||
+    tag !== "all";
+  /** 「筛选与排序」键上的数：面板里那几个筛子有几个不在默认档。排序不算，可用性在胶囊上也不算。 */
+  const filterActive =
+    (plan !== "all" ? 1 : 0) + (pool !== "any" ? 1 : 0) + (tag !== "all" ? 1 : 0) + (quota !== "all" ? 1 : 0);
 
   // 选中的号按列表顺序排：复制出来的顺序就是眼前看到的顺序。
   const selectedAccounts = useMemo(() => shown.filter((a) => selected.has(a.id)), [shown, selected]);
@@ -490,6 +583,11 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     setSelecting(true);
     setSelected(new Set(shown.map((a) => a.id)));
   }
+  function clearFilters() {
+    setQuery("");
+    clearLookup();
+    setSpec({ avail: "all", quota: "all", pool: "any", plan: "all", tag: "all" });
+  }
 
   async function copySelected(choice: CopyChoice) {
     if (!selectedAccounts.length) return;
@@ -502,12 +600,13 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
       saveCopyChoice(choice);
       setCopyChoice(choice);
       const label = COPY_FORMATS.find((f) => f.id === choice.format)?.label ?? "信息";
-      const withInfo = choice.extras.length ? "（带说明）" : "";
-      setNotice(`已复制 ${ids.length} 个账号的${label}${withInfo}到剪贴板。`);
-      setError(null);
+      const extras = COPY_EXTRAS.filter((e) => choice.extras.includes(e.id)).map((e) => e.label);
+      toast.ok(`已复制 ${ids.length} 个账号的${label}`, {
+        detail: extras.length ? `每个号下面另起一行：${extras.join("、")}` : undefined,
+      });
       setCopying(false);
     } catch (err) {
-      setError(err);
+      toast.error("没能复制", { detail: err });
     } finally {
       setCopyBusy(false);
     }
@@ -535,23 +634,113 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     setSelected(new Set());
     setPreviewOnly(false);
   }
-  /** 归档 / 取回选中的号。当前看的是没归档的那堆就是归档，看的是已归档那堆就是取回。 */
+
+  /** 归档 / 取回一批号，然后让列表和页签上的数都跟上。 */
+  async function setArchivedNow(ids: string[], toArchive: boolean) {
+    await accounts.setArchived(ids, toArchive);
+    accountsChanged();
+    await reload();
+  }
+
+  /**
+   * 归档 / 取回选中的号。当前看的是没归档的那堆就是归档，看的是已归档那堆就是取回。
+   * 只是收起来、凭证不动，所以不先问一句；按错了 5 秒内能撤销（反向再调一次）。
+   */
   async function archiveSelected(toArchive: boolean) {
     const ids = [...selected];
     if (!ids.length) return;
     setArchiving(true);
     try {
-      await accounts.setArchived(ids, toArchive);
-      setNotice(toArchive ? `已归档 ${ids.length} 个账号，在「已归档」视图里能取回。` : `已取回 ${ids.length} 个账号。`);
-      setError(null);
+      await setArchivedNow(ids, toArchive);
       exitSelecting();
-      await reload();
+      toast.ok(toArchive ? `已归档 ${ids.length} 个账号` : `已取回 ${ids.length} 个账号`, {
+        duration: 5000,
+        action: {
+          label: "撤销",
+          onClick: () =>
+            void (async () => {
+              try {
+                await setArchivedNow(ids, !toArchive);
+                toast.info(toArchive ? `已取回 ${ids.length} 个账号` : `已重新归档 ${ids.length} 个账号`);
+              } catch (err) {
+                toast.error("撤销没成功", { detail: err });
+              }
+            })(),
+        },
+      });
     } catch (err) {
-      setError(err);
+      toast.error(toArchive ? "没能归档" : "没能取回", { detail: err });
     } finally {
       setArchiving(false);
     }
   }
+
+  /**
+   * 卡上那枚虚线「+ 放进网关号池」。放进去就是改本机网关的一份名单，不碰账号本身，
+   * 所以不先问；5 秒内能撤销。
+   */
+  async function enrollOne(a: Account) {
+    try {
+      await gateway.enroll([a.email]);
+      await pools.reload();
+      gatewayChanged();
+      toast.ok("已放进本地网关的 Cursor 号池", {
+        detail: shownEmail(a.email, masked),
+        duration: 5000,
+        action: {
+          label: "撤销",
+          onClick: () =>
+            void (async () => {
+              try {
+                await gateway.unenroll(a.email);
+                await pools.reload();
+                gatewayChanged();
+                toast.info("已从网关号池拿出来");
+              } catch (err) {
+                toast.error("撤销没成功", { detail: err });
+              }
+            })(),
+        },
+      });
+    } catch (err) {
+      toast.error("没能放进网关号池", { detail: err });
+    }
+  }
+
+  /**
+   * 号加进来之后：重读、页签上的数、一句话；勾了「同时放进网关号池」就接着放。
+   *
+   * 只放此刻出得了流量的那几个（掉登录、已失效的放进去也只会被接力跳过）。放不进去只报错、
+   * 不回滚：号已经在库里了，放进号池是另一件事，卡上那枚「+ 放进网关号池」随时能补。
+   */
+  async function afterAdd(ids: string[], title: string, enroll: boolean) {
+    await reload();
+    accountsChanged();
+    if (!enroll || ids.length === 0) {
+      toast.ok(title);
+      return;
+    }
+    const want = new Set(ids);
+    const added = listRef.current.filter((a) => want.has(a.id));
+    const ready = added.filter(canServeTraffic);
+    const left = added.length - ready.length;
+    const leftText = left > 0 ? `${left} 个掉登录或已失效的先没放，授权后在卡上补一下` : "";
+    if (ready.length === 0) {
+      toast.ok(title, { detail: leftText || undefined });
+      return;
+    }
+    try {
+      await gateway.enroll(ready.map((a) => a.email));
+      await pools.reload();
+      gatewayChanged();
+      const done = added.length > 1 ? `其中 ${ready.length} 个已放进本地网关的 Cursor 号池` : "已放进本地网关的 Cursor 号池";
+      toast.ok(title, { detail: left > 0 ? `${done}；${leftText}` : done });
+    } catch (err) {
+      toast.ok(title);
+      toast.error("号已加好，但没能放进网关号池", { detail: err });
+    }
+  }
+
   /**
    * 给一批号跑自动配置。
    *
@@ -567,9 +756,8 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     setProvisionReports([]);
     try {
       await accounts.provisionAll(ids, plan);
-      setError(null);
     } catch (err) {
-      setError(err);
+      toast.error("自动配置没能开始", { detail: err });
       setProvisionIds(null);
     } finally {
       setProvisionBusy(false);
@@ -584,31 +772,40 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     await refreshIds(ids);
   }
 
-  /** 刷一批号的用量。调用方负责挑出能查的那几个。 */
+  /**
+   * 刷一批号的用量。调用方负责挑出能查的那几个。
+   * 后端回的是刷成了几个；没刷成的那几个，原因记在各自的卡上（上次错误），这里只报个数。
+   */
   async function refreshIds(ids: string[]) {
     if (!ids.length) return;
     setRefreshing(new Set(ids));
     try {
-      await accounts.refreshAll(ids);
+      const ok = await accounts.refreshAll(ids);
+      const failed = typeof ok === "number" ? Math.max(0, ids.length - ok) : 0;
+      if (failed === 0) toast.ok(ids.length > 1 ? `已刷新 ${ids.length} 个账号的用量` : "已刷新用量");
+      else
+        toast.error(failed === ids.length ? "用量没刷成" : `${failed} 个账号的用量没刷成`, {
+          detail: "原因写在各自的卡上",
+        });
     } catch (err) {
-      setError(err);
+      toast.error("用量没刷成", { detail: err });
     } finally {
       setRefreshing(new Set());
       await reload();
     }
   }
 
-  async function refreshOne(id: string) {
-    setRefreshing((p) => new Set(p).add(id));
+  async function refreshOne(a: Account) {
+    setRefreshing((p) => new Set(p).add(a.id));
     try {
-      await accounts.refreshUsage(id);
-      setError(null);
+      await accounts.refreshUsage(a.id);
+      toast.ok(`已刷新 ${shownEmail(a.email, masked)} 的用量`);
     } catch (err) {
-      setError(err);
+      toast.error("用量没刷成", { detail: err });
     } finally {
       setRefreshing((p) => {
         const next = new Set(p);
-        next.delete(id);
+        next.delete(a.id);
         return next;
       });
       await reload();
@@ -620,7 +817,7 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
   }
 
   /**
-   * 把全部账号连凭证导出成一份清单文件。与「批量添加」是同一种文件的两个方向：
+   * 把全部账号连凭证导出成一份清单文件。与「批量粘贴」是同一种文件的两个方向：
    * 换台机器，把这份文件粘进去就回来了。
    */
   async function exportAll() {
@@ -628,9 +825,8 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
     setExporting(true);
     try {
       setExported(await accounts.exportDump());
-      setError(null);
     } catch (err) {
-      setError(err);
+      toast.error("没能导出", { detail: err });
     } finally {
       setExporting(false);
     }
@@ -639,305 +835,197 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
   async function revealExport(path: string) {
     try {
       await backup.reveal(path);
-      setError(null);
     } catch (err) {
-      setError(err);
+      toast.error("没能打开文件所在的文件夹", { detail: err });
     }
   }
 
-  return (
-    <>
-      <div className="page-head acct-head">
-        {tabs}
-        <div className="row">
-          {/* 刷新和导出只留图标：两个动作各自的图标已经说清楚了，文案交给悬停时的气泡，
-              这样标题行上唯一带字的就是主动作「添加账号」。
-              一个号都没有 refresh_token 时「刷新用量」无事可做，别摆一个灰按钮占位。 */}
-          {refreshable > 0 ? (
-            <button
-              type="button"
-              className="btn btn-icon"
-              data-tip={
-                refreshing.size > 0
-                  ? `刷新中 ${refreshing.size}`
-                  : narrowed || archived
-                    ? `刷新当前 ${refreshable} 个账号的用量`
-                    : "刷新用量"
-              }
-              aria-label={narrowed || archived ? `刷新当前 ${refreshable} 个账号的用量` : "刷新用量"}
-              disabled={refreshing.size > 0}
-              onClick={() => void refreshAll()}
-            >
-              <Icon name="refresh" size={15} className={refreshing.size ? "is-spinning" : undefined} />
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className={`btn btn-icon${masked ? " is-active" : ""}`}
-            data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
-            aria-label={masked ? "显示邮箱" : "隐藏邮箱"}
-            onClick={toggleMasked}
-          >
-            <Icon name={masked ? "eyeOff" : "eye"} size={15} />
-          </button>
-          {shelf.length > 0 ? (
-            <button
-              type="button"
-              className="btn btn-icon"
-              aria-pressed={selecting}
-              data-tip={selecting ? "退出选择" : "选择多个"}
-              aria-label="选择多个账号"
-              onClick={() => (selecting ? exitSelecting() : setSelecting(true))}
-            >
-              <Icon name="check" size={15} />
-            </button>
-          ) : null}
-          {/* 空列表上没什么可导的，不摆。 */}
-          {list.length > 0 ? (
-            <button
-              type="button"
-              className="btn btn-icon"
-              disabled={exporting}
-              data-tip={exporting ? "导出中" : "导出全部账号"}
-              aria-label="导出全部账号"
-              onClick={() => void exportAll()}
-            >
-              <Icon name="export" size={15} />
-            </button>
-          ) : null}
-          <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
-            <Icon name="plus" size={14} />
-            添加账号
-          </button>
-        </div>
+  function openSaveView() {
+    setNamingView(true);
+  }
+
+  const more: MenuItem[] = [
+    {
+      label: "批量查找…",
+      hint: "粘一份邮箱清单，列表只留这几个号",
+      icon: "clipboard",
+      onSelect: () => setLookingUp({ text: lookup?.join("\n") ?? "" }),
+    },
+    ...(list.length > 0
+      ? [
+          {
+            label: exporting ? "正在导出…" : "导出全部账号",
+            hint: "连凭证导出成清单文件，能原样粘回来",
+            icon: "export",
+            disabled: exporting,
+            onSelect: () => void exportAll(),
+          },
+        ]
+      : []),
+  ];
+
+  // 读回来了、库是空的：不摆工具栏（没有可筛、可选、可刷的），空态里那枚主键就是唯一的动作。
+  const showBar = loading || list.length > 0;
+  const statusValue: StatusValue = archived ? "archived" : avail;
+  const cantSaveView = isDefaultView(spec)
+    ? "先下几个筛子，或者换个排序"
+    : activeView
+      ? `现在这一组就是视图「${activeView.label}」`
+      : undefined;
+
+  const lookupChip =
+    lookup && lookupResult ? (
+      <div className="ti-search cur-lookup" role="status" aria-label="批量查找中">
+        <Icon name="clipboard" size={14} />
+        <button
+          type="button"
+          className="search-lookup"
+          onClick={() => setLookingUp({ text: lookup.join("\n") })}
+          title="批量查找中 · 点一下改清单"
+        >
+          清单 <b className="num">{lookup.length}</b> · 找到 <b className="num">{lookupResult.found.length}</b>
+        </button>
+        <button type="button" className="ti-search-x" onClick={clearLookup} aria-label="清除批量查找">
+          <Icon name="close" size={12} />
+        </button>
       </div>
+    ) : undefined;
 
-      <ErrorNote error={error} onRetry={() => void reload()} />
-      {exported ? (
-        <div style={{ marginBottom: 14 }}>
-          <Banner
-            tone="warn"
-            title={`已导出 ${exported.count} 个账号到 ${exported.path}`}
-            hint="文件里是明文凭证（refresh_token、密码），只有你这个用户能读。用完删掉，或放进密码管理器。"
-            action={
-              <span className="row" style={{ gap: 6 }}>
-                <button type="button" className="btn btn-sm" onClick={() => void revealExport(exported.path)}>
-                  显示文件
-                </button>
-                <button type="button" className="btn btn-sm btn-quiet" onClick={() => setExported(null)}>
-                  知道了
-                </button>
-              </span>
-            }
-          />
-        </div>
-      ) : null}
-      {notice ? (
-        <div style={{ marginBottom: 14 }}>
-          <Banner
-            tone="ok"
-            title={notice}
-            action={
-              <button type="button" className="btn btn-sm btn-quiet" onClick={() => setNotice(null)}>
-                知道了
-              </button>
-            }
-          />
-        </div>
-      ) : null}
-      {grokMissing ? (
-        <div style={{ marginBottom: 14 }}>
-          <Banner
-            tone="default"
-            title={`Grok Bot 登着 ${masked ? maskEmail(grokMissing) : grokMissing}，账号库里还没有它。`}
-            hint="收进来后可查用量、切号、进各个池。"
-            action={
-              <button type="button" className="btn btn-sm btn-primary" disabled={importingGrok} onClick={() => void importFromGrok()}>
-                {importingGrok ? "收进中…" : "收进账号库"}
-              </button>
-            }
-          />
-        </div>
-      ) : null}
-
-      {loading ? (
-        <div className="accts">
-          <div className="skeleton" style={{ height: 164 }} />
-          <div className="skeleton" style={{ height: 164 }} />
-          <div className="skeleton" style={{ height: 164 }} />
-        </div>
-      ) : list.length === 0 ? (
-        <Empty
-          title="还没有账号"
-          action={
-            <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
-              <Icon name="plus" size={14} />
-              添加账号
-            </button>
+  return (
+    <div className="acct-cursor">
+      {showBar ? (
+        <AccountsToolbar<StatusValue>
+          status={
+            loading
+              ? undefined
+              : {
+                  value: statusValue,
+                  items: statusItems,
+                  label: "按可用性筛选",
+                  onChange: (v) =>
+                    v === "archived" ? setSpec({ archived: true, avail: "all" }) : setSpec({ avail: v, archived: false }),
+                }
           }
-        />
-      ) : (
-        <>
-          {/* 统一紧凑控制台：状态胶囊整合已归档，右侧高内聚集成搜索与微型筛选，自适应不截断 */}
-          <div className="unified-toolbar">
-            <div className="status-pills" role="tablist" aria-label="账号状态视图">
-              <button
-                type="button"
-                className={`status-pill${avail === "all" && !archived ? " is-active" : ""}`}
-                onClick={() => setSpec({ avail: "all", archived: false })}
-              >
-                <span>全部</span>
-                <span className="pill-n">{stats.total}</span>
-              </button>
-
-              {/* 一档一枚，顺序照 AVAIL_ORDER（从好到坏） */}
-              {AVAIL_ORDER.filter((k) => stats.by[k] > 0 || k === "long_lived" || avail === k).map((k) => (
-                <button
-                  key={k}
-                  type="button"
-                  className={`status-pill${avail === k && !archived ? " is-active" : ""}`}
-                  onClick={() => setSpec({ avail: k, archived: false })}
-                >
-                  <i className={`status-dot is-${k}`} />
-                  <span>{AVAIL_LABEL[k]}</span>
-                  <span className="pill-n">{stats.by[k]}</span>
-                </button>
-              ))}
-
-              {/* 已归档直接融入状态栏，消除孤立浮动 */}
-              {archivedCount > 0 || archived ? (
-                <>
-                  <i className="status-pill-sep" aria-hidden />
-                  <button
-                    type="button"
-                    className={`status-pill status-pill-archive${archived ? " is-active" : ""}`}
-                    onClick={() => setSpec({ archived: !archived, avail: "all" })}
-                    title={archived ? "点击切换回活跃账号" : "查看已归档的账号"}
-                  >
-                    <Icon name="archive" size={12} style={{ opacity: 0.75 }} />
-                    <span>已归档</span>
-                    <span className="pill-n">{archivedCount}</span>
-                  </button>
-                </>
-              ) : null}
-            </div>
-
-            <div className="unified-toolbar-controls">
-              <div className="acct-search-box">
-                {lookup && lookupResult ? (
-                  <div className="search is-lookup" role="status">
-                    <Icon name="clipboard" size={14} />
+          search={{
+            value: query,
+            onChange: setQuery,
+            placeholder: "搜索邮箱、备注、标签",
+            onPaste: (e) => {
+              // 粘进来的像一份清单（两个以上邮箱）：不当关键字搜，直接转去批量查找。
+              const text = e.clipboardData.getData("text");
+              if (looksLikeLookupPaste(text)) {
+                e.preventDefault();
+                setLookingUp({ text });
+              }
+            },
+            replace: lookupChip,
+          }}
+          filter={
+            loading
+              ? undefined
+              : {
+                  active: filterActive,
+                  onClear: () => setSpec({ plan: "all", pool: "any", tag: "all", quota: "all" }),
+                  // 先收起面板再开弹窗：面板挂在 body 上、层级比弹窗遮罩高，不收会一直浮在弹窗上面。
+                  footer: (close) => (
                     <button
                       type="button"
-                      className="search-lookup"
-                      onClick={() => setLookingUp({ text: lookup.join("\n") })}
-                      title="批量查找中 · 点击改清单"
-                    >
-                      清单 {lookup.length} · 找到 {lookupResult.found.length}
-                    </button>
-                    <button type="button" className="search-clear" onClick={clearLookup} aria-label="清除批量查找">
-                      <Icon name="close" size={12} />
-                    </button>
-                  </div>
-                ) : (
-                  <label className="search">
-                    <Icon name="search" size={14} />
-                    <input
-                      value={query}
-                      onChange={(e) => setQuery(e.target.value)}
-                      onPaste={(e) => {
-                        const text = e.clipboardData.getData("text");
-                        if (looksLikeLookupPaste(text)) {
-                          e.preventDefault();
-                          setLookingUp({ text });
-                        }
+                      className="ti-key is-sm"
+                      disabled={cantSaveView != null}
+                      title={cantSaveView ?? "把现在的状态、筛选和排序存成一个视图"}
+                      onClick={() => {
+                        close();
+                        openSaveView();
                       }}
-                      placeholder="搜索邮箱、备注、标签"
-                      spellCheck={false}
-                    />
-                    {query ? (
-                      <button type="button" className="search-clear" onClick={() => setQuery("")} aria-label="清空">
-                        <Icon name="close" size={12} />
-                      </button>
-                    ) : null}
-                  </label>
-                )}
-                <button
-                  type="button"
-                  className={`btn btn-icon${lookup ? " is-active" : ""}`}
-                  data-tip="批量查找：粘一份邮箱清单"
-                  aria-label="批量查找"
-                  onClick={() => setLookingUp({ text: lookup?.join("\n") ?? "" })}
-                >
-                  <Icon name="clipboard" size={14} />
-                </button>
-              </div>
-
-              <div className="acct-filters-group">
-                <Picker<PlanFilter>
-                  icon="crown"
-                  label="档位"
-                  value={plan}
-                  options={planOptions}
-                  onChange={(p) => setSpec({ plan: p })}
-                />
-                {allTags.length > 0 ? (
-                  <Picker<string>
-                    icon="folder"
-                    label="分组"
-                    value={tag}
-                    options={tagOptions}
-                    onChange={(t) => setSpec({ tag: t })}
-                  />
-                ) : null}
-                <Picker<AccountSort>
-                  icon="sort"
-                  label="排序"
-                  value={sort}
-                  options={SORTS.map((s) => ({ id: s, label: SORT_LABEL[s] }))}
-                  onChange={(s) => setSpec({ sort: s })}
-                />
-                {savedViews.length > 0 ? (
-                  <Picker<string>
-                    icon="bookmark"
-                    label="视图"
-                    value={activeView?.id ?? ""}
-                    options={[
-                      { id: "", label: activeView ? activeView.label : "常用视图" },
-                      ...savedViews.map((v) => ({ id: v.id, label: v.label })),
-                    ]}
-                    onChange={(id) => {
-                      const v = savedViews.find((x) => x.id === id);
-                      if (v) setSpec(v.spec);
-                    }}
-                  />
-                ) : null}
-                {activeView && !activeView.builtin ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-quiet"
-                    onClick={() => removeView(activeView.id)}
-                    title={`删除视图「${activeView.label}」`}
-                    aria-label={`删除视图 ${activeView.label}`}
-                  >
-                    <Icon name="trash" size={12} />
-                  </button>
-                ) : null}
-                {narrowed && !activeView ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-quiet"
-                    onClick={saveCurrentView}
-                    title="把当前的筛选和排序存成自定义视图"
-                  >
-                    <Icon name="plus" size={11} />
-                    存为视图
-                  </button>
-                ) : null}
-              </div>
-            </div>
-          </div>
-
+                    >
+                      <Icon name="bookmark" size={12} />
+                      存为视图…
+                    </button>
+                  ),
+                  children: (
+                    <>
+                      <FilterRow label="档位">
+                        <Select<PlanFilter> value={plan} options={planOptions} onChange={(p) => setSpec({ plan: p })} label="档位" size="sm" />
+                      </FilterRow>
+                      <FilterRow label="所在池">
+                        <Select<PoolFilter> value={pool} options={poolOptions} onChange={(p) => setSpec({ pool: p })} label="所在池" size="sm" />
+                      </FilterRow>
+                      {/* 额度这一维平时不摆（卡上的条子已经在说）；旧版存下的组合里还带着它时才露出来，
+                          否则列表被它筛掉了一截，却找不到是哪个筛子。 */}
+                      {quota !== "all" ? (
+                        <FilterRow label="额度">
+                          <Select<QuotaFilter> value={quota} options={quotaOptions} onChange={(q) => setSpec({ quota: q })} label="额度" size="sm" />
+                        </FilterRow>
+                      ) : null}
+                      {allTags.length > 0 ? (
+                        <FilterRow label="分组">
+                          <Select<string> value={tag} options={tagOptions} onChange={(t) => setSpec({ tag: t })} label="分组" size="sm" />
+                        </FilterRow>
+                      ) : null}
+                      <FilterRow label="排序">
+                        <Select<AccountSort>
+                          value={sort}
+                          options={SORTS.map((s) => ({ value: s, label: SORT_LABEL[s] }))}
+                          onChange={(s) => setSpec({ sort: s })}
+                          label="排序"
+                          size="sm"
+                        />
+                      </FilterRow>
+                      {savedViews.length > 0 ? (
+                        <FilterRow label="视图">
+                          <Select<string>
+                            value={customView?.id ?? null}
+                            options={savedViews.map((v) => ({ value: v.id, label: v.label }))}
+                            onChange={(id) => {
+                              const v = savedViews.find((x) => x.id === id);
+                              if (v) setSpec(v.spec);
+                            }}
+                            label="视图"
+                            placeholder="选一个已存的视图"
+                            size="sm"
+                          />
+                          {customView ? (
+                            <button
+                              type="button"
+                              className="ti-key is-sm is-icon is-quiet"
+                              title="删除这个视图"
+                              aria-label={`删除视图「${customView.label}」`}
+                              onClick={() => removeView(customView)}
+                            >
+                              <Icon name="trash" size={13} />
+                            </button>
+                          ) : null}
+                        </FilterRow>
+                      ) : null}
+                    </>
+                  ),
+                }
+          }
+          select={
+            loading
+              ? undefined
+              : {
+                  on: selecting,
+                  onToggle: () => (selecting ? exitSelecting() : setSelecting(true)),
+                  disabled: shelf.length === 0,
+                }
+          }
+          refresh={
+            loading
+              ? undefined
+              : {
+                  busy: refreshing.size > 0,
+                  onClick: () => void refreshAll(),
+                  label:
+                    filtering || archived || (selecting && previewOnly)
+                      ? `刷新当前 ${refreshable} 个账号的用量`
+                      : `刷新全部 ${refreshable} 个账号的用量`,
+                  disabled: refreshable === 0,
+                }
+          }
+          more={loading ? [] : more}
+          add={{ label: "添加账号", onClick: () => setAdding(true) }}
+        >
           {lookup && lookupResult ? (
             <LookupBar
               total={lookup.length}
@@ -952,9 +1040,9 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
               onCopyMissing={async () => {
                 try {
                   await navigator.clipboard.writeText(lookupResult.missing.join("\n"));
-                  setNotice(`已复制 ${lookupResult.missing.length} 个未找到的邮箱。`);
+                  toast.ok(`已复制 ${lookupResult.missing.length} 个未找到的邮箱`);
                 } catch (err) {
-                  setError(err);
+                  toast.error("没能复制", { detail: err });
                 }
               }}
               onSelectAll={selecting ? undefined : selectLookupResults}
@@ -962,7 +1050,6 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
               onClear={clearLookup}
             />
           ) : null}
-
           {selecting ? (
             <SelectBar
               count={selected.size}
@@ -980,106 +1067,143 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
               onExit={exitSelecting}
             />
           ) : null}
+        </AccountsToolbar>
+      ) : null}
 
-          {visible.length === 0 ? (
-            <Empty
-              title={
-                previewOnly && selecting
-                  ? "一个号都还没选"
-                  : lookup
-                    ? lookupResult?.found.length
-                      ? "找到的号都被筛子挡住了"
-                      : "清单上的号一个都不在库里"
-                    : archived && !narrowed
-                      ? "没有归档的账号"
-                      : "没有匹配的账号"
+      <ErrorNote error={error} onRetry={() => void reload()} />
+      {exported || grokMissing ? (
+        <div className="cur-notes">
+          {exported ? (
+            <Banner
+              tone="warn"
+              title={`已导出 ${exported.count} 个账号，文件里是明文凭证`}
+              hint={
+                <>
+                  <span className="cur-export-path mono selectable">{exported.path}</span>
+                  含 refresh_token 和密码，只有你这个用户能读。用完删掉，或放进密码管理器。
+                </>
               }
               action={
-                previewOnly && selecting ? (
-                  <button type="button" className="btn btn-sm" onClick={() => setPreviewOnly(false)}>
-                    显示全部
+                <span className="row" style={{ gap: 6 }}>
+                  <button type="button" className="btn btn-sm" onClick={() => void revealExport(exported.path)}>
+                    显示文件
                   </button>
-                ) : narrowed ? (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => {
-                      setQuery("");
-                      clearLookup();
-                      setSpec({ avail: "all", quota: "all", pool: "any", plan: "all", tag: "all" });
-                    }}
-                  >
-                    清除筛选
+                  <button type="button" className="btn btn-sm btn-quiet" onClick={() => setExported(null)}>
+                    知道了
                   </button>
-                ) : undefined
+                </span>
               }
             />
-          ) : (
-            <div className="accts">
-              {visible.map((a) => {
-                const refreshingAccount = refreshing.has(a.id);
-                const picked = selected.has(a.id);
-                const usingCursor = Boolean(inCursor && a.email.toLowerCase() === inCursor);
-                return (
-                  <AccountCard
-                    key={a.id}
-                    view={createCursorAccountView({
-                      label: a.email,
-                      displayLabel: masked ? maskEmail(a.email) : undefined,
-                      managed: a,
-                      placement: { kind: "library", label: "账号库" },
-                    })}
-                    highlighted={selecting ? picked : a.id === openId}
-                    current={usingCursor}
-                    onOpen={selecting ? () => toggleSelect(a.id) : () => setOpenId(a.id)}
-                    badges={
-                      <>
-                        {/* 批量查找把两堆混在一列里了，归档的那几个得标出来。 */}
-                        {lookup && a.archivedAt ? <span className="pill">已归档</span> : null}
-                        <PoolChips membership={pools.membership(a.email)} />
-                      </>
-                    }
-                    actions={
-                      selecting ? (
-                        <span className={`acct-pick${picked ? " is-on" : ""}`} aria-hidden>
-                          {picked ? <Icon name="check" size={11} /> : null}
-                        </span>
-                      ) : (
-                      <>
-                        {canQueryUsage(a) ? (
-                          // 一屏几十张卡就是几十枚这个键。做成实键，卡的右下角全是小方块；
-                          // 它平时只是一个灰图标，停上去才显出边框。
-                          <button
-                            type="button"
-                            className="ibtn"
-                            disabled={refreshingAccount}
-                            onClick={() => void refreshOne(a.id)}
-                            aria-label="刷新用量"
-                          >
-                            <Icon
-                              name="refresh"
-                              size={13}
-                              className={refreshingAccount ? "is-spinning" : undefined}
-                            />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-soft"
-                            onClick={() => setAuthorizing(a)}
-                          >
-                            授权
-                          </button>
-                        )}
-                      </>
-                      )
-                    }
-                  />
-                );
-              })}
-            </div>
-          )}
-        </>
+          ) : null}
+          {grokMissing ? (
+            <Banner
+              title={
+                <>
+                  Grok Bot 登着 <span className="mono">{shownEmail(grokMissing, masked)}</span>，账号库里还没有它
+                </>
+              }
+              hint="收进来后能查用量、切号、进切号池和网关号池。"
+              action={
+                <button type="button" className="btn btn-sm" disabled={importingGrok} onClick={() => void importFromGrok()}>
+                  {importingGrok ? <Spinner /> : null}
+                  收进账号库
+                </button>
+              }
+            />
+          ) : null}
+        </div>
+      ) : null}
+
+      {loading ? (
+        <SkeletonCards count={6} height={CARD_HEIGHT} />
+      ) : list.length === 0 ? (
+        // 读失败时上面那条错误已经说了，别再补一句「还没有账号」：那是另一件事。
+        error ? null : (
+          <Empty
+            title="还没有 Cursor 账号"
+            action={
+              <button type="button" className="btn btn-primary" onClick={() => setAdding(true)}>
+                <Icon name="plus" size={14} />
+                添加账号
+              </button>
+            }
+          >
+            能一个个填，也能把一整份清单粘进来。
+          </Empty>
+        )
+      ) : visible.length === 0 ? (
+        <EmptyShelf
+          previewOnly={selecting && previewOnly}
+          lookupFound={lookupResult ? lookupResult.found.length : null}
+          archived={archived}
+          filtering={filtering}
+          allArchived={!archived && !lookup && shelf.length === 0}
+          onShowAll={() => setPreviewOnly(false)}
+          onClear={clearFilters}
+          onShelf={(toArchived) => setSpec({ archived: toArchived, avail: "all" })}
+        />
+      ) : (
+        <div className="accts">
+          {visible.map((a) => {
+            const refreshingAccount = refreshing.has(a.id);
+            const picked = selected.has(a.id);
+            const usingCursor = Boolean(inCursor && a.email.toLowerCase() === inCursor);
+            return (
+              <AccountCard
+                key={a.id}
+                view={createCursorAccountView({
+                  label: a.email,
+                  displayLabel: shownEmail(a.email, masked),
+                  managed: a,
+                  placement: { kind: "library", label: "账号库" },
+                })}
+                highlighted={selecting ? picked : a.id === openId}
+                current={usingCursor}
+                onOpen={selecting ? () => toggleSelect(a.id) : () => setOpenId(a.id)}
+                chips={
+                  <span className="acct-chips" aria-label="所在池">
+                    {/* 批量查找把两堆混在一列里了，归档的那几个得标出来。 */}
+                    {lookup && a.archivedAt ? (
+                      <span className="use-chip" title="这个号在「已归档」里">
+                        <Icon name="archive" size={10} />
+                        已归档
+                      </span>
+                    ) : null}
+                    <PoolChips
+                      membership={pools.membership(a.email)}
+                      addable={canServeTraffic(a)}
+                      // 网关状态还没读到时不给：读到之前每张卡都会像「没进号池」。多选时也不给，免得点卡时误按。
+                      onEnroll={!selecting && pools.gateway ? () => enrollOne(a) : undefined}
+                    />
+                  </span>
+                }
+                actions={
+                  selecting ? (
+                    <span className={`acct-pick${picked ? " is-on" : ""}`} aria-hidden>
+                      {picked ? <Icon name="check" size={11} /> : null}
+                    </span>
+                  ) : canQueryUsage(a) ? (
+                    // 一屏几十张卡就是几十枚这个键。做成实键，卡的右下角全是小方块；
+                    // 它平时只是一个灰图标，停上去才显出边框。
+                    <button
+                      type="button"
+                      className="ibtn"
+                      disabled={refreshingAccount}
+                      onClick={() => void refreshOne(a)}
+                      aria-label={refreshingAccount ? "刷新中…" : "刷新用量"}
+                    >
+                      <Icon name="refresh" size={13} className={refreshingAccount ? "is-spinning" : undefined} />
+                    </button>
+                  ) : (
+                    <button type="button" className="ti-key is-sm" onClick={() => setAuthorizing(a)}>
+                      授权
+                    </button>
+                  )
+                }
+              />
+            );
+          })}
+        </div>
       )}
 
       {openView ? (
@@ -1095,17 +1219,29 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
       {adding ? (
         <AddAccountModal
           existingTags={allTags}
-          onClose={() => setAdding(false)}
-          onAdded={async () => {
+          onClose={() => {
             setAdding(false);
-            await reload();
+            // 批量导入有几条没进去时弹窗会留着；那时已经进去的号要在关掉之后出现在列表里。
+            void reload();
           }}
-          onImported={async (outcome, provision) => {
+          onAdded={async (added) => {
             setAdding(false);
-            setNotice(`已导入 ${outcome.imported} 个账号。`);
-            await reload();
+            await afterAdd(
+              added ? [added.account.id] : [],
+              added ? `已添加 ${shownEmail(added.account.email, masked)}` : "已添加账号",
+              added?.enroll ?? false,
+            );
+          }}
+          onImported={async (outcome, provision, after) => {
             // 勾了「顺手配置」就直接开跑，不再让人确认一遍：勾的时候已经是确认了。
-            if (provision && outcome.ids.length) {
+            const provisioning = provision && outcome.ids.length > 0;
+            // 有几条没导进去时弹窗留着、把原因摆在里面；要接着配置的话弹窗得让位，原因改用 toast 说。
+            if (!after?.keepOpen || provisioning) setAdding(false);
+            await afterAdd(outcome.ids, `已导入 ${outcome.imported} 个账号`, after?.enroll ?? false);
+            if (provisioning) {
+              if (outcome.failures.length) {
+                toast.error(`${outcome.failures.length} 条没导进去`, { detail: outcome.failures.slice(0, 3).join("；") });
+              }
               setProvisionIds(outcome.ids);
               void provisionIdsNow(outcome.ids, provisionPlan);
             }
@@ -1127,13 +1263,16 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
         <LookupModal initialText={lookingUp.text} onClose={() => setLookingUp(null)} onLookup={runLookup} />
       ) : null}
 
+      {namingView ? (
+        <CursorSaveViewModal spec={spec} saved={savedViews} onClose={() => setNamingView(false)} onSave={saveView} />
+      ) : null}
+
       {provisionAccounts ? (
         <ProvisionModal
           accounts={provisionAccounts}
           initial={provisionPlan}
           running={provisionBusy}
           reports={provisionReports}
-          masked={masked}
           onClose={() => {
             // 跑完了才允许关（弹窗自己 disable 了取消键），这里顺手把上一轮的结果清掉。
             setProvisionIds(null);
@@ -1149,19 +1288,89 @@ function CursorAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => v
           accounts={selectedAccounts}
           initial={copyChoice}
           busy={copyBusy}
-          masked={masked}
           onClose={() => setCopying(false)}
           onCopy={(choice) => void copySelected(choice)}
         />
       ) : null}
-    </>
+    </div>
+  );
+}
+
+/* ── 列表为空的几种说法 ───────────────────────────────────────────────────── */
+
+/**
+ * 库里有号、眼前一张卡都没有。原因不同，下一步也不同：只看已选却一个没选、清单找到的都被筛子
+ * 挡住、清单上的一个都不在库里、归档那一堆是空的、号全归档了、筛子太紧。各说各的，各给一个出路。
+ */
+function EmptyShelf({
+  previewOnly,
+  lookupFound,
+  archived,
+  filtering,
+  allArchived,
+  onShowAll,
+  onClear,
+  onShelf,
+}: {
+  previewOnly: boolean;
+  /** 批量查找生效时在库里找到了几个；没在查找时是 null。 */
+  lookupFound: number | null;
+  archived: boolean;
+  filtering: boolean;
+  /** 没在看「已归档」，可没归档的一个都不剩了。 */
+  allArchived: boolean;
+  onShowAll: () => void;
+  onClear: () => void;
+  onShelf: (archived: boolean) => void;
+}) {
+  const act = (label: string, onClick: () => void) => (
+    <button type="button" className="ti-key is-sm" onClick={onClick}>
+      {label}
+    </button>
+  );
+  if (previewOnly) {
+    return (
+      <Empty icon={null} title="一个号都还没选" action={act("显示全部", onShowAll)}>
+        点卡片把号选上，或者把没选的也显示回来。
+      </Empty>
+    );
+  }
+  if (lookupFound != null) {
+    return lookupFound > 0 ? (
+      <Empty icon={null} title="找到的号都被筛子挡住了" action={act("清除筛选", onClear)}>
+        清单上的号在库里，只是不在眼前这几档里。
+      </Empty>
+    ) : (
+      <Empty icon={null} title="清单上的号一个都不在库里" action={act("清除批量查找", onClear)}>
+        核对一下邮箱，或者把它们添加进来。
+      </Empty>
+    );
+  }
+  if (allArchived && !filtering) {
+    return (
+      <Empty icon={null} title="账号都收进「已归档」了" action={act("看已归档的", () => onShelf(true))}>
+        取回之后它们才回到这里，重新进网关候选。
+      </Empty>
+    );
+  }
+  if (archived && !filtering) {
+    return (
+      <Empty icon={null} title="没有归档的账号" action={act("回到账号列表", () => onShelf(false))}>
+        多选几个号「归档」，它们就收到这里，凭证原样留着。
+      </Empty>
+    );
+  }
+  return (
+    <Empty icon={null} title="没有对得上的账号" action={act("清除筛选", onClear)}>
+      换个关键词，或者放宽筛选。
+    </Empty>
   );
 }
 
 /* ── 批量查找结果栏 ─────────────────────────────────────────────────────── */
 
 /**
- * 清单生效时挂在列表上方：清单几个、找到几个、几个已归档、几个没找到。
+ * 清单生效时挂在工具栏下面：清单几个、找到几个、几个已归档、几个没找到。
  * 没找到的能展开看、能整份复制 —— 那份名单往往要回去问人「这几个号是不是给错了」。
  * 动作：全选这些（进多选，接着复制 / 归档一步到位）、刷新用量、清除。
  */
@@ -1221,24 +1430,33 @@ function LookupBar({
             <i className={`lookupbar-caret${missingOpen ? " is-open" : ""}`} aria-hidden />
           </button>
         ) : (
-          <span className="lookupbar-ok">全部找到</span>
+          <span className="lookupbar-ok">
+            <i className="status-dot is-long_lived" />
+            全部找到
+          </span>
         )}
 
         <span className="grow" />
 
         {onSelectAll && shown > 0 ? (
-          <button type="button" className="btn btn-sm" onClick={onSelectAll}>
+          <button type="button" className="ti-key is-sm" onClick={onSelectAll}>
             <Icon name="check" size={13} />
             全选这些
           </button>
         ) : null}
         {shown > 0 ? (
-          <button type="button" className="btn btn-sm" disabled={busy} onClick={onRefresh}>
+          <button type="button" className="ti-key is-sm" disabled={busy} onClick={onRefresh}>
             <Icon name="refresh" size={13} className={busy ? "is-spinning" : undefined} />
             刷新用量
           </button>
         ) : null}
-        <button type="button" className="btn btn-sm btn-quiet" onClick={onClear} aria-label="清除批量查找">
+        <button
+          type="button"
+          className="ti-key is-sm is-icon is-quiet"
+          onClick={onClear}
+          aria-label="清除批量查找"
+          title="清除批量查找"
+        >
           <Icon name="close" size={12} />
         </button>
       </div>
@@ -1247,10 +1465,10 @@ function LookupBar({
         <div className="lookupbar-list">
           <div className="lookupbar-emails mono">
             {missing.map((m) => (
-              <span key={m}>{masked ? maskEmail(m) : m}</span>
+              <span key={m}>{shownEmail(m, masked)}</span>
             ))}
           </div>
-          <button type="button" className="btn btn-sm btn-quiet" onClick={onCopyMissing} title="把没找到的邮箱复制成一行一个">
+          <button type="button" className="ti-key is-sm is-quiet" onClick={onCopyMissing} title="把没找到的邮箱复制成一行一个">
             <Icon name="copy" size={12} />
             复制这 {missing.length} 个
           </button>
@@ -1263,9 +1481,11 @@ function LookupBar({
 /* ── 多选操作条 ───────────────────────────────────────────────────────────── */
 
 /**
- * 按下「选择」后出现在列表上方：选了几个、全选 / 清空，以及能对这一批做的事。
- * 动作是复制、刷新用量、归档（或取回）。归档视图里也能刷用量——收起来不等于用量过期了。
+ * 按下「选择」后出现在工具栏下面：选了几个、全选 / 清空，以及能对这一批做的事。
+ * 动作是复制、配置、刷新用量、归档（或取回）。归档视图里也能刷用量——收起来不等于用量过期了。
  * 删除故意不放：它不可逆，一个个删让人多想一秒。
+ *
+ * 这一页唯一的墨色键是工具栏上的「添加账号」，所以这里一律是次要键：归档带撤销，不需要更重的样子。
  */
 function SelectBar({
   count,
@@ -1301,13 +1521,13 @@ function SelectBar({
       <span className="selbar-n">
         已选 <b className="num">{count}</b> / {total}
       </span>
-      <button type="button" className="btn btn-sm btn-quiet" onClick={count === total ? onNone : onAll}>
+      <button type="button" className="ti-key is-sm is-quiet" onClick={count === total ? onNone : onAll}>
         {count === total ? "清空" : "全选"}
       </button>
       {/* 挑一批出来截图时，把没选中的收起来。只改显示，选中集和上面那个 x / y 都不动。 */}
       <button
         type="button"
-        className={`btn btn-sm ${previewOnly ? "btn-soft" : "btn-quiet"}`}
+        className="ti-key is-sm is-quiet"
         aria-pressed={previewOnly}
         disabled={count === 0 && !previewOnly}
         onClick={onTogglePreview}
@@ -1322,7 +1542,7 @@ function SelectBar({
       {/* 格式和附带说明在弹窗里选：操作条上放一个下拉，选项一多就挤不下、也讲不清。 */}
       <button
         type="button"
-        className="btn btn-sm"
+        className="ti-key is-sm"
         disabled={count === 0 || busy}
         onClick={onCopy}
         title="选择格式与附带说明后复制到剪贴板"
@@ -1335,7 +1555,7 @@ function SelectBar({
           这批号新旧不一，需要的步骤本来就不一样，操作条上放不下也讲不清。 */}
       <button
         type="button"
-        className="btn btn-sm"
+        className="ti-key is-sm"
         disabled={count === 0 || busy}
         onClick={onProvision}
         title="铸 crsr_ Key、换桌面 session、按需开到不封顶、开数据保留、刷用量"
@@ -1344,15 +1564,21 @@ function SelectBar({
         配置…
       </button>
 
-      <button type="button" className="btn btn-sm" disabled={count === 0 || busy} onClick={onRefresh}>
+      <button type="button" className="ti-key is-sm" disabled={count === 0 || busy} onClick={onRefresh}>
         <Icon name="refresh" size={13} />
         刷新用量
       </button>
-      <button type="button" className="btn btn-sm btn-primary" disabled={count === 0 || busy} onClick={onArchive}>
-        <Icon name={archived ? "undo" : "archive"} size={13} />
+      <button type="button" className="ti-key is-sm" disabled={count === 0 || busy} onClick={onArchive}>
+        {busy ? <Spinner /> : <Icon name={archived ? "undo" : "archive"} size={13} />}
         {archived ? "取回" : "归档"}
       </button>
-      <button type="button" className="btn btn-sm btn-quiet" onClick={onExit} aria-label="退出选择">
+      <button
+        type="button"
+        className="ti-key is-sm is-icon is-quiet"
+        onClick={onExit}
+        aria-label="退出选择"
+        title="退出选择"
+      >
         <Icon name="close" size={12} />
       </button>
     </div>

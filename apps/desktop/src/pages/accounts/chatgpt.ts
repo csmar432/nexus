@@ -14,7 +14,7 @@ import type {
 } from "../../ipc/types";
 import { compactNumber } from "../../ui/traffic";
 import type { RailTone } from "../../ui/AccountLine";
-import { resetInShort } from "../../ui/usage";
+import { resetInShort, usageTone } from "../../ui/usage";
 
 /** 给人看的名字：邮箱；没有就用 chatgpt_account_id 的尾巴（纯 access_token 导入时读不到邮箱）。 */
 export function labelOf(a: Pick<ChatGptAccount, "email" | "accountRef">): string {
@@ -112,18 +112,60 @@ export function chatgptHasCredits(c: ChatGptUsage["credits"]): boolean {
 
 export function chatgptTrafficText(t: ChatGptTraffic | null | undefined): string | null {
   if (!t || (t.requests <= 0 && t.tokens <= 0)) return null;
-  return `${compactNumber(t.requests)} 次 · ${compactNumber(t.tokens)} token`;
+  return `${compactNumber(t.requests)} 次 · ${compactNumber(t.tokens)} Tokens`;
 }
 
 export function chatgptUsable(a: Pick<ChatGptAccount, "status" | "hasRefresh">): boolean {
   return a.status === "active" && a.hasRefresh;
 }
 
+/**
+ * 工具栏状态胶囊的三档，互斥、加起来就是「全部」。
+ *
+ * 暂停排在最前：那是用户自己关的，网关反正不碰它，好坏都不急；「需要处理」只数开着却用不了的
+ * 号 —— 网关想用、用不上，正是该有人去重新授权的那几个。
+ */
+export type ChatGptBucket = "ok" | "attention" | "paused";
+
+export function chatgptBucket(a: Pick<ChatGptAccount, "enabled" | "status" | "hasRefresh">): ChatGptBucket {
+  if (!a.enabled) return "paused";
+  return chatgptUsable(a) ? "ok" : "attention";
+}
+
+/** 「需要处理」那枚胶囊的点：还能靠重新授权救回来的用琥珀；全是失效的才用红。 */
+export function chatgptAttentionDot(list: Array<Pick<ChatGptAccount, "status">>): "logged_out" | "dead" {
+  return list.length > 0 && list.every((a) => a.status === "dead") ? "dead" : "logged_out";
+}
+
+/** 搜索框：邮箱（没有邮箱时是卡上那串 `chatgpt…尾号`）、备注、工作区名，不分大小写。 */
+export function chatgptMatches(
+  a: Pick<ChatGptAccount, "email" | "accountRef" | "note" | "organizationTitle">,
+  query: string,
+): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return [labelOf(a), a.note, chatgptOrgLabel(a.organizationTitle)].some((s) => s?.toLowerCase().includes(q));
+}
+
+/** 档位筛子的一档：徽章上那个词；读不到档位的归「未知」。 */
+export function chatgptPlanGroup(a: Pick<ChatGptAccount, "planType">): string {
+  return chatgptPlanLabel(a.planType) ?? "未知";
+}
+
+const PLAN_ORDER = ["Pro", "Pro Lite", "Team", "Plus", "Free"];
+
+/** 档位下拉的顺序：贵的在前，认不出的按字母，「未知」垫底。 */
+export function compareChatGptPlan(a: string, b: string): number {
+  const rank = (p: string) => (p === "未知" ? PLAN_ORDER.length + 1 : PLAN_ORDER.includes(p) ? PLAN_ORDER.indexOf(p) : PLAN_ORDER.length);
+  return rank(a) - rank(b) || a.localeCompare(b);
+}
+
 export type ChatGptProblem = { label: string; tone: "bad" | "warn" };
 
 /** 卡上 / 抽屉头上那句健康度。没有问题就别标。 */
 export function chatgptProblem(a: ChatGptAccount, now = Date.now()): ChatGptProblem | null {
-  if (a.status === "dead") return { label: "已停用", tone: "bad" };
+  // 「已失效」而不是「已停用」：停用 / 暂停是用户自己按的开关，这里说的是上游把凭证作废了。
+  if (a.status === "dead") return { label: "已失效", tone: "bad" };
   if (!chatgptUsable(a)) return { label: "需要重新授权", tone: "warn" };
   if (chatgptSubscriptionExpired(a.billing, now)) return { label: "订阅已过期", tone: "bad" };
   const u = a.usage;
@@ -210,14 +252,15 @@ export function chatgptRailTone(a: ChatGptAccount): RailTone {
   const u = a.usage;
   if (!u) return "none";
   const worst = Math.max(u.primary?.usedPercent ?? 0, u.secondary?.usedPercent ?? 0);
-  if (worst >= 90) return "bad";
-  if (worst >= 70) return "warn";
-  return "ok";
+  // 和条、数字同一套档（`usageTone`）。
+  return usageTone(worst);
 }
 
 export interface ChatGptWindowView {
   key: string;
   label: string;
+  /** 只有窗口长度（「5 小时」）：抽屉里已经按组领了标题，行上不必再写一遍「Codex」。 */
+  span: string;
   hint: string;
   percent: number | null;
   resetAt: number | null;
@@ -229,9 +272,11 @@ export interface ChatGptWindowView {
 export function chatgptWindowViews(usage: ChatGptUsage): ChatGptWindowView[] {
   const extras = usage.additional ?? [];
   const prefix = extras.length ? "Codex " : "";
+  const primarySpan = windowLabel(usage.primary?.windowMinutes, "5 小时");
+  const secondarySpan = windowLabel(usage.secondary?.windowMinutes, "7 天");
   const main: ChatGptWindowView[] = [
-    windowView("primary", usage.primary, `${prefix}${windowLabel(usage.primary?.windowMinutes, "5 小时")}`, "Codex"),
-    windowView("secondary", usage.secondary, `${prefix}${windowLabel(usage.secondary?.windowMinutes, "7 天")}`, "Codex"),
+    windowView("primary", usage.primary, `${prefix}${primarySpan}`, primarySpan, "Codex"),
+    windowView("secondary", usage.secondary, `${prefix}${secondarySpan}`, secondarySpan, "Codex"),
   ];
   return [...main, ...extras.flatMap((bucket, i) => extraViews(bucket, i))];
 }
@@ -241,23 +286,22 @@ function extraViews(bucket: ChatGptRateLimitBucket, i: number): ChatGptWindowVie
   const group = bucket.name ?? short;
   const out: ChatGptWindowView[] = [];
   if (bucket.primary) {
-    out.push(
-      windowView(`a${i}p`, bucket.primary, `${short} ${windowLabel(bucket.primary.windowMinutes, "5 小时")}`, group),
-    );
+    const span = windowLabel(bucket.primary.windowMinutes, "5 小时");
+    out.push(windowView(`a${i}p`, bucket.primary, `${short} ${span}`, span, group));
   }
   if (bucket.secondary) {
-    out.push(
-      windowView(`a${i}s`, bucket.secondary, `${short} ${windowLabel(bucket.secondary.windowMinutes, "7 天")}`, group),
-    );
+    const span = windowLabel(bucket.secondary.windowMinutes, "7 天");
+    out.push(windowView(`a${i}s`, bucket.secondary, `${short} ${span}`, span, group));
   }
   return out;
 }
 
-function windowView(key: string, w: ChatGptUsageWindow | null, label: string, group: string): ChatGptWindowView {
+function windowView(key: string, w: ChatGptUsageWindow | null, label: string, span: string, group: string): ChatGptWindowView {
   const resetText = w?.resetAtMs ? resetInShort(w.resetAtMs) : null;
   return {
     key,
     label,
+    span,
     hint: resetText ? `${label} · ${resetText}` : `${label}已用比例`,
     percent: w?.usedPercent ?? null,
     resetAt: w?.resetAtMs ?? null,

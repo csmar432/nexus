@@ -1,15 +1,22 @@
 /**
  * 添加 / 编辑一家 API Key 供应商。
  *
- * 一把钥匙、一个兼容地址、一张模型清单——和别的通道加一个号是同一件事。模型清单是这家能跑的
+ * 一把 API Key、一个兼容地址、一张模型清单 —— 和别的平台加一个号是同一件事。模型清单是这家能跑的
  * 上游 id：先「获取模型列表」从它那里拉，勾要用的；拉不到就手填。客户端怎么叫它们在「接入」
- * 里按客户端配。钥匙在点保存时才交给 Rust，列表里之后只有尾号；编辑时钥匙留空表示不换。
+ * 里按客户端配。Key 在点保存时才交给 Rust，列表里之后只有尾号；编辑时 Key 留空表示不换。
+ * 新建时底部有「同时放入通道」：新加的供应商默认不进任何通道，勾着它加完就能用。
+ * 出错一律 toast：弹窗留着，填的东西不丢，改了再点一次。
  */
-import { useMemo, useState } from "react";
-import { errorText, keyProviders } from "../../ipc/api";
-import type { ApiFormat, AuthField, KeyProvider } from "../../ipc/types";
-import { Banner, Icon, Modal, Spinner } from "../../ui/primitives";
-import { PRESETS, baseUrlHint, cleanModels, splitModels, type Preset } from "./keyModel";
+import { useMemo, useState, type ReactNode } from "react";
+import { keyProviders } from "../../ipc/api";
+import type { ApiFormat, AuthField, GatewayStatus, KeyProvider } from "../../ipc/types";
+import { Icon, Modal, Spinner } from "../../ui/primitives";
+import { Select } from "../../ui/Select";
+import { toast } from "../../ui/toast";
+import { ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
+import { loadAutoPlace, saveAutoPlace } from "./channelPlacement";
+import { FORMAT_ORDER, PRESETS, baseUrlHint, cleanModels, formatPath, splitModels, type Preset } from "./keyModel";
+import "./acct-chatgpt-provider.css";
 
 interface Draft {
   name: string;
@@ -36,14 +43,36 @@ function fromProvider(p: KeyProvider | null): Draft {
   };
 }
 
+/** 下拉里写全名；卡片和筛子上用 `formatLabel` 的短名。 */
+const FORMAT_NAME: Record<ApiFormat, string> = {
+  anthropic: "Anthropic Messages",
+  openai_chat: "OpenAI Chat",
+  openai_responses: "OpenAI Responses",
+};
+
+const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({
+  value: f,
+  label: FORMAT_NAME[f],
+  meta: <span className="cgp-opt-meta">{formatPath(f)}</span>,
+}));
+
+const AUTH_OPTIONS: Array<{ value: AuthField; label: string; meta: ReactNode }> = [
+  { value: "auth_token", label: "Authorization: Bearer", meta: "中转常用" },
+  { value: "api_key", label: "x-api-key", meta: "Anthropic 官方" },
+];
+
 export function KeyProviderModal({
   initial,
+  status = null,
   onClose,
   onSaved,
 }: {
   initial: KeyProvider | null;
+  /** 页面拉着的网关状态：「同时放入通道」列这个平台已有的通道。 */
+  status?: GatewayStatus | null;
   onClose: () => void;
-  onSaved: (provider: KeyProvider) => void;
+  /** `pick` 是「同时放入通道」的取值；编辑时没有这一行，给 null。 */
+  onSaved: (provider: KeyProvider, pick: ChannelPick | null) => void;
 }) {
   const editing = initial != null;
   const [draft, setDraft] = useState<Draft>(() => fromProvider(initial));
@@ -53,12 +82,11 @@ export function KeyProviderModal({
   const [typed, setTyped] = useState("");
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const [showKey, setShowKey] = useState(false);
+  const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(status, "provider", loadAutoPlace()));
 
   function patch(partial: Partial<Draft>) {
     setDraft((d) => ({ ...d, ...partial }));
-    setError(null);
   }
 
   function applyPreset(p: Preset) {
@@ -97,7 +125,6 @@ export function KeyProviderModal({
 
   async function fetchModels() {
     setFetching(true);
-    setError(null);
     try {
       const ids = await keyProviders.models({
         baseUrl: draft.baseUrl,
@@ -108,8 +135,9 @@ export function KeyProviderModal({
       });
       setCatalog(ids);
       setFilter("");
-    } catch (e) {
-      setError(errorText(e));
+      if (ids.length === 0) toast.info("它没报出任何模型", { detail: "手动加几个模型 id 也行。" });
+    } catch (err) {
+      toast.error("没拉到模型列表", { detail: err });
     } finally {
       setFetching(false);
     }
@@ -117,7 +145,6 @@ export function KeyProviderModal({
 
   async function save() {
     setSaving(true);
-    setError(null);
     try {
       const saved = await keyProviders.save({
         id: initial?.id ?? null,
@@ -129,9 +156,9 @@ export function KeyProviderModal({
         models: draft.models,
         apiKey: draft.apiKey.trim() || null,
       });
-      onSaved(saved);
-    } catch (e) {
-      setError(errorText(e));
+      onSaved(saved, editing ? null : pick);
+    } catch (err) {
+      toast.error(editing ? "没能保存" : "没能添加", { detail: err });
       setSaving(false);
     }
   }
@@ -139,8 +166,9 @@ export function KeyProviderModal({
   return (
     <Modal
       wide
+      className="prov-modal"
       title={editing ? `编辑 ${initial.name}` : "添加供应商"}
-      subtitle="一把钥匙、一个地址、一张模型清单。钥匙只存本机。"
+      subtitle="一把 API Key、一个地址、一张模型清单。Key 只存在本机。"
       onClose={onClose}
       footer={
         <>
@@ -159,26 +187,31 @@ export function KeyProviderModal({
         {!editing ? (
           <div className="connect-chans-bar" role="group" aria-label="常用供应商">
             {PRESETS.map((p) => (
-              <button key={p.id} type="button" className={`chan-chip${preset === p.id ? " is-active" : ""}`} onClick={() => applyPreset(p)}>
+              <button
+                key={p.id}
+                type="button"
+                className={`chan-chip${preset === p.id ? " is-active" : ""}`}
+                aria-pressed={preset === p.id}
+                onClick={() => applyPreset(p)}
+              >
                 {p.label}
               </button>
             ))}
           </div>
         ) : null}
 
-        {error ? <Banner tone="bad" title="出了点问题" hint={error} /> : null}
-
         <div className="fsect">
           <div className="pform-grid">
             <Field label="名称" id="prov-name">
               <input id="prov-name" className="input" value={draft.name} onChange={(e) => patch({ name: e.target.value })} placeholder="例如 DeepSeek" autoFocus={!editing} />
             </Field>
-            <Field label="API 格式" id="prov-fmt">
-              <select id="prov-fmt" className="select" value={draft.format} onChange={(e) => patch({ format: e.target.value as ApiFormat })}>
-                <option value="openai_chat">OpenAI Chat（/chat/completions）</option>
-                <option value="anthropic">Anthropic Messages（/v1/messages）</option>
-                <option value="openai_responses">OpenAI Responses（/responses）</option>
-              </select>
+            <Field label="接口格式">
+              <Select<ApiFormat>
+                value={draft.format}
+                options={FORMAT_OPTIONS}
+                onChange={(format) => patch({ format })}
+                label="接口格式"
+              />
             </Field>
           </div>
           <Field label="请求地址" id="prov-url">
@@ -198,23 +231,20 @@ export function KeyProviderModal({
                   autoComplete="off"
                   spellCheck={false}
                   onChange={(e) => patch({ apiKey: e.target.value })}
-                  placeholder={editing ? (initial.keyTail ? `留空不换（····${initial.keyTail}）` : "留空不换") : "sk-…"}
+                  placeholder={editing ? (initial.keyTail ? `留空不换，现在是 ••••${initial.keyTail}` : "留空不换") : "sk-…"}
                 />
-                <button type="button" className="input-eye" onClick={() => setShowKey((v) => !v)} aria-label={showKey ? "隐藏" : "显示"} tabIndex={-1}>
+                <button type="button" className="input-eye" onClick={() => setShowKey((v) => !v)} aria-label={showKey ? "隐藏 Key" : "显示 Key"} tabIndex={-1}>
                   <Icon name={showKey ? "eyeOff" : "eye"} size={14} />
                 </button>
               </div>
             </Field>
             {draft.format === "anthropic" ? (
-              <Field label="钥匙放在" id="prov-auth">
-                <select id="prov-auth" className="select" value={draft.auth} onChange={(e) => patch({ auth: e.target.value as AuthField })}>
-                  <option value="auth_token">Authorization: Bearer（中转常用）</option>
-                  <option value="api_key">x-api-key（Anthropic 官方）</option>
-                </select>
+              <Field label="Key 放在">
+                <Select<AuthField> value={draft.auth} options={AUTH_OPTIONS} onChange={(auth) => patch({ auth })} label="Key 放在哪个请求头" />
               </Field>
             ) : (
               <Field label="网站" id="prov-site">
-                <input id="prov-site" className="input" value={draft.website} onChange={(e) => patch({ website: e.target.value })} placeholder="可选，给自己看" spellCheck={false} />
+                <input id="prov-site" className="input" value={draft.website} onChange={(e) => patch({ website: e.target.value })} placeholder="可不填，给自己看" spellCheck={false} />
               </Field>
             )}
           </div>
@@ -229,7 +259,7 @@ export function KeyProviderModal({
             </button>
           </div>
           <p className="subtitle" style={{ margin: 0 }}>
-            网关里写成 <code className="mono">provider/模型</code>。同一个模型有几家都声明时，按列表顺序接力。
+            网关里写成 <code className="mono">provider/模型</code>。同一个模型有几家都声明时，按通道里的顺序接力。
           </p>
 
           {draft.models.length ? (
@@ -256,7 +286,7 @@ export function KeyProviderModal({
                   addTyped();
                 }
               }}
-              placeholder="手动加：模型 id，回车添加（可一次贴几个）"
+              placeholder="手动加模型 id，回车添加，一次可贴几个"
               spellCheck={false}
             />
             <button type="button" className="btn btn-sm" disabled={!typed.trim()} onClick={addTyped}>
@@ -289,12 +319,28 @@ export function KeyProviderModal({
             </div>
           ) : null}
         </div>
+
+        {editing ? null : (
+          <ChannelPickRow
+            status={status}
+            platform="provider"
+            platformLabel="供应商"
+            unit="家"
+            value={pick}
+            disabled={saving}
+            onChange={(next) => {
+              setPick(next);
+              saveAutoPlace(next.on);
+            }}
+          />
+        )}
       </div>
     </Modal>
   );
 }
 
-function Field({ id, label, children }: { id: string; label: string; children: React.ReactNode }) {
+/** 一个表单字段。下拉（`Select`）是一枚按钮、自己带 aria-label，不给 `id` 就不挂 `htmlFor`。 */
+function Field({ id, label, children }: { id?: string; label: string; children: ReactNode }) {
   return (
     <div className="field">
       <label htmlFor={id}>{label}</label>

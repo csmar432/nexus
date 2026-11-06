@@ -1,259 +1,192 @@
 /**
- * Qoder 账号详情抽屉。
+ * Qoder 账号详情抽屉。骨架（标题区、通道、页签、页脚）在 `DeviceDrawer`，这里给 Qoder 自己的几样：
+ * - 标题区：档位后面一枚中性小标说是国际版还是国内版（两边各算一个号，和卡片同一枚）；
+ * - 概览与用量：套餐内 / 加购 / 组织席位各一条，账期几时重置、是什么席位；
+ * - 凭证与配置：账号、用户 ID，Personal Access Token 和它换来的短票。
  *
- * 身份、套餐、Credits 用量（套餐 / 加购 / 组织），以及 PAT 凭证。
- * 本地网关的加入和主用也在这一层。
+ * Qoder 没有授权登录：凭证就是一把 PAT，「授权」那枚键是「更新 PAT」，打开添加弹窗再贴一把（按账号合并）。
  */
-import { useState } from "react";
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
+import type { DeviceAccount, QoderUsage } from "../../ipc/types";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { DeleteAccount, NoteLine } from "./AccountDrawer";
-import { GatewayLane } from "./GatewayCard";
+import { timeUntil } from "../../ui/format";
+import { shortDateTime, untilText } from "../../ui/usage";
+import { DrawerSection } from "./ChatGptProviderParts";
+import {
+  DeviceDrawer,
+  deviceHealth,
+  DrawerMeters,
+  DrawerRow,
+  ratioPercent,
+  UsageEmpty,
+  usageStamp,
+  type DeviceDrawerBase,
+  type DeviceDrawerCtx,
+  type MeterRow,
+} from "./DeviceDrawer";
+import { pct100, stampText } from "./DeviceListParts";
 import {
   bucketLabel,
   creditUnit,
-  day,
-  leftLabel,
   primaryBucket,
   qoderPlan,
   qoderRegion,
   qoderTitle,
   qty,
-  tokenLeft,
   usedPercent,
   userTypeLabel,
 } from "./qoder";
 
-export function QoderDrawer({
-  account: a,
-  lane,
-  onClose,
-  onRefresh,
-  onRelogin,
-  onRemove,
-  onToggle,
-  onUse: _onUse,
-  onNote,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  onClose: () => void;
-  onRefresh: () => Promise<void>;
-  onRelogin: () => void;
-  onRemove: () => Promise<void>;
-  onToggle: (on: boolean) => Promise<void>;
-  onUse: () => Promise<void>;
-  onNote: (note: string | null) => Promise<void>;
-}) {
-  const [refreshing, setRefreshing] = useState(false);
-
-  const isCurrent = lane?.state.kind === "current";
-  const needsLogin = a.status !== "active" || !a.hasToken;
+export function QoderDrawer(base: DeviceDrawerBase) {
+  const a = base.account;
   const usage = a.qoderUsage ?? null;
+  // 和卡片同一个名字、同一个档位说法。
   const title = qoderTitle(a);
-  const plan = qoderPlan(a);
+  const plan = usage ? qoderPlan(a) : "Qoder";
   const region = qoderRegion(a.backend);
-  const kind = userTypeLabel(usage?.userType);
-  const bucket = primaryBucket(usage);
   const pct = usedPercent(usage);
-  const unit = creditUnit(usage, bucket);
-
-  const handleRefresh = async () => {
-    if (refreshing || needsLogin) return;
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
-  const planClass = plan.toLowerCase().includes("pro")
-    ? "plan plan-pro"
-    : plan.toLowerCase().includes("team") || plan.toLowerCase().includes("enterprise")
-      ? "plan plan-team"
-      : plan.toLowerCase().includes("free")
-        ? "plan plan-free"
-        : "plan";
-
-  const head = (
-    <div className="dr-id">
-      <div className="dr-title">
-        <VendorLogo vendor="qoder" size={18} />
-        <span className="dr-email selectable truncate" title={title}>
-          {title}
-        </span>
-        <CopyButton value={title} icon label="复制账号" />
-      </div>
-
-      <div className="dr-badges">
-        <span className={planClass}>{plan}</span>
-        <span className="pill pill-quiet">{region}</span>
-        {kind && !plan.includes(kind) ? <span className="pill pill-quiet">{kind}</span> : null}
-        <span className="dr-meta">
-          {needsLogin ? (
-            <Health tone="warn">需更新 PAT</Health>
-          ) : usage?.exceeded ? (
-            <Health tone="warn">额度已用尽</Health>
-          ) : !a.enabled ? (
-            <Health tone="warn">已暂停调度</Health>
-          ) : (
-            <Health tone="ok">健康可用</Health>
-          )}
-          <span>{usage?.checkedAt ? `用量 ${timeAgo(usage.checkedAt)}更新` : "未同步用量"}</span>
-        </span>
-      </div>
-
-      <NoteLine key={a.id} note={a.note ?? ""} onSave={onNote} />
-
-      <div className="dr-actions">
-        <button
-          type="button"
-          className="btn btn-sm btn-icon btn-soft"
-          onClick={() => void handleRefresh()}
-          disabled={refreshing || needsLogin}
-          title="刷新套餐和用量"
-          aria-label="刷新"
-        >
-          <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
-        </button>
-
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onRelogin}>
-            重新贴 PAT
-          </button>
-        ) : null}
-      </div>
-    </div>
-  );
-
-  const foot = (
-    <footer className="dr-foot">
-      <DeleteAccount
-        onConfirm={async () => {
-          await onRemove();
-          onClose();
-        }}
-        warning="将从本机彻底清除这把 Personal Access Token 和所有额度缓存。"
-      />
-      <span className="faint tiny">{a.createdAt ? `${timeAgo(a.createdAt)}添加` : "本地账号"}</span>
-    </footer>
-  );
-
-  const rows = usage
-    ? [
-        ...(bucket && pct != null
-          ? [
-              {
-                key: bucket.id,
-                label: bucketLabel(bucket),
-                hint: `${qty(bucket.used)} / ${qty(bucket.total)} ${unit}`,
-                percent: pct,
-                note: `${qty(bucket.used)} / ${qty(bucket.total)} ${unit}`,
-              },
-            ]
-          : []),
-        ...usage.buckets
-          .filter((b) => b.id !== bucket?.id)
-          .map((b) => ({
-            key: b.id,
-            label: bucketLabel(b),
-            hint: `${qty(b.used)} / ${qty(b.total)}`,
-            percent: b.percent != null ? Math.max(0, Math.min(100, Math.round(b.percent))) : null,
-            note: `${qty(b.used)} / ${qty(b.total)}`,
-          })),
-      ]
-    : [];
+  const name = a.displayName?.trim();
 
   return (
-    <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
-      <div className="dr-body">
-        <GatewayLane platform="qoder" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
-
-        <div className="dr-panel">
-          <div className="strong small">使用配额与 Credits</div>
-          {usage ? (
-            usage.unlimited && pct == null ? (
-              <p className="faint tiny" style={{ margin: 0 }}>
-                这个席位走组织共享额度，不按个人计数。
-              </p>
-            ) : (
-              <>
-                <QuotaRows rows={rows} />
-                <div className="stack" style={{ gap: 8, marginTop: 4, paddingTop: 8, borderTop: "1px solid var(--color-line)" }}>
-                  {usage.resetAt ? (
-                    <div className="dr-row">
-                      <span className="k">周期重置</span>
-                      <span className="v strong">
-                        {day(usage.resetAt)} · {leftLabel(usage.resetAt)}
-                      </span>
-                    </div>
-                  ) : null}
-                  {kind ? (
-                    <div className="dr-row">
-                      <span className="k">席位类型</span>
-                      <span className="v">{kind}</span>
-                    </div>
-                  ) : null}
-                </div>
-              </>
-            )
-          ) : (
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {needsLogin ? "重新贴 PAT 之后才能看到套餐和用量。" : "尚未同步用量，可点击上方刷新按钮手动查询。"}
-            </p>
-          )}
-        </div>
-
-        <div className="dr-panel">
-          <div className="strong small">凭证与会话</div>
-          <div className="dr-row">
-            <span className="k">授权形式</span>
-            <span className="v">Personal Access Token</span>
-          </div>
-          <div className="dr-row">
-            <span className="k">服务区域</span>
-            <span className="v">{region}</span>
-          </div>
-          {a.keyHint ? (
-            <div className="dr-row">
-              <span className="k">令牌识别</span>
-              <code className="v tiny mono">••••{a.keyHint}</code>
+    <DeviceDrawer
+      {...base}
+      platform="qoder"
+      platformLabel="Qoder"
+      title={title}
+      logo={<VendorLogo vendor="qoder" size={18} />}
+      plan={plan}
+      planClass={planClass(plan)}
+      tag={<span className="pill pill-quiet">{region}</span>}
+      health={deviceHealth(a, pct, "需要更新 PAT")}
+      checked={usageStamp(usage?.checkedAt)}
+      problem={a.status === "active" && !a.hasToken ? "本机的 PAT 不在了" : undefined}
+      reauth={{ label: "更新 PAT", icon: "key" }}
+      overview={(ctx) => <UsageSections usage={usage} ctx={ctx} />}
+      config={(ctx) => (
+        <>
+          <DrawerSection title="身份">
+            <div className="kv">
+              <DrawerRow label="账号" value={ctx.shown} copy={title} mono />
+              {name && name !== title ? <DrawerRow label="名称" value={name} /> : null}
+              {a.userId ? <DrawerRow label="用户 ID" value={a.userId} copy={a.userId} mono /> : null}
+              {a.accountRef !== title && a.accountRef !== a.email ? (
+                <DrawerRow label="账号 ID" value={ctx.mask(a.accountRef)} copy={a.accountRef} mono />
+              ) : null}
             </div>
-          ) : null}
-          <div className="dr-row">
-            <span className="k">自动换票</span>
-            <span className="v">
-              {needsLogin
-                ? "失效，需重填"
-                : a.accessExpiresAt
-                  ? `${tokenLeft(a.accessExpiresAt)}后自动换`
-                  : a.hasToken
-                    ? "具备有效票据"
-                    : "—"}
-            </span>
-          </div>
-          {a.userId ? (
-            <div className="dr-row">
-              <span className="k">用户标识</span>
-              <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-                <code className="tiny mono truncate">{a.userId}</code>
-                <CopyButton value={a.userId} label="复制用户 ID" icon />
-              </span>
+          </DrawerSection>
+          <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+            <div className="kv">
+              <DrawerRow label="登录方式" value="Personal Access Token" />
+              <DrawerRow label="地区" value={region} />
+              {a.hasToken ? (
+                <DrawerRow
+                  label="PAT"
+                  value={a.keyHint || "在本机"}
+                  mono={Boolean(a.keyHint)}
+                  hint="只留了首尾几位，给人认是哪一把"
+                />
+              ) : (
+                <DrawerRow label="PAT" value="不在了，更新 PAT 才能用" tone="bad" />
+              )}
+              <DrawerRow label="access token" value={accessText(a)} faint={!a.accessExpiresAt} />
+              {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
             </div>
-          ) : null}
-          <div className="dr-row">
-            <span className="k">账号标识</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{a.accountRef.slice(-12)}</code>
-              <CopyButton value={a.accountRef} label="复制标识" icon />
-            </span>
-          </div>
-        </div>
-      </div>
-    </Drawer>
+          </DrawerSection>
+        </>
+      )}
+      source="Personal Access Token"
+      // 删的只是 Nexus 里这一份：Qoder 那边的 PAT 不会被吊销，免得以为删了就安全了。
+      deleteWarning="会把这把 Personal Access Token 从 Nexus 删除，不可恢复；它在 Qoder 那边仍然有效，要作废去 Qoder 的集成页。"
+    />
   );
+}
+
+/** 每一档额度一条，下面是账期。组织席位不按个人计数时没有条，只说一句。 */
+function UsageSections({ usage, ctx }: { usage: QoderUsage | null; ctx: DeviceDrawerCtx }) {
+  if (!usage) return <UsageEmpty ctx={ctx} blocked="更新 PAT 之后才能查用量。" />;
+  const rows = meterRows(usage);
+  const main = primaryBucket(usage);
+  const left =
+    main?.remaining ?? (main?.used != null && main.total != null ? Math.max(0, main.total - main.used) : null);
+  const reset = cycleEnd(usage.resetAt);
+  const seat = userTypeLabel(usage.userType);
+
+  return (
+    <>
+      <DrawerSection
+        title="用量"
+        // 只有一档时才写「还剩」：几档并列时各行自己写着已用 / 总量，合起来的数反而说不清是哪一档的。
+        aside={rows.length === 1 && left != null ? `还剩 ${qty(left)} ${creditUnit(usage, main)}` : undefined}
+      >
+        {rows.length > 0 ? (
+          <DrawerMeters rows={rows} />
+        ) : (
+          <p className="cgp-none">
+            {usage.unlimited ? "这个席位走组织共享额度，由组织统一分配，这里不按个人计数。" : "Qoder 这次没给额度数字。"}
+          </p>
+        )}
+      </DrawerSection>
+      <DrawerSection title="账期">
+        <div className="kv">
+          <DrawerRow
+            label="重置"
+            value={reset != null ? `${shortDateTime(reset)} · ${untilText(reset)}` : "—"}
+            faint={reset == null}
+          />
+          <DrawerRow label="席位" value={seat ?? "—"} faint={!seat} />
+        </div>
+      </DrawerSection>
+    </>
+  );
+}
+
+/** 套餐内排第一（卡上那条就是它），其余照上游给的顺序。没有数字的档不画空条。 */
+function meterRows(usage: QoderUsage): MeterRow[] {
+  const main = primaryBucket(usage);
+  const ordered = main ? [main, ...usage.buckets.filter((b) => b !== main)] : usage.buckets;
+  const rows: MeterRow[] = [];
+  for (const b of ordered) {
+    // 主档走 `usedPercent`：用尽时上游可能只给一个 exceeded，那一条要画满。
+    const percent =
+      b === main
+        ? (usedPercent(usage) ?? ratioPercent(b.used, b.total))
+        : b.percent != null && Number.isFinite(b.percent)
+          ? pct100(b.percent)
+          : ratioPercent(b.used, b.total);
+    if (percent == null) continue;
+    const label = bucketLabel(b);
+    rows.push({
+      key: b.id,
+      label,
+      detail: b.used != null && b.total != null ? `${qty(b.used)} / ${qty(b.total)} ${creditUnit(usage, b)}` : null,
+      percent,
+      hint: `${label}已用 ${percent}%`,
+    });
+  }
+  // 一档都没有，只给了一个总的百分比。
+  const overall = usedPercent(usage);
+  if (rows.length === 0 && overall != null) rows.push({ key: "all", label: "套餐", percent: overall });
+  return rows;
+}
+
+/** 上游偶尔给一个几年后的「重置日」（组织席位）：那不是额度周期，和卡上一样不当账期写。 */
+function cycleEnd(iso: string | null | undefined, now = Date.now()): number | null {
+  const ms = iso ? Date.parse(iso) : Number.NaN;
+  if (!Number.isFinite(ms)) return null;
+  return ms > now && ms - now < 90 * 86_400_000 ? ms : null;
+}
+
+/** PAT 换来的短票：到期前后都是网关自己拿 PAT 再换，界面只说还能撑多久。 */
+function accessText(a: DeviceAccount): string {
+  const ms = a.accessExpiresAt ? Date.parse(a.accessExpiresAt) : Number.NaN;
+  if (!Number.isFinite(ms)) return "—";
+  if (ms <= Date.now()) return a.hasToken ? "已过期，下次请求时用 PAT 再换" : "已过期";
+  return a.hasToken ? `${timeUntil(ms)}到期，到时用 PAT 再换` : `${timeUntil(ms)}到期`;
+}
+
+/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+function planClass(plan: string): string {
+  const lower = plan.toLowerCase();
+  if (lower.includes("pro")) return "plan plan-pro";
+  if (lower.includes("team") || lower.includes("enterprise") || plan.includes("团队")) return "plan plan-team";
+  return "plan plan-free";
 }

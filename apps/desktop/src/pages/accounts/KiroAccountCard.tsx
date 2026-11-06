@@ -1,62 +1,42 @@
 /**
- * Kiro 账号卡。骨架跟 ChatGPT 一样，只换用量：一套餐额度、一个重置日。
+ * Kiro 账号卡。用量是一份套餐点数：还剩多少点、本期用了多少、账期什么时候重置。
+ * 卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`，这里只给点数那一块。
  */
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { timeAgo } from "../../ui/format";
-import { resetInShort } from "../../ui/usage";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { GatewayCard } from "./GatewayCard";
+import { meterColor, meterWidth, resetInShort, usageTone } from "../../ui/usage";
+import { DeviceCard, pct100, type DeviceCardBase } from "./DeviceListParts";
 
 export function KiroAccountCard({
-  account: a,
   prefix,
-  lane,
   isClientActive,
-  refreshing,
-  onRelogin,
-  onRefresh,
-  onOpen,
-}: {
-  account: DeviceAccount;
+  ...base
+}: DeviceCardBase & {
   prefix: string;
-  lane: GatewayCandidate | null;
-  disabled: boolean;
+  /** 本机 Kiro IDE 此刻登着的就是这个号。 */
   isClientActive?: boolean;
-  refreshing?: boolean;
-  onToggle: (on: boolean) => void;
-  onUse?: () => void;
-  onRelogin: () => void;
-  onRemove: () => void;
-  onRefresh?: () => void;
-  onNote?: (note: string | null) => void;
-  onOpen?: () => void;
 }) {
-  const needsLogin = a.status !== "active" || !canServe(a);
+  const a = base.account;
   const usage = a.kiroUsage ?? null;
   const title = labelOf(a, prefix);
   const plan = usage?.subscriptionTitle || a.planType || "Free";
-  const pct = usage ? clamp(usage.percent) : null;
+  const pct = usage ? pct100(usage.percent) : null;
   const resetAt = usage?.resetAt ? Date.parse(usage.resetAt) : null;
 
-  const planLower = plan.toLowerCase();
-  const planClass = planLower.includes("power")
+  const lower = plan.toLowerCase();
+  const planClass = lower.includes("power")
     ? "plan plan-ultra"
-    : planLower.includes("pro+") || planLower.includes("pro plus") || planLower.includes("proplus")
+    : lower.includes("pro+") || lower.includes("pro plus") || lower.includes("proplus")
       ? "plan plan-proplus"
-      : planLower.includes("pro")
+      : lower.includes("pro")
         ? "plan plan-pro"
-        : planLower.includes("team") || planLower.includes("enterprise")
+        : lower.includes("team") || lower.includes("enterprise")
           ? "plan plan-team"
-          : planLower.includes("free")
-            ? "plan plan-free"
-            : "plan plan-free";
-
-  const emptyState = needsLogin
-    ? { title: "需重新授权", tone: "warn" as const }
-    : { title: "尚未同步用量" };
+          : "plan plan-free";
 
   const remaining = usage && usage.limit != null ? Math.max(0, usage.limit - usage.used) : null;
-  const pctTone = pct == null ? "" : pct > 90 ? " is-bad" : pct >= 70 ? " is-warn" : " is-ok";
+  // 数字过了阈值才染色，和别的用量行同一套（`usageTone`）：健康的号不点亮成绿。
+  const tone = pct == null ? null : usageTone(pct);
+  const pctTone = tone && tone !== "ok" ? ` is-${tone}` : "";
   const customQuota =
     usage && pct != null ? (
       <div className="acct-credits-wrap">
@@ -66,24 +46,17 @@ export function KiroAccountCard({
             <span>{remaining != null ? "点可用" : "点已用"}</span>
             {usage.limit != null ? <span className="acct-credit-total">/ {qty(usage.limit)}</span> : null}
           </div>
-          <span className={`acct-credit-pct${pctTone}`}>
-            {Math.round(pct)}%
-          </span>
+          <span className={`acct-credit-pct${pctTone}`}>已用 {pct}%</span>
         </div>
         <div className="qc-track">
-          <i
-            style={{
-              width: `${Math.min(100, Math.max(0, pct))}%`,
-              background: pct > 90 ? "var(--bad)" : pct >= 70 ? "var(--warn)" : "var(--ok)",
-            }}
-          />
+          <i style={{ width: `${meterWidth(pct)}%`, background: meterColor(pct) }} />
         </div>
         <div className="acct-credits-sub">
           <span>
             本期已用 <b>{qty(usage.used)}</b> 点
             {usage.trialLimit ? (
-              <span className="faint" style={{ marginLeft: 6 }}>
-                (含试用 {qty(usage.trialUsed)} / {qty(usage.trialLimit)})
+              <span className="faint">
+                <i className="qf-sep">·</i>含试用 {qty(usage.trialUsed)} / {qty(usage.trialLimit)}
               </span>
             ) : null}
           </span>
@@ -92,81 +65,40 @@ export function KiroAccountCard({
       </div>
     ) : undefined;
 
-  const footSpend = (
-    <span className="qf-meta">
-      {resetAt ? <span className="qf-in">账期 {resetInShort(resetAt)}</span> : null}
-      {resetAt && a.createdAt ? <i className="qf-sep">·</i> : null}
-      {a.createdAt ? <span className="qf-stamp">{timeAgo(a.createdAt)}添加</span> : null}
-    </span>
-  );
-
   return (
-    <GatewayCard
-      logo={<VendorLogo vendor="kiro" size={14} />}
+    <DeviceCard
+      {...base}
       title={title}
+      logo={<VendorLogo vendor="kiro" size={14} />}
       plan={plan}
       planClass={planClass}
-      current={lane?.state.kind === "current"}
-      dimmed={needsLogin || a.status === "dead" || !a.enabled}
-      tone={toneOf(needsLogin, a.status, a.enabled, pct)}
-      customQuota={customQuota}
-      emptyState={pct == null ? emptyState : undefined}
-      spend={footSpend}
-      channelPill={
+      tag={
         isClientActive ? (
-          <span
-            className="pill tiny"
-            title="Kiro 客户端当前正在登录此账号"
-            style={{
-              background: "rgba(16, 185, 129, 0.12)",
-              color: "var(--ok)",
-              border: "1px solid rgba(16, 185, 129, 0.25)",
-              fontWeight: 600,
-            }}
-          >
-            ● Kiro 当前登录
+          <span className="pill pill-quiet" title="本机 Kiro IDE 此刻登着这个号">
+            客户端在用
           </span>
         ) : undefined
       }
-      stamp={usage ? `${timeAgo(usage.checkedAt)}更新` : null}
-      problem={a.lastError}
-      needsLogin={needsLogin}
-      refreshing={refreshing}
-      onOpen={onOpen}
-      onRefresh={onRefresh}
-      onRelogin={onRelogin}
+      customQuota={customQuota}
+      worst={pct}
+      meta={
+        resetAt ? (
+          <span className="qf-i">
+            <span className="qf-k">账期</span>
+            <span className="qf-in">{resetInShort(resetAt)}</span>
+          </span>
+        ) : undefined
+      }
+      checkedAt={usage?.checkedAt}
     />
   );
 }
 
-function labelOf(a: Pick<DeviceAccount, "email" | "accountRef" | "label">, prefix: string): string {
+function labelOf(a: { email: string | null; accountRef: string; label?: string }, prefix: string): string {
   const given = a.label?.trim();
   if (given) return given;
   const email = a.email?.trim();
   return email ? email : `${prefix}…${a.accountRef.slice(-6)}`;
-}
-
-function canServe(a: DeviceAccount): boolean {
-  if (a.hasToken) return true;
-  if (a.hasRefresh !== undefined) return a.hasRefresh;
-  return (a.hasApiKey ?? false) || (a.hasJwt ?? false);
-}
-
-function toneOf(
-  needsLogin: boolean,
-  status: DeviceAccount["status"],
-  enabled: boolean,
-  pct: number | null,
-): "ok" | "warn" | "bad" | "none" {
-  if (status === "dead" || needsLogin) return "bad";
-  if (!enabled) return "none";
-  if (pct != null && pct >= 90) return "bad";
-  if (pct != null && pct >= 70) return "warn";
-  return "ok";
-}
-
-function clamp(n: number): number {
-  return Math.max(0, Math.min(100, Math.round(n)));
 }
 
 function qty(n: number | null | undefined): string {

@@ -1,0 +1,1071 @@
+/*
+ * 账号页 · Cursor：工具栏下面那两条（批量查找结果、多选操作条）、卡片末行的「所在池」、
+ * 两条状态条、Cursor 那几个弹窗（添加、批量查找、复制、自动配置、授权、存为视图），以及账号抽屉。
+ *
+ * 页面里的规则挂在 `.acct-cursor` 下面：页面样式比全局样式先加载，同名规则不提高特异度就会被盖掉。
+ * 弹窗挂在 body 上、够不着页面根类，所以挂在弹窗自己的 `.cur-modal` 下；抽屉同理，用 `cdr-` 新类名，
+ * 动老类时挂在 `.drawer` 下。
+ * 颜色只留给状态（6px 的点）；选中、按下用墨色，不用品牌色 —— 品牌色只给「正在用」那张卡的描边。
+ */
+
+/* ── 工具栏下面的两条 ───────────────────────────────────────────────────── */
+
+/* 批量查找生效时顶替搜索框的那枚标签：和搜索框同宽同高，深一档的边说「这里正生效着」。 */
+.acct-cursor .cur-lookup {
+  width: 220px;
+  border-color: var(--line-strong);
+  color: var(--color-muted);
+}
+
+.acct-cursor .cur-lookup .search-lookup b {
+  font-weight: 600;
+}
+
+/* 结果栏和多选条：一道发丝框，不垫底色、不描品牌色。紧贴着工具栏，间距交给工具栏那一列的 gap。 */
+.acct-cursor .selbar,
+.acct-cursor .lookupbar {
+  margin-bottom: 0;
+  padding: 5px 6px 5px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+}
+
+.acct-cursor .selbar {
+  gap: 6px;
+  border-color: var(--line-strong);
+}
+
+.acct-cursor .selbar-n {
+  margin-right: 4px;
+}
+
+.acct-cursor .lookupbar.is-complete {
+  border-color: var(--color-line);
+}
+
+.acct-cursor .lookupbar-row {
+  gap: 6px;
+}
+
+.acct-cursor .lookupbar-n {
+  margin-right: 4px;
+}
+
+.acct-cursor .lookupbar-ok {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+}
+
+.acct-cursor .lookupbar-missing {
+  border-color: var(--color-line);
+  background: transparent;
+  color: var(--color-ink-2);
+}
+
+.acct-cursor .lookupbar-missing:hover,
+.acct-cursor .lookupbar-missing[aria-expanded="true"] {
+  border-color: var(--line-strong);
+  background: var(--ti-wash);
+}
+
+.acct-cursor .lookupbar-list {
+  align-items: center;
+  padding: 8px 0 3px;
+}
+
+/* 「只看已选」按下去的样子：浮起来的键帽，不换颜色。 */
+.acct-cursor .ti-key.is-quiet[aria-pressed="true"] {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+/* ── 状态条 ─────────────────────────────────────────────────────────────── */
+
+.acct-cursor .cur-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 16px;
+}
+
+/* 导出路径单独一行、等宽、能整段选中。 */
+.cur-export-path {
+  display: block;
+  margin: 2px 0;
+  color: var(--color-ink-2);
+  font-size: 11.5px;
+  word-break: break-all;
+}
+
+/* ── 卡片 ───────────────────────────────────────────────────────────────── */
+
+/* 多选的勾：选中填墨色。品牌色在这一页只说「正在用」。 */
+.acct-cursor .acct-pick.is-on {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  color: var(--color-paper);
+}
+
+/* 「网关号池」名单里有、此刻拿不到凭证（接力时跳过）：一颗琥珀点，小标本身不染色。 */
+.use-chip-dot.is-warn {
+  background: var(--warn);
+}
+
+/* ── 弹窗 ───────────────────────────────────────────────────────────────── */
+
+/* 选项列表（复制格式、配置步骤）：选中的那行用一层浅洗 + 墨色圆点，不用品牌色。 */
+.cur-modal .choice.is-on {
+  background: var(--ti-wash);
+}
+
+.cur-modal .choice.is-on .choice-dot {
+  border-color: var(--color-ink);
+  box-shadow: inset 0 0 0 3.5px var(--color-ink);
+}
+
+/* 配置步骤是多选：方的勾选框，勾上时墨色底 + 一个勾。 */
+.cur-modal .choice[role="checkbox"] .choice-dot {
+  display: grid;
+  place-items: center;
+  border-radius: 4px;
+}
+
+.cur-modal .choice[role="checkbox"].is-on .choice-dot {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  box-shadow: none;
+  color: var(--color-paper);
+}
+
+/* 可开关的小胶囊（附带说明、已有分组）：开着的是墨色描边 + 浅洗。 */
+.cur-modal .chip.is-on,
+.cur-modal .chip[aria-pressed="true"] {
+  border-color: var(--line-strong);
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+/* 表单分节之间是一道发丝线；「已满足」这种规则状态是状态，给一颗点而不是品牌色的字。 */
+.cur-modal .fsect + .fsect {
+  border-top-color: var(--line-soft);
+}
+
+/* 「至少填一项」是一条规则，不是告警：中性灰字。 */
+.cur-modal .fsect-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-muted);
+}
+
+.cur-modal .fsect-state.is-ok {
+  color: var(--color-ink-2);
+}
+
+.cur-modal .fsect-state.is-ok::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+
+.cur-modal .fsect-state.is-warn {
+  color: var(--color-ink-2);
+}
+
+.cur-modal .fsect-state.is-warn::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+
+/* 凭证、token 这类输入框用等宽字。全局 `.input` 的 `font: inherit` 排在 `.mono` 后面会把它盖掉。 */
+.cur-modal .input.mono,
+.cur-modal .textarea.mono {
+  font-family: var(--font-mono);
+}
+
+/* 字段下面那句就地报错。 */
+.cur-field-err {
+  color: var(--bad);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.cur-modal .input[aria-invalid="true"] {
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--color-line));
+}
+
+/* 添加方式的分段：靠左，不撑满。 */
+.cur-modal .cur-add-seg {
+  align-self: flex-start;
+}
+
+/* 页脚左边的勾选（「同时放进本地网关的 Cursor 号池」「找到后顺手刷新用量」）：勾选框 + 一句话。 */
+.cur-enroll-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* 「导入后顺手配置」那一行：勾选框和两行字顶对齐。 */
+.cur-modal .cur-tick-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.cur-modal .cur-tick-row > .tick {
+  margin-top: 2px;
+}
+
+.cur-tick-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  color: var(--color-ink);
+  font-size: 12.5px;
+}
+
+.cur-tick-hint {
+  color: var(--color-faint);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+/* 批量粘贴的预览：计数用一颗点 + 数字，行里的凭证种类是中性小标。 */
+.cur-imp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.cur-imp-stats {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  color: var(--color-ink-2);
+  font-size: 12px;
+}
+
+.cur-imp-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cur-imp-stat b {
+  color: var(--color-ink);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.cur-imp-kinds {
+  display: inline-flex;
+  flex: none;
+  gap: 4px;
+}
+
+.cur-imp-kind {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 5px;
+  color: var(--color-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.cur-modal .imp-rows {
+  border-color: var(--color-line);
+}
+
+/* 没认出来的那几行：去掉外框，一道发丝线领头。 */
+.cur-modal .imp-skipped {
+  padding: 8px 0 0;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+}
+
+/* 授权弹窗「登录时会用到」：不再是一张套在弹窗里的灰卡，小标题 + 几行键值。 */
+.cur-modal .sheet {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.cur-modal .sheet-cap {
+  margin-bottom: 2px;
+  color: var(--color-muted);
+}
+
+/* 自动配置的每一步：字是中性的，结论只由前面那枚小图标的颜色说（成了绿、失败红、跳过灰）。 */
+.cur-modal .prov-pill,
+.cur-modal .prov-pill.is-done,
+.cur-modal .prov-pill.is-failed {
+  border-color: var(--color-line);
+  background: transparent;
+  color: var(--color-ink-2);
+}
+
+.cur-modal .prov-pill.is-done > svg {
+  color: var(--ok);
+}
+
+.cur-modal .prov-pill.is-failed {
+  border-color: color-mix(in srgb, var(--bad) 40%, var(--color-line));
+}
+
+.cur-modal .prov-pill.is-failed > svg {
+  color: var(--bad);
+}
+
+.cur-modal .prov-pill.is-skipped {
+  color: var(--color-faint);
+}
+
+/* 存为视图：上面一行「会记住」什么，下面输入名字。 */
+.cur-view-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cur-view-sum {
+  display: flex;
+  gap: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.cur-view-sum-k {
+  flex: none;
+  color: var(--color-faint);
+}
+
+.cur-view-sum-v {
+  min-width: 0;
+  color: var(--color-ink-2);
+}
+
+/* 批量查找弹窗底部那个勾：比「同时放进号池」轻一档，它只是个顺手的选项。 */
+.cur-modal .cur-lookup-refresh {
+  color: var(--color-ink-2);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+/* 墨色主键里的快捷键徽标：不再是一枚白色小键帽，退成半透明的字。 */
+.cur-modal .btn-primary .kbd {
+  min-width: 0;
+  padding: 0 2px;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  opacity: 0.6;
+}
+
+/* ── 账号抽屉 ───────────────────────────────────────────────────────────── */
+
+/*
+ * 分区（小标题 + 发丝线）用 `ChatGptProviderParts` 的 `DrawerSection`，样式在 acct-chatgpt-provider.css；
+ * 这里只补 Cursor 抽屉自己的几样（`CursorDrawerParts` 里的状态行、键值行、状态点，和标题区、页脚）。
+ * 抽屉挂在 body 上、够不着页面根类：新类一律 `cdr-` 前缀，要压过全局规则时挂在 `.drawer` 下。
+ */
+
+/* 6px 的状态点：颜色只在点上，旁边的字一律中性。 */
+.cdr-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-faint);
+}
+
+.cdr-dot.is-ok {
+  background: var(--ok);
+}
+
+.cdr-dot.is-warn {
+  background: var(--warn);
+}
+
+.cdr-dot.is-bad {
+  background: var(--bad);
+}
+
+/* 状态行（所在池、Bot 通道、CRSR 凭证）：是什么 · 现在怎样 · 一枚键。行与行之间一道发丝线，不套框。
+   标签列和 `DrawerSection` 里键值行的标签列同宽（96px），上下两种行的值从同一条竖线开始。 */
+.cdr-rows {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cdr-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 36px;
+  padding: 3px 0;
+  font-size: 12.5px;
+}
+
+.cdr-row + .cdr-row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.cdr-row-k {
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.cdr-row-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--color-ink);
+}
+
+/* 「未加入」「未设置」压暗一档：一列扫下来，亮着的只有进了的那几行。 */
+.cdr-row-v.is-none {
+  color: var(--color-faint);
+}
+
+.cdr-row-act {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* 「移出」平时是一枚安静的文字键，红只在指上去时出现：一列里常亮两枚红字太吵，
+   后果由随后的确认框说清。 */
+.drawer .btn.cdr-leave:hover:not(:disabled) {
+  background: var(--bad-soft);
+  color: var(--bad);
+}
+
+/* 键值行（`KvRow`）：值前面那句弱字，和值的几种语气。 */
+.cdr-kv-sub {
+  min-width: 0;
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.cdr-v-warn {
+  color: var(--warn);
+}
+
+.cdr-v-bad {
+  color: var(--bad);
+}
+
+.cdr-v-faint {
+  color: var(--color-faint);
+}
+
+/* 页签按内容取宽、靠左，和上面「所在池」的小标题同一条左边线。 */
+.drawer .cdr-tabs {
+  align-self: flex-start;
+}
+
+/* 热切上了膛：主键外面多一圈淡墨色的环，说「再点一下就执行」；3 秒不点自己复原。
+   悬停那一条也要写上 —— 全局的 `.btn-primary:hover` 会把阴影换回去，而按第二下时指针正停在上面。 */
+.drawer .btn.cdr-cta.is-armed,
+.drawer .btn.cdr-cta.is-armed:hover:not(:disabled) {
+  box-shadow:
+    var(--lift-1),
+    0 0 0 3px color-mix(in srgb, var(--color-ink) 18%, transparent);
+}
+
+/* 页脚右边：归档 / 取回 + 两步删除。删除上了膛时，归档键和左边的脚注由抽屉自己收起来（`onArmedChange`）。 */
+.cdr-foot-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-left: auto;
+}
+
+
+
+/* ── 账号抽屉 · 四个页签里的内容 ───────────────────────────────────────── */
+
+/*
+ * 一页里的几段（`DrawerSection`）：段与段之间一道发丝线，不套卡、不垫灰底。
+ * 用 `~` 不用 `+`：段前面偶尔先有一条状态条（仅 Key 的「基础用量」），它后面的第一段不该再顶一道线。
+ */
+.cdr-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.cdr-pane > .cgp-sect ~ .cgp-sect {
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft);
+}
+
+/* 段里的说明、空态那一句：和 `cgp-none` 同一副弱字，只是允许折行读完。 */
+.cdr-pane .cgp-none {
+  line-height: 1.6;
+}
+
+/* 一句话里要提亮的那个数。 */
+.cdr-ink {
+  color: var(--color-ink-2);
+}
+
+/* 段末的一排键：靠左，不撑满。 */
+.cdr-acts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+/* 「正在读…」那一行。 */
+.cdr-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+/* 中性小标（折扣结论、档位之外的一枚标签）：发丝边、正文灰，结论只由前面那颗点说。 */
+.cdr-tag {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--color-line);
+  border-radius: 6px;
+  color: var(--color-ink-2);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* 键值行的值里夹一颗点（`Dot` 是行内元素，自己不撑宽高）。 */
+.kv-v .cdr-dot,
+.cdr-tag .cdr-dot,
+.cdr-ttype .cdr-dot {
+  display: inline-block;
+}
+
+.kv-v .truncate > .cdr-dot {
+  margin-right: 6px;
+  vertical-align: 1px;
+}
+
+.cdr-kv-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* 键值行的标签列：和「所在池」的状态行同宽（96px），值从同一条竖线开始。 */
+.drawer .cdr-pane .cgp-sect .kv-row {
+  grid-template-columns: 96px minmax(0, 1fr);
+}
+
+/* 凭证那几行的行名是 token 原名，最长的 `WorkosCursorSessionToken` 要 170px 上下：这一段单独放宽。
+   值本来就靠右，标签列宽一点不会让值错位。 */
+.drawer .cdr-pane .cdr-creds .kv-row {
+  grid-template-columns: 172px minmax(0, 1fr);
+}
+
+/* ── 大数 ── */
+
+/* 一段开头的大数：不垫底、不描框，字号和字重把它立起来；单位和倒计时跟在同一条基线上。 */
+.cdr-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.cdr-hero-num {
+  color: var(--color-ink);
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1.15;
+}
+
+/* 打折前的标价：划掉、退成弱色，后面一个箭头指向实付。 */
+.cdr-hero-was {
+  color: var(--color-faint);
+  font-size: 15px;
+  font-weight: 500;
+  text-decoration: line-through;
+}
+
+.cdr-hero-arrow {
+  color: var(--color-faint);
+  font-size: 13px;
+}
+
+.cdr-hero-k {
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.cdr-hero-aside {
+  margin-left: auto;
+  color: var(--color-muted);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+/* 账单页的大数区：一行弱字领头（套餐 · 付费周期 · 折扣结论），大数，下面一句说明。 */
+.cdr-bill {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cdr-bill-k {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.cdr-bill-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 4px;
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.cdr-bill-sub b {
+  color: var(--color-ink-2);
+  font-weight: 600;
+}
+
+.cdr-sep {
+  margin: 0 2px;
+  color: var(--line-strong);
+}
+
+/* ── 额度桶：一列发丝线分隔的行 ── */
+
+/* 标签 · 进度条 · 百分比，下面一行副说明。标签列 96px，和上下几段的行名对齐。 */
+.cdr-meters {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cdr-meter {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 48px;
+  align-items: center;
+  gap: 3px 12px;
+  padding: 9px 0;
+  font-size: 12.5px;
+}
+
+.cdr-meter:first-child {
+  padding-top: 2px;
+}
+
+.cdr-meter + .cdr-meter {
+  border-top: 1px solid var(--line-soft);
+}
+
+.cdr-meter-k {
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+.cdr-meter-track {
+  position: relative;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--track);
+  overflow: hidden;
+}
+
+.cdr-meter-track > i {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  transition: width 0.4s ease-out;
+}
+
+.cdr-meter-v {
+  color: var(--color-ink);
+  font-weight: 600;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.cdr-meter-sub {
+  grid-column: 2 / -1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-faint);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 简单的两栏列表（按模型消费、几笔积分）── */
+
+.cdr-list {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+/* 紧跟在键值行后面的列表：接着那几行的节奏，中间不空一截。 */
+.cgp-sect > .kv + .cdr-list {
+  margin-top: -8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.cdr-list-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 32px;
+  font-size: 12.5px;
+}
+
+.cdr-list-row + .cdr-list-row {
+  border-top: 1px solid var(--line-soft);
+}
+
+.cdr-list-row > :first-child {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-ink);
+}
+
+.cdr-list-sub {
+  flex: none;
+  color: var(--color-faint);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+.cdr-list-v {
+  flex: none;
+  color: var(--color-ink);
+}
+
+/* ── 四格数字（账期节奏、Tokens）：去框、去竖线，只留字 ── */
+
+.cdr-stats {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.cdr-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cdr-stat-k {
+  color: var(--color-faint);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cdr-stat-v {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--color-ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.cdr-stat-sub {
+  overflow: hidden;
+  color: var(--color-faint);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 按需计费 ── */
+
+.cdr-od {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+}
+
+.cdr-od-k {
+  margin-left: 4px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.drawer .cdr-od .cdr-od-limit {
+  width: 84px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.cdr-od-unit {
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.cdr-od-save {
+  margin-left: auto;
+}
+
+.cdr-field-err {
+  margin: 0;
+  color: var(--bad);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.drawer .cdr-od .input[aria-invalid="true"] {
+  border-color: color-mix(in srgb, var(--bad) 55%, var(--color-line));
+}
+
+/* ── 凭证 ── */
+
+/* JWT 的 type：中性小标、等宽字；`web` 前面多一颗琥珀点。 */
+.cdr-ttype {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  padding: 0 6px;
+  border: 1px solid var(--color-line);
+  border-radius: 5px;
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+/* ── 表格：排行、发票、调用明细 ── */
+
+/*
+ * 去外框和竖线，只留极淡的横线；悬停那一行浅洗一层。横线画在伪元素上、缩到内容边，
+ * 洗色的底向两边各多出 8px —— 底不贴着字，线也不比上面的小标题长。
+ */
+.drawer .cdr-trow {
+  position: relative;
+  margin: 0 -8px;
+  padding-right: 8px;
+  padding-left: 8px;
+  border-radius: 6px;
+  transition: background 0.12s ease;
+}
+
+.drawer .cdr-trow + .cdr-trow {
+  border-top: 0;
+}
+
+.drawer .cdr-trow + .cdr-trow::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 8px;
+  left: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.drawer .cdr-trow:hover {
+  background: var(--ti-wash);
+}
+
+.drawer .cdr-trow:hover::before,
+.drawer .cdr-trow:hover + .cdr-trow::before {
+  border-top-color: transparent;
+}
+
+/* 表头：一行弱字，下面一道横线；不垫底色。 */
+.cdr-thead {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--color-faint);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+/* 排行的表头和行同一套列宽（全局 `.bill-row`），只是不要行高和横线。 */
+.drawer .bill-row.cdr-thead {
+  min-height: 0;
+  padding-top: 0;
+}
+
+.drawer .bill-row.cdr-thead > :nth-child(n + 4) {
+  text-align: right;
+}
+
+/* Auto / API 两枚小标：中性，颜色只留在后面那根条上。 */
+.cdr-tier {
+  flex: none;
+  padding: 0 5px;
+  border: 1px solid var(--color-line);
+  border-radius: 4px;
+  color: var(--color-muted);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 15px;
+}
+
+/* 花费构成那根分色条：直接坐在段里，不再隔一道线。 */
+.drawer .cdr-pane .bill-split {
+  margin-top: 4px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+.drawer .cdr-pane .bill-legend-pct {
+  margin-left: 0;
+}
+
+/* 节奏条上的那道「时间」刻度：外圈的白边要和抽屉底色一致。 */
+.drawer .cdr-pane .pace-tick {
+  box-shadow: 0 0 0 1.5px var(--color-surface);
+}
+
+.cdr-verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-ink-2);
+}
+
+/* 发票的状态：中性字，待付 / 收不回来的多一颗琥珀点。 */
+.drawer .cdr-inv-st {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+  color: var(--color-ink-2);
+  font-weight: 500;
+}
+
+/* 调用明细：去掉外框、表头底色和分页栏底色。 */
+.drawer .cdr-calls {
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  overflow: visible;
+}
+
+.drawer .cdr-calls .call-head {
+  padding: 0 0 6px;
+  border-bottom: 1px solid var(--line-soft);
+  background: transparent;
+}
+
+.drawer .cdr-calls .call-pagination {
+  padding: 8px 0 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+}
+
+.drawer .cdr-calls .call-cost-charged {
+  color: var(--color-ink);
+}
+
+.cdr-call-kind {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--color-ink-2);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cdr-call-kind.is-quiet {
+  color: var(--color-faint);
+}
+
+/* ── Grok Bot ── */
+
+/* 「同时切 Cursor」：勾选框 + 一句话。勾上是墨色 —— 品牌色只说「正在用」。 */
+.cdr-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.drawer .cdr-check .tick:checked {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+}
+
+.drawer .cdr-check .tick:checked::after {
+  border-color: var(--color-paper);
+}
+
+/* 状态行右边那句弱字（「不可切」「现在切不了」）：不是键，只是交代。 */
+.cdr-row-note {
+  color: var(--color-faint);
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+
+/* 次要键上了膛（热切按两下的第一下）：外面多一圈淡墨色的环，3 秒不点自己复原。 */
+.drawer .btn.cdr-arm.is-armed,
+.drawer .btn.cdr-arm.is-armed:hover:not(:disabled) {
+  box-shadow:
+    var(--ti-raise),
+    0 0 0 3px color-mix(in srgb, var(--color-ink) 16%, transparent);
+  color: var(--color-ink);
+  font-weight: 600;
+}

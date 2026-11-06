@@ -35,6 +35,7 @@ export function GatewayCard({
   badges,
   tone = "none",
   current: _current,
+  currentLabel,
   dimmed,
   highlighted,
   rows,
@@ -47,6 +48,7 @@ export function GatewayCard({
   spend,
   stamp,
   problem,
+  problemDetail,
   needsLogin,
   refreshing,
   refreshLabel = "刷新用量",
@@ -55,6 +57,7 @@ export function GatewayCard({
   channelPill,
   recentActivity,
   extraActions,
+  chips,
   onOpen,
   onRefresh,
   onRelogin,
@@ -66,6 +69,8 @@ export function GatewayCard({
   badges?: ReactNode;
   tone?: RailTone;
   current?: boolean;
+  /** 「正在用」那枚胶囊上的字。不给就是 `AccountLine` 的默认「当前登录」（Cursor 的说法）。 */
+  currentLabel?: string;
   dimmed?: boolean;
   highlighted?: boolean;
   rows?: GatewayQuotaRow[];
@@ -78,6 +83,8 @@ export function GatewayCard({
   spend?: ReactNode;
   stamp?: ReactNode;
   problem?: string | null;
+  /** 掉登录提示那句话背后的原话（上游报错全文），悬停可见；卡上只说一句人话。 */
+  problemDetail?: string | null;
   needsLogin?: boolean;
   refreshing?: boolean;
   refreshLabel?: string;
@@ -86,6 +93,8 @@ export function GatewayCard({
   channelPill?: ReactNode;
   recentActivity?: ReactNode;
   extraActions?: ReactNode;
+  /** 末行左边的通道小标（`ChannelChips`）。见 `AccountLine` 的 `chips`。 */
+  chips?: ReactNode;
   onOpen?: () => void;
   onRefresh?: () => void;
   onRelogin?: () => void;
@@ -131,16 +140,17 @@ export function GatewayCard({
     return null;
   };
 
+  // 掉登录：一句话 + 一枚轻键。卡头那颗点已经亮了色，这里不再配图标、不垫底色；
+  // 字的颜色跟着那颗点走（失效是红，还能救回来的是琥珀）。
   const alertBanner = needsLogin && onRelogin ? (
-    <div className="acct-alert danger">
-      <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="2">
-        <circle cx="12" cy="12" r="10" />
-        <path d="M12 8v4M12 16h.01" />
-      </svg>
-      <span>{problem || "登录态已失效，需重新授权"}</span>
+    <div className={`acct-alert ${tone === "bad" ? "danger" : "warn"}`}>
+      <span className="truncate" title={problemDetail ?? undefined}>
+        {problem || "登录态已失效，需要重新授权"}
+      </span>
       <button
         type="button"
-        className="act"
+        className="ti-key is-sm"
+        style={{ marginLeft: "auto" }}
         onClick={(e) => {
           e.stopPropagation();
           onRelogin();
@@ -155,12 +165,14 @@ export function GatewayCard({
     <AccountLine
       tone={tone}
       current={_current ?? false}
+      currentLabel={currentLabel}
       dimmed={dimmed}
       highlighted={highlighted}
       compact={compact ?? (!rows?.length && !customQuota)}
       alert={alertBanner}
       channelPill={channelPill}
       recentActivity={recentActivity}
+      chips={chips}
       onOpen={onOpen}
       openLabel={onOpen ? `查看 ${title} 的详情` : undefined}
       title={title}
@@ -182,6 +194,7 @@ export function GatewayCard({
                 disabled={refreshing}
                 onClick={onRefresh}
                 aria-label={refreshLabel}
+                data-tip={refreshLabel}
               >
                 <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
               </button>

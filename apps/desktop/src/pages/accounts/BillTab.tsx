@@ -3,13 +3,18 @@
  *
  * 两套数不是同一口径。门户说的是「下个月扣多少、有没有券」；用量说的是
  * 「这个账期 Auto / API 烧了多少」。混在一个大数里会把 $0 Ultra 和花了 $21
- * 的用量叠成一句糊涂话，所以分成两张卡。
+ * 的用量叠成一句糊涂话，所以分成两段。
+ *
+ * 都不套卡：大数直接坐在分区（`DrawerSection`）里，下面几行发丝线隔开的键值；排行、发票、调用明细
+ * 这几张表去外框和竖线，只留极淡的横线，悬停那一行浅洗一层。颜色只给状态（点、条）和 Auto / API
+ * 两类花费。动作的结果一律 toast；只有打开时自动查账单没查成，才在那一段里留一条带原因的状态条。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { Account, AccountBilling, BillingInvoice, ModelUsage, UsageEventsReport } from "../../ipc/types";
+import type { Account, AccountBilling, BillingDiscount, BillingInvoice, ModelUsage, UsageEventItem, UsageEventsReport } from "../../ipc/types";
 import { accounts } from "../../ipc/api";
-import { Banner, ErrorNote, Icon, Spinner, Tag } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
+import { Banner, ErrorNote, Icon, Spinner } from "../../ui/primitives";
+import { Segmented } from "../../ui/Segmented";
+import { toast } from "../../ui/toast";
 import { canQueryUsage, canUseDashboard } from "../../ui/accounts";
 import { compactNumber } from "../../ui/traffic";
 import {
@@ -24,69 +29,78 @@ import {
   subStatusLabel,
 } from "../../ui/billing";
 import {
+  bonusSpend,
+  creditPoints,
   daysText,
   meterColor,
   meterWidth,
   money,
   moneyFx,
   moneyShort,
-  creditPoints,
   onDemandText,
   pctText,
   shortDate,
   shortDateTime,
   spendPace,
-  type SpendPace,
-  bonusSpend,
   startOfLocalDay,
+  type SpendPace,
 } from "../../ui/usage";
+import { agoText, DrawerSection } from "./ChatGptProviderParts";
+import { Dot, KvRow } from "./CursorDrawerParts";
 
 export function BillTab({ account, onReload }: { account: Account; onReload: () => Promise<void> }) {
   const u = account.usage;
   const [range, setRange] = useState<BillRange>("cycle");
 
   return (
-    <div className="stack" style={{ gap: 18 }}>
+    <div className="cdr-pane">
       <SubscriptionBill account={account} onReload={onReload} />
-
-      {!u ? (
-        <p className="sect-none">还没查过用量，下面的花费明细要先刷一次用量。</p>
+      {u ? (
+        <UsageSpend account={account} range={range} onRange={setRange} />
       ) : (
-        <>
-          {u.via === "apiKey" ? (
-            <Banner tone="warn" title="基础用量" hint="session 不可用，花费来自 crsr_ API Key 兑票后的逐条事件。没有账期百分比和 Stripe 订阅详情。" />
-          ) : null}
-          <UsageSpend account={account} range={range} onRange={setRange} />
-        </>
+        <DrawerSection title="用量花费">
+          <p className="cgp-none">还没查过用量。刷一次用量，这里才有花费明细。</p>
+        </DrawerSection>
       )}
     </div>
   );
 }
 
+/* ── 订阅实付 ─────────────────────────────────────────────────────────────── */
+
+/**
+ * 订阅账单：套餐 · 付费周期 · 折扣结论领头，下一次实付是那个大数，打了折就把标价划掉摆在前面。
+ * 下面只留大数说不清的几件事（优惠券、账期、订阅出了状况），不再把标价、应付、账期、币种
+ * 摆成四格又说一遍。
+ */
 function SubscriptionBill({ account, onReload }: { account: Account; onReload: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<unknown>(null);
+  /** 打开时自动查的那一次没查成：留在这一段里说，「检查订阅账单」就是重试。手动查失败只 toast。 */
+  const [autoError, setAutoError] = useState<unknown>(null);
   const tried = useRef(false);
   const b = account.billing;
   const can = canUseDashboard(account);
 
-  async function check() {
+  async function check(auto: boolean) {
     setBusy(true);
-    setError(null);
     try {
       await accounts.refreshBilling(account.id);
-      await onReload();
     } catch (err) {
-      setError(err);
-    } finally {
+      if (auto) setAutoError(err);
+      else toast.error("没读到订阅账单", { detail: err });
       setBusy(false);
+      return;
     }
+    setAutoError(null);
+    await onReload();
+    setBusy(false);
+    if (!auto) toast.ok("订阅账单已更新");
   }
 
   useEffect(() => {
     if (tried.current || b || !can) return;
     tried.current = true;
-    void check();
+    void check(true);
     // 只在第一次打开、还没有快照时自动查。失败后交给按钮，避免抽屉一开就连打门户。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [account.id]);
@@ -94,174 +108,167 @@ function SubscriptionBill({ account, onReload }: { account: Account; onReload: (
   const refresh = (
     <button
       type="button"
-      className="btn btn-sm btn-icon btn-soft"
+      className="btn btn-sm btn-icon btn-quiet"
       data-tip={busy ? "正在读账单…" : "检查订阅账单"}
       aria-label="检查订阅账单"
       disabled={busy || !can}
-      onClick={() => void check()}
+      onClick={() => void check(false)}
     >
-      <Icon name="refresh" size={14} className={busy ? "is-spinning" : undefined} />
+      <Icon name="refresh" size={13} className={busy ? "is-spinning" : undefined} />
     </button>
   );
 
-  if (!b && !error && (busy || (can && !tried.current))) {
-    return (
-      <section className="sub-hero">
-        <div className="sub-hero-top">
-          <span className="bill-k">订阅账单</span>
-          {refresh}
-        </div>
-        <p className="bill-none" style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <Spinner />
-          正在读 Stripe 账单门户…
-        </p>
-      </section>
-    );
-  }
-
   if (!b) {
+    const waiting = !autoError && (busy || (can && !tried.current));
     return (
-      <section className="sub-hero">
-        <div className="sub-hero-top">
-          <div className="bill-hero-main">
-            <span className="bill-k">订阅账单</span>
-            <span className="bill-big" style={{ fontSize: 18, letterSpacing: "-0.02em" }}>
-              {can ? "还没查过订阅实付" : "现在查不了订阅账单"}
-            </span>
-            <span className="bill-sub">
+      <DrawerSection title="订阅账单">
+        {waiting ? (
+          <p className="cdr-wait">
+            <Spinner />
+            正在读 Stripe 账单门户…
+          </p>
+        ) : (
+          <>
+            <p className="cgp-none">
               {can
-                ? "打开 Cursor 的 Stripe 门户，读套餐标价、优惠券和历史发票。门户密钥不会留下。"
-                : "需要 refresh_token 或还活着的 session token。"}
-            </span>
-          </div>
-          {can ? (
-            <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void check()}>
-              {busy ? <Spinner /> : <Icon name="refresh" size={13} />}
-              检查账单
-            </button>
-          ) : null}
-        </div>
-        <ErrorNote error={error} />
-      </section>
+                ? "还没查过订阅实付。查一次会打开 Cursor 的 Stripe 门户，读套餐标价、优惠券和历史发票；门户密钥不会留下。"
+                : "现在查不了订阅账单：要一把 refresh_token，或一把还活着的 session token。"}
+            </p>
+            <ErrorNote error={autoError} />
+            {can ? (
+              <div className="cdr-acts">
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void check(false)}>
+                  {busy ? <Spinner /> : <Icon name="refresh" size={13} />}
+                  检查订阅账单
+                </button>
+              </div>
+            ) : null}
+          </>
+        )}
+      </DrawerSection>
     );
   }
 
   const ccy = b.currency;
-  const tone = heroTone(b);
   const list = b.listPrice;
   const payable = b.currentAmount;
   const discounted = b.discountState === "active" && list != null && payable != null && payable < list;
-  const free = discounted && payable === 0;
-  const name = productName(b);
-  const cadence = [name, intervalLabel(b.interval)].filter(Boolean).join(" · ");
+  const cadence = [productName(b), intervalLabel(b.interval)].filter(Boolean).join(" · ");
   const alert = subStatusAlert(b.subscriptionStatus);
+  const coupon = b.discount && b.discountState !== "none" ? b.discount : null;
+  const period = b.currentPeriodStart != null || b.currentPeriodEnd != null;
+  const invoices = b.invoices ?? [];
 
   return (
-    <div className="stack" style={{ gap: 14 }}>
-      <section className={`sub-hero ${tone}`}>
-        <div className="sub-hero-top">
-          <div className="bill-hero-main">
-            <span className="bill-k">{cadence || "订阅账单"}</span>
-            <span className="sub-price">
-              {discounted ? (
-                <>
-                  <span className="sub-strike num">{moneyFx(list, ccy)}</span>
-                  <span className="sub-arrow" aria-hidden>
-                    →
-                  </span>
-                  <span className={`bill-big num ${free ? "is-deal" : ""}`}>{moneyFx(payable, ccy)}</span>
-                </>
-              ) : (
-                <span className="bill-big num">{moneyFx(payable ?? list, ccy)}</span>
-              )}
-            </span>
-            <span className="bill-sub">{renewalCopy(b)}</span>
-          </div>
-          <div className="sub-hero-meta">
-            <DiscountPill state={b.discountState} />
+    <>
+      <DrawerSection
+        title="订阅账单"
+        aside={
+          <>
+            {agoText(b.fetchedAt)}更新
             {refresh}
-          </div>
-        </div>
-
-        {b.discount && b.discountState !== "none" ? <CouponCard discount={b.discount} currency={ccy} /> : null}
-
-        <dl className="facts facts-4">
-          <div>
-            <dt>标价</dt>
-            <dd>{moneyFx(list, ccy)}</dd>
-            <small>{cadence || "门户订阅行"}</small>
-          </div>
-          <div>
-            <dt>{b.discountState === "active" ? "下次应付" : "下次续费"}</dt>
-            <dd className={free ? "is-ok" : undefined}>{moneyFx(payable, ccy)}</dd>
-            <small>{b.discountState === "active" ? "已算上当前折扣" : "按当前订阅"}</small>
-          </div>
-          <div>
-            <dt>账期</dt>
-            <dd className="num" style={{ fontSize: 12 }}>
-              {shortDateTime(b.currentPeriodStart)} → {shortDateTime(b.currentPeriodEnd)}
-            </dd>
-            <small>{collectionLabel(b.collectionMethod) || "—"}</small>
-          </div>
-          <div>
-            <dt>订阅</dt>
-            <dd className={alert === "bad" ? "is-bad" : alert === "warn" ? "is-warn" : undefined}>
-              {b.cancelAtPeriodEnd ? "账期末取消" : subStatusLabel(b.subscriptionStatus) || "—"}
-            </dd>
-            <small>{ccy ? ccy.toUpperCase() : "币种未知"}</small>
-          </div>
-        </dl>
-      </section>
-
-      <ErrorNote error={error} />
-
-      {b.discountState === "unknown" ? (
-        <Banner tone="warn" title="折扣状态未知" hint="门户回来了，但订阅对象不完整，不能当成「没有折扣」。再检查一次。" />
-      ) : null}
-
-      <section className="sect">
-        <div className="sect-cap">
-          <span>历史发票</span>
-          <span className="sect-aside">
-            {b.invoices?.length ? `${b.invoices.length} 张 · ${timeAgo(b.fetchedAt)}更新` : timeAgo(b.fetchedAt) + "更新"}
+          </>
+        }
+      >
+        <div className="cdr-bill">
+          <span className="cdr-bill-k">
+            <span className="truncate">{cadence || "订阅"}</span>
+            <DiscountTag state={b.discountState} />
           </span>
+          <span className="cdr-hero">
+            {discounted ? (
+              <>
+                <s className="cdr-hero-was mono">{moneyFx(list, ccy)}</s>
+                <span className="cdr-hero-arrow" aria-hidden>
+                  →
+                </span>
+              </>
+            ) : null}
+            <span className="cdr-hero-num mono">{moneyFx(payable ?? list, ccy)}</span>
+            <span className="cdr-hero-k">下次实付</span>
+          </span>
+          <span className="cdr-bill-sub">{renewalCopy(b)}</span>
         </div>
-        {!b.invoices?.length ? (
-          <p className="sect-none">门户里没有发票。新号或团队成员常见。</p>
+        {coupon || period || alert ? (
+          <div className="kv">
+            {coupon ? <CouponRow discount={coupon} currency={ccy} /> : null}
+            {period ? (
+              <KvRow
+                label="账期"
+                value={`${shortDateTime(b.currentPeriodStart)} → ${shortDateTime(b.currentPeriodEnd)}`}
+                sub={collectionLabel(b.collectionMethod) || undefined}
+                mono
+              />
+            ) : null}
+            {/* 订阅中是默认态，摆出来是噪音：出了状况（试用、欠费、已取消…）才占一行。 */}
+            {alert ? (
+              <KvRow
+                label="订阅"
+                value={
+                  <>
+                    <Dot tone={alert} />
+                    {subStatusLabel(b.subscriptionStatus)}
+                  </>
+                }
+              />
+            ) : null}
+          </div>
+        ) : null}
+      </DrawerSection>
+
+      <DrawerSection title="历史发票" aside={invoices.length ? `${invoices.length} 张` : undefined}>
+        {!invoices.length ? (
+          <p className="cgp-none">门户里没有发票。新号或团队成员常见。</p>
         ) : (
           <div className="inv-rows">
-            {b.invoices.map((inv, i) => (
+            {invoices.map((inv, i) => (
               <InvoiceRow key={`${inv.number ?? inv.created ?? i}`} inv={inv} fallbackCurrency={ccy} />
             ))}
           </div>
         )}
-      </section>
-    </div>
+      </DrawerSection>
+    </>
   );
 }
 
-function DiscountPill({ state }: { state: AccountBilling["discountState"] }) {
-  const tone = state === "active" ? "ok" : state === "expired" ? "warn" : state === "none" ? "default" : "info";
-  return <Tag tone={tone}>{discountStateLabel(state)}</Tag>;
+/** 折扣结论：中性小标，结论只由前面那颗点说 —— 生效绿；结束了、说不准琥珀；没有折扣不点。 */
+function DiscountTag({ state }: { state: AccountBilling["discountState"] }) {
+  const dot = state === "active" ? "ok" : state === "expired" || state === "unknown" ? "warn" : null;
+  return (
+    <span className="cdr-tag">
+      {dot ? <Dot tone={dot} /> : null}
+      {state === "unknown" ? "折扣未知" : discountStateLabel(state)}
+    </span>
+  );
 }
 
-function CouponCard({ discount, currency }: { discount: NonNullable<AccountBilling["discount"]>; currency?: string }) {
+/** 优惠券一行：减多少是值，叫什么、怎么个有效法是前面那句弱字。 */
+function CouponRow({ discount, currency }: { discount: BillingDiscount; currency?: string }) {
   const off = discountOffText(discount, currency);
+  const name = discount.name || "优惠券";
   const how = durationText(discount);
-  const until = discount.endsAt ? `至 ${shortDate(discount.endsAt)}` : "";
+  const until = discount.endsAt ? shortDate(discount.endsAt) : null;
+  const sub = (
+    <>
+      {off ? name : null}
+      {off && (how || until) ? " · " : null}
+      {how}
+      {how && until ? " · " : null}
+      {until ? (
+        <>
+          至 <span className="mono">{until}</span>
+        </>
+      ) : null}
+    </>
+  );
   return (
-    <div className="coupon">
-      <span className="coupon-mark" aria-hidden>
-        %
-      </span>
-      <span className="coupon-body">
-        <span className="coupon-name">{discount.name || "优惠券"}</span>
-        <span className="coupon-how">
-          {[how, until].filter(Boolean).join(" · ") || "门户未写有效方式"}
-        </span>
-      </span>
-      {off ? <span className="coupon-off num">{off}</span> : null}
-    </div>
+    <KvRow
+      label="优惠券"
+      value={off || name}
+      sub={off || how || until ? sub : undefined}
+      mono={Boolean(off)}
+      hint={[name, how, until ? `至 ${until}` : "", off].filter(Boolean).join(" · ")}
+    />
   );
 }
 
@@ -272,15 +279,22 @@ function InvoiceRow({ inv, fallbackCurrency }: { inv: BillingInvoice; fallbackCu
   const paid = inv.amountPaid ?? inv.total;
   const listed = inv.subtotal;
   const cut = listed != null && paid != null && paid < listed;
+  // 已付是常态，不着色；待付、收不回来的才多一颗琥珀点。
+  const dot = inv.status === "open" || inv.status === "uncollectible" ? "warn" : null;
   return (
-    <div className="inv-row">
-      <span className="inv-when num">{shortDate(inv.created)}</span>
+    <div className="inv-row cdr-trow">
+      <span className="inv-when mono">{shortDate(inv.created)}</span>
       <span className="inv-what">
-        <span className="truncate">{line}</span>
-        {coupons ? <small>{coupons}</small> : null}
+        <span className="truncate" title={line}>
+          {line}
+        </span>
+        {coupons ? <small className="truncate">{coupons}</small> : null}
       </span>
-      <span className={`inv-st is-${inv.status ?? "open"}`}>{invoiceStatusLabel(inv.status) || "—"}</span>
-      <span className="inv-pay num">
+      <span className="inv-st cdr-inv-st">
+        {dot ? <Dot tone={dot} /> : null}
+        {invoiceStatusLabel(inv.status) || "—"}
+      </span>
+      <span className="inv-pay mono">
         {cut ? <s>{moneyFx(listed, ccy)}</s> : null}
         <b>{moneyFx(paid, ccy)}</b>
       </span>
@@ -288,66 +302,35 @@ function InvoiceRow({ inv, fallbackCurrency }: { inv: BillingInvoice; fallbackCu
   );
 }
 
-function heroTone(b: AccountBilling): string {
-  if (b.discountState === "active" && (b.currentAmount ?? 1) === 0) return "is-free";
-  if (b.discountState === "active") return "is-deal";
-  return "";
-}
-
+/** 大数下面那一句：什么时候续、按什么价续。标价和券名已经在上面和下面，这里不再说一遍。 */
 function renewalCopy(b: AccountBilling): ReactNode {
-  const ccy = b.currency;
+  const when = b.currentPeriodEnd ? <span className="mono">{shortDate(b.currentPeriodEnd)}</span> : null;
   if (b.cancelAtPeriodEnd) {
-    return (
-      <>
-        已预约在 <b className="num">{shortDate(b.currentPeriodEnd)}</b> 取消，到期不再扣款
-      </>
-    );
+    return when ? <>已预约在 {when} 取消，到期不再扣款</> : <>已预约在账期末取消，到期不再扣款</>;
   }
-  if (b.discountState === "active") {
-    return (
-      <>
-        下次按 <b className="num">{moneyFx(b.currentAmount, ccy)}</b> 续
-        {b.listPrice != null ? (
-          <>
-            <span className="bill-sub-sep">·</span>
-            标价 <b className="num">{moneyFx(b.listPrice, ccy)}</b>
-          </>
-        ) : null}
-        {b.discount?.name ? (
-          <>
-            <span className="bill-sub-sep">·</span>
-            {b.discount.name}
-          </>
-        ) : null}
-      </>
-    );
+  switch (b.discountState) {
+    case "active":
+      return when ? <>{when} 续费，已算上当前折扣</> : <>下次续费已算上当前折扣</>;
+    case "expired":
+      return when ? <>券已经用完，{when} 起按标价续费</> : <>券已经用完，下次按标价续费</>;
+    case "none":
+      return when ? <>{when} 按这个价续费，当前没有折扣</> : <>当前没有折扣</>;
+    default:
+      return <>门户没给全折扣信息，下次扣多少还说不准；再检查一次</>;
   }
-  if (b.discountState === "expired") {
-    return (
-      <>
-        券已经用完，下次按标价 <b className="num">{moneyFx(b.listPrice ?? b.currentAmount, ccy)}</b> 续
-      </>
-    );
-  }
-  if (b.discountState === "none") {
-    return (
-      <>
-        当前没有折扣，下次按 <b className="num">{moneyFx(b.currentAmount ?? b.listPrice, ccy)}</b> 续
-      </>
-    );
-  }
-  return <>门户没有给出完整的折扣字段，下次扣多少还不能下结论</>;
 }
 
-/* ── 用量花费（原来的账单页）─────────────────────────────────────────────── */
+/* ── 用量花费 ─────────────────────────────────────────────────────────────── */
 
 type BillRange = "cycle" | "week" | "today";
 
 const RANGE_LABEL: Record<BillRange, string> = { cycle: "本账期", week: "近 7 天", today: "今天" };
 const RANGE_HEAD: Record<BillRange, string> = { cycle: "本期消费", week: "近 7 天消费", today: "今天消费" };
+const RANGE_ITEMS = (Object.keys(RANGE_LABEL) as BillRange[]).map((value) => ({ value, label: RANGE_LABEL[value] }));
 
 interface RangeView {
-  cents: number;
+  /** 这段时间花了多少，美分；没有这个数时为 null（写「—」，不写 $0.00）。 */
+  cents: number | null;
   models: ModelUsage[];
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number };
 }
@@ -357,7 +340,7 @@ function rangeView(u: NonNullable<Account["usage"]>, range: BillRange): RangeVie
     const w = range === "week" ? u.week : u.today;
     const models = [...(w?.byModel ?? [])].sort((a, b) => b.cents - a.cents);
     return {
-      cents: w?.cents ?? 0,
+      cents: w?.cents ?? null,
       models,
       tokens: { input: w?.inputTokens ?? 0, output: w?.outputTokens ?? 0, cacheRead: w?.cacheReadTokens ?? 0, cacheWrite: w?.cacheWriteTokens ?? 0 },
     };
@@ -365,7 +348,7 @@ function rangeView(u: NonNullable<Account["usage"]>, range: BillRange): RangeVie
   const models = [...(u.byModel ?? [])].sort((a, b) => b.cents - a.cents);
   const sum = (pick: (m: ModelUsage) => number) => models.reduce((s, m) => s + pick(m), 0);
   return {
-    cents: u.spendCents ?? sum((m) => m.cents),
+    cents: u.spendCents ?? (models.length ? sum((m) => m.cents) : null),
     models,
     tokens: {
       input: u.inputTokens ?? sum((m) => m.input),
@@ -391,8 +374,6 @@ function UsageSpend({
   const shown: BillRange = hasWindows ? range : "cycle";
   const view = rangeView(u, shown);
   const pace = spendPace(u, now);
-  const od = onDemandText(u);
-  const cycleSpend = u.spendCents ?? 0;
 
   const byTier = view.models.reduce(
     (acc, m) => {
@@ -405,212 +386,49 @@ function UsageSpend({
   );
   const tierTotal = byTier.auto + byTier.api + byTier.other;
 
-  let sub: ReactNode = null;
-  if (shown === "cycle") {
-    // 四本账各说各的：订阅额度还剩多少、按需扣了多少、免费加量白送了多少、积分还剩几个。
-    // 以前拿 included + bonus 对着额度算「超支」，一个 Pro 号会显示成「超支 $68」，可那是白送的。
-    const bonus = bonusSpend(u);
-    const onDemandUsed = u.onDemandEnabled && (u.onDemandUsedCents ?? 0) > 0 ? u.onDemandUsedCents! : null;
-    sub = pace?.budget != null ? (
-      <>
-        额度 <b className="num">{money(pace.budget)}</b>
-        <span className="bill-sub-sep">·</span>
-        还剩 <b className="num">{money(pace.remaining)}</b>
-        {onDemandUsed != null ? (
-          <span className="is-warn">
-            <span className="bill-sub-sep">·</span>按需 <b className="num">{money(onDemandUsed)}</b>
-          </span>
-        ) : null}
-        {bonus != null ? (
-          <>
-            <span className="bill-sub-sep">·</span>Auto <b className="num">{money(bonus)}</b>
-          </>
-        ) : null}
-        {u.creditGrantRemainingCents != null ? (
-          <>
-            <span className="bill-sub-sep">·</span>积分 <b className="num">{creditPoints(u.creditGrantRemainingCents)}</b>
-          </>
-        ) : null}
-      </>
-    ) : (
-      <>
-        账期 <b className="num mono">{shortDateTime(u.cycleStart)} → {shortDateTime(u.cycleEnd)}</b>
-      </>
-    );
-  } else {
-    const share = cycleSpend > 0 ? Math.min(100, (view.cents / cycleSpend) * 100) : null;
-    const perDay = shown === "week" ? view.cents / 7 : null;
-    const vsAvg = shown === "today" && pace && pace.perDay > 0 ? ((view.cents - pace.perDay) / pace.perDay) * 100 : null;
-    sub = (
-      <>
-        {perDay != null ? (
-          <>
-            日均 <b className="num">{money(perDay)}</b>
-          </>
-        ) : null}
-        {vsAvg != null ? (
-          <>
-            本期日均 <b className="num">{money(pace!.perDay)}</b>
-            <span className="bill-sub-sep">·</span>
-            {Math.abs(vsAvg) < 5 ? "和日均差不多" : vsAvg > 0 ? <span className="is-warn">比日均高 {Math.round(vsAvg)}%</span> : <span className="is-ok">比日均低 {Math.round(-vsAvg)}%</span>}
-          </>
-        ) : null}
-        {share != null ? (
-          <>
-            <span className="bill-sub-sep">·</span>占本期 <b className="num">{share < 1 && view.cents > 0 ? "<1" : Math.round(share)}%</b>
-          </>
-        ) : null}
-      </>
-    );
-  }
-
   return (
     <>
-      <section className="bill-hero">
-        <div className="bill-hero-top">
-          <div className="bill-hero-main">
-            <span className="bill-k">{RANGE_HEAD[shown]}</span>
-            <span className="bill-big num">{money(view.cents)}</span>
-            <span className="bill-sub">{sub}</span>
-          </div>
-          {hasWindows ? (
-            <div className="range" role="tablist" aria-label="账单范围">
-              {(Object.keys(RANGE_LABEL) as BillRange[]).map((r) => (
-                <button key={r} type="button" role="tab" className="range-opt" aria-selected={shown === r} onClick={() => onRange(r)}>
-                  {RANGE_LABEL[r]}
-                </button>
-              ))}
-            </div>
-          ) : null}
-        </div>
-
-        {tierTotal > 0 ? (
-          <div className="bill-split">
-            <div className="bill-split-cap">
-              <span>消费分类构成</span>
-              <span className="num faint">共 {money(tierTotal)}</span>
-            </div>
-            <span className="bill-split-bar">
-              {byTier.auto > 0 ? <i className="is-auto" style={{ width: `${(byTier.auto / tierTotal) * 100}%` }} title={`Auto ${money(byTier.auto)} (${Math.round((byTier.auto / tierTotal) * 100)}%)`} /> : null}
-              {byTier.api > 0 ? <i className="is-api" style={{ width: `${(byTier.api / tierTotal) * 100}%` }} title={`点名 API ${money(byTier.api)} (${Math.round((byTier.api / tierTotal) * 100)}%)`} /> : null}
-              {byTier.other > 0 ? <i className="is-other" style={{ width: `${(byTier.other / tierTotal) * 100}%` }} title={`其他 ${money(byTier.other)} (${Math.round((byTier.other / tierTotal) * 100)}%)`} /> : null}
-            </span>
-            <span className="bill-legend">
-              {byTier.auto > 0 ? (
-                <span>
-                  <i className="is-auto" />
-                  Auto 消费 <b className="num">{money(byTier.auto)}</b>
-                  <span className="bill-legend-pct num">({Math.round((byTier.auto / tierTotal) * 100)}%)</span>
-                </span>
-              ) : null}
-              {byTier.api > 0 ? (
-                <span>
-                  <i className="is-api" />
-                  点名 API 消费 <b className="num">{money(byTier.api)}</b>
-                  <span className="bill-legend-pct num">({Math.round((byTier.api / tierTotal) * 100)}%)</span>
-                </span>
-              ) : null}
-              {byTier.other > 0 ? (
-                <span>
-                  <i className="is-other" />
-                  其他消费 <b className="num">{money(byTier.other)}</b>
-                  <span className="bill-legend-pct num">({Math.round((byTier.other / tierTotal) * 100)}%)</span>
-                </span>
-              ) : null}
-            </span>
-          </div>
-        ) : shown !== "cycle" ? (
-          <p className="bill-none">{shown === "today" ? "今天还没有消费。" : "近 7 天没有消费。"}</p>
+      <DrawerSection
+        title="用量花费"
+        aside={hasWindows ? <Segmented size="sm" value={shown} items={RANGE_ITEMS} onChange={onRange} label="花费范围" /> : undefined}
+      >
+        {u.via === "apiKey" ? (
+          <Banner tone="warn" title="基础用量" hint="session 不可用，花费来自 crsr_ API Key 兑票后的逐条事件：没有账期百分比和 Stripe 订阅详情。" />
         ) : null}
-      </section>
-
-      {!hasWindows && canQueryUsage(account) ? <p className="sect-none">刷新一次用量，就能按「今天 / 近 7 天」看花费。</p> : null}
-
-      {shown === "cycle" && pace ? (
-        <section className="sect">
-          <div className="sect-cap">
-            <span>账期节奏</span>
-            <span className="sect-aside num">
-              账期第 {Math.ceil(pace.elapsedDays)} / {Math.round(pace.totalDays)} 天
-            </span>
-          </div>
-
-          <div style={{ marginBottom: 4 }}>
-            <PaceBar pace={pace} />
-          </div>
-
-          <dl className="facts facts-4">
-            <div>
-              <dt>日均</dt>
-              <dd>{moneyShort(pace.perDay)}</dd>
-              <small>近 {daysText(pace.elapsedDays)}</small>
-            </div>
-            <div>
-              <dt>预计账期末</dt>
-              <dd className={pace.budget != null && pace.projected > pace.budget ? "is-warn" : undefined}>{moneyShort(pace.projected)}</dd>
-              <small>{pace.budget == null ? "照当前日均" : pace.projected > pace.budget ? `超额度 ${moneyShort(pace.projected - pace.budget)}` : "在额度内"}</small>
-            </div>
-            <div>
-              <dt>剩余额度</dt>
-              <dd className={pace.remaining != null && pace.remaining <= 0 ? "is-bad" : undefined}>{pace.remaining == null ? "—" : pace.remaining <= 0 ? "已用完" : moneyShort(pace.remaining)}</dd>
-              <small>
-                {pace.remaining == null
-                  ? "没有额度信息"
-                  : pace.remaining <= 0
-                    ? "超出的部分走按需"
-                    : pace.runwayDays == null
-                      ? "还没开始花"
-                      : pace.runwayDays >= pace.totalDays - pace.elapsedDays
-                        ? "够用到重置"
-                        : `照日均还能撑 ${daysText(pace.runwayDays)}`}
-              </small>
-            </div>
-            <div>
-              <dt>按需</dt>
-              <dd>{u.onDemandEnabled ? od.value : "未开启"}</dd>
-              <small>{u.onDemandEnabled ? od.sub : "额度用完即停"}</small>
-            </div>
-          </dl>
-        </section>
-      ) : null}
-
-      <section className="sect">
-        <div className="sect-cap">
-          <span>按模型消费</span>
-          <span className="sect-aside">{view.models.length ? `${view.models.length} 个模型 · 按花费排序` : null}</span>
+        <div className="cdr-bill">
+          <span className="cdr-bill-k">{RANGE_HEAD[shown]}</span>
+          <span className="cdr-hero">
+            <span className="cdr-hero-num mono">{money(view.cents)}</span>
+          </span>
+          <span className="cdr-bill-sub">{shown === "cycle" ? cycleSub(u, pace) : windowSub(view, shown, u.spendCents ?? null, pace)}</span>
         </div>
+        {tierTotal > 0 ? (
+          <TierSplit auto={byTier.auto} api={byTier.api} other={byTier.other} total={tierTotal} />
+        ) : shown !== "cycle" ? (
+          <p className="cgp-none">{shown === "today" ? "今天还没有消费。" : "近 7 天没有消费。"}</p>
+        ) : null}
+        {!hasWindows && canQueryUsage(account) ? <p className="cgp-none">刷新一次用量，就能按「今天 / 近 7 天」看花费。</p> : null}
+      </DrawerSection>
+
+      {shown === "cycle" && pace ? <PaceSection pace={pace} usage={u} /> : null}
+
+      <DrawerSection title="按模型消费" aside={view.models.length ? `${view.models.length} 个模型 · 按花费排序` : undefined}>
         {view.models.length === 0 ? (
-          <p className="sect-none">{shown === "cycle" ? "这个账期还没有按模型的消费明细。" : "这段时间没有按模型的消费明细。"}</p>
+          <p className="cgp-none">{shown === "cycle" ? "这个账期还没有按模型的消费明细。" : "这段时间没有按模型的消费明细。"}</p>
         ) : (
           <ModelRanking rows={view.models} />
         )}
-      </section>
+      </DrawerSection>
 
       {view.tokens.input || view.tokens.output ? (
-        <section className="sect">
-          <div className="sect-cap">
-            <span>Tokens 统计</span>
-            <span className="sect-aside">{RANGE_LABEL[shown]}</span>
+        <DrawerSection title="Tokens" aside={RANGE_LABEL[shown]}>
+          <div className="cdr-stats">
+            <Stat k="输入" v={compactNumber(view.tokens.input)} />
+            <Stat k="输出" v={compactNumber(view.tokens.output)} />
+            <Stat k="缓存读" v={compactNumber(view.tokens.cacheRead)} />
+            <Stat k="缓存写" v={compactNumber(view.tokens.cacheWrite)} />
           </div>
-          <dl className="facts facts-4">
-            <div>
-              <dt>输入</dt>
-              <dd>{compactNumber(view.tokens.input)}</dd>
-            </div>
-            <div>
-              <dt>输出</dt>
-              <dd>{compactNumber(view.tokens.output)}</dd>
-            </div>
-            <div>
-              <dt>缓存读</dt>
-              <dd>{compactNumber(view.tokens.cacheRead)}</dd>
-            </div>
-            <div>
-              <dt>缓存写</dt>
-              <dd>{compactNumber(view.tokens.cacheWrite)}</dd>
-            </div>
-          </dl>
-        </section>
+        </DrawerSection>
       ) : null}
 
       <UsageEventsSection account={account} range={shown} />
@@ -618,48 +436,261 @@ function UsageSpend({
   );
 }
 
-function PaceBar({ pace }: { pace: SpendPace }) {
-  const spentPct = pace.budget! > 0 ? Math.min(100, ((pace.budget! - pace.remaining!) / pace.budget!) * 100) : 0;
-  const timePct = Math.min(100, (pace.elapsedDays / pace.totalDays) * 100);
-  const ahead = pace.aheadPct ?? 0;
-  const verdict = pace.remaining! <= 0 ? { tone: "is-bad", text: "额度已用完" } : ahead > 8 ? { tone: "is-warn", text: `比时间快 ${Math.round(ahead)} 个点` } : ahead < -8 ? { tone: "is-ok", text: `比时间慢 ${Math.round(-ahead)} 个点` } : { tone: "", text: "节奏正常" };
+const Sep = () => (
+  <span className="cdr-sep" aria-hidden>
+    ·
+  </span>
+);
+
+/**
+ * 本账期大数下面那一句。四本账各说各的：订阅额度还剩多少、按需扣了多少、免费加量白送了多少、积分还剩几个。
+ * 以前拿 included + bonus 对着额度算「超支」，一个 Pro 号会显示成「超支 $68」，可那是白送的。
+ */
+function cycleSub(u: NonNullable<Account["usage"]>, pace: SpendPace | null): ReactNode {
+  if (pace?.budget != null) {
+    const bonus = bonusSpend(u);
+    const onDemandUsed = u.onDemandEnabled && (u.onDemandUsedCents ?? 0) > 0 ? u.onDemandUsedCents! : null;
+    return (
+      <>
+        额度 <b className="mono">{money(pace.budget)}</b>
+        <Sep />
+        还剩 <b className="mono">{money(pace.remaining)}</b>
+        {onDemandUsed != null ? (
+          <>
+            <Sep />
+            按需 <b className="mono">{money(onDemandUsed)}</b>
+          </>
+        ) : null}
+        {bonus != null ? (
+          <>
+            <Sep />
+            免费加量 <b className="mono">{money(bonus)}</b>
+          </>
+        ) : null}
+        {u.creditGrantRemainingCents != null ? (
+          <>
+            <Sep />
+            赠送积分 <b className="mono">{creditPoints(u.creditGrantRemainingCents)}</b>
+          </>
+        ) : null}
+      </>
+    );
+  }
+  if (u.cycleStart || u.cycleEnd) {
+    return (
+      <>
+        账期{" "}
+        <b className="mono">
+          {shortDateTime(u.cycleStart)} → {shortDateTime(u.cycleEnd)}
+        </b>
+      </>
+    );
+  }
+  return null;
+}
+
+/** 今天 / 近 7 天大数下面那一句：日均、和本期日均比、占本期多少。 */
+function windowSub(view: RangeView, shown: BillRange, cycleSpend: number | null, pace: SpendPace | null): ReactNode {
+  const cents = view.cents;
+  if (cents == null) return null;
+  const share = cycleSpend != null && cycleSpend > 0 ? Math.min(100, (cents / cycleSpend) * 100) : null;
+  const vsAvg = shown === "today" && pace && pace.perDay > 0 ? ((cents - pace.perDay) / pace.perDay) * 100 : null;
+  const parts: ReactNode[] = [];
+  if (shown === "week") {
+    parts.push(
+      <>
+        日均 <b className="mono">{money(cents / 7)}</b>
+      </>,
+    );
+  }
+  if (vsAvg != null && pace) {
+    parts.push(
+      <>
+        本期日均 <b className="mono">{money(pace.perDay)}</b>
+      </>,
+      Math.abs(vsAvg) < 5 ? (
+        "和日均差不多"
+      ) : (
+        <>
+          比日均{vsAvg > 0 ? "高" : "低"} <b className="mono">{Math.round(Math.abs(vsAvg))}%</b>
+        </>
+      ),
+    );
+  }
+  if (share != null) {
+    parts.push(
+      <>
+        占本期 <b className="mono">{share < 1 && cents > 0 ? "<1" : Math.round(share)}%</b>
+      </>,
+    );
+  }
+  return parts.map((p, i) => (
+    <span key={i}>
+      {i > 0 ? <Sep /> : null}
+      {p}
+    </span>
+  ));
+}
+
+/** 花费按 Auto / 点名 API / 其他分色的一根条 + 图例。分类的颜色是数据，不是状态，留着。 */
+function TierSplit({ auto, api, other, total }: { auto: number; api: number; other: number; total: number }) {
+  const parts = [
+    { key: "auto", label: "Auto", cents: auto },
+    { key: "api", label: "点名 API", cents: api },
+    { key: "other", label: "其他", cents: other },
+  ].filter((p) => p.cents > 0);
+  const pct = (c: number) => Math.round((c / total) * 100);
   return (
-    <div className="pace">
-      <span className="pace-track" title={`额度已用 ${Math.round(spentPct)}% · 账期已过 ${Math.round(timePct)}%`}>
-        <i className="pace-fill" style={{ width: `${meterWidth(spentPct)}%`, background: meterColor(spentPct) }} />
-        <i className="pace-tick" style={{ left: `${timePct}%` }} />
+    <div className="bill-split">
+      <div className="bill-split-cap">
+        <span>花费构成</span>
+        <span className="mono">共 {money(total)}</span>
+      </div>
+      <span className="bill-split-bar">
+        {parts.map((p) => (
+          <i key={p.key} className={`is-${p.key}`} style={{ width: `${(p.cents / total) * 100}%` }} title={`${p.label} ${money(p.cents)} · ${pct(p.cents)}%`} />
+        ))}
       </span>
-      <span className="pace-legend num">
-        <span>
-          额度已用 <b>{pctText(spentPct)}</b>
-        </span>
-        <span className="pace-time">
-          <i />
-          账期已过 <b>{Math.round(timePct)}%</b>
-        </span>
-        <span className={`pace-verdict ${verdict.tone}`}>{verdict.text}</span>
+      <span className="bill-legend">
+        {parts.map((p) => (
+          <span key={p.key}>
+            <i className={`is-${p.key}`} />
+            {p.label} <b className="mono">{money(p.cents)}</b>
+            <span className="bill-legend-pct mono">{pct(p.cents)}%</span>
+          </span>
+        ))}
       </span>
     </div>
   );
 }
 
+/** 四格数字的一格：标签、数（等宽）、一句弱字。`tone` 只点一颗点，数本身不染色；`text` 是写成词的值。 */
+function Stat({ k, v, sub, tone, text }: { k: string; v: ReactNode; sub?: ReactNode; tone?: "warn" | "bad"; text?: boolean }) {
+  return (
+    <div className="cdr-stat">
+      <span className="cdr-stat-k">{k}</span>
+      <span className={text ? "cdr-stat-v" : "cdr-stat-v mono"}>
+        {tone ? <Dot tone={tone} /> : null}
+        {v}
+      </span>
+      {sub ? <span className="cdr-stat-sub">{sub}</span> : null}
+    </div>
+  );
+}
+
+function PaceSection({ pace, usage: u }: { pace: SpendPace; usage: NonNullable<Account["usage"]> }) {
+  const od = onDemandText(u);
+  const over = pace.budget != null && pace.projected > pace.budget;
+  const spent = pace.remaining != null && pace.remaining <= 0;
+  return (
+    <DrawerSection
+      title="账期节奏"
+      aside={
+        <span>
+          第 <span className="mono">{Math.ceil(pace.elapsedDays)}</span> / <span className="mono">{Math.round(pace.totalDays)}</span> 天
+        </span>
+      }
+    >
+      {pace.budget != null && pace.remaining != null ? <PaceBar pace={pace} budget={pace.budget} remaining={pace.remaining} /> : null}
+      <div className="cdr-stats">
+        <Stat k="日均" v={moneyShort(pace.perDay)} sub={`近 ${daysText(pace.elapsedDays)}`} />
+        <Stat
+          k="预计账期末"
+          v={moneyShort(pace.projected)}
+          tone={over ? "warn" : undefined}
+          sub={pace.budget == null ? "照当前日均" : over ? `超额度 ${moneyShort(pace.projected - pace.budget)}` : "在额度内"}
+        />
+        <Stat
+          k="剩余额度"
+          v={pace.remaining == null ? "—" : spent ? "已用完" : moneyShort(pace.remaining)}
+          text={spent}
+          tone={spent ? "bad" : undefined}
+          sub={
+            pace.remaining == null
+              ? "没有额度信息"
+              : spent
+                ? "超出的部分走按需"
+                : pace.runwayDays == null
+                  ? "还没开始花"
+                  : pace.runwayDays >= pace.totalDays - pace.elapsedDays
+                    ? "够用到重置"
+                    : `照日均还能撑 ${daysText(pace.runwayDays)}`
+          }
+        />
+        <Stat k="按需" v={u.onDemandEnabled ? od.value : "未开启"} text={!u.onDemandEnabled} sub={u.onDemandEnabled ? od.sub : "额度用完即停"} />
+      </div>
+    </DrawerSection>
+  );
+}
+
+/**
+ * 节奏条：花费进度按额度填色，一道细刻度标着账期走到哪了。填色越过刻度 = 花得比时间快。
+ * 结论那句是中性字，快了、慢了、用完了前面点一颗点。
+ */
+function PaceBar({ pace, budget, remaining }: { pace: SpendPace; budget: number; remaining: number }) {
+  const spentPct = budget > 0 ? Math.min(100, ((budget - remaining) / budget) * 100) : 0;
+  const timePct = Math.min(100, (pace.elapsedDays / pace.totalDays) * 100);
+  const ahead = pace.aheadPct ?? 0;
+  const verdict: { tone: "ok" | "warn" | "bad" | null; text: string } =
+    remaining <= 0
+      ? { tone: "bad", text: "额度已用完" }
+      : ahead > 8
+        ? { tone: "warn", text: `比时间快 ${Math.round(ahead)} 个点` }
+        : ahead < -8
+          ? { tone: "ok", text: `比时间慢 ${Math.round(-ahead)} 个点` }
+          : { tone: null, text: "节奏正常" };
+  return (
+    <div className="pace">
+      <span className="pace-track" title={`额度已用 ${pctText(spentPct)} · 账期已过 ${pctText(timePct)}`}>
+        <i className="pace-fill" style={{ width: `${meterWidth(spentPct)}%`, background: meterColor(spentPct) }} />
+        <i className="pace-tick" style={{ left: `${timePct}%` }} />
+      </span>
+      <span className="pace-legend">
+        <span>
+          额度已用 <b className="mono">{pctText(spentPct)}</b>
+        </span>
+        <span className="pace-time">
+          <i />
+          账期已过 <b className="mono">{pctText(timePct)}</b>
+        </span>
+        <span className="pace-verdict cdr-verdict">
+          {verdict.tone ? <Dot tone={verdict.tone} /> : null}
+          {verdict.text}
+        </span>
+      </span>
+    </div>
+  );
+}
+
+/** 按模型的排行：序号 / 模型 / 条 / 花费 / Tokens 入出。等宽数字右对齐，一列扫下来小数点对齐。 */
 function ModelRanking({ rows }: { rows: ModelUsage[] }) {
   const top = rows[0]?.cents || 0;
   return (
     <div className="bill-rows">
+      <div className="bill-row cdr-thead" aria-hidden>
+        <span />
+        <span>模型</span>
+        <span />
+        <span>花费</span>
+        <span>Tokens 入 / 出</span>
+      </div>
       {rows.map((m, i) => (
-        <div key={m.model} className="bill-row" title={`${m.model} · 输入 ${compactNumber(m.input)} · 输出 ${compactNumber(m.output)}${m.cacheRead ? ` · 缓存读 ${compactNumber(m.cacheRead)}` : ""}`}>
-          <span className="bill-i num">{i + 1}</span>
+        <div
+          key={m.model}
+          className="bill-row cdr-trow"
+          title={`${m.model} · 输入 ${compactNumber(m.input)} · 输出 ${compactNumber(m.output)}${m.cacheRead ? ` · 缓存读 ${compactNumber(m.cacheRead)}` : ""}`}
+        >
+          <span className="bill-i mono">{i + 1}</span>
           <span className="bill-model">
             <span className="mono truncate">{m.model}</span>
-            {m.tier === 2 ? <span className="bill-tier is-auto">Auto</span> : m.tier === 1 ? <span className="bill-tier is-api">API</span> : null}
+            {m.tier === 2 ? <span className="cdr-tier">Auto</span> : m.tier === 1 ? <span className="cdr-tier">API</span> : null}
           </span>
           <span className="bill-bar">
             <i className={m.tier === 2 ? "is-auto" : m.tier === 1 ? "is-api" : "is-other"} style={{ width: `${top > 0 ? Math.max(2, (m.cents / top) * 100) : 0}%` }} />
           </span>
-          <span className="bill-cents num">{money(m.cents)}</span>
-          <span className="bill-tok num">
-            {compactNumber(m.input)} <span className="faint">/</span> {compactNumber(m.output)}
+          <span className="bill-cents mono">{money(m.cents)}</span>
+          <span className="bill-tok mono">
+            {compactNumber(m.input)} / {compactNumber(m.output)}
           </span>
         </div>
       ))}
@@ -667,27 +698,82 @@ function ModelRanking({ rows }: { rows: ModelUsage[] }) {
   );
 }
 
-function formatCallTime(ts: number): { time: string; sub: string } {
-  if (!ts) return { time: "—", sub: "" };
+/* ── 调用明细 ─────────────────────────────────────────────────────────────── */
+
+/** 「19:17:02」配「11/05」：和抽屉里别处的日期同一个写法。 */
+function callTime(ts: number): { time: string; date: string } {
+  if (!ts) return { time: "—", date: "" };
   const d = new Date(ts);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  const h = String(d.getHours()).padStart(2, "0");
-  const min = String(d.getMinutes()).padStart(2, "0");
-  const s = String(d.getSeconds()).padStart(2, "0");
-  return {
-    time: `${h}:${min}:${s}`,
-    sub: `${m}-${day}`,
-  };
+  const p = (n: number) => String(n).padStart(2, "0");
+  return { time: `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`, date: shortDate(ts) };
 }
 
-function UsageEventsSection({
-  account,
-  range,
-}: {
-  account: Account;
-  range: BillRange;
-}) {
+/**
+ * 一次调用算哪一类。Cursor 给的 `kind` 是一串内部枚举（`USAGE_EVENT_KIND_…`、`usage-based`），
+ * 不原样摆：翻成几句人话，原文留在悬停提示里。
+ */
+function eventKind(ev: UsageEventItem): { label: string; charged: boolean } {
+  if (ev.chargedCents > 0) return { label: "按需", charged: true };
+  const k = (ev.kind ?? "").toLowerCase();
+  if (/errored|aborted|not[_-]?charged/.test(k)) return { label: "不计费", charged: false };
+  if (/api[_-]?key/.test(k)) return { label: "自带 Key", charged: false };
+  if (/usage[_-]?based|on[_-]?demand/.test(k)) return { label: "按需", charged: false };
+  return { label: "额度内", charged: false };
+}
+
+function CallRow({ ev }: { ev: UsageEventItem }) {
+  const t = callTime(ev.timestamp);
+  const kind = eventKind(ev);
+  const totalTok = ev.inputTokens + ev.outputTokens;
+  return (
+    <div className="call-row cdr-trow">
+      <div className="call-time" title={ev.timestamp ? new Date(ev.timestamp).toLocaleString("zh-CN") : undefined}>
+        <span className="call-time-val mono">{t.time}</span>
+        <span className="call-time-date mono">{t.date}</span>
+      </div>
+      <div className="call-model-wrap">
+        <span className="call-model-name mono truncate" title={ev.model}>
+          {ev.model || "—"}
+        </span>
+        {ev.isHeadless ? <span className="call-headless-tag">后台</span> : null}
+      </div>
+      <div>
+        <span className={kind.charged ? "cdr-call-kind" : "cdr-call-kind is-quiet"} title={ev.kind || undefined}>
+          {kind.charged ? <Dot tone="warn" /> : null}
+          {kind.label}
+        </span>
+      </div>
+      <div
+        className="call-tokens-cell"
+        title={`输入 ${compactNumber(ev.inputTokens)} · 输出 ${compactNumber(ev.outputTokens)}${ev.cacheReadTokens ? ` · 缓存读 ${compactNumber(ev.cacheReadTokens)}` : ""}${ev.cacheWriteTokens ? ` · 缓存写 ${compactNumber(ev.cacheWriteTokens)}` : ""}`}
+      >
+        <span className="call-tokens-total mono">{compactNumber(totalTok)}</span>
+        <span className="call-tokens-detail mono">
+          入 {compactNumber(ev.inputTokens)} / 出 {compactNumber(ev.outputTokens)}
+          {ev.cacheReadTokens ? ` · 读 ${compactNumber(ev.cacheReadTokens)}` : ""}
+        </span>
+      </div>
+      <div className="call-cost-cell">
+        {ev.chargedCents > 0 ? (
+          <span className="call-cost-charged mono">{money(ev.chargedCents)}</span>
+        ) : ev.totalCents > 0 ? (
+          // 额度内的那一笔也有个折算价：弱字摆出来，说清楚不另扣钱。
+          <span className="call-cost-included mono" title={`额度内，折算 ${money(ev.totalCents)}，不另扣钱`}>
+            {money(ev.totalCents)}
+          </span>
+        ) : (
+          <span className="call-cost-free">免费</span>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * 调用明细（官方 GetFilteredUsageEvents）。打开、翻页、刷新都是在读这一段的数据：读失败了就地留一条
+ * 带原因的状态条和「重试」，不弹 toast —— 这是这一段自己的加载状态，不是谁按出来的动作结果。
+ */
+function UsageEventsSection({ account, range }: { account: Account; range: BillRange }) {
   const [report, setReport] = useState<UsageEventsReport | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<unknown>(null);
@@ -697,12 +783,8 @@ function UsageEventsSection({
 
   const { startMs, endMs } = useMemo(() => {
     const now = Date.now();
-    if (range === "today") {
-      return { startMs: startOfLocalDay(now), endMs: now };
-    }
-    if (range === "week") {
-      return { startMs: startOfLocalDay(now) - 6 * 86_400_000, endMs: now };
-    }
+    if (range === "today") return { startMs: startOfLocalDay(now), endMs: now };
+    if (range === "week") return { startMs: startOfLocalDay(now) - 6 * 86_400_000, endMs: now };
     return { startMs: u?.cycleStart, endMs: u?.cycleEnd };
   }, [range, u?.cycleStart, u?.cycleEnd]);
 
@@ -712,12 +794,7 @@ function UsageEventsSection({
       setLoading(true);
       setError(null);
       try {
-        const res = await accounts.listUsageEvents(account.id, {
-          page: targetPage,
-          pageSize: 25,
-          startMs,
-          endMs,
-        });
+        const res = await accounts.listUsageEvents(account.id, { page: targetPage, pageSize: 25, startMs, endMs });
         setReport(res);
         setPage(targetPage);
       } catch (err) {
@@ -734,48 +811,50 @@ function UsageEventsSection({
   }, [loadEvents]);
 
   const totalPages = report ? Math.max(1, Math.ceil(report.totalCount / report.pageSize)) : 1;
+  const aside = (
+    <>
+      {report ? (
+        <span>
+          共 <span className="mono">{report.totalCount}</span> 次 · {RANGE_LABEL[range]}
+        </span>
+      ) : (
+        RANGE_LABEL[range]
+      )}
+      <button
+        type="button"
+        className="btn btn-sm btn-icon btn-quiet"
+        disabled={loading || !can}
+        data-tip={loading ? "正在拉取…" : "刷新调用明细"}
+        aria-label="刷新调用明细"
+        onClick={() => void loadEvents(page)}
+      >
+        <Icon name="refresh" size={13} className={loading ? "is-spinning" : undefined} />
+      </button>
+    </>
+  );
 
   return (
-    <section className="sect">
-      <div className="sect-cap">
-        <span>调用明细</span>
-        <span className="sect-aside">
-          {report ? `共 ${report.totalCount} 次 · ${RANGE_LABEL[range]}` : RANGE_LABEL[range]}
-        </span>
-        <div style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6 }}>
-          <button
-            type="button"
-            className="btn btn-sm btn-icon btn-quiet"
-            disabled={loading || !can}
-            data-tip={loading ? "正在拉取…" : "刷新调用明细"}
-            aria-label="刷新调用明细"
-            onClick={() => void loadEvents(page)}
-          >
-            <Icon name="refresh" size={13} className={loading ? "is-spinning" : undefined} />
-          </button>
-        </div>
-      </div>
-
+    <DrawerSection title="调用明细" aside={aside}>
       {!can ? (
-        <p className="sect-none">需要有效 session token 或 crsr_ API Key 才能查看官方每次调用明细。</p>
+        <p className="cgp-none">要一把有效的 session token 或 crsr_ API Key，才能看官方的逐次调用记录。</p>
       ) : error ? (
-        <div className="stack" style={{ gap: 8 }}>
+        <>
           <ErrorNote error={error} />
-          <div>
-            <button type="button" className="btn btn-sm btn-quiet" onClick={() => void loadEvents(page)}>
-              重试拉取
+          <div className="cdr-acts">
+            <button type="button" className="btn btn-sm" onClick={() => void loadEvents(page)}>
+              重试
             </button>
           </div>
-        </div>
+        </>
       ) : loading && (!report || report.events.length === 0) ? (
-        <div className="call-loading">
+        <p className="cdr-wait">
           <Spinner />
-          <span>正在拉取官方调用记录…</span>
-        </div>
+          正在拉取官方调用记录…
+        </p>
       ) : !report || report.events.length === 0 ? (
-        <p className="sect-none">{range === "today" ? "今天暂无调用记录。" : range === "week" ? "近 7 天暂无调用记录。" : "本账期暂无调用记录。"}</p>
+        <p className="cgp-none">{range === "today" ? "今天还没有调用记录。" : range === "week" ? "近 7 天没有调用记录。" : "这个账期还没有调用记录。"}</p>
       ) : (
-        <div className="call-table">
+        <div className="call-table cdr-calls">
           <div className="call-head">
             <span>时间</span>
             <span>模型</span>
@@ -783,81 +862,21 @@ function UsageEventsSection({
             <span>Tokens</span>
             <span>费用</span>
           </div>
-
           <div className="call-rows">
-            {report.events.map((ev, i) => {
-              const t = formatCallTime(ev.timestamp);
-              const isCharged = ev.chargedCents > 0;
-              const isIncluded = !isCharged && (Boolean(ev.kind && /included/i.test(ev.kind)) || ev.totalCents === 0);
-              const totalTok = ev.inputTokens + ev.outputTokens;
-
-              return (
-                <div key={`${ev.timestamp}-${i}`} className="call-row">
-                  <div className="call-time" title={ev.timestamp ? new Date(ev.timestamp).toLocaleString("zh-CN") : undefined}>
-                    <span className="call-time-val num">{t.time}</span>
-                    <span className="call-time-date num">{t.sub}</span>
-                  </div>
-
-                  <div className="call-model-wrap">
-                    <span className="call-model-name mono truncate" title={ev.model}>
-                      {ev.model || "—"}
-                    </span>
-                    {ev.isHeadless ? <span className="call-headless-tag">后台</span> : null}
-                  </div>
-
-                  <div>
-                    <span className={`call-kind ${isCharged ? "is-warn" : isIncluded ? "is-included" : "is-quiet"}`}>
-                      {isCharged ? "按需计费" : isIncluded ? "额度内" : ev.kind || "标准"}
-                    </span>
-                  </div>
-
-                  <div
-                    className="call-tokens-cell"
-                    title={`输入: ${compactNumber(ev.inputTokens)} · 输出: ${compactNumber(ev.outputTokens)}${ev.cacheReadTokens ? ` · 缓存读: ${compactNumber(ev.cacheReadTokens)}` : ""}${ev.cacheWriteTokens ? ` · 缓存写: ${compactNumber(ev.cacheWriteTokens)}` : ""}`}
-                  >
-                    <span className="call-tokens-total num">{compactNumber(totalTok)}</span>
-                    <span className="call-tokens-detail faint">
-                      入 {compactNumber(ev.inputTokens)} / 出 {compactNumber(ev.outputTokens)}
-                      {ev.cacheReadTokens ? ` · 读 ${compactNumber(ev.cacheReadTokens)}` : ""}
-                    </span>
-                  </div>
-
-                  <div className="call-cost-cell">
-                    {ev.chargedCents > 0 ? (
-                      <span className="call-cost-charged num">${(ev.chargedCents / 100).toFixed(2)}</span>
-                    ) : ev.totalCents > 0 ? (
-                      <span className="call-cost-included num" title={`折算 ${money(ev.totalCents)}`}>
-                        额度扣除
-                      </span>
-                    ) : (
-                      <span className="call-cost-free faint">免费</span>
-                    )}
-                  </div>
-                </div>
-              );
-            })}
+            {report.events.map((ev, i) => (
+              <CallRow key={`${ev.timestamp}-${i}`} ev={ev} />
+            ))}
           </div>
-
-          {totalPages > 1 || report.totalCount > report.pageSize ? (
+          {totalPages > 1 ? (
             <div className="call-pagination">
-              <span className="call-page-stat num faint">
-                共 <b>{report.totalCount}</b> 次调用 · 第 {report.page} / {totalPages} 页
+              <span className="call-page-stat faint">
+                第 <span className="mono">{report.page}</span> / <span className="mono">{totalPages}</span> 页
               </span>
               <div className="call-page-btns">
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet"
-                  disabled={page <= 1 || loading}
-                  onClick={() => void loadEvents(page - 1)}
-                >
+                <button type="button" className="btn btn-sm btn-quiet" disabled={page <= 1 || loading} onClick={() => void loadEvents(page - 1)}>
                   ‹ 上一页
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-quiet"
-                  disabled={page >= totalPages || loading}
-                  onClick={() => void loadEvents(page + 1)}
-                >
+                <button type="button" className="btn btn-sm btn-quiet" disabled={page >= totalPages || loading} onClick={() => void loadEvents(page + 1)}>
                   下一页 ›
                 </button>
               </div>
@@ -865,6 +884,6 @@ function UsageEventsSection({
           ) : null}
         </div>
       )}
-    </section>
+    </DrawerSection>
   );
 }

@@ -1,357 +1,166 @@
 /**
- * Google 反重力 (Antigravity) 账号详情抽屉。
+ * Antigravity 账号详情抽屉。骨架（标题区、通道、页签、页脚）在 `DeviceDrawer`，这里给 Antigravity 自己的几样：
+ * - 概览与用量：按模型族（Gemini / Claude & GPT / Gemini 4 Argon）各一节，每节 5 小时、7 天各一条，
+ *   和卡片同一份数据（`antigravityQuotaRows`）；再列这个号此刻能用的模型；
+ * - 凭证与配置：账号、GCP 项目，refresh / access token；
+ * - 标题区多一枚「切到本机客户端」：把这个号写进本机 Antigravity 的登录。
  *
- * 现代化、克制、精致质感（完全对标 Cursor 账号抽屉）：
- * - 账号身份、Google 品牌、套餐档位与健康状态；
- * - 本地反重力客户端一键切号与热重载；
- * - 本地网关一键加入 / 移出；
- * - 官方标准配额（Gemini / Claude & GPT / Gemini 4 Argon 前沿限额）长条比例仪表与倒计时；
- * - 凭证信息（GCP 项目 ID、自动续期状态）；
- * - 页脚删除账号（安全两步确认）。
+ * 切本机客户端要先确认：后端写完钥匙串会结束 Antigravity 的语言服务让它换号（找不到语言服务就重启
+ * 整个客户端，没开着就把它打开），Antigravity 里进行中的对话和任务会断。
  */
-import { useEffect, useState } from "react";
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon, Spinner } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
-import { VendorLogo } from "../../relay/VendorLogo";
-import { DeleteAccount, NoteLine } from "./AccountDrawer";
-import { GatewayLane } from "./GatewayCard";
 import { antigravity } from "../../ipc/api";
+import type { AntigravityUsage } from "../../ipc/types";
+import { VendorLogo } from "../../relay/VendorLogo";
+import { DrawerSection } from "./ChatGptProviderParts";
 import {
-  antigravityQuotaRows,
-  formatTierLabel,
-  hasArgon4Access,
-  planClassName,
-} from "./antigravity";
+  ClientSwitchKey,
+  DeviceDrawer,
+  deviceHealth,
+  DrawerMeters,
+  DrawerRow,
+  TokenRows,
+  UsageEmpty,
+  usageStamp,
+  type DeviceDrawerBase,
+  type DeviceDrawerCtx,
+  type MeterRow,
+} from "./DeviceDrawer";
+import { deviceCanServe, stampText } from "./DeviceListParts";
+import { antigravityQuotaRows, formatTierLabel, hasArgon4Access, planClassName } from "./antigravity";
+
+/** 切号前那一句后果。 */
+const SWITCH_WARNING =
+  "会结束本机 Antigravity 的语言服务让它换成这个号，找不到语言服务就重启整个客户端；Antigravity 里进行中的对话和任务会中断。";
+
+/** 账号页传的是完整的 `DeviceDrawerBase`（`page.drawerProps`），外加本机客户端那两样。 */
+type AntigravityDrawerProps = DeviceDrawerBase & {
+  /** 本机 Antigravity 客户端此刻登着的就是这个号。 */
+  clientActive?: boolean;
+  /** 切完本机客户端之后：页面重读列表和「客户端登着哪个号」。 */
+  onSwitchedClient?: () => Promise<void>;
+};
 
 export function AntigravityDrawer({
-  account: a,
-  lane,
-  isClientActive,
-  onSwitchedClient,
-  onClose,
-  onRefresh,
-  onRelogin,
-  onRemove,
-  onToggle,
-  onUse: _onUse,
-  onNote,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  isClientActive?: boolean;
-  onSwitchedClient?: () => void;
-  onClose: () => void;
-  onRefresh: () => Promise<void>;
-  onRelogin: () => void;
-  onRemove: () => Promise<void>;
-  onToggle: (on: boolean) => Promise<void>;
-  onUse: () => Promise<void>;
-  onNote: (note: string | null) => Promise<void>;
-}) {
-  const [refreshing, setRefreshing] = useState(false);
-  const [switching, setSwitching] = useState(false);
-  const [switchNotice, setSwitchNotice] = useState<string | null>(null);
-  const [localClientActive, setLocalClientActive] = useState<boolean | null>(isClientActive ?? null);
-
-  useEffect(() => {
-    let alive = true;
-    void antigravity
-      .activeClient()
-      .then((active) => {
-        if (!alive) return;
-        const matched = Boolean(
-          active?.accountId === a.id ||
-            (active?.email && a.email && active.email.toLowerCase() === a.email.toLowerCase()) ||
-            (active?.email && a.label && active.email.toLowerCase() === a.label.toLowerCase()),
-        );
-        setLocalClientActive(matched);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [a.id, a.email, a.label]);
-
-  const activeInClient = localClientActive ?? isClientActive;
-
-  const handleSwitchClient = async () => {
-    if (switching) return;
-    setSwitching(true);
-    setSwitchNotice(null);
-    try {
-      const outcome = await antigravity.switchToClient(a.id);
-      setLocalClientActive(true);
-      setSwitchNotice(outcome.message);
-      onSwitchedClient?.();
-    } catch (err: any) {
-      setSwitchNotice(`切号失败：${err?.message || err}`);
-    } finally {
-      setSwitching(false);
-    }
-  };
-
-  const isCurrent = lane?.state.kind === "current";
-  const needsLogin = a.status !== "active";
-  const usage = a.antigravityUsage;
-  const plan = formatTierLabel(usage?.tierName || a.tier || a.planType);
-  const planCls = planClassName(usage?.tierName || a.tier || a.planType);
-  const title = a.label || a.email || a.accountRef;
-
-  const forbidden = usage?.lastStatus === "forbidden";
+  clientActive = false,
+  onSwitchedClient = async () => undefined,
+  ...base
+}: AntigravityDrawerProps) {
+  const a = base.account;
+  const usage = a.antigravityUsage ?? null;
+  // 和卡片同一个名字、同一个档位说法。
+  const title =
+    a.label || a.email || (base.prefix && !a.accountRef.includes("@") ? `${base.prefix}…${a.accountRef.slice(-6)}` : a.accountRef);
+  const rawPlan = usage?.tierName || a.tier || a.planType;
   const rows = antigravityQuotaRows(usage);
-  const hasArgon = hasArgon4Access(usage);
-  const modelNames = (usage?.modelBuckets ?? [])
-    .map((bucket) => bucket.displayName || bucket.modelId)
-    .filter((name) => name.trim().length > 0);
-
-  const handleRefresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
-  const head = (
-    <div className="dr-id">
-      <div className="dr-title">
-        <VendorLogo vendor="google" size={18} />
-        <span className="dr-email selectable truncate" title={title}>
-          {title}
-        </span>
-        <CopyButton value={title} icon label="复制账号" />
-      </div>
-
-      <div className="dr-badges">
-        {plan ? <span className={planCls}>{plan}</span> : null}
-        {hasArgon ? (
-          <span className="pill pill-argon" title="支持 Gemini 4 Argon 前沿旗舰模型">
-            ✦ Argon 4
-          </span>
-        ) : null}
-        {activeInClient ? (
-          <span
-            className="pill tiny"
-            title="本机反重力客户端当前正在登录此账号"
-            style={{
-              background: "rgba(16, 185, 129, 0.12)",
-              color: "var(--ok)",
-              border: "1px solid rgba(16, 185, 129, 0.25)",
-              fontWeight: 600,
-            }}
-          >
-            ● 反重力当前登录
-          </span>
-        ) : null}
-        <span className="dr-meta">
-          {needsLogin ? (
-            <Health tone="warn">需重新授权</Health>
-          ) : forbidden ? (
-            <Health tone="bad">账号被拒绝</Health>
-          ) : !a.enabled ? (
-            <Health tone="warn">已暂停调度</Health>
-          ) : (
-            <Health tone="ok">健康可用</Health>
-          )}
-          <span>{usage?.checkedAt ? `用量 ${timeAgo(usage.checkedAt)}更新` : "未同步用量"}</span>
-        </span>
-      </div>
-
-      <NoteLine key={a.id} note={a.note ?? ""} onSave={onNote} />
-
-      <div className="dr-actions">
-        <button
-          type="button"
-          className="btn btn-sm btn-icon btn-soft"
-          onClick={handleRefresh}
-          disabled={refreshing || needsLogin}
-          title="刷新最新配额"
-          aria-label="刷新"
-        >
-          <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
-        </button>
-
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onRelogin}>
-            重新授权
-          </button>
-        ) : null}
-
-        {!needsLogin ? (
-          activeInClient ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-soft dr-cta"
-              disabled
-              title="反重力客户端当前登录的就是这个账号"
-            >
-              <Icon name="check" size={13} style={{ color: "var(--ok)" }} />
-              <span>反重力当前登录</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary dr-cta"
-              disabled={switching}
-              onClick={handleSwitchClient}
-              title="把此账号写入本机反重力客户端并热重载核心进程"
-            >
-              {switching ? <Spinner /> : <Icon name="switcher" size={13} />}
-              <span>{switching ? "正在切号…" : "切号到反重力客户端"}</span>
-            </button>
-          )
-        ) : null}
-      </div>
-
-      {switchNotice ? (
-        <div
-          className={`dr-notice ${switchNotice.includes("失败") ? "is-bad" : "is-ok"}`}
-          style={{
-            marginTop: 10,
-            padding: "8px 12px",
-            borderRadius: 6,
-            fontSize: 12,
-            background: switchNotice.includes("失败")
-              ? "rgba(239, 68, 68, 0.1)"
-              : "rgba(16, 185, 129, 0.1)",
-            color: switchNotice.includes("失败") ? "var(--bad)" : "var(--ok)",
-            border: `1px solid ${
-              switchNotice.includes("失败")
-                ? "rgba(239, 68, 68, 0.25)"
-                : "rgba(16, 185, 129, 0.25)"
-            }`,
-          }}
-        >
-          {switchNotice}
-        </div>
-      ) : null}
-    </div>
-  );
-
-  const foot = (
-    <footer className="dr-foot">
-      <DeleteAccount
-        onConfirm={async () => {
-          await onRemove();
-          onClose();
-        }}
-        warning="将从本地清除该 Google 账号的所有凭证与配额缓存。"
-      />
-      <span className="faint tiny">
-        {a.createdAt ? `${timeAgo(a.createdAt)}添加` : "本地账号"}
-      </span>
-    </footer>
-  );
+  const worst = rows.length ? Math.max(...rows.map((r) => r.percent)) : null;
+  const project = usage?.projectId || a.projectId || null;
 
   return (
-    <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
-      <div className="dr-body">
-        {/* 本地网关：对齐 Cursor 抽屉的 usedin-row 结构 */}
-        <GatewayLane platform="antigravity" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
-
-        <div className="dr-panel">
-          <div className="strong small">使用配额</div>
-          {rows.length > 0 ? (
-            <>
-              <QuotaRows rows={rows} />
-              {usage?.resetsAt ? (
-                <div className="dr-row" style={{ marginTop: 4 }}>
-                  <span className="k">周期重置</span>
-                  <span className="v strong">
-                    {day(usage.resetsAt)} · {leftLabel(usage.resetsAt)}
-                  </span>
-                </div>
+    <DeviceDrawer
+      {...base}
+      platform="antigravity"
+      platformLabel="Antigravity"
+      title={title}
+      logo={<VendorLogo vendor="google" size={18} />}
+      plan={rawPlan ? formatTierLabel(rawPlan) : null}
+      planClass={planClassName(rawPlan)}
+      health={deviceHealth(a, worst)}
+      meta={hasArgon4Access(usage) ? <span title="这个号能用 Gemini 4 Argon">Argon 4</span> : undefined}
+      checked={usageStamp(usage?.checkedAt)}
+      reauth={{ label: deviceCanServe(a) ? "重新授权" : "授权" }}
+      actions={(ctx) =>
+        ctx.usable || clientActive ? (
+          <ClientSwitchKey
+            client="Antigravity"
+            active={clientActive}
+            shown={ctx.shown}
+            confirmMessage={SWITCH_WARNING}
+            onSwitch={async () => {
+              const out = await antigravity.switchToClient(a.id);
+              // 后端那句完成提示写的是「反重力…！」，界面上照我们的说法讲。
+              return out?.hotSwitched ? "语言服务正在重载，几秒后就是这个号。" : "已打开 Antigravity，用这个号登录。";
+            }}
+            onSwitched={onSwitchedClient}
+          />
+        ) : null
+      }
+      overview={(ctx) => (
+        <>
+          <UsageSections usage={usage} ctx={ctx} />
+          <ModelsSection usage={usage} />
+        </>
+      )}
+      config={(ctx) => (
+        <>
+          <DrawerSection title="身份">
+            <div className="kv">
+              <DrawerRow label="账号" value={ctx.shown} copy={title} mono />
+              {a.accountRef !== title && a.accountRef !== a.email ? (
+                <DrawerRow label="账号 ID" value={ctx.mask(a.accountRef)} copy={a.accountRef} mono />
               ) : null}
-            </>
-          ) : (
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {needsLogin ? "重新授权后方可获取套餐与额度信息。" : "尚未同步用量，可点击上方刷新按钮手动查询。"}
-            </p>
-          )}
-        </div>
-
-        {modelNames.length > 0 || hasArgon ? (
-          <div className="dr-panel">
-            <div className="row" style={{ justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-              <div className="strong small">可用模型</div>
-              {hasArgon ? (
-                <span className="pill pill-argon tiny">✦ 旗舰 Argon 4 已就绪</span>
-              ) : null}
+              <DrawerRow label="GCP 项目" value={project ?? "—"} copy={project} mono={Boolean(project)} faint={!project} />
             </div>
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {modelNames.length > 0
-                ? modelNames.join(" · ")
-                : "Gemini 4 Argon · Gemini 3.8 Flash · Claude 3.7 Sonnet"}
-            </p>
-          </div>
-        ) : null}
-
-        <div className="dr-panel">
-          <div className="strong small">凭证与会话</div>
-          <div className="dr-row">
-            <span className="k">GCP 项目</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{usage?.projectId || a.projectId || "未记录"}</code>
-              {usage?.projectId || a.projectId ? (
-                <CopyButton value={(usage?.projectId || a.projectId)!} label="复制项目" icon />
-              ) : null}
-            </span>
-          </div>
-          <div className="dr-row">
-            <span className="k">授权续期</span>
-            <span className="v">{a.hasRefresh ? "Google 会话 (支持自动续期)" : "单次授权令牌"}</span>
-          </div>
-          <div className="dr-row">
-            <span className="k">访问令牌</span>
-            <span className="v">
-              {a.accessExpiresAt && !needsLogin
-                ? `有效期剩余 ${tokenLeft(a.accessExpiresAt)}`
-                : a.hasToken
-                  ? "凭证就绪"
-                  : "—"}
-            </span>
-          </div>
-          <div className="dr-row">
-            <span className="k">账号标识</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{a.accountRef.slice(-12)}</code>
-              <CopyButton value={a.accountRef} label="复制标识" icon />
-            </span>
-          </div>
-        </div>
-      </div>
-    </Drawer>
+          </DrawerSection>
+          <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+            <div className="kv">
+              <TokenRows account={a} />
+              {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+            </div>
+          </DrawerSection>
+        </>
+      )}
+      source="Google 登录"
+      // 删的只是 Nexus 里这一份；本机客户端正登着它时补一句，免得以为 Antigravity 也会被登出。
+      deleteWarning={
+        clientActive
+          ? "会连同它的凭证一起从 Nexus 删除，不可恢复；本机 Antigravity 的登录不受影响。"
+          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+      }
+    />
   );
 }
 
-function day(iso: string): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const d = new Date(t);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${dd}`;
+/** 每个模型族一节，组内短窗口在前（先答「眼下还能不能用」）。没查到的窗口不补。 */
+function UsageSections({ usage, ctx }: { usage: AntigravityUsage | null; ctx: DeviceDrawerCtx }) {
+  const groups: Array<{ name: string; rows: MeterRow[] }> = [];
+  for (const r of antigravityQuotaRows(usage)) {
+    const row: MeterRow = { key: r.key, label: r.label, detail: r.resetText, percent: r.percent, hint: r.hint };
+    const last = groups.at(-1);
+    if (last && last.name === r.group) last.rows.push(row);
+    else groups.push({ name: r.group, rows: [row] });
+  }
+  if (groups.length === 0) return <UsageEmpty ctx={ctx} />;
+  return (
+    <>
+      {groups.map((g, i) => (
+        <DrawerSection key={`${g.name}-${i}`} title={g.name}>
+          <DrawerMeters rows={g.rows} />
+        </DrawerSection>
+      ))}
+    </>
+  );
 }
 
-function leftLabel(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const days = Math.ceil((t - now) / 86_400_000);
-  if (days <= 0) return "今天重置";
-  if (days === 1) return "剩 1 天";
-  return `剩 ${days} 天`;
-}
-
-function tokenLeft(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const sec = Math.round((t - now) / 1000);
-  if (sec <= 0) return "即将续期";
-  if (sec < 3600) return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时`;
-  return `${Math.floor(sec / 86400)} 天`;
+/** 上游这次给了额度的模型：就是这个号此刻能用的那些。只列出来，网关里怎么写见模型页。 */
+function ModelsSection({ usage }: { usage: AntigravityUsage | null }) {
+  const seen = new Set<string>();
+  const models: Array<{ id: string; name: string }> = [];
+  for (const b of usage?.modelBuckets ?? []) {
+    const id = b.modelId.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    models.push({ id, name: b.displayName?.trim() || id });
+  }
+  if (models.length === 0) return null;
+  return (
+    <DrawerSection title={`模型 · ${models.length}`}>
+      <div className="dd-models">
+        {models.map((m) => (
+          <span key={m.id} className="dd-model mono" title={m.name !== m.id ? m.name : undefined}>
+            {m.id}
+          </span>
+        ))}
+      </div>
+    </DrawerSection>
+  );
 }

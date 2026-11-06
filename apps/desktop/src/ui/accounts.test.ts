@@ -6,6 +6,7 @@ import {
   applyFacets,
   applyPlanFilter,
   applyQuotaFilter,
+  canServeTraffic,
   matchesQuery,
   quotaState,
   sortAccounts,
@@ -46,7 +47,8 @@ const usage = (u: Record<string, unknown>) => ({ fetchedAt: "", ...u });
 describe("quotaState / filters / summarize", () => {
   it("grades an account by its overall quota, not by one exhausted bucket", () => {
     expect(quotaState(acct({ usage: usage({ totalPercentUsed: 20 }) }))).toBe("ok");
-    expect(quotaState(acct({ usage: usage({ totalPercentUsed: 75 }) }))).toBe("warn");
+    expect(quotaState(acct({ usage: usage({ totalPercentUsed: 79 }) }))).toBe("ok");
+    expect(quotaState(acct({ usage: usage({ totalPercentUsed: 85 }) }))).toBe("warn");
     expect(quotaState(acct({ usage: usage({ totalPercentUsed: 100 }) }))).toBe("full");
     // API 打满是这批号的常态，Auto 那条路还通着 —— 不该把整个号判成已满。
     expect(quotaState(acct({ usage: usage({ totalPercentUsed: 20, apiPercentUsed: 100 }) }))).toBe("ok");
@@ -322,5 +324,20 @@ describe("resetInShort", () => {
       `${inThree.getMonth() + 1}/${inThree.getDate()} 12:00 重置`,
     );
     expect(resetInShort(now + 3 * DAY + 3_600_000, now)).toBe("3 天后重置");
+  });
+});
+
+describe("canServeTraffic", () => {
+  it("lets live, session-only and key-only accounts into the gateway pool", () => {
+    expect(canServeTraffic(acct())).toBe(true);
+    expect(canServeTraffic(acct({ availability: "session", hasRefresh: false, hasAccess: true }))).toBe(true);
+    expect(canServeTraffic(acct({ availability: "api_key", hasRefresh: false, hasApiKey: true }))).toBe(true);
+  });
+
+  it("keeps out what the relay would only skip, and anything archived", () => {
+    // 放进去也接不了请求：掉登录、已失效会被接力跳过；归档的号不进网关候选。
+    expect(canServeTraffic(acct({ availability: "logged_out" }))).toBe(false);
+    expect(canServeTraffic(acct({ availability: "dead" }))).toBe(false);
+    expect(canServeTraffic(acct({ archivedAt: "2026-09-01T00:00:00Z" }))).toBe(false);
   });
 });

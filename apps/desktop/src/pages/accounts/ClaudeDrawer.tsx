@@ -1,215 +1,169 @@
 /**
- * Claude 账号抽屉。套餐用量和凭证，网关启停和别的平台同一行。
+ * Claude 账号详情抽屉。骨架（标题区、通道、页签、页脚）在 `DeviceDrawer`，这里给 Claude 自己的几样。
+ *
+ * 订阅号（OAuth / setup-token）分两页：
+ * - 概览与用量：套餐窗口用了多少、几时重置。后端只给 5 小时、7 天里更紧的那一个窗口，和卡片同一份；
+ * - 凭证与配置：账号、登录方式，refresh / access token（setup-token 是长期票，没有续期这回事）。
+ *
+ * Console API Key 号没有套餐用量，内容只有一页、不出页签：怎么计费、Key 尾号。它也没有可重走的
+ * 授权（Key 坏了只能删了重加），不给刷新用量。
  */
-import { useState } from "react";
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
+import type { DeviceAccount, GrokQuota } from "../../ipc/types";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { DeleteAccount, NoteLine } from "./AccountDrawer";
-import { GatewayLane } from "./GatewayCard";
+import { resetInShort, shortDateTime, untilText } from "../../ui/usage";
+import { DrawerSection } from "./ChatGptProviderParts";
+import {
+  DeviceDrawer,
+  deviceHealth,
+  DrawerMeters,
+  DrawerRow,
+  TokenRows,
+  UsageEmpty,
+  usageStamp,
+  type DeviceDrawerBase,
+  type DeviceDrawerCtx,
+} from "./DeviceDrawer";
+import { deviceCanServe, deviceIsApiKey, pct100, stampText, windowLabel } from "./DeviceListParts";
 
-export function ClaudeDrawer({
-  account: a,
-  lane,
-  onClose,
-  onRefresh,
-  onRelogin,
-  onRemove,
-  onToggle,
-  onUse: _onUse,
-  onNote,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  onClose: () => void;
-  onRefresh: () => Promise<void>;
-  onRelogin: () => void;
-  onRemove: () => Promise<void>;
-  onToggle: (on: boolean) => Promise<void>;
-  onUse: () => Promise<void>;
-  onNote?: (note: string | null) => Promise<void>;
-}) {
-  const [refreshing, setRefreshing] = useState(false);
-  const isCurrent = lane?.state.kind === "current";
-  const isApiKey = a.authKind === "api_key" || (a.hasApiKey === true && !a.hasRefresh && !a.hasToken);
-  const needsLogin = a.status !== "active";
-  const title = a.label || a.email || a.accountRef;
+export function ClaudeDrawer(base: DeviceDrawerBase) {
+  const a = base.account;
+  const isApiKey = deviceIsApiKey(a);
+  const setup = !isApiKey && isSetupToken(a);
   const quota = a.usage ?? null;
-  const plan = isApiKey ? "API Key" : (quota?.subscriptionTier || a.planType || a.tier || "Pro");
-  const pct = !isApiKey && quota?.creditUsagePercent != null ? Math.max(0, Math.min(100, Math.round(quota.creditUsagePercent))) : null;
-  const period = quota?.periodType === "monthly" ? "本月" : quota?.periodType === "five_hour" ? "5 小时" : "本周";
-
-  const planClass = isApiKey
-    ? "plan pill-key"
-    : plan.toLowerCase().includes("team")
-      ? "plan plan-team"
-      : plan.toLowerCase().includes("max")
-        ? "plan plan-ultra"
-        : plan.toLowerCase().includes("pro")
-          ? "plan plan-pro"
-          : "plan plan-free";
-
-  const head = (
-    <div className="dr-id">
-      <div className="dr-title">
-        <VendorLogo vendor="anthropic" size={18} />
-        <span className="dr-email selectable truncate" title={title}>
-          {title}
-        </span>
-        <CopyButton value={title} icon label="复制账号" />
-      </div>
-      <div className="dr-badges">
-        <span className={planClass}>{plan}</span>
-        <span className="dr-meta">
-          {needsLogin ? (
-            <Health tone="warn">需重新授权</Health>
-          ) : !a.enabled ? (
-            <Health tone="warn">已暂停调度</Health>
-          ) : (
-            <Health tone="ok">健康可用</Health>
-          )}
-          <span>{quota ? `用量 ${timeAgo(quota.checkedAt)}更新` : "未同步用量"}</span>
-        </span>
-      </div>
-      {onNote ? <NoteLine key={a.id} note={a.note ?? ""} onSave={onNote} /> : null}
-      <div className="dr-actions">
-        {!isApiKey ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-icon btn-soft"
-            onClick={() => {
-              if (refreshing) return;
-              setRefreshing(true);
-              void onRefresh().finally(() => setRefreshing(false));
-            }}
-            disabled={refreshing || needsLogin}
-            aria-label="刷新用量"
-            title="刷新最新配额与状态"
-          >
-            <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
-          </button>
-        ) : null}
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onRelogin}>
-            重新授权
-          </button>
-        ) : null}
-      </div>
-    </div>
-  );
+  // 和卡片同一个名字、同一个档位说法。
+  const title = a.label || a.email || `${base.prefix}…${a.accountRef.slice(-6)}`;
+  const plan = isApiKey ? "API Key" : quota?.subscriptionTier || a.planType || a.tier || "Pro";
+  const pct = !isApiKey && quota?.creditUsagePercent != null ? pct100(quota.creditUsagePercent) : null;
+  // 后端存的尾号已经带着「••••」。
+  const keyTail = a.keyHint?.startsWith("•") ? a.keyHint : `••••${a.keyHint || a.accountRef.slice(-6)}`;
+  const auth = isApiKey ? "Console API Key" : setup ? "setup-token" : "Claude 账号授权";
 
   return (
-    <Drawer
-      label={`账号详情 ${title}`}
-      onClose={onClose}
-      head={head}
-      footer={
-        <footer className="dr-foot">
-          <DeleteAccount
-            onConfirm={async () => {
-              await onRemove();
-              onClose();
-            }}
-            warning="将从本机彻底清除这个 Claude 账号的所有凭证缓存。"
-          />
-          <span className="faint tiny">{a.createdAt ? `${timeAgo(a.createdAt)}添加` : "本地账号"}</span>
-        </footer>
+    <DeviceDrawer
+      {...base}
+      platform="claude"
+      platformLabel="Claude"
+      title={title}
+      logo={<VendorLogo vendor="anthropic" size={18} />}
+      plan={plan}
+      planClass={planClass(plan, isApiKey)}
+      health={deviceHealth(a, pct, isApiKey ? "Key 用不了了" : undefined)}
+      meta={isApiKey ? <span className="mono">{keyTail}</span> : undefined}
+      checked={isApiKey ? null : usageStamp(quota?.checkedAt)}
+      problem={isApiKey ? "这把 Key 用不了了" : undefined}
+      canRefresh={!isApiKey}
+      reauth={isApiKey ? null : { label: deviceCanServe(a) ? "重新授权" : "授权" }}
+      overview={(ctx) =>
+        isApiKey ? (
+          <>
+            <DrawerSection title="计费">
+              <div className="kv">
+                <DrawerRow label="方式" value="按 Tokens 扣 Console 余额" />
+              </div>
+              <p className="cgp-none">没有套餐窗口，这里也查不到它用了多少；余额和账单在 Anthropic Console 上看。</p>
+            </DrawerSection>
+            <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+              <div className="kv">
+                <DrawerRow label="API Key" value={keyTail} mono />
+                {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+              </div>
+              <p className="cgp-none">Key 只存在本机，这里只看得到尾号。要换一把，删了重新添加。</p>
+            </DrawerSection>
+          </>
+        ) : (
+          <UsageSections quota={quota} percent={pct} ctx={ctx} />
+        )
       }
-    >
-      <div className="dr-body">
-        <GatewayLane platform="claude" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
-        <div className="dr-panel">
-          <div className="strong small">使用配额</div>
-          {isApiKey ? (
-            <div className="stack" style={{ gap: 8 }}>
-              <div className="dr-row">
-                <span className="k">计费模式</span>
-                <span className="v">Anthropic Console API Key (按余额扣费)</span>
-              </div>
-              <div className="dr-row">
-                <span className="k">周期额度</span>
-                <span className="v">无固定周期限制，依组织充值额度调度</span>
-              </div>
-            </div>
-          ) : pct != null ? (
-            <>
-              <QuotaRows rows={[{ key: "credit", label: period, hint: `${period}已用 ${pct}%`, percent: pct }]} />
-              {quota?.periodEnd ? (
-                <div className="dr-row" style={{ marginTop: 4 }}>
-                  <span className="k">周期重置</span>
-                  <span className="v strong">
-                    {day(quota.periodEnd)} · {leftLabel(quota.periodEnd)}
-                  </span>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {needsLogin ? "重新授权后方可获取周期与额度信息。" : "尚未同步用量，可点击上方刷新按钮手动查询。"}
-            </p>
-          )}
-        </div>
-        <div className="dr-panel">
-          <div className="strong small">凭证与会话</div>
-          <div className="dr-row">
-            <span className="k">授权形式</span>
-            <span className="v">{isApiKey ? "Console API Key" : a.hasRefresh ? "订阅会话 (支持自动续期)" : "网页订阅会话"}</span>
-          </div>
-          <div className="dr-row">
-            <span className="k">访问凭证</span>
-            <span className="v">
-              {a.accessExpiresAt && !needsLogin
-                ? `有效期剩余 ${tokenLeft(a.accessExpiresAt)}`
-                : a.hasToken
-                  ? "凭证就绪"
-                  : "—"}
-            </span>
-          </div>
-          {a.keyHint ? (
-            <div className="dr-row">
-              <span className="k">密钥识别</span>
-              <code className="v tiny mono">••••{a.keyHint}</code>
-            </div>
-          ) : null}
-          <div className="dr-row">
-            <span className="k">账号标识</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{a.accountRef.slice(-12)}</code>
-              <CopyButton value={a.accountRef} label="复制标识" icon />
-            </span>
-          </div>
-        </div>
-      </div>
-    </Drawer>
+      config={
+        isApiKey
+          ? null
+          : (ctx) => (
+              <>
+                <DrawerSection title="身份">
+                  <div className="kv">
+                    <DrawerRow label="账号" value={ctx.shown} copy={title} mono />
+                    {a.accountRef !== title && a.accountRef !== a.email ? (
+                      <DrawerRow label="账号 ID" value={ctx.mask(a.accountRef)} copy={a.accountRef} mono />
+                    ) : null}
+                  </div>
+                </DrawerSection>
+                <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+                  <div className="kv">
+                    <DrawerRow label="登录方式" value={auth} />
+                    {setup ? (
+                      // setup-token 本来就没有 refresh token：别照 OAuth 号的样子标红。
+                      <DrawerRow label="access token" value="长期有效，不用续期" hint="claude setup-token 打出来的长期推理票" />
+                    ) : (
+                      <TokenRows account={a} />
+                    )}
+                    {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+                  </div>
+                </DrawerSection>
+              </>
+            )
+      }
+      source={auth}
+      // 删的只是 Nexus 里这一份：Console 那边的 Key 不会被吊销，免得以为删了就安全了。
+      deleteWarning={
+        isApiKey
+          ? "会把这把 API Key 从 Nexus 删除，不可恢复；它在 Anthropic 那边仍然有效，要作废去 Console 里删。"
+          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+      }
+    />
   );
 }
 
-function day(iso: string): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const d = new Date(t);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${dd}`;
+/** 套餐窗口：一条用量条，下面是几时重置。 */
+function UsageSections({ quota, percent, ctx }: { quota: GrokQuota | null; percent: number | null; ctx: DeviceDrawerCtx }) {
+  if (!quota || percent == null) return <UsageEmpty ctx={ctx} />;
+  const endMs = quota.periodEnd ? Date.parse(quota.periodEnd) : Number.NaN;
+  const hasEnd = Number.isFinite(endMs);
+  const span = windowLabel(quota.periodType);
+
+  return (
+    <>
+      <DrawerSection title="用量">
+        <DrawerMeters
+          rows={[
+            {
+              key: "credit",
+              label: span,
+              detail: hasEnd ? resetInShort(endMs) : null,
+              percent,
+              hint: `${span}已用 ${percent}%`,
+            },
+          ]}
+        />
+        <p className="cgp-none">套餐按 5 小时和 7 天两个窗口限额，这里是更紧的那一个。</p>
+      </DrawerSection>
+      <DrawerSection title="账期">
+        <div className="kv">
+          <DrawerRow
+            label="重置"
+            value={hasEnd ? `${shortDateTime(endMs)} · ${untilText(endMs)}` : "—"}
+            faint={!hasEnd}
+          />
+        </div>
+      </DrawerSection>
+    </>
+  );
 }
 
-function leftLabel(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const days = Math.ceil((t - now) / 86_400_000);
-  if (days <= 0) return "今天重置";
-  if (days === 1) return "剩 1 天";
-  return `剩 ${days} 天`;
+/**
+ * setup-token 是 `claude setup-token` 打出来的长期推理票，没有 refresh token。后端带着 `authMode`
+ * （oauth / setup_token / api_key），`DeviceAccount` 的类型里还没写这一位；没带时按「有票、没 refresh」认。
+ */
+function isSetupToken(a: DeviceAccount): boolean {
+  const mode = (a as DeviceAccount & { authMode?: string }).authMode;
+  return mode ? mode === "setup_token" : !a.hasRefresh && Boolean(a.hasToken);
 }
 
-function tokenLeft(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const sec = Math.round((t - now) / 1000);
-  if (sec <= 0) return "即将续期";
-  if (sec < 3600) return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时`;
-  return `${Math.floor(sec / 86400)} 天`;
+/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+function planClass(plan: string, isApiKey: boolean): string {
+  if (isApiKey) return "plan pill-key";
+  const lower = plan.toLowerCase();
+  if (lower.includes("team")) return "plan plan-team";
+  if (lower.includes("max")) return "plan plan-ultra";
+  if (lower.includes("pro")) return "plan plan-pro";
+  return "plan plan-free";
 }

@@ -68,9 +68,13 @@ export type PoolFilter = "any" | "switcher" | "gateway" | "unpooled";
 export const POOL_FILTER_LABEL: Record<PoolFilter, string> = {
   any: "所在池：全部",
   switcher: "在切号池",
-  gateway: "在网关",
-  unpooled: "未入池",
+  // 和卡上那枚小标同一个词。
+  gateway: "在网关号池",
+  unpooled: "两个池都没进",
 };
+
+/** 「筛选与排序」面板里那四档的顺序。 */
+export const POOL_FILTER_ORDER: PoolFilter[] = ["any", "switcher", "gateway", "unpooled"];
 
 export function matchesPoolFilter(m: PoolMembership, filter: PoolFilter): boolean {
   switch (filter) {

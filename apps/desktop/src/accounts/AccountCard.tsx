@@ -20,7 +20,6 @@ import {
   type RailTone,
 } from "../ui/AccountLine";
 import { timeAgo } from "../ui/format";
-import { VendorLogo } from "../relay/VendorLogo";
 import {
   accountProblem,
   creditPoints,
@@ -28,6 +27,7 @@ import {
   planTone,
   railTone,
   shortDate,
+  usageTone,
 } from "../ui/usage";
 import type { AccountView } from "./model";
 
@@ -36,12 +36,16 @@ export interface AccountCardProps {
   highlighted?: boolean;
   /** Cursor 此刻登着的就是这个号。和抽屉打开的高亮分开，关掉抽屉也还在。 */
   current?: boolean;
+  /** 「正在用」那枚胶囊上的字。不给就是 `AccountLine` 的默认「当前登录」；ChatGPT 页写「正在用」。 */
+  currentLabel?: string;
   dimmed?: boolean;
   /** 场景徽章：当前登录、正在接力、接力时跳过等。档位由组件自己统一添加。 */
   badges?: ReactNode;
   /** 场景状态；不传时回退到账户本身的问题 / 上次错误。 */
   note?: ReactNode;
   actions?: ReactNode;
+  /** 末行左边：它在哪几个池 / 哪几条通道里（`PoolChips`、`ChannelChips`）。见 `AccountLine` 的 `chips`。 */
+  chips?: ReactNode;
   onOpen?: () => void;
 }
 
@@ -50,15 +54,21 @@ export interface AccountCardProps {
  *
  * 平台 adapter (`AccountView`) 决定身份、用量和托管能力；页面只注入“它在这个场景里是什么
  * 状态”和右侧动作。切号池、网关池、总账号库因此不会再各自拼一遍档位、额度和更新时间。
+ *
+ * 头一行克制到最多两样：档位，和一枚说「此刻能不能用」的小标（仅会话 / 仅 Key / 掉登录 / 已失效）。
+ * 积分、分组、工作区这些「关于它」的事挪到末行那句灰字里 —— 一排五六枚小标并列时，
+ * 真正要看的那一枚反而找不到。「当前登录 / 正在用」由 `current` 给（1px 品牌色描边），不另外染色。
  */
 export function AccountCard({
   view,
   highlighted,
   current,
+  currentLabel,
   dimmed,
   badges,
   note,
   actions,
+  chips,
   onOpen,
 }: AccountCardProps) {
   // 平台 renderer 必须穷尽：不能默默把 Cursor 四桶套到 ChatGPT 的两个窗口上。
@@ -69,10 +79,12 @@ export function AccountCard({
           view={view}
           highlighted={highlighted}
           current={current}
+          currentLabel={currentLabel}
           dimmed={dimmed}
           badges={badges}
           note={note}
           actions={actions}
+          chips={chips}
           onOpen={onOpen}
         />
       );
@@ -82,24 +94,44 @@ export function AccountCard({
           view={view}
           highlighted={highlighted}
           current={current}
+          currentLabel={currentLabel}
           dimmed={dimmed}
           badges={badges}
           note={note}
           actions={actions}
+          chips={chips}
           onOpen={onOpen}
         />
       );
   }
 }
 
+/**
+ * 末行那句灰字里的一段：`积分 100`、`主力`。`k` 不给就只写值 —— 分组名是用户自己起的，
+ * 认得出来；那一行本来就挤，前缀能省则省，全称在悬停气泡里。
+ */
+function MetaBit({ k, v, title }: { k?: string; v: ReactNode; title?: string }) {
+  return (
+    <>
+      <i className="qf-sep">·</i>
+      <span className="qf-i" title={title}>
+        {k ? <span className="qf-k">{k}</span> : null}
+        <span>{v}</span>
+      </span>
+    </>
+  );
+}
+
 function CursorAccountCard({
   view,
   highlighted,
   current,
+  currentLabel,
   dimmed,
   badges,
   note,
   actions,
+  chips,
   onOpen,
 }: AccountCardProps & { view: Extract<AccountView, { platform: "cursor" }> }) {
   const managed = view.managed;
@@ -112,10 +144,27 @@ function CursorAccountCard({
   ) : null;
   const tone = cursorTone(view);
 
+  const grantRemaining = fullUsage?.creditGrantRemainingCents;
+  const tags = managed?.tags?.filter((t) => t.trim()) ?? [];
+  // 「关于这个号」的几样小事，接在按需后面、添加时间前面：中性灰字，不再各占一枚小标。
+  const about = (
+    <>
+      {grantRemaining != null && grantRemaining > 0 ? (
+        <MetaBit
+          k="积分"
+          v={creditPoints(grantRemaining)}
+          title={`赠送积分剩余：${creditPoints(grantRemaining)} / ${creditPoints(fullUsage?.creditGrantTotalCents)}`}
+        />
+      ) : null}
+      {tags.length > 0 ? <MetaBit v={tags.join("、")} title={`分组：${tags.join("、")}`} /> : null}
+    </>
+  );
+
   // 卡片展示按需状态（用量/上限/未开启）与添加时间，不外露总配额与加量（详细账单进抽屉）
   const footSpend = fullUsage ? (
     <span className="qf-meta">
       <AccountSpend usage={fullUsage} />
+      {about}
       {managed ? (
         <>
           <i className="qf-sep">·</i>
@@ -126,6 +175,7 @@ function CursorAccountCard({
   ) : managed ? (
     <span className="qf-meta">
       <span className="qf-stamp">{timeAgo(managed.createdAt)}添加</span>
+      {about}
     </span>
   ) : null;
 
@@ -147,14 +197,13 @@ function CursorAccountCard({
     </div>
   );
 
-  const grantRemaining = fullUsage?.creditGrantRemainingCents;
-
   return (
     <AccountLine
       tone={tone}
       dimmed={dimmed ?? managed?.status === "dead"}
       highlighted={highlighted}
       current={current}
+      currentLabel={currentLabel}
       onOpen={onOpen}
       openLabel={onOpen ? `查看 ${view.label} 的账号详情` : undefined}
       title={view.label}
@@ -176,16 +225,6 @@ function CursorAccountCard({
           ) : managed?.availability === "dead" ? (
             <span className="pill pill-bad">已失效</span>
           ) : null}
-          {grantRemaining != null && grantRemaining > 0 ? (
-            <span className="pill pill-grant" title={`赠送积分剩余：${creditPoints(grantRemaining)} / ${creditPoints(fullUsage?.creditGrantTotalCents)}`}>
-              积分 {creditPoints(grantRemaining)}
-            </span>
-          ) : null}
-          {managed?.tags?.map((t) => (
-            <span key={t} className="pill pill-tag" title={`分组：${t}`}>
-              {t}
-            </span>
-          ))}
           {badges}
         </>
       }
@@ -206,6 +245,7 @@ function CursorAccountCard({
           : null
       }
       actions={actions}
+      chips={chips}
     />
   );
 }
@@ -214,10 +254,12 @@ function ChatGptAccountCard({
   view,
   highlighted,
   current,
+  currentLabel,
   dimmed,
   badges,
   note,
   actions,
+  chips,
   onOpen,
 }: AccountCardProps & { view: Extract<AccountView, { platform: "chatgpt" }> }) {
   const managed = view.managed;
@@ -232,15 +274,19 @@ function ChatGptAccountCard({
   const planCls = planClass(view.membership);
   const org = chatgptOrgLabel(managed.organizationTitle);
   const remain = chatgptSubscriptionText(managed.billing);
+  // 工作区名以前是头一行的一枚小标；它说的是「这个号属于谁」，和添加时间同一类，放进末行灰字。
+  const orgBit = org !== "个人账户" ? <MetaBit k="工作区" v={org} title={`工作区：${org}`} /> : null;
   const footSpend = remain ? (
     <span className="qf-meta">
       <span>{remain}</span>
+      {orgBit}
       <i className="qf-sep">·</i>
       <span className="qf-stamp">{timeAgo(managed.createdAt)}添加</span>
     </span>
   ) : (
     <span className="qf-meta">
       <span className="qf-stamp">{timeAgo(managed.createdAt)}添加</span>
+      {orgBit}
     </span>
   );
 
@@ -271,15 +317,15 @@ function ChatGptAccountCard({
       dimmed={dimmed ?? managed.status === "dead"}
       highlighted={highlighted}
       current={current}
+      currentLabel={currentLabel}
       onOpen={onOpen}
       openLabel={onOpen ? `查看 ${view.label} 的账号详情` : undefined}
       title={view.label}
       alert={alertBanner}
+      // 头一行只留档位和页面给的那一枚（「已暂停」）：这一页本身就是 ChatGPT 页签，不再每张卡挂一枚标。
       badges={
         <>
-          <VendorLogo vendor="openai" size={14} />
           {plan && planCls ? <span className={planCls}>{plan}</span> : null}
-          {org !== "个人账户" ? <span className="plan">{org}</span> : null}
           {badges}
         </>
       }
@@ -288,6 +334,7 @@ function ChatGptAccountCard({
       spend={footSpend}
       stamp={usage ? `${timeAgo(usage.checkedAt)}更新` : null}
       actions={actions}
+      chips={chips}
     />
   );
 }
@@ -313,7 +360,7 @@ function cursorTone(view: Extract<AccountView, { platform: "cursor" }>): RailTon
     );
   }
   if (view.usage.kind !== "summary") return "none";
-  if (view.usage.percentUsed > 90) return "bad";
-  if (view.usage.percentUsed >= 70) return "warn";
+  const tone = usageTone(view.usage.percentUsed);
+  if (tone !== "ok") return tone;
   return "ok";
 }

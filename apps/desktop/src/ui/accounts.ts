@@ -5,7 +5,7 @@
  * 「哪个快重置了」。这些答案不该靠肉眼逐行比，所以排序按这几个问题来设。
  */
 import type { Account, Availability } from "../ipc/types";
-import { overallPercent, planGroup, type PlanGroup } from "./usage";
+import { overallPercent, planGroup, usageTone, type PlanGroup } from "./usage";
 
 /**
  * 一个号的**额度**状态：最紧的那个桶用到哪一档了（与卡片上额度条的配色同一套阈值）。
@@ -31,9 +31,9 @@ export const QUOTA_ORDER: QuotaState[] = ["ok", "warn", "full", "unknown"];
 export function quotaState(a: Pick<Account, "usage">): QuotaState {
   const pct = overallPercent(a.usage);
   if (pct == null) return "unknown";
-  if (pct > 90) return "full";
-  if (pct >= 70) return "warn";
-  return "ok";
+  // 和条、点同一套档（`usageTone`）：琥珀的号在「额度告警」里，红的（用尽）在「额度已满」里。
+  const tone = usageTone(pct);
+  return tone === "bad" ? "full" : tone;
 }
 
 export type QuotaFilter = "all" | QuotaState;
@@ -174,6 +174,16 @@ export function canQueryUsage(a: Account, now = Date.now()): boolean {
 /** cookie dashboard 那条路：账单、踢会话、按需、会话 cookie。crsr_ 走不通。 */
 export function canUseDashboard(a: Account, now = Date.now()): boolean {
   return a.hasRefresh || hasLiveAccess(a, now);
+}
+
+/**
+ * 这个号此刻能不能替网关出流量 —— 放进网关号池之前问的就是这一句。
+ *
+ * 掉登录、已失效的号放进去也只会被接力跳过；归档的号不进网关候选。仅会话、仅 Key 的号
+ * 在有效期内都接得了请求，算能。
+ */
+export function canServeTraffic(a: Pick<Account, "availability" | "archivedAt">): boolean {
+  return !a.archivedAt && a.availability !== "dead" && a.availability !== "logged_out";
 }
 
 /**

@@ -1,232 +1,268 @@
 /**
- * Grok Build 账号抽屉。订阅额度、媒体资格、凭证。网关启停和别的平台同一行。
+ * Grok Build 账号详情抽屉。骨架（标题区、通道、页签、页脚）在 `DeviceDrawer`，这里给 Grok 自己的几样。
+ *
+ * 订阅号分两页：
+ * - 概览与用量：这一周期用了多少、几时重置；上游在响应头里给过的限流余量、让等到几点（有才写）；
+ * - 凭证与配置：账号、refresh / access token，生图 / 生视频的资格 —— 能手动放行 / 关掉，也能改回自动探测。
+ *
+ * API Key 号没有套餐用量，内容只有一页、不出页签：怎么计费、生图 / 生视频、Key 尾号。它也没有可重走的
+ * 授权（Key 坏了只能删了重加），不给刷新用量。
  */
 import { useState } from "react";
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
+import { grok } from "../../ipc/api";
+import type { DeviceAccount, GrokQuota } from "../../ipc/types";
+import { gatewayChanged } from "../../relay/gatewayBus";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { DeleteAccount, NoteLine } from "./AccountDrawer";
-import { GatewayLane } from "./GatewayCard";
+import { Switch } from "../../ui/primitives";
+import { toast } from "../../ui/toast";
+import { resetInShort, shortDateTime, untilText } from "../../ui/usage";
+import { DrawerSection } from "./ChatGptProviderParts";
+import {
+  DeviceDrawer,
+  deviceHealth,
+  DrawerMeters,
+  DrawerRow,
+  TokenRows,
+  UsageEmpty,
+  usageStamp,
+  type DeviceDrawerBase,
+  type DeviceDrawerCtx,
+} from "./DeviceDrawer";
+import { deviceCanServe, deviceIsApiKey, pct100, stampText, windowLabel } from "./DeviceListParts";
 
 export function GrokDrawer({
-  account: a,
-  lane,
-  onClose,
-  onRefresh,
-  onRelogin,
-  onRemove,
-  onToggle,
-  onUse: _onUse,
-  onNote,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  onClose: () => void;
-  onRefresh: () => Promise<void>;
-  onRelogin: () => void;
-  onRemove: () => Promise<void>;
-  onToggle: (on: boolean) => Promise<void>;
-  onUse: () => Promise<void>;
-  onNote: (note: string | null) => Promise<void>;
+  onMediaChanged,
+  ...base
+}: DeviceDrawerBase & {
+  /** 改完生图 / 生视频资格之后：页面重读列表，开关跟着变。 */
+  onMediaChanged: () => Promise<void>;
 }) {
-  const [refreshing, setRefreshing] = useState(false);
-  const isCurrent = lane?.state.kind === "current";
-  const isApiKey = a.authKind === "api_key";
-  const needsLogin = a.status !== "active";
-  const title = a.label || a.email || a.accountRef;
+  const a = base.account;
+  const isApiKey = deviceIsApiKey(a);
   const quota = a.usage ?? null;
-  const plan = isApiKey ? "API Key" : (a.subscriptionTier || quota?.subscriptionTier || a.planType || "SuperGrok");
-  const pct = quota?.creditUsagePercent != null ? Math.max(0, Math.min(100, Math.round(quota.creditUsagePercent))) : null;
-  const period = quota?.periodType === "monthly" ? "本月" : quota?.periodType === "five_hour" ? "5 小时" : "本周";
+  // 和卡片同一个名字、同一个档位说法。
+  const title = a.label || a.email || `${base.prefix}…${a.accountRef.slice(-6)}`;
+  const plan = isApiKey ? "API Key" : a.subscriptionTier || quota?.subscriptionTier || a.planType || "SuperGrok";
+  const pct = !isApiKey && quota?.creditUsagePercent != null ? pct100(quota.creditUsagePercent) : null;
+  const keyTail = `••••${a.keyHint || a.accountRef.slice(-6)}`;
 
-  const planClass = isApiKey
-    ? "plan pill-key"
-    : plan.toLowerCase().includes("super") || plan.toLowerCase().includes("premium+")
-      ? "plan plan-ultra"
-      : plan.toLowerCase().includes("premium") || plan.toLowerCase().includes("pro")
-        ? "plan plan-pro"
-        : plan.toLowerCase().includes("free")
-          ? "plan plan-free"
-          : "plan plan-free";
-
-  const head = (
-    <div className="dr-id">
-      <div className="dr-title">
-        <VendorLogo vendor="xai" size={18} />
-        <span className="dr-email selectable truncate" title={title}>
-          {title}
-        </span>
-        <CopyButton value={title} icon label="复制账号" />
-      </div>
-      <div className="dr-badges">
-        <span className={planClass}>{plan}</span>
-        <span className="dr-meta">
-          {needsLogin ? (
-            <Health tone="warn">需重新授权</Health>
-          ) : !a.enabled ? (
-            <Health tone="warn">已暂停调度</Health>
-          ) : (
-            <Health tone="ok">健康可用</Health>
-          )}
-          <span>{quota ? `用量 ${timeAgo(quota.checkedAt)}更新` : "未同步用量"}</span>
-        </span>
-      </div>
-      <NoteLine key={a.id} note={a.note ?? ""} onSave={onNote} />
-      <div className="dr-actions">
-        {!isApiKey ? (
-          <button
-            type="button"
-            className="btn btn-sm btn-icon btn-soft"
-            onClick={() => {
-              if (refreshing) return;
-              setRefreshing(true);
-              void onRefresh().finally(() => setRefreshing(false));
-            }}
-            disabled={refreshing || needsLogin}
-            aria-label="刷新用量"
-            title="刷新最新配额与状态"
-          >
-            <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
-          </button>
-        ) : null}
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onRelogin}>
-            重新授权
-          </button>
-        ) : null}
-      </div>
-    </div>
-  );
+  // 生图 / 生视频资格的手动覆盖：`null` 改回自动探测。页面不管这件事，成败在这里报。
+  async function setMedia(value: boolean | null) {
+    try {
+      await grok.setMediaOverride(a.id, value);
+    } catch (err) {
+      toast.error("没能改生图 / 生视频资格", { detail: err });
+      return;
+    }
+    // 已经改上了：重读失败也不能报成「没改成」，那只是开关晚一点跟上。
+    await onMediaChanged().catch(() => undefined);
+    // 网关照资格派媒体请求：通道那头「能不能出图」跟着变。
+    gatewayChanged();
+    toast.ok(value === null ? "生图 / 生视频改回自动探测" : value ? "已手动放行生图 / 生视频" : "已手动关掉生图 / 生视频");
+  }
 
   return (
-    <Drawer
-      label={`账号详情 ${title}`}
-      onClose={onClose}
-      head={head}
-      footer={
-        <footer className="dr-foot">
-          <DeleteAccount
-            onConfirm={async () => {
-              await onRemove();
-              onClose();
-            }}
-            warning="将从本机彻底清除这个 Grok 账号的所有凭证缓存。"
-          />
-          <span className="faint tiny">{a.createdAt ? `${timeAgo(a.createdAt)}添加` : "本地账号"}</span>
-        </footer>
+    <DeviceDrawer
+      {...base}
+      platform="grok"
+      platformLabel="Grok Build"
+      title={title}
+      logo={<VendorLogo vendor="xai" size={18} />}
+      plan={plan}
+      planClass={planClass(plan, isApiKey)}
+      health={deviceHealth(a, pct, isApiKey ? "Key 用不了了" : undefined)}
+      meta={isApiKey ? <span className="mono">{keyTail}</span> : undefined}
+      checked={isApiKey ? null : usageStamp(quota?.checkedAt)}
+      problem={isApiKey ? "这把 Key 用不了了" : undefined}
+      canRefresh={!isApiKey}
+      reauth={isApiKey ? null : { label: deviceCanServe(a) ? "重新授权" : "授权" }}
+      overview={(ctx) =>
+        isApiKey ? (
+          <>
+            <DrawerSection title="计费">
+              <div className="kv">
+                <DrawerRow label="方式" value="按 Tokens 扣 xAI 余额" />
+              </div>
+              <p className="cgp-none">没有周期额度，这里也查不到它用了多少；余额和账单在 console.x.ai 上看。</p>
+            </DrawerSection>
+            <MediaSection account={a} apiKey />
+            <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+              <div className="kv">
+                <DrawerRow label="API Key" value={keyTail} mono />
+                {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+              </div>
+              <p className="cgp-none">Key 只存在本机，这里只看得到尾号。要换一把，删了重新添加。</p>
+            </DrawerSection>
+          </>
+        ) : (
+          <UsageSections quota={quota} percent={pct} ctx={ctx} />
+        )
       }
-    >
-      <div className="dr-body">
-        <GatewayLane platform="grok" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
-        <div className="dr-panel">
-          <div className="strong small">使用配额</div>
-          {isApiKey ? (
-            <div className="stack" style={{ gap: 8 }}>
-              <div className="dr-row">
-                <span className="k">计费模式</span>
-                <span className="v">xAI API Key (按实际调用扣费)</span>
-              </div>
-              <div className="dr-row">
-                <span className="k">周期额度</span>
-                <span className="v">无固定周期限制，依账户充值额度调度</span>
-              </div>
-            </div>
-          ) : pct != null ? (
-            <>
-              <QuotaRows rows={[{ key: "credit", label: period, hint: `${period}已用 ${pct}%`, percent: pct }]} />
-              {quota?.periodEnd ? (
-                <div className="dr-row" style={{ marginTop: 4 }}>
-                  <span className="k">周期重置</span>
-                  <span className="v strong">
-                    {day(quota.periodEnd)} · {leftLabel(quota.periodEnd)}
-                  </span>
-                </div>
-              ) : null}
-            </>
-          ) : (
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {needsLogin ? "重新授权后方可获取周期与额度信息。" : "尚未同步用量，可点击上方刷新按钮手动查询。"}
-            </p>
-          )}
-        </div>
-
-        <div className="dr-panel">
-          <div className="strong small">多媒体与特性</div>
-          <div className="dr-row">
-            <span className="k">生图 / 生视频</span>
-            <span className="v">
-              {a.mediaEligible ? "支持 (Flux / Grok Imagine)" : "纯文本对话"}
-            </span>
-          </div>
-          {a.mediaOverride != null ? (
-            <div className="dr-row">
-              <span className="k">覆盖模式</span>
-              <span className="v">{a.mediaOverride ? "强制开启" : "强制关闭"}</span>
-            </div>
-          ) : null}
-        </div>
-
-        <div className="dr-panel">
-          <div className="strong small">凭证与会话</div>
-          <div className="dr-row">
-            <span className="k">授权形式</span>
-            <span className="v">{isApiKey ? "xAI API Key" : a.hasRefresh ? "订阅会话 (支持自动续期)" : "网页订阅会话"}</span>
-          </div>
-          <div className="dr-row">
-            <span className="k">访问凭证</span>
-            <span className="v">
-              {a.accessExpiresAt && !needsLogin
-                ? `有效期剩余 ${tokenLeft(a.accessExpiresAt)}`
-                : a.hasToken
-                  ? "凭证就绪"
-                  : "—"}
-            </span>
-          </div>
-          {a.keyHint ? (
-            <div className="dr-row">
-              <span className="k">密钥识别</span>
-              <code className="v tiny mono">••••{a.keyHint}</code>
-            </div>
-          ) : null}
-          <div className="dr-row">
-            <span className="k">账号标识</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{a.accountRef.slice(-12)}</code>
-              <CopyButton value={a.accountRef} label="复制标识" icon />
-            </span>
-          </div>
-        </div>
-      </div>
-    </Drawer>
+      config={
+        isApiKey
+          ? null
+          : (ctx) => (
+              <>
+                <DrawerSection title="身份">
+                  <div className="kv">
+                    <DrawerRow label="账号" value={ctx.shown} copy={title} mono />
+                    {a.accountRef !== title && a.accountRef !== a.email ? (
+                      <DrawerRow label="账号 ID" value={ctx.mask(a.accountRef)} copy={a.accountRef} mono />
+                    ) : null}
+                  </div>
+                </DrawerSection>
+                <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+                  <div className="kv">
+                    <TokenRows account={a} />
+                    {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+                  </div>
+                </DrawerSection>
+                <MediaSection account={a} onChange={setMedia} />
+              </>
+            )
+      }
+      source={isApiKey ? "API Key" : "xAI 账号登录"}
+      // 删的只是 Nexus 里这一份：xAI 那边的 Key 不会被吊销，免得以为删了就安全了。
+      deleteWarning={
+        isApiKey
+          ? "会把这把 API Key 从 Nexus 删除，不可恢复；xAI 那边的 Key 仍然有效，要作废去 console.x.ai。"
+          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+      }
+    />
   );
 }
 
-function day(iso: string): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const d = new Date(t);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${dd}`;
+/** 订阅号的周期额度：一条用量条，下面是账期和上游给过的限流信号。 */
+function UsageSections({ quota, percent, ctx }: { quota: GrokQuota | null; percent: number | null; ctx: DeviceDrawerCtx }) {
+  if (!quota || percent == null) return <UsageEmpty ctx={ctx} />;
+  const endMs = quota.periodEnd ? Date.parse(quota.periodEnd) : Number.NaN;
+  const hasEnd = Number.isFinite(endMs);
+  const span = windowLabel(quota.periodType);
+  const limits = rateLimitText(quota);
+  // 上游让等到的那一刻还没到：这段时间网关不派它。过了就不提。
+  const waitMs = quota.retryAfterMs != null && quota.retryAfterMs > Date.now() ? quota.retryAfterMs : null;
+
+  return (
+    <>
+      <DrawerSection title="用量">
+        <DrawerMeters
+          rows={[
+            {
+              key: "credit",
+              label: span,
+              detail: hasEnd ? resetInShort(endMs) : null,
+              percent,
+              hint: `${span}已用 ${percent}%`,
+            },
+          ]}
+        />
+      </DrawerSection>
+      <DrawerSection title="账期">
+        <div className="kv">
+          <DrawerRow
+            label="重置"
+            value={hasEnd ? `${shortDateTime(endMs)} · ${untilText(endMs)}` : "—"}
+            faint={!hasEnd}
+          />
+          {limits ? <DrawerRow label="限流余量" value={limits} hint="上一次成功请求的响应头里给的，不是整个周期的额度" /> : null}
+          {waitMs ? <DrawerRow label="冷却到" value={`${shortDateTime(waitMs)}，之前网关不派它`} tone="bad" /> : null}
+        </div>
+      </DrawerSection>
+    </>
+  );
 }
 
-function leftLabel(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const days = Math.ceil((t - now) / 86_400_000);
-  if (days <= 0) return "今天重置";
-  if (days === 1) return "剩 1 天";
-  return `剩 ${days} 天`;
+/**
+ * 生图 / 生视频：网关只把媒体请求派给有资格的号。资格先看手动覆盖，再看自动探测；
+ * 还没探过时，第一次有媒体请求就拿它试一次。API Key 一律放行，按余额扣。
+ *
+ * 订阅号给一枚开关：开 = 手动放行，关 = 手动关掉；手动过的，「依据」那行多一枚「改回自动」。
+ */
+function MediaSection({
+  account: a,
+  apiKey = false,
+  onChange,
+}: {
+  account: DeviceAccount;
+  apiKey?: boolean;
+  /** 手动放行 / 关掉，`null` 改回自动。不给就只读（API Key 一律放行，没有可改的）。 */
+  onChange?: (value: boolean | null) => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const editable = Boolean(onChange) && !apiKey;
+  const eligible = apiKey ? true : a.mediaEligible;
+  const value = apiKey
+    ? "能出图和视频，按余额扣"
+    : eligible === true
+      ? "能出图和视频"
+      : eligible === false
+        ? "只出文字"
+        : "还没探过";
+  // 生效的资格 = 手动覆盖，没有覆盖就是探测结果：有资格又没覆盖，那就是探出来的。
+  const basis = apiKey
+    ? "API Key 一律放行"
+    : a.mediaOverride != null
+      ? a.mediaOverride
+        ? "手动放行"
+        : "手动关掉"
+      : a.mediaProbe != null || eligible != null
+        ? "自动探测"
+        : "—";
+  async function set(next: boolean | null) {
+    if (!onChange || busy) return;
+    setBusy(true);
+    try {
+      await onChange(next);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <DrawerSection title="生图 / 生视频">
+      <div className="kv">
+        <DrawerRow
+          label="资格"
+          value={value}
+          faint={eligible == null}
+          hint={editable ? "手动开关盖过自动探测的结果" : undefined}
+          control={
+            editable ? (
+              <Switch checked={eligible === true} disabled={busy} label="生图 / 生视频资格" onChange={(next) => void set(next)} />
+            ) : undefined
+          }
+        />
+        <DrawerRow
+          label="依据"
+          value={basis}
+          faint={basis === "—"}
+          control={
+            editable && a.mediaOverride != null ? (
+              <button type="button" className="btn btn-xs btn-quiet" disabled={busy} onClick={() => void set(null)}>
+                改回自动
+              </button>
+            ) : undefined
+          }
+        />
+      </div>
+      {eligible == null ? <p className="cgp-none">第一次有生图、生视频请求时，网关会拿它试一次再记下结果。</p> : null}
+    </DrawerSection>
+  );
 }
 
-function tokenLeft(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const sec = Math.round((t - now) / 1000);
-  if (sec <= 0) return "即将续期";
-  if (sec < 3600) return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时`;
-  return `${Math.floor(sec / 86400)} 天`;
+/** 「1,200 次请求 · 85,000 Tokens」。两样都没有就不写这一行。 */
+function rateLimitText(q: GrokQuota): string | null {
+  const parts: string[] = [];
+  if (q.remainingRequests != null) parts.push(`${q.remainingRequests.toLocaleString("zh-CN")} 次请求`);
+  if (q.remainingTokens != null) parts.push(`${q.remainingTokens.toLocaleString("zh-CN")} Tokens`);
+  return parts.length ? parts.join(" · ") : null;
+}
+
+/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+function planClass(plan: string, isApiKey: boolean): string {
+  if (isApiKey) return "plan pill-key";
+  const lower = plan.toLowerCase();
+  if (lower.includes("super") || lower.includes("premium+")) return "plan plan-ultra";
+  if (lower.includes("premium") || lower.includes("pro")) return "plan plan-pro";
+  return "plan plan-free";
 }

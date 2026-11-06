@@ -1,10 +1,10 @@
 /**
- * Google 反重力 (Antigravity) 纯函数与用量模型转换。
+ * Google Antigravity 的纯函数与用量模型转换。
  *
- * 官方标准：Google 反重力在客户端按模型族系分配独立配额：
- * 1. Gemini 限额 (Gemini 2.5/3 系列共享)
- * 2. Claude & GPT 限额 (Claude 3.7/Sonnet/Opus 及 GPT 模型共享)
- * 3. Gemini 4 Argon 前沿限额 (部分旗舰/内测账号独立拥有专属 Argon 4 用量桶)
+ * Antigravity 在客户端按模型族分配各自独立的配额：
+ * 1. Gemini：Gemini 2.5 / 3 系列共用一份；
+ * 2. Claude & GPT：Claude Sonnet / Opus 与 GPT 模型共用一份；
+ * 3. Gemini 4 Argon：部分旗舰 / 内测账号单独有一份 Argon 4 的用量桶。
  */
 import type { AntigravityUsage } from "../../ipc/types";
 
@@ -193,11 +193,16 @@ export function formatTierLabel(tier?: string | null): string {
   return tier;
 }
 
-/** 卡片和抽屉共用的用量行。按 Gemini、Claude & GPT、Gemini 4 Argon 自动分组展示。百分比是已用，不是剩余。 */
+/**
+ * 卡片和抽屉共用的用量行。按 Gemini、Claude & GPT、Gemini 4 Argon 分组，百分比是已用，不是剩余。
+ *
+ * 窗口的说法和 ChatGPT 一样是「5 小时 / 7 天」（不写 Weekly / 5h），组内也是短窗口在前：
+ * 先回答「眼下还能不能用」，再说这一周。
+ */
 export function antigravityQuotaRows(usage: AntigravityUsage | null | undefined) {
   return parseAntigravityCategories(usage).flatMap((group, gIdx) =>
-    group.items.map((item) => {
-      const windowLabel = item.name === "Weekly" ? "Weekly" : "5h";
+    [...group.items].sort((x, y) => Number(x.name === "Weekly") - Number(y.name === "Weekly")).map((item) => {
+      const windowLabel = item.name === "Weekly" ? "7 天" : "5 小时";
       return {
         key: `${group.category}-${gIdx}-${item.name}`,
         group: group.title,

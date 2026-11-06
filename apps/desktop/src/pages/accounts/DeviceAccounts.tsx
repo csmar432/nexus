@@ -1,24 +1,27 @@
 /**
- * 账号 · Grok Build / Kiro / ZCode —— 「号只喂本机网关」的平台共用这一页。
+ * 账号 · Grok Build / Kiro / ZCode / Qoder / Claude —— 「号只喂本机网关」的平台共用这一页。
+ * Antigravity 另有一页（多一个本机客户端切号），但列表、卡片、添加弹窗和这里是同一套。
  *
- * 和 ChatGPT 页签同一套心智（号只喂本机网关、凭证不进前端、接力状态来自网关），
- * 差别在怎么把号弄进来：
+ * 和 ChatGPT 页签同一套心智（号只喂本机网关、凭证不进前端、接力状态来自网关）。列表那一套 ——
+ * 工具栏、状态三档、卡片骨架、动作的反馈 —— 写在 `DeviceListParts`，六个平台共用；这里只剩
+ * 各平台的说法（`Spec`）、卡片 / 抽屉的分派，和怎么把号弄进来：
  *
  * - Grok / Kiro 走 OIDC **设备码**：浏览器里输入 user_code，没有 Codex 那种
  *   localhost:1455 回调可贴，所以弹窗里最显眼的是那串码而不是「贴地址」。
+ *   Kiro 另有 Google / GitHub 社交登录（回调是 `kiro://`，没弹回来时贴地址）。
+ * - Claude / Antigravity 走 PKCE：本机回调口在听时同意后自动完成，口被占了再贴回调地址。
  * - ZCode **没有授权登录**：官方客户端登录后把凭证写在本机一个加密 JSON 里，
  *   用户在那边登录一次，这里直接读。`spec.api.loginStart` 缺席就是这个意思，
  *   「授权登录」页签会整个消失。
+ * - Qoder 只有「粘贴」：一把 Personal Access Token。
  *
  * Grok Bot（钥匙串里的 grok.com 额度）不是 Grok Build，别混进这一页。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { laneOf } from "../../gateway/channels";
-import { ChannelHint } from "./ChannelHint";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   antigravity,
   claude,
-  gateway,
   grok,
   kiro,
   onAntigravityLogin,
@@ -28,32 +31,26 @@ import {
   qoder,
   zcode,
 } from "../../ipc/api";
-import type {
-  GatewayChannelId,
-  DeviceAccount,
-  DeviceLoginHandle,
-  DeviceLoginState,
-  GatewayCandidate,
-  GatewayStatus,
-} from "../../ipc/types";
+import type { DeviceAccount, DeviceLoginHandle, DeviceLoginState, GatewayChannelId, GatewayStatus } from "../../ipc/types";
 import type { Route } from "../../shell/nav";
-import { confirm } from "../../ui/confirm";
-import { timeAgo, timeUntil } from "../../ui/format";
-import { resetInShort } from "../../ui/usage";
-import { Banner, CopyButton, Empty, ErrorNote, Gauge, Icon, Modal, Spinner, Switch, Tag } from "../../ui/primitives";
-import { AntigravityAccountCard } from "./AntigravityAccountCard";
+import { Banner, CopyButton, Icon, Modal, Spinner } from "../../ui/primitives";
+import { Segmented } from "../../ui/Segmented";
+import { toast } from "../../ui/toast";
+import { ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
+import { loadAutoPlace, saveAutoPlace } from "./channelPlacement";
 import { ClaudeAccountCard } from "./ClaudeAccountCard";
 import { ClaudeDrawer } from "./ClaudeDrawer";
+import { DeviceList, useDevicePage, type DeviceAdded, type DeviceCardBase } from "./DeviceListParts";
 import { GrokAccountCard } from "./GrokAccountCard";
 import { GrokDrawer } from "./GrokDrawer";
 import { KiroAccountCard } from "./KiroAccountCard";
 import { KiroDrawer } from "./KiroDrawer";
+import { qoderTitle } from "./qoder";
 import { QoderAccountCard } from "./QoderAccountCard";
 import { QoderDrawer } from "./QoderDrawer";
 import { ZcodeAccountCard } from "./ZcodeAccountCard";
 import { ZcodeDrawer } from "./ZcodeDrawer";
-import { openUrl } from "@tauri-apps/plugin-opener";
-import { laneBadge } from "./chatgpt";
+import "./acct-device.css";
 
 type DeviceApi = {
   list: () => Promise<DeviceAccount[]>;
@@ -63,7 +60,8 @@ type DeviceApi = {
   /**
    * 从本机装着的那个客户端导入（Grok CLI / Kiro IDE / ZCode 桌面端）。
    *
-   * 回值没人用：导入完一律重拉列表。ZCode 一次能带回好几个号，所以不限定成单个。
+   * 回值只用来认「一个号都没进来」：进来了哪几个，弹窗在导入前后各读一次列表做差。
+   * ZCode 一次能带回好几个号，所以不限定成单个。
    */
   importLocal?: () => Promise<unknown>;
   importText: (text: string, note?: string, backend?: string) => Promise<unknown>;
@@ -72,19 +70,18 @@ type DeviceApi = {
   setNote?: (id: string, note: string | null) => Promise<DeviceAccount>;
   setCurrent: (label: string) => Promise<GatewayStatus>;
   resetLane: () => Promise<GatewayStatus>;
-  /** 只有 Grok 有：额度探测、媒体资格覆盖、API Key 号。 */
+  /** 有它才有「刷新用量」（ZCode 没有可查的用量）。 */
   refreshQuota?: (id: string) => Promise<DeviceAccount>;
   setMediaOverride?: (id: string, value: boolean | null) => Promise<DeviceAccount>;
+  /** 只有 Grok 有：一把 xAI API Key 也算一个号。 */
   addApiKey?: (apiKey: string, note?: string) => Promise<DeviceAccount>;
 };
 
 interface Spec {
   id: GatewayChannelId;
   title: string;
-  emptyTitle: string;
+  /** 空态那一句。六个平台同一个句式：「X 都行，凭证只存在这台电脑上，放进通道后……」。 */
   emptyBody: string;
-  bannerHint: string;
-  usableHint: string;
   addSubtitle: string;
   oauthHint: string;
   waitingHint: string;
@@ -122,29 +119,27 @@ interface Spec {
   callbackExample?: string;
 }
 
+/** 空态那一句的后半截，六个平台一字不差。 */
+const EMPTY_TAIL = "凭证只存在这台电脑上，放进通道后接入里的客户端就能用它。";
+
 const GROK: Spec = {
   id: "grok",
   title: "Grok Build",
-  emptyTitle: "还没有 Grok 账号",
-  emptyBody:
-    "xAI 的 Grok Build 订阅号，或一把 xAI API Key。加进来后，客户端把 grok-* / grok-imagine-* 指到本机网关就会走这条通道：对话、生图、生视频都在。凭证只在这台电脑上。这不是 Grok Bot。",
-  bannerHint: "Grok 的号只有一个用途：给本机网关跑 grok-* 与 Imagine 媒体。开了网关，OpenCode / Grok CLI 指到它就能用。",
-  usableHint: "个可用",
+  emptyBody: `Grok Build 订阅号或一把 xAI API Key 都行，${EMPTY_TAIL}`,
   addSubtitle: "订阅号走 xAI 设备码授权；也可以直接贴一把 xAI API Key。凭证只存在这台电脑上。",
   oauthHint: "浏览器会打开 xAI 的设备码页。把下面那串码输进去，用 X 账号同意即可——没有回调地址可贴。",
   waitingHint: "在打开的页面里输入这串码，用 X 账号登录并同意。",
   cliTab: "从本机 Grok CLI",
   cliHint: (
     <>
-      读取本机 <code className="mono">~/.grok/auth.json</code>（Grok CLI 登录留下的态）。文件不动，只把凭证收进 Nexus。
+      读取本机 <code className="mono">~/.grok/auth.json</code>，也就是 Grok CLI 登录留下的态。文件不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
     "四种写法都认：\n· ~/.grok/auth.json 的原文\n· CLIProxyAPI type=xai 的 JSON\n· access_token----refresh_token\n· 一把 xai-… API Key",
   apiKeyHint: (
     <>
-      xAI 开发者平台（console.x.ai）的 API Key，按 token 计费，走 <code className="mono">api.x.ai</code>。
-      和订阅号一样进这条通道；生图 / 生视频对它一律放行（按你的余额扣）。
+      xAI 开发者平台 console.x.ai 上的 API Key，按 Tokens 计费，走 <code className="mono">api.x.ai</code>。和订阅号一样放进通道就能用；生图 / 生视频对它一律放行，按你的余额扣。
     </>
   ),
   labelPrefix: "grok",
@@ -155,18 +150,16 @@ const GROK: Spec = {
 const KIRO: Spec = {
   id: "kiro",
   title: "Kiro",
-  emptyTitle: "还没有 Kiro 账号",
-  emptyBody:
-    "Google / GitHub / AWS Builder ID 的 Kiro 订阅。加进来后，kiro-claude-* 走这条通道。裸的 claude-* 不会进这里——那是 Cursor 的号。凭证只在这台电脑上。",
-  bannerHint: "Kiro 的号用于网关 kiro-claude-* 访问。",
-  usableHint: "个可用",
-  addSubtitle: "支持 Google / GitHub 授权登录（Pro+ / Pro / Power 个人订阅）及 AWS Builder ID 设备码。",
-  oauthHint: "推荐使用 Google / GitHub 登录，获取 Kiro Pro+ / Pro 等付费订阅套餐；AWS Builder ID 仅提供 Free 免费额度。",
+  emptyBody: `Google、GitHub 或 AWS Builder ID 登录的 Kiro 订阅都行，${EMPTY_TAIL}`,
+  // 副标题说「能从哪进来」，渠道下面那行说「哪个渠道对应哪种订阅」，这一句只说「点了之后会发生什么」。
+  addSubtitle: "用 Google、GitHub 或 AWS Builder ID 登录，也可以导入本机 Kiro IDE 的登录态。凭证只存在这台电脑上。",
+  oauthHint:
+    "浏览器会打开登录页。Google / GitHub 登录完，浏览器问要不要打开 Nexus 时点「打开」就回到这里；AWS Builder ID 要在页面里输入弹窗给的那串码。",
   waitingHint: "在打开的页面里输入这串码，用 AWS Builder ID 登录并同意。",
   cliTab: "从本机 Kiro IDE",
   cliHint: (
     <>
-      读取 <code className="mono">~/.aws/sso/cache/kiro-auth-token.json</code>（Kiro IDE 留下的态）。文件不动，只把凭证收进 Nexus。
+      读取 <code className="mono">~/.aws/sso/cache/kiro-auth-token.json</code>，也就是 Kiro IDE 留下的登录态。文件不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
@@ -175,20 +168,16 @@ const KIRO: Spec = {
   api: kiro,
   listen: onKiroLogin,
   oauthProviders: [
-    { id: "Google", label: "Google 授权（推荐）", desc: "适用于 Kiro 官网的 Pro+、Pro、Power 等个人付费订阅（无需本地安装 Kiro）" },
-    { id: "Github", label: "GitHub 授权", desc: "适用于通过 GitHub 绑定的 Kiro 个人付费订阅（无需本地安装 Kiro）" },
-    { id: "builder-id", label: "AWS Builder ID", desc: "通过 AWS 设备码登录，仅提供 Free 免费额度（50次请求）" },
+    { id: "Google", label: "Google", desc: "Kiro 官网的 Pro+、Pro、Power 等个人付费订阅，本机不用装 Kiro。" },
+    { id: "Github", label: "GitHub", desc: "通过 GitHub 绑定的 Kiro 个人付费订阅，本机不用装 Kiro。" },
+    { id: "builder-id", label: "AWS Builder ID", desc: "只有 Free 免费额度，50 次请求。" },
   ],
 };
 
 const ZCODE: Spec = {
   id: "zcode",
   title: "ZCode",
-  emptyTitle: "还没有 ZCode 账号",
-  emptyBody:
-    "智谱 GLM 的编码套餐。在官方 ZCode 客户端里登录一次，这里就能把凭证收进来——加进来后，glm-* 走这条通道（zcode/glm-4.7 也认）。凭证只在这台电脑上。",
-  bannerHint: "ZCode 的号用于网关 glm-* 访问。",
-  usableHint: "个可用",
+  emptyBody: `在官方 ZCode 客户端登录一次就能导入，${EMPTY_TAIL}`,
   addSubtitle:
     "ZCode 没有单独的授权流程：在官方客户端里登录一次，这里直接读它留下的凭证。也可以自己贴一把 API key。",
   // 没有 loginStart，这两条用不上，但 Spec 要求非空。
@@ -197,14 +186,13 @@ const ZCODE: Spec = {
   cliTab: "从本机 ZCode 客户端",
   cliHint: (
     <>
-      读取 <code className="mono">~/.zcode/v2/credentials.json</code>（官方客户端登录后留下的态）。文件不动，只把凭证收进
-      Nexus。一次会把里面所有套餐都收进来——个人版、团队版各算一个号，额度是分开的。
+      读取 <code className="mono">~/.zcode/v2/credentials.json</code>，也就是官方客户端登录后留下的态。文件不动，只把凭证收进 Nexus。一次会把里面所有套餐都收进来——个人版、团队版各算一个号，额度是分开的。
       <br />
       这个文件的加密密钥绑了本机用户名与主目录，<strong>不能从别的电脑拷过来</strong>。
     </>
   ),
   pastePlaceholder:
-    "三种写法都认：\n· 一行 {apiKeyId}.{apiKeySecret}\n· 一整份 credentials.json 的原文\n· 一个 JWT（体验套餐）",
+    "三种写法都认：\n· 一行 {apiKeyId}.{apiKeySecret}\n· 一整份 credentials.json 的原文\n· 体验套餐的 JWT",
   labelPrefix: "zcode",
   api: zcode,
   probeLocal: zcode.probeClient,
@@ -213,11 +201,7 @@ const ZCODE: Spec = {
 const QODER: Spec = {
   id: "qoder",
   title: "Qoder",
-  emptyTitle: "还没有 Qoder 账号",
-  emptyBody:
-    "Qoder 的号。贴一把 Personal Access Token，这里换成能签名的短票，qoder/Qwen3.8-Max 这类模型走这条通道。国际版和国内版是两条号，目录不一样。凭证只在这台电脑上。",
-  bannerHint: "Qoder 的号只有一个用途：给本机网关跑 qoder/…。在「接入」里把客户端的通道选成 Qoder 就走这里。不经过 qodercli。",
-  usableHint: "个可接 · qoder/… 走这里",
+  emptyBody: `贴一把 Qoder 的 Personal Access Token 就行，${EMPTY_TAIL}`,
   addSubtitle: "在 Qoder 的集成页创建一把 Personal Access Token。国际版和国内版要分开贴，各算一个号。",
   oauthHint: "",
   waitingHint: "",
@@ -235,12 +219,7 @@ const QODER: Spec = {
 const CLAUDE: Spec = {
   id: "claude",
   title: "Claude",
-  emptyTitle: "还没有 Claude 账号",
-  emptyBody:
-    "Claude Pro / Max / Team 的订阅，或一把 Console API Key。加进来后，claude/claude-opus-4-6 这类模型走这条通道，直连 api.anthropic.com。凭证只在这台电脑上。",
-  bannerHint:
-    "Claude 的号只有一个用途：给本机网关跑 claude/…。在「接入」里把客户端指到本机网关，模型写成 claude/claude-sonnet-4-6。OAuth / setup-token 出站按 Claude Code 的指纹发，用量记在套餐额度里，不进 extra usage。",
-  usableHint: "个可接 · claude/… 走这里",
+  emptyBody: `Claude Pro / Max / Team 订阅或一把 Console API Key 都行，${EMPTY_TAIL}`,
   addSubtitle: "Pro / Max 走 Claude 的授权页；也可以导入本机 Claude Code 的凭证、setup-token，或贴一把 Console API Key。",
   oauthHint:
     "和 claude 登录走同一条路：系统浏览器里用 Claude 账号同意，授权码会回到本机 54545。54545 被占时，把跳转后的地址栏整条贴回来。",
@@ -248,8 +227,7 @@ const CLAUDE: Spec = {
   cliTab: "从本机 Claude Code",
   cliHint: (
     <>
-      读取 <code className="mono">~/.claude/.credentials.json</code>。macOS 上如果 token 只在钥匙串
-      「Claude Code-credentials」里，导入时会再读那里（可能弹出一次钥匙串确认）。文件和钥匙串都不动，只把凭证收进 Nexus。
+      读取 <code className="mono">~/.claude/.credentials.json</code>。macOS 上如果 token 只在钥匙串「Claude Code-credentials」里，导入时会再读那里，可能会弹一次钥匙串确认。文件和钥匙串都不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
@@ -263,6 +241,7 @@ const CLAUDE: Spec = {
     refreshQuota: claude.refreshQuota,
     remove: claude.remove,
     setEnabled: claude.setEnabled,
+    setNote: claude.setNote,
     setCurrent: claude.setCurrent,
     resetLane: claude.resetLane,
   },
@@ -273,28 +252,23 @@ const CLAUDE: Spec = {
   probeLocal: claude.probeLocal,
 };
 
+/** Antigravity 的说法。列表页在 `AntigravityAccounts`，这里给它的添加弹窗用。 */
 export const ANTIGRAVITY: Spec = {
   id: "antigravity",
   title: "Antigravity",
-  emptyTitle: "还没有 Antigravity 账号",
-  emptyBody:
-    "Google Antigravity 的号。加进来后，antigravity/… 走这条通道，直连 Google 的端点。凭证只在这台电脑上。",
-  bannerHint:
-    "Antigravity 的号只有一个用途：给本机网关跑 antigravity/…。一个号额度用完，自动换下一个。",
-  usableHint: "个可接 · antigravity/… 走这里",
-  addSubtitle:
-    "在浏览器里用 Google 账号授权；也可以导入本机 Antigravity 的登录，或贴一段凭证。",
+  emptyBody: `用 Google 账号授权一次就行，${EMPTY_TAIL}`,
+  addSubtitle: "在浏览器里用 Google 账号授权；也可以导入本机 Antigravity 的登录，或贴一段凭证。",
   oauthHint:
     "系统浏览器里用 Google 账号同意，授权码会回到本机 51121。51121 被占时，把跳转后的地址栏整条贴回来。",
   waitingHint: "浏览器已打开。同意之后会自动回到这里。",
   cliTab: "从本机 Antigravity",
   cliHint: (
     <>
-      读取本机 Antigravity 的登录（macOS 钥匙串，或 <code className="mono">~/.gemini</code> 下的配置）。原处不动，只把凭证收进 Nexus。
+      读取本机 Antigravity 的登录：macOS 钥匙串，或 <code className="mono">~/.gemini</code> 下的配置。原处不动，只把凭证收进 Nexus。
     </>
   ),
   pastePlaceholder:
-    "支持以下任意格式：\n· 授权完成后的地址栏跳转完整 URL (http://localhost:51121/oauth-callback?code=...)\n· 以 1// 开头的 Google Refresh Token 原文\n· 包含 refresh_token / access_token 的 JSON 配置",
+    "这几种都认：\n· 授权完成后地址栏里的整段地址，http://localhost:51121/oauth-callback?code=…\n· 以 1// 开头的 Google refresh token 原文\n· 带 refresh_token / access_token 的 JSON",
   labelPrefix: "agy",
   api: {
     list: antigravity.list,
@@ -314,10 +288,6 @@ export const ANTIGRAVITY: Spec = {
   callbackExample: "http://localhost:51121/oauth-callback?code=…&state=…",
   probeLocal: antigravity.probeLocal,
 };
-
-export function AntigravityAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
-  return <DeviceAccounts spec={ANTIGRAVITY} tabs={tabs} onGo={onGo} />;
-}
 
 export function ClaudeAccounts({ tabs, onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
   return <DeviceAccounts spec={CLAUDE} tabs={tabs} onGo={onGo} />;
@@ -360,89 +330,49 @@ function qoderUsageStale(a: DeviceAccount, now = Date.now()): boolean {
   return !Number.isFinite(t) || now - t > 15 * 60_000;
 }
 
-/**
- * 这个号还能不能自己拿出凭证。
- *
- * OAuth 号看 refresh token，API Key 号看 key，ZCode 看永久 key / JWT——它没有
- * `hasRefresh` 那一位，因为压根没有续期这回事。
- */
-function deviceCanServe(a: DeviceAccount): boolean {
-  if (a.hasToken) return true;
-  if (a.hasRefresh !== undefined) return a.hasRefresh;
-  return (a.hasApiKey ?? false) || (a.hasJwt ?? false);
-}
+/** 一张卡多高（量过：带末行通道小标的那种）。骨架照它画，加载完不跳。 */
+const CARD_HEIGHT: Record<string, number> = { grok: 186, kiro: 186, zcode: 161, qoder: 186, claude: 186 };
 
-const deviceAccountsCache = new Map<string, DeviceAccount[]>();
-let lastDeviceGatewayStatus: GatewayStatus | null = null;
-
-function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNode; onGo: (r: Route) => void }) {
-  const [accounts, setAccounts] = useState<DeviceAccount[] | null>(() => deviceAccountsCache.get(spec.id) ?? null);
-  const [status, setStatus] = useState<GatewayStatus | null>(() => lastDeviceGatewayStatus);
+function DeviceAccounts({ spec }: { spec: Spec; tabs: ReactNode; onGo: (r: Route) => void }) {
   const [kiroActiveId, setKiroActiveId] = useState<string | null>(null);
-  const [error, setError] = useState<unknown>(null);
-  const [working, setWorking] = useState(false);
-  const [adding, setAdding] = useState(false);
-  /** 这次弹窗是不是从「重新授权」打开的。 */
-  const [reauth, setReauth] = useState(false);
-  /** 刚加完 / 授权完的那一句，几秒后自己收起。 */
-  const [notice, setNotice] = useState<string | null>(null);
+  const page = useDevicePage({
+    platform: spec.id,
+    title: spec.title,
+    list: spec.api.list,
+    // Kiro：本机 IDE 此刻登着哪个号。读的是本机一个小文件，跟着列表一起读、一起轮询也不贵。
+    also:
+      spec.id === "kiro"
+        ? async () => {
+            try {
+              setKiroActiveId((await kiro.activeClient())?.accountId ?? null);
+            } catch {
+              /* 读不到就当 IDE 没登着这里的号，卡上不标。 */
+            }
+          }
+        : undefined,
+    nameOf: (a) => labelOf(a, spec.labelPrefix),
+    titleOf: spec.id === "qoder" ? qoderTitle : undefined,
+    api: spec.api,
+  });
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  /** 添加弹窗。`reauth`：从卡上 / 抽屉里的「授权」打开的。 */
+  const [adding, setAdding] = useState<{ reauth: boolean } | null>(null);
   /** 打开 Qoder 页时，缺快照或超过一刻钟的号静默问一次。每个挂载只问一轮。 */
   const usageWarmed = useRef(false);
   const alive = useRef(true);
-  useEffect(() => () => {
-    alive.current = false;
-  }, []);
-
-  const selectedAccount = useMemo(
-    () => (accounts ?? []).find((a) => a.id === selectedId) ?? null,
-    [accounts, selectedId],
+  useEffect(
+    () => () => {
+      alive.current = false;
+    },
+    [],
   );
 
-  const reload = useCallback(async () => {
-    try {
-      const list = await spec.api.list();
-      deviceAccountsCache.set(spec.id, list);
-      setAccounts(list);
-      setError(null);
-    } catch (e) {
-      setError(e);
-    }
-    if (spec.id === "kiro") {
-      try {
-        const active = await kiro.activeClient();
-        setKiroActiveId(active?.accountId ?? null);
-      } catch {}
-    }
-    try {
-      const st = await gateway.status();
-      lastDeviceGatewayStatus = st;
-      setStatus(st);
-    } catch {
-      setStatus(null);
-    }
-  }, [spec.api, spec.id]);
-
-  useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  useEffect(() => {
-    if (!notice) return;
-    const t = window.setTimeout(() => setNotice(null), 5000);
-    return () => window.clearTimeout(t);
-  }, [notice]);
-
-  function openAdd(again: boolean) {
-    setReauth(again);
-    setAdding(true);
-  }
-
+  const { accounts, reload } = page;
   useEffect(() => {
     if (spec.id !== "qoder" || usageWarmed.current || accounts === null || !spec.api.refreshQuota) return;
-    const due = accounts.filter((a) => a.status === "active" && a.hasToken && qoderUsageStale(a));
     if (accounts.length === 0) return;
     usageWarmed.current = true;
+    const due = accounts.filter((a) => a.status === "active" && a.hasToken && qoderUsageStale(a));
     if (due.length === 0) return;
     const refresh = spec.api.refreshQuota;
     void (async () => {
@@ -458,467 +388,74 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
     })();
   }, [accounts, spec.id, spec.api, reload]);
 
-  useEffect(() => {
-    if (!status?.running) return;
-    const t = window.setInterval(() => void reload(), 5000);
-    return () => window.clearInterval(t);
-  }, [status?.running, reload]);
+  const selected = page.all.find((a) => a.id === selectedId) ?? null;
+  const openAdd = (reauth: boolean) => setAdding({ reauth });
+  const relogin = () => {
+    setSelectedId(null);
+    openAdd(true);
+  };
 
-  const laneByLabel = useMemo(() => {
-    const m = new Map<string, GatewayCandidate>();
-    for (const c of laneOf(status, spec.id).candidates) m.set(c.label.toLowerCase(), c);
-    return m;
-  }, [status, spec.id]);
-
-  async function run(action: () => Promise<unknown>) {
-    setWorking(true);
-    setError(null);
-    try {
-      await action();
-      await reload();
-    } catch (e) {
-      setError(e);
-    } finally {
-      setWorking(false);
+  function card(a: DeviceAccount) {
+    const base: DeviceCardBase = {
+      account: a,
+      lane: page.laneFor(a),
+      chips: page.chips(a),
+      highlighted: a.id === selectedId,
+      refreshing: page.refreshing.has(a.id),
+      onOpen: () => setSelectedId(a.id),
+      onRefresh: spec.api.refreshQuota ? () => void page.refreshOne(a) : undefined,
+      onRelogin: () => openAdd(true),
+    };
+    switch (spec.id) {
+      case "grok":
+        return <GrokAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
+      case "kiro":
+        return <KiroAccountCard key={a.id} {...base} prefix={spec.labelPrefix} isClientActive={kiroActiveId === a.id} />;
+      case "zcode":
+        return <ZcodeAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
+      case "qoder":
+        return <QoderAccountCard key={a.id} {...base} />;
+      case "claude":
+        return <ClaudeAccountCard key={a.id} {...base} prefix={spec.labelPrefix} />;
+      default:
+        return null;
     }
   }
 
-  async function remove(a: DeviceAccount) {
-    const current = laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase())?.state.kind === "current";
-    const warn = current ? "它正在被网关使用，进行中的对话会换号并丢上游缓存。" : "";
-    const ok = await confirm(`本机保存的凭证一起删除。${warn}`, {
-      title: `删除 ${labelOf(a, spec.labelPrefix)}？`,
-      okLabel: "删除",
-      danger: true,
-    });
-    if (!ok) return;
-    if (selectedId === a.id) setSelectedId(null);
-    await run(() => spec.api.remove(a.id));
-  }
-
-  const list = accounts ?? [];
-  const [filter, setFilter] = useState<"all" | "active" | "disabled">("all");
-  const activeCount = list.filter((a) => a.enabled && a.status === "active" && deviceCanServe(a)).length;
-  const disabledCount = list.length - activeCount;
-
-  const filteredList = useMemo(() => {
-    if (filter === "active") {
-      return list.filter((a) => a.enabled && a.status === "active" && deviceCanServe(a));
-    }
-    if (filter === "disabled") {
-      return list.filter((a) => !(a.enabled && a.status === "active" && deviceCanServe(a)));
-    }
-    return list;
-  }, [list, filter]);
-
-  const disabled = working;
-
-  const filterBar = (
-    <div className="status-pills" role="tablist" aria-label="账号状态视图" style={{ marginBottom: 12 }}>
-      <button
-        type="button"
-        className={`status-pill${filter === "all" ? " is-active" : ""}`}
-        onClick={() => setFilter("all")}
-      >
-        <span>全部</span>
-        <span className="pill-n">{list.length}</span>
-      </button>
-      <button
-        type="button"
-        className={`status-pill${filter === "active" ? " is-active" : ""}`}
-        onClick={() => setFilter("active")}
-      >
-        <i className="status-dot is-long_lived" />
-        <span>可用</span>
-        <span className="pill-n">{activeCount}</span>
-      </button>
-      {disabledCount > 0 ? (
-        <button
-          type="button"
-          className={`status-pill${filter === "disabled" ? " is-active" : ""}`}
-          onClick={() => setFilter("disabled")}
-        >
-          <i className="status-dot is-dead" />
-          <span>已停用</span>
-          <span className="pill-n">{disabledCount}</span>
-        </button>
-      ) : null}
-    </div>
-  );
+  // 抽屉里的动作都交给 `page`（`drawerProps`）：成败各一句 toast，抽屉不再报第二遍。删除只确认一次 ——
+  // 抽屉里的两步删除就是确认，不再弹框；删成了才关抽屉，失败时两步删除停在「再试一次」。
+  const base = selected
+    ? page.drawerProps(selected, { prefix: spec.labelPrefix, onClose: () => setSelectedId(null), onRelogin: relogin })
+    : null;
 
   return (
     <>
-      <div className="page-head acct-head">
-        {tabs}
-        <div className="row">
-          {list.length > 0 ? (
-            <button
-              type="button"
-              className="btn btn-icon"
-              disabled={disabled}
-              onClick={() => void run(() => spec.api.resetLane())}
-              data-tip="重置接力状态：清掉耗尽 / 冷却记录"
-              aria-label="重置接力状态"
-            >
-              <Icon name="refresh" size={15} className={working ? "is-spinning" : undefined} />
-            </button>
-          ) : null}
-          <button type="button" className="btn btn-primary" disabled={disabled} onClick={() => openAdd(false)}>
-            <Icon name="plus" size={14} />
-            添加账号
-          </button>
-        </div>
-      </div>
+      <DeviceList page={page} emptyBody={spec.emptyBody} cardHeight={CARD_HEIGHT[spec.id] ?? 186} onAdd={() => openAdd(false)}>
+        {card}
+      </DeviceList>
 
-      <ErrorNote error={error} onRetry={() => void reload()} />
-      <ChannelHint platform={spec.id} label={spec.title} status={status} accountIds={list.map((a) => a.id)} />
-      {notice ? (
-        <div style={{ marginBottom: 12 }}>
-          <Banner
-            tone="ok"
-            title={notice}
-            action={
-              <button type="button" className="btn btn-sm btn-quiet" onClick={() => setNotice(null)}>
-                知道了
-              </button>
-            }
-          />
-        </div>
+      {selected && base && spec.id === "kiro" ? (
+        <KiroDrawer {...base} clientActive={kiroActiveId === selected.id} onSwitchedClient={page.reload} />
       ) : null}
 
-      {accounts === null ? (
-        <div className="stack" style={{ gap: 10 }}>
-          <div className="skeleton" style={{ height: 96 }} />
-          <div className="skeleton" style={{ height: 96 }} />
-        </div>
-      ) : list.length === 0 ? (
-        <Empty
-          title={spec.emptyTitle}
-          action={
-            <button type="button" className="btn btn-primary" onClick={() => openAdd(false)}>
-              <Icon name="plus" size={14} />
-              添加 {spec.title} 账号
-            </button>
-          }
-        >
-          {spec.emptyBody}
-        </Empty>
-      ) : spec.id === "antigravity" ? (
-        <>
-          {filterBar}
-          <div className="accts">
-            {filteredList.map((a) => (
-              <AntigravityAccountCard
-                key={a.id}
-                account={a}
-                prefix={spec.labelPrefix}
-                lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                disabled={disabled}
-                refreshing={working}
-                onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => openAdd(true)}
-                onRemove={() => void remove(a)}
-                onRefresh={
-                  spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
-                }
-                onNote={
-                  spec.api.setNote
-                    ? (note) => void run(() => spec.api.setNote!(a.id, note))
-                    : undefined
-                }
-              />
-            ))}
-          </div>
-        </>
-      ) : spec.id === "kiro" ? (
-        <>
-          {filterBar}
-          <div className="accts">
-            {filteredList.map((a) => (
-              <KiroAccountCard
-                key={a.id}
-                account={a}
-                prefix={spec.labelPrefix}
-                lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                disabled={disabled}
-                isClientActive={kiroActiveId === a.id}
-                refreshing={working}
-                onOpen={() => setSelectedId(a.id)}
-                onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => openAdd(true)}
-                onRemove={() => void remove(a)}
-                onRefresh={
-                  spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
-                }
-                onNote={
-                  spec.api.setNote
-                    ? (note) => void run(() => spec.api.setNote!(a.id, note))
-                    : undefined
-                }
-              />
-            ))}
-          </div>
-        </>
-      ) : spec.id === "zcode" ? (
-        <>
-          {filterBar}
-          <div className="accts">
-            {filteredList.map((a) => (
-              <ZcodeAccountCard
-                key={a.id}
-                account={a}
-                prefix={spec.labelPrefix}
-                lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                disabled={disabled}
-                onOpen={() => setSelectedId(a.id)}
-                onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRemove={() => void remove(a)}
-                onNote={
-                  spec.api.setNote
-                    ? (note) => void run(() => spec.api.setNote!(a.id, note))
-                    : undefined
-                }
-              />
-            ))}
-          </div>
-        </>
-      ) : spec.id === "qoder" ? (
-        <>
-          {filterBar}
-          <div className="accts">
-            {filteredList.map((a) => (
-              <QoderAccountCard
-                key={a.id}
-                account={a}
-                lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                disabled={disabled}
-                refreshing={working}
-                onOpen={() => setSelectedId(a.id)}
-                onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onRelogin={() => openAdd(true)}
-                onRemove={() => void remove(a)}
-                onRefresh={
-                  spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined
-                }
-                onNote={
-                  spec.api.setNote ? (note) => void run(() => spec.api.setNote!(a.id, note)) : undefined
-                }
-              />
-            ))}
-          </div>
-        </>
-      ) : spec.id === "grok" || spec.id === "claude" ? (
-        <>
-          {filterBar}
-          <div className="accts">
-            {filteredList.map((a) =>
-              spec.id === "grok" ? (
-                <GrokAccountCard
-                  key={a.id}
-                  account={a}
-                  prefix={spec.labelPrefix}
-                  lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                  refreshing={working}
-                  onOpen={() => setSelectedId(a.id)}
-                  onRelogin={() => openAdd(true)}
-                  onRefresh={spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined}
-                />
-              ) : (
-                <ClaudeAccountCard
-                  key={a.id}
-                  account={a}
-                  prefix={spec.labelPrefix}
-                  lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                  refreshing={working}
-                  onOpen={() => setSelectedId(a.id)}
-                  onRelogin={() => openAdd(true)}
-                  onRefresh={spec.api.refreshQuota ? () => run(() => spec.api.refreshQuota!(a.id)) : undefined}
-                />
-              ),
-            )}
-          </div>
-        </>
-      ) : (
-        <div className="card">
-          {filterBar}
-          <div className="list">
-            {filteredList.map((a) => (
-              <AccountRow
-                key={a.id}
-                account={a}
-                prefix={spec.labelPrefix}
-                lane={laneByLabel.get(labelOf(a, spec.labelPrefix).toLowerCase()) ?? null}
-                disabled={disabled}
-                onToggle={(on) => void run(() => spec.api.setEnabled(a.id, on))}
-                onUse={() => void run(() => spec.api.setCurrent(labelOf(a, spec.labelPrefix)))}
-                onRelogin={() => openAdd(true)}
-                onRemove={() => void remove(a)}
-                onRefreshQuota={spec.api.refreshQuota ? () => void run(() => spec.api.refreshQuota!(a.id)) : undefined}
-                onMediaOverride={
-                  spec.api.setMediaOverride ? (v) => void run(() => spec.api.setMediaOverride!(a.id, v)) : undefined
-                }
-              />
-            ))}
-          </div>
-        </div>
-      )}
+      {base && spec.id === "grok" ? <GrokDrawer {...base} onMediaChanged={page.reload} /> : null}
 
-      {selectedAccount && spec.id === "kiro" ? (
-        <KiroDrawer
-          account={selectedAccount}
-          lane={laneByLabel.get(labelOf(selectedAccount, spec.labelPrefix).toLowerCase()) ?? null}
-          isClientActive={kiroActiveId === selectedAccount.id}
-          onSwitchedClient={() => void reload()}
-          onClose={() => setSelectedId(null)}
-          onRefresh={async () => {
-            if (spec.api.refreshQuota) {
-              await run(() => spec.api.refreshQuota!(selectedAccount.id));
-            }
-          }}
-          onRelogin={() => {
-            setSelectedId(null);
-            openAdd(true);
-          }}
-          onRemove={async () => {
-            await remove(selectedAccount);
-          }}
-          onToggle={async (on) => {
-            await run(() => spec.api.setEnabled(selectedAccount.id, on));
-          }}
-          onUse={async () => {
-            await run(() => spec.api.setCurrent(labelOf(selectedAccount, spec.labelPrefix)));
-          }}
-          onNote={async (note) => {
-            if (spec.api.setNote) {
-              await run(() => spec.api.setNote!(selectedAccount.id, note));
-            }
-          }}
-        />
-      ) : null}
+      {base && spec.id === "qoder" ? <QoderDrawer {...base} /> : null}
 
-      {selectedAccount && spec.id === "qoder" ? (
-        <QoderDrawer
-          account={selectedAccount}
-          lane={laneByLabel.get(labelOf(selectedAccount, spec.labelPrefix).toLowerCase()) ?? null}
-          onClose={() => setSelectedId(null)}
-          onRefresh={async () => {
-            if (spec.api.refreshQuota) {
-              await run(() => spec.api.refreshQuota!(selectedAccount.id));
-            }
-          }}
-          onRelogin={() => {
-            setSelectedId(null);
-            openAdd(true);
-          }}
-          onRemove={async () => {
-            await remove(selectedAccount);
-          }}
-          onToggle={async (on) => {
-            await run(() => spec.api.setEnabled(selectedAccount.id, on));
-          }}
-          onUse={async () => {
-            await run(() => spec.api.setCurrent(labelOf(selectedAccount, spec.labelPrefix)));
-          }}
-          onNote={async (note) => {
-            if (spec.api.setNote) {
-              await run(() => spec.api.setNote!(selectedAccount.id, note));
-            }
-          }}
-        />
-      ) : null}
+      {base && spec.id === "claude" ? <ClaudeDrawer {...base} /> : null}
 
-      {selectedAccount && (spec.id === "grok" || spec.id === "claude") ? (
-        spec.id === "grok" ? (
-          <GrokDrawer
-            account={selectedAccount}
-            lane={laneByLabel.get(labelOf(selectedAccount, spec.labelPrefix).toLowerCase()) ?? null}
-            onClose={() => setSelectedId(null)}
-            onRefresh={async () => {
-              if (spec.api.refreshQuota) await run(() => spec.api.refreshQuota!(selectedAccount.id));
-            }}
-            onRelogin={() => {
-              setSelectedId(null);
-              openAdd(true);
-            }}
-            onRemove={async () => {
-              await remove(selectedAccount);
-            }}
-            onToggle={async (on) => {
-              await run(() => spec.api.setEnabled(selectedAccount.id, on));
-            }}
-            onUse={async () => {
-              await run(() => spec.api.setCurrent(labelOf(selectedAccount, spec.labelPrefix)));
-            }}
-            onNote={async (note) => {
-              if (spec.api.setNote) await run(() => spec.api.setNote!(selectedAccount.id, note));
-            }}
-          />
-        ) : (
-          <ClaudeDrawer
-            account={selectedAccount}
-            lane={laneByLabel.get(labelOf(selectedAccount, spec.labelPrefix).toLowerCase()) ?? null}
-            onClose={() => setSelectedId(null)}
-            onRefresh={async () => {
-              if (spec.api.refreshQuota) await run(() => spec.api.refreshQuota!(selectedAccount.id));
-            }}
-            onRelogin={() => {
-              setSelectedId(null);
-              openAdd(true);
-            }}
-            onRemove={async () => {
-              await remove(selectedAccount);
-            }}
-            onToggle={async (on) => {
-              await run(() => spec.api.setEnabled(selectedAccount.id, on));
-            }}
-            onUse={async () => {
-              await run(() => spec.api.setCurrent(labelOf(selectedAccount, spec.labelPrefix)));
-            }}
-            onNote={
-              spec.api.setNote
-                ? async (note) => {
-                    await run(() => spec.api.setNote!(selectedAccount.id, note));
-                  }
-                : undefined
-            }
-          />
-        )
-      ) : null}
-
-      {selectedAccount && spec.id === "zcode" ? (
-        <ZcodeDrawer
-          account={selectedAccount}
-          lane={laneByLabel.get(labelOf(selectedAccount, spec.labelPrefix).toLowerCase()) ?? null}
-          onClose={() => setSelectedId(null)}
-          onRemove={async () => {
-            await remove(selectedAccount);
-          }}
-          onToggle={async (on) => {
-            await run(() => spec.api.setEnabled(selectedAccount.id, on));
-          }}
-          onUse={async () => {
-            await run(() => spec.api.setCurrent(labelOf(selectedAccount, spec.labelPrefix)));
-          }}
-          onNote={async (note) => {
-            if (spec.api.setNote) {
-              await run(() => spec.api.setNote!(selectedAccount.id, note));
-            }
-          }}
-        />
-      ) : null}
+      {base && spec.id === "zcode" ? <ZcodeDrawer {...base} /> : null}
 
       {adding ? (
         <AddModal
           spec={spec}
-          reauth={reauth}
-          onClose={() => setAdding(false)}
-          onAdded={async () => {
-            setAdding(false);
-            setNotice(reauth ? `${spec.title} 账号已重新授权。` : `${spec.title} 账号已添加。`);
-            await reload();
+          status={page.status}
+          known={page.all.map((a) => a.id)}
+          reauth={adding.reauth}
+          onClose={() => setAdding(null)}
+          onAdded={async (result) => {
+            setAdding(null);
+            await page.afterAdd(result);
           }}
         />
       ) : null}
@@ -926,176 +463,54 @@ function DeviceAccounts({ spec, tabs, onGo: _onGo }: { spec: Spec; tabs: ReactNo
   );
 }
 
-function laneTag(c: GatewayCandidate | null, enabled: boolean) {
-  const b = laneBadge(c, enabled);
-  if (!b) return null;
-  return b.tone === "default" ? <Tag>{b.text}</Tag> : <Tag tone={b.tone}>{b.text}</Tag>;
-}
-
-function authMethodTag(method: string | null | undefined) {
-  if (!method) return null;
-  const m = method.toLowerCase();
-  if (m.includes("google")) return <Tag>Google</Tag>;
-  if (m.includes("github")) return <Tag>GitHub</Tag>;
-  if (m.includes("social")) return <Tag>社交登录</Tag>;
-  if (m.includes("builder") || m.includes("idc") || m.includes("sso")) return <Tag>Builder ID</Tag>;
-  return <Tag>{method}</Tag>;
-}
-
-/** 媒体资格的徽章：三态（能 / 不能 / 没探过）；手动覆盖过的标出来。 */
-function mediaTag(a: DeviceAccount) {
-  if (a.mediaEligible === undefined) return null;
-  const manual = a.mediaOverride != null ? "（手动）" : "";
-  if (a.mediaEligible === true) return <Tag tone="ok">可出媒体{manual}</Tag>;
-  if (a.mediaEligible === false) return <Tag tone="warn">不出媒体{manual}</Tag>;
-  return <Tag>媒体资格未知</Tag>;
-}
-
-function AccountRow({
-  account: a,
-  prefix,
-  lane,
-  disabled,
-  onToggle,
-  onUse,
-  onRelogin,
-  onRemove,
-  onRefreshQuota,
-  onMediaOverride,
-}: {
-  account: DeviceAccount;
-  prefix: string;
-  lane: GatewayCandidate | null;
-  disabled: boolean;
-  onToggle: (on: boolean) => void;
-  onUse: () => void;
-  onRelogin: () => void;
-  onRemove: () => void;
-  onRefreshQuota?: () => void;
-  onMediaOverride?: (value: boolean | null) => void;
-}) {
-  const isCurrent = lane?.state.kind === "current";
-  const needsLogin = a.status !== "active" || !deviceCanServe(a);
-  const isApiKey = a.authKind === "api_key";
-  const quota = a.usage ?? null;
-  const tier = a.subscriptionTier ?? quota?.subscriptionTier ?? a.planType;
-  return (
-    <div className={isCurrent ? "list-row is-current" : "list-row"} style={{ alignItems: "flex-start" }}>
-      <div className="grow stack" style={{ gap: 8, minWidth: 0 }}>
-        <div className="row" style={{ gap: 8, minWidth: 0, flexWrap: "wrap" }}>
-          <span className="mono selectable truncate" style={{ fontSize: 13 }}>
-            {labelOf(a, prefix)}
-          </span>
-          {isApiKey ? <Tag>API Key</Tag> : tier ? <span className="plan">{tier}</span> : null}
-          {authMethodTag(a.authMethod)}
-          {mediaTag(a)}
-          {laneTag(lane, a.enabled)}
-          {a.status === "dead" ? (
-            <Tag tone="bad">已停用</Tag>
-          ) : needsLogin ? (
-            <Tag tone="warn">{isApiKey ? "Key 不在了" : "需要重新授权"}</Tag>
-          ) : null}
-        </div>
-
-        {quota && !isApiKey ? (
-          <div className="row" style={{ gap: 14, alignItems: "flex-start" }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <Gauge
-                label={quota.periodType === "monthly" ? "本月额度" : quota.periodType === "five_hour" ? "5 小时额度" : "本周额度"}
-                percent={quota.creditUsagePercent}
-                compact
-                note={
-                  quota.periodEnd && quota.creditUsagePercent != null && quota.creditUsagePercent >= 99.5 ? (
-                    <span className="acct-problem">{resetInShort(Date.parse(quota.periodEnd))}</span>
-                  ) : quota.periodEnd ? (
-                    <span className="faint tiny">{resetInShort(Date.parse(quota.periodEnd))}</span>
-                  ) : undefined
-                }
-              />
-            </div>
-            {quota.remainingRequests != null || quota.remainingTokens != null ? (
-              <span className="faint tiny" style={{ alignSelf: "center" }}>
-                限流窗口剩 {quota.remainingRequests ?? "—"} 次 / {quota.remainingTokens ?? "—"} token
-              </span>
-            ) : null}
-          </div>
-        ) : null}
-
-        <div className="row" style={{ gap: 10, flexWrap: "wrap" }}>
-          {a.lastError ? (
-            <span className="acct-problem" title={a.lastError}>
-              {a.lastError.slice(0, 90)}
-            </span>
-          ) : null}
-          {a.accessExpiresAt && !needsLogin && !isApiKey ? (
-            <span className="faint tiny">凭证 {timeUntil(new Date(a.accessExpiresAt).getTime())} 后自动续期</span>
-          ) : null}
-          {quota ? <span className="faint tiny">额度 {timeAgo(quota.checkedAt)} 更新</span> : null}
-          {a.note ? <span className="faint tiny">{a.note}</span> : null}
-        </div>
-      </div>
-      <div className="row" style={{ gap: 6, flexShrink: 0 }}>
-        <span className="acct-hover row" style={{ gap: 2 }}>
-          {onRefreshQuota && !isApiKey ? (
-            <button type="button" className="btn btn-sm btn-icon btn-quiet" disabled={disabled || needsLogin} onClick={onRefreshQuota} title="现在查一次额度 / 档位" aria-label="查额度">
-              <Icon name="refresh" size={13} />
-            </button>
-          ) : null}
-          {onMediaOverride ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-icon btn-quiet"
-              disabled={disabled}
-              onClick={() => onMediaOverride(a.mediaOverride == null ? a.mediaEligible !== true : null)}
-              title={
-                a.mediaOverride == null
-                  ? a.mediaEligible === true
-                    ? "手动关掉这个号的媒体（生图 / 生视频）"
-                    : "手动放行这个号的媒体（生图 / 生视频）"
-                  : "取消手动覆盖，回到自动探测"
-              }
-              aria-label="媒体资格"
-            >
-              <Icon name="image" size={13} />
-            </button>
-          ) : null}
-          <button type="button" className="btn btn-sm btn-icon btn-soft btn-danger" disabled={disabled} onClick={onRemove} title="删除账号（连凭证）" aria-label="删除">
-            <Icon name="trash" size={13} />
-          </button>
-        </span>
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm" disabled={disabled} onClick={onRelogin}>
-            重新授权
-          </button>
-        ) : (
-          <button type="button" className="btn btn-sm" disabled={disabled || isCurrent || !a.enabled} onClick={onUse}>
-            {isCurrent ? "使用中" : "用这个"}
-          </button>
-        )}
-        <Switch checked={a.enabled} disabled={disabled} label={a.enabled ? "暂停这个号" : "启用这个号"} onChange={onToggle} />
-      </div>
-    </div>
-  );
-}
+// ── 添加 / 重新授权 ──────────────────────────────────────────────────────────
 
 type Mode = "oauth" | "cli" | "paste" | "apikey";
 
+/** 授权失败的事件带着一句原因和一句下一步：拼成和别处报错一样的形状交给 toast。 */
+function loginError(message: string, hint?: string | null) {
+  return { code: "upstream", message, hint: hint ?? undefined };
+}
+
+/**
+ * 导入回的是一份报告（ZCode / Qoder / Claude）时：一个号都没进来就当没成，把跳过的原因说出来。
+ * 回的是单个号（别的平台）就当成功 —— 认不出的凭证后端会直接报错。
+ */
+function importedNothing(r: unknown): string | null {
+  if (!r || typeof r !== "object" || !("accounts" in r)) return null;
+  const report = r as { accounts?: unknown; skipped?: unknown };
+  if (!Array.isArray(report.accounts) || report.accounts.length > 0) return null;
+  const skipped = Array.isArray(report.skipped) ? report.skipped.filter((s): s is string => typeof s === "string") : [];
+  return skipped.length > 0 ? skipped.slice(0, 3).join("；") : "没认出能用的凭证";
+}
+
+/**
+ * 几条进来的路放一个弹窗里：授权登录（设备码 / PKCE / Kiro 社交登录）、从本机客户端导入、
+ * 粘贴凭证、Grok 的 API Key。底部「同时放入通道」：新加的号默认不进任何通道，勾着它加完就能用。
+ * 重新授权也用它（凭证按账号合并），只是不出那一行 —— 号早就在库里了。
+ */
 export function AddModal({
   spec,
+  status,
+  known,
+  reauth = false,
   onClose,
   onAdded,
-  reauth,
 }: {
   spec: Spec;
-  onClose: () => void;
-  onAdded: () => Promise<void>;
-  /** 从卡片上的「重新授权」打开：标题照实说，流程和添加一样（凭证按账号合并）。 */
+  /** 页面拉着的网关状态：「同时放入通道」的候选从这里来。 */
+  status: GatewayStatus | null;
+  /** 打开时库里已有的号。加之前读列表失败时拿它垫底，免得把老号当成新号放进通道。 */
+  known: string[];
+  /** 从卡片 / 抽屉上的「授权」打开：标题照实说，流程和添加一样（凭证按账号合并）。 */
   reauth?: boolean;
+  onClose: () => void;
+  /** 号进来了。`ids` 是这次新进来的（加之前、加之后各读一次列表做差）。 */
+  onAdded: (result: DeviceAdded) => Promise<void>;
 }) {
   const canOauth = (!!spec.api.loginStart && !!spec.listen) || !!spec.prepareOauth;
   const canCli = !!spec.api.importLocal;
   const [mode, setMode] = useState<Mode>(canOauth ? "oauth" : canCli ? "cli" : "paste");
-  const [error, setError] = useState<unknown>(null);
   const [working, setWorking] = useState(false);
   const [handle, setHandle] = useState<DeviceLoginHandle | null>(null);
   const [waitSecs, setWaitSecs] = useState(0);
@@ -1109,14 +524,47 @@ export function AddModal({
   const [apiKey, setApiKey] = useState("");
   const [note, setNote] = useState("");
   const [probe, setProbe] = useState<{ present: boolean; path: string; also?: string | null } | null>(null);
+  const [pick, setPick] = useState<ChannelPick>(() => initialChannelPick(status, spec.id, loadAutoPlace()));
   const handleRef = useRef<DeviceLoginHandle | null>(null);
   handleRef.current = handle;
   const pkceRef = useRef<string | null>(null);
   pkceRef.current = pkceUrl;
   const pkceIdRef = useRef<string | null>(null);
   pkceIdRef.current = pkceId;
-  const onAddedRef = useRef(onAdded);
-  onAddedRef.current = onAdded;
+  /** 加之前库里有哪些号。和加之后的列表做差，就是这次新进来的（导入一份文件可能一次进好几个）。 */
+  const before = useRef<Set<string> | null>(null);
+  // 重新授权不动备注：那个号原来的备注留着。
+  const noteArg = reauth ? undefined : note.trim() || undefined;
+
+  async function snapshot() {
+    try {
+      before.current = new Set((await spec.api.list()).map((a) => a.id));
+    } catch {
+      before.current = new Set(known);
+    }
+  }
+
+  /**
+   * 号进来了（授权回调、导入、贴回调都走这里）。每次渲染重新指一次，读到的是最新的「放进哪条通道」。
+   * 只走一次：Kiro 手贴回调完成的同时，`kiro://` 那边的成功事件也可能到，别加两遍、放两遍。
+   */
+  const finished = useRef(false);
+  const finish = useRef<() => Promise<void>>(async () => undefined);
+  finish.current = async () => {
+    if (finished.current) return;
+    finished.current = true;
+    const was = before.current ?? new Set(known);
+    const after = await spec.api.list().catch(() => null);
+    const ids = after ? after.filter((a) => !was.has(a.id)).map((a) => a.id) : [];
+    await onAdded({ ids, pick: reauth ? null : pick, reauth });
+  };
+
+  // 打开时先拍一次底；每条路开始前还会再拍一次（`snapshot`）。
+  const snapshotRef = useRef(snapshot);
+  snapshotRef.current = snapshot;
+  useEffect(() => {
+    void snapshotRef.current();
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -1147,6 +595,7 @@ export function AddModal({
   useEffect(() => {
     if (!pkceListening || !pkceId) return;
     let unlisten: (() => void) | null = null;
+    let alive = true;
     const listenPkce = spec.listenPkce ?? onClaudeLogin;
     void listenPkce((st: any) => {
       if (st.sessionId !== pkceId) return;
@@ -1154,10 +603,10 @@ export function AddModal({
       if (st.state === "succeeded") {
         pkceRef.current = null;
         setWorking(true);
-        void onAddedRef.current();
+        void finish.current();
       }
       if (st.state === "failed") {
-        setError({ code: "upstream", message: st.message, hint: st.hint ?? undefined });
+        toast.error("授权没成功", { detail: loginError(st.message, st.hint) });
         setPkceUrl(null);
         setPkceListening(false);
       }
@@ -1166,9 +615,11 @@ export function AddModal({
         setPkceListening(false);
       }
     }).then((u) => {
-      unlisten = u;
+      if (alive) unlisten = u;
+      else u();
     });
     return () => {
+      alive = false;
       unlisten?.();
     };
   }, [pkceId, pkceListening, spec.listenPkce]);
@@ -1177,16 +628,18 @@ export function AddModal({
     const listen = spec.listen;
     if (!listen) return;
     let unlisten: (() => void) | null = null;
+    let alive = true;
     void listen((st: DeviceLoginState) => {
       const h = handleRef.current;
       if (h && st.sessionId === h.sessionId) {
         if (st.state === "waiting") setWaitSecs(st.elapsedSecs);
         if (st.state === "succeeded") {
+          // 先把会话放下：弹窗随后就关，卸载时不该再去取消一个已经成功的登录。
           handleRef.current = null;
-          void onAddedRef.current();
+          void finish.current();
         }
         if (st.state === "failed") {
-          setError({ code: "upstream", message: st.message, hint: st.hint ?? undefined });
+          toast.error("授权没成功", { detail: loginError(st.message, st.hint) });
           setHandle(null);
         }
         if (st.state === "cancelled") setHandle(null);
@@ -1194,380 +647,329 @@ export function AddModal({
         if (st.state === "succeeded") {
           pkceRef.current = null;
           setWorking(true);
-          void onAddedRef.current();
+          void finish.current();
         }
         if (st.state === "failed") {
-          setError({ code: "upstream", message: st.message, hint: st.hint ?? undefined });
+          toast.error("授权没成功", { detail: loginError(st.message, st.hint) });
           setWorking(false);
         }
       }
     }).then((u) => {
-      unlisten = u;
+      if (alive) unlisten = u;
+      else u();
     });
     return () => {
+      alive = false;
       unlisten?.();
     };
   }, [spec.listen]);
 
-  async function go(action: () => Promise<unknown>) {
+  /** 动作失败一律 toast（带原因），弹窗留着，改一下再试。 */
+  async function go(failTitle: string, action: () => Promise<unknown>) {
     setWorking(true);
-    setError(null);
     try {
       await action();
-    } catch (e) {
-      setError(e);
+    } catch (err) {
+      toast.error(failTitle, { detail: err });
     } finally {
       setWorking(false);
     }
   }
 
+  /** 导入类的路：报告里一个号都没有时当没成。 */
+  async function importing(work: () => Promise<unknown>) {
+    await snapshot();
+    const why = importedNothing(await work());
+    if (why) throw new Error(why);
+    await finish.current();
+  }
+
+  async function startKiroSocial() {
+    await snapshot();
+    const started = await kiro.socialStart(oauthProvider, noteArg);
+    setPkceUrl(started.authorizeUrl);
+    setPkceId(started.sessionId);
+    setPkceListening(false);
+  }
+
+  async function completeKiroSocial() {
+    await kiro.socialComplete(pkceId ?? "", callback);
+    pkceRef.current = null;
+    await finish.current();
+  }
+
+  async function startPkce() {
+    await snapshot();
+    const started = await spec.prepareOauth!(noteArg);
+    setPkceUrl(started.authorizeUrl);
+    setPkceId(started.loginId ?? null);
+    setPkceListening(!!started.callbackListening);
+    await openUrl(started.authorizeUrl);
+  }
+
+  async function completePkce() {
+    await spec.api.importText(callback, noteArg);
+    pkceRef.current = null;
+    await finish.current();
+  }
+
+  async function startDeviceCode() {
+    await snapshot();
+    setWaitSecs(0);
+    setHandle(await spec.api.loginStart!(noteArg));
+  }
+
+  async function pasteFromClipboard() {
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text.trim()) setCallback(text.trim());
+      else toast.info("剪贴板是空的");
+    } catch (err) {
+      toast.error("读不到剪贴板", { detail: err });
+    }
+  }
+
   const code = handle?.userCode ?? "";
+  const locked = working || !!handle || !!pkceUrl;
+  const modes: Array<{ value: Mode; label: string }> = [
+    ...(canOauth ? [{ value: "oauth" as Mode, label: "授权登录" }] : []),
+    ...(canCli ? [{ value: "cli" as Mode, label: spec.cliTab }] : []),
+    { value: "paste" as Mode, label: "粘贴凭证" },
+    ...(spec.apiKeyHint && spec.api.addApiKey ? [{ value: "apikey" as Mode, label: "API Key" }] : []),
+  ];
+  const kiroSocial = spec.id === "kiro" && oauthProvider !== "builder-id";
+  const provider = spec.oauthProviders?.find((p) => p.id === oauthProvider);
+  const port = spec.callbackPort ?? 54545;
+  const waited = waitSecs > 0 ? <span className="faint tiny">已等 {waitSecs} 秒</span> : null;
+  const noteInput = reauth ? null : (
+    <input className="input" placeholder="备注，可不填" value={note} onChange={(e) => setNote(e.target.value)} />
+  );
+  const links = (url: string, lead = "没自动打开？") => (
+    <div className="dev-add-links">
+      <span className="faint tiny">{lead}</span>
+      <CopyButton value={url} label="复制授权链接" />
+    </div>
+  );
+
+  // 底部唯一的主键：这条路此刻该按的那一下。
+  let primary: ReactNode = null;
+  if (mode === "oauth" && !handle) {
+    if (kiroSocial) {
+      primary = pkceUrl ? (
+        <PrimaryKey busy={working} busyText="正在完成授权…" disabled={!callback.trim()} onClick={() => void go("授权没成功", completeKiroSocial)}>
+          完成授权
+        </PrimaryKey>
+      ) : (
+        <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startKiroSocial)}>
+          打开浏览器授权
+        </PrimaryKey>
+      );
+    } else if (spec.prepareOauth) {
+      primary =
+        pkceUrl && !pkceListening ? (
+          <PrimaryKey busy={working} busyText="正在完成授权…" disabled={!callback.trim()} onClick={() => void go("授权没成功", completePkce)}>
+            完成授权
+          </PrimaryKey>
+        ) : pkceUrl ? null : (
+          <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startPkce)}>
+            打开浏览器授权
+          </PrimaryKey>
+        );
+    } else if (spec.api.loginStart) {
+      primary = (
+        <PrimaryKey busy={working} busyText="正在启动授权…" icon="external" onClick={() => void go("没能打开授权页", startDeviceCode)}>
+          打开浏览器授权
+        </PrimaryKey>
+      );
+    }
+  }
+  if (mode === "cli" && spec.api.importLocal) {
+    const importLocal = spec.api.importLocal;
+    primary = (
+      <PrimaryKey
+        busy={working}
+        busyText="正在导入并同步用量…"
+        icon="download"
+        disabled={probe != null && !probe.present && !probe.also}
+        onClick={() => void go(`没能${spec.cliTab}导入`, () => importing(importLocal))}
+      >
+        导入
+      </PrimaryKey>
+    );
+  }
+  if (mode === "paste") {
+    primary = (
+      <PrimaryKey
+        busy={working}
+        busyText="正在校验导入…"
+        disabled={!paste.trim()}
+        onClick={() =>
+          void go("没导入成功", () => importing(() => spec.api.importText(paste, noteArg, spec.pasteBackends ? backend : undefined)))
+        }
+      >
+        导入
+      </PrimaryKey>
+    );
+  }
+  if (mode === "apikey" && spec.api.addApiKey) {
+    const addApiKey = spec.api.addApiKey;
+    primary = (
+      <PrimaryKey
+        busy={working}
+        busyText="正在校验…"
+        disabled={!apiKey.trim().startsWith("xai-")}
+        onClick={() =>
+          void go("没能添加这把 Key", async () => {
+            await snapshot();
+            await addApiKey(apiKey, noteArg);
+            await finish.current();
+          })
+        }
+      >
+        添加 API Key
+      </PrimaryKey>
+    );
+  }
+
+  let oauthBody: ReactNode = null;
+  if (spec.prepareOauth) {
+    // PKCE（Claude / Antigravity）：本机回调口在听就只等着；口被占了才露出「贴地址」。
+    oauthBody = !pkceUrl ? (
+      <div className="dev-add-sect">
+        <p className="muted dev-add-p">{spec.oauthHint}</p>
+        {noteInput}
+      </div>
+    ) : pkceListening ? (
+      <div className="dev-add-sect">
+        <p className="dev-add-wait">
+          <Spinner />
+          <span>{spec.waitingHint}</span>
+          {waited}
+        </p>
+        {links(pkceUrl)}
+      </div>
+    ) : (
+      <div className="dev-add-sect">
+        <p className="muted dev-add-p">
+          本机 {port} 端口被占着，没法自动收回调。浏览器跳到打不开的 localhost:{port} 之后，把地址栏整条复制过来。
+        </p>
+        <textarea
+          className="textarea mono"
+          rows={3}
+          placeholder={spec.callbackExample ?? "http://localhost:54545/callback?code=…&state=…"}
+          value={callback}
+          onChange={(e) => setCallback(e.target.value)}
+          spellCheck={false}
+        />
+        {links(pkceUrl)}
+      </div>
+    );
+  } else if (handle) {
+    // 设备码（Grok / Kiro Builder ID）：最显眼的是那串码。
+    oauthBody = (
+      <div className="dev-add-sect">
+        <p className="dev-add-wait">
+          <span className="muted">{spec.waitingHint}</span>
+          {waited}
+        </p>
+        <div className="dev-add-code-row">
+          <code className="mono selectable dev-add-code">{code}</code>
+          <CopyButton value={code} label="复制验证码" />
+        </div>
+        {links(handle.authorizeUrl)}
+      </div>
+    );
+  } else if (pkceUrl) {
+    // Kiro 社交登录：等 kiro:// 回调把浏览器带回 Nexus；没弹回来时把地址贴进来。
+    oauthBody = (
+      <div className="dev-add-sect">
+        <div className="dev-add-wait">
+          <Spinner />
+          <div>
+            <p className="dev-add-wait-t">正在等浏览器完成 {oauthProvider === "Github" ? "GitHub" : "Google"} 授权…</p>
+            <p className="faint tiny dev-add-p">浏览器问「要打开 Nexus 吗」时点「打开」，回到这里就完成了。</p>
+          </div>
+        </div>
+        <p className="muted tiny dev-add-p">没弹出来的话，把跳转后地址栏里的链接贴到下面。</p>
+        <textarea
+          className="textarea mono"
+          rows={2}
+          placeholder="kiro://kiro.kiroAgent/authenticate-success?code=…&state=…"
+          value={callback}
+          onChange={(e) => setCallback(e.target.value)}
+          spellCheck={false}
+        />
+        <div className="dev-add-links is-split">
+          {links(pkceUrl, "没自动打开浏览器？")}
+          <button type="button" className="btn btn-sm btn-quiet" onClick={() => void pasteFromClipboard()}>
+            <Icon name="copy" size={12} />
+            从剪贴板粘贴
+          </button>
+        </div>
+      </div>
+    );
+  } else {
+    oauthBody = (
+      <div className="dev-add-sect">
+        {spec.oauthProviders ? (
+          <div className="dev-add-field">
+            <span className="dev-add-k">授权渠道</span>
+            <Segmented<string>
+              size="sm"
+              value={oauthProvider}
+              items={spec.oauthProviders.map((p) => ({ value: p.id, label: p.label, disabled: working }))}
+              onChange={setOauthProvider}
+              label="授权渠道"
+            />
+            {provider?.desc ? <span className="faint tiny">{provider.desc}</span> : null}
+          </div>
+        ) : null}
+        <p className="muted dev-add-p">{spec.oauthHint}</p>
+        {noteInput}
+      </div>
+    );
+  }
 
   return (
     <Modal
+      className="dev-add-modal"
       title={reauth ? `重新授权 ${spec.title} 账号` : `添加 ${spec.title} 账号`}
-      subtitle={spec.addSubtitle}
+      subtitle={reauth ? "用同一个账号再登录一次，新凭证会合并到原来那个号上。" : spec.addSubtitle}
       onClose={onClose}
       footer={
         <>
           <button type="button" className="btn" onClick={onClose}>
             {handle || pkceUrl ? "关闭" : "取消"}
           </button>
-          {mode === "oauth" && !handle && spec.id === "kiro" && oauthProvider !== "builder-id" ? (
-            pkceUrl ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={working || !callback.trim()}
-                onClick={() =>
-                  void go(async () => {
-                    await kiro.socialComplete(pkceId ?? "", callback);
-                    pkceRef.current = null;
-                    await onAdded();
-                  })
-                }
-              >
-                {working ? <Spinner /> : null}
-                {working ? "正在完成授权…" : "完成授权"}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={working}
-                onClick={() =>
-                  void go(async () => {
-                    const started = await kiro.socialStart(oauthProvider, note.trim() || undefined);
-                    setPkceUrl(started.authorizeUrl);
-                    setPkceId(started.sessionId);
-                    setPkceListening(false);
-                  })
-                }
-              >
-                {working ? <Spinner /> : <Icon name="external" size={13} />}
-                {working ? "正在启动授权…" : "打开浏览器授权"}
-              </button>
-            )
-          ) : null}
-          {mode === "oauth" && !handle && spec.prepareOauth ? (
-            pkceUrl && !pkceListening ? (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={working || !callback.trim()}
-                onClick={() =>
-                  void go(async () => {
-                    await spec.api.importText(callback, note.trim() || undefined);
-                    pkceRef.current = null;
-                    await onAdded();
-                  })
-                }
-              >
-                {working ? <Spinner /> : null}
-                {working ? "正在完成授权…" : "完成授权"}
-              </button>
-            ) : pkceUrl ? null : (
-              <button
-                type="button"
-                className="btn btn-primary"
-                disabled={working}
-                onClick={() =>
-                  void go(async () => {
-                    const started = await spec.prepareOauth!(note.trim() || undefined);
-                    setPkceUrl(started.authorizeUrl);
-                    setPkceId(started.loginId ?? null);
-                    setPkceListening(!!started.callbackListening);
-                    await openUrl(started.authorizeUrl);
-                  })
-                }
-              >
-                {working ? <Spinner /> : <Icon name="external" size={13} />}
-                {working ? "正在启动授权…" : "打开浏览器授权"}
-              </button>
-            )
-          ) : null}
-          {mode === "oauth" && !handle && !spec.prepareOauth && (spec.id !== "kiro" || oauthProvider === "builder-id") && spec.api.loginStart ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={working}
-              onClick={() => void go(async () => setHandle(await spec.api.loginStart!(note.trim() || undefined)))}
-            >
-              {working ? <Spinner /> : <Icon name="external" size={13} />}
-              {working ? "正在启动授权…" : "打开浏览器授权"}
-            </button>
-          ) : null}
-          {mode === "cli" && spec.api.importLocal ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={working || (probe != null && !probe.present && !probe.also)}
-              onClick={() =>
-                void go(async () => {
-                  await spec.api.importLocal!();
-                  await onAdded();
-                })
-              }
-            >
-              {working ? <Spinner /> : <Icon name="download" size={13} />}
-              {working ? "正在导入并同步用量…" : "导入"}
-            </button>
-          ) : null}
-          {mode === "paste" ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={working || !paste.trim()}
-              onClick={() =>
-                void go(async () => {
-                  await spec.api.importText(paste, note.trim() || undefined, spec.pasteBackends ? backend : undefined);
-                  await onAdded();
-                })
-              }
-            >
-              {working ? <Spinner /> : null}
-              {working ? "正在校验导入…" : "导入"}
-            </button>
-          ) : null}
-          {mode === "apikey" && spec.api.addApiKey ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={working || !apiKey.trim().startsWith("xai-")}
-              onClick={() =>
-                void go(async () => {
-                  await spec.api.addApiKey!(apiKey, note.trim() || undefined);
-                  await onAdded();
-                })
-              }
-            >
-              {working ? <Spinner /> : null}
-              {working ? "正在校验…" : "添加 API Key"}
-            </button>
-          ) : null}
+          {primary}
         </>
       }
     >
-      <div className="stack" style={{ gap: 12 }}>
-        <div className="gwset-options" role="radiogroup" aria-label="添加方式">
-          {(
-            [
-              ...(canOauth ? [["oauth", "授权登录"] as [Mode, string]] : []),
-              ...(canCli ? [["cli", spec.cliTab] as [Mode, string]] : []),
-              ["paste", "粘贴凭证"],
-              ...(spec.apiKeyHint && spec.api.addApiKey ? [["apikey", "API Key"] as [Mode, string]] : []),
-            ] as Array<[Mode, string]>
-          ).map(([id, label]) => (
-            <button
-              key={id}
-              type="button"
-              role="radio"
-              aria-checked={mode === id}
-              className={`gwset-option${mode === id ? " is-active" : ""}`}
-              disabled={working || !!handle || !!pkceUrl}
-              onClick={() => setMode(id)}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <ErrorNote error={error} />
-
-        {mode === "oauth" && spec.prepareOauth ? (
-          <div className="stack" style={{ gap: 10 }}>
-            {!pkceUrl ? (
-              <p className="muted" style={{ margin: 0 }}>
-                {spec.oauthHint}
-              </p>
-            ) : null}
-            {pkceUrl ? (
-              pkceListening ? (
-                <>
-                  <div className="row" style={{ gap: 8, alignItems: "center" }}>
-                    <Spinner />
-                    <p className="muted" style={{ margin: 0 }}>
-                      {spec.waitingHint}
-                      {waitSecs > 0 ? <span className="faint tiny">（已等待 {waitSecs} 秒）</span> : null}
-                    </p>
-                  </div>
-                  <div className="row" style={{ gap: 6 }}>
-                    <span className="faint tiny">没自动打开？</span>
-                    <CopyButton value={pkceUrl} label="复制授权链接" />
-                  </div>
-                </>
-              ) : (
-              <>
-                <p className="muted" style={{ margin: 0 }}>
-                  本机 {spec.callbackPort ?? 54545} 端口被占着，没法自动收回调。浏览器跳到打不开的 localhost:
-                  {spec.callbackPort ?? 54545} 之后，把地址栏整条复制过来。
-                </p>
-                <textarea
-                  className="textarea mono"
-                  rows={3}
-                  placeholder={spec.callbackExample ?? "http://localhost:54545/callback?code=…&state=…"}
-                  value={callback}
-                  onChange={(e) => setCallback(e.target.value)}
-                  spellCheck={false}
-                />
-                <div className="row" style={{ gap: 6 }}>
-                  <span className="faint tiny">没自动打开？</span>
-                  <CopyButton value={pkceUrl} label="复制授权链接" />
-                </div>
-              </>
-              )
-            ) : null}
-            {pkceUrl ? null : (
-              <input className="input" placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
-            )}
-          </div>
-        ) : mode === "oauth" ? (
-          handle ? (
-            <div className="stack" style={{ gap: 12 }}>
-              <p className="muted" style={{ margin: 0 }}>
-                {spec.waitingHint}
-                {waitSecs > 0 ? <span className="faint tiny">（已等待 {waitSecs} 秒）</span> : null}
-              </p>
-              <div className="row" style={{ gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-                <code className="mono selectable" style={{ fontSize: 22, letterSpacing: "0.18em", fontWeight: 600 }}>
-                  {code}
-                </code>
-                <CopyButton value={code} label="复制验证码" />
-              </div>
-              <div className="row" style={{ gap: 6 }}>
-                <span className="faint tiny">没自动打开？</span>
-                <CopyButton value={handle.authorizeUrl} label="复制授权链接" />
-              </div>
-            </div>
-          ) : pkceUrl ? (
-            <div className="stack" style={{ gap: 12 }}>
-              <div className="row" style={{ gap: 10, alignItems: "center" }}>
-                <Spinner />
-                <div>
-                  <p style={{ margin: 0, fontWeight: 550, fontSize: 13 }}>
-                    正在等待浏览器完成 {oauthProvider === "Github" ? "GitHub" : "Google"} 授权…
-                  </p>
-                  <p className="faint tiny" style={{ margin: "2px 0 0" }}>
-                    浏览器问「要打开 Nexus 吗」时点「打开」，回到这里就完成了。
-                  </p>
-                </div>
-              </div>
-              <div
-                style={{
-                  padding: "9px 12px",
-                  background: "var(--color-canvas)",
-                  border: "1px solid var(--color-line)",
-                  borderRadius: 6,
-                }}
-              >
-                <p className="muted tiny" style={{ margin: 0, lineHeight: 1.5 }}>
-                  没弹出来的话，把跳转后地址栏里的链接贴到下面。
-                </p>
-              </div>
-              <textarea
-                className="textarea mono"
-                rows={2}
-                placeholder="kiro://kiro.kiroAgent/authenticate-success?code=…&state=…"
-                value={callback}
-                onChange={(e) => setCallback(e.target.value)}
-                spellCheck={false}
-              />
-              <div className="row" style={{ gap: 10, alignItems: "center", justifyContent: "space-between" }}>
-                <div className="row" style={{ gap: 6 }}>
-                  <span className="faint tiny">没自动打开浏览器？</span>
-                  <CopyButton value={pkceUrl} label="复制授权链接" />
-                </div>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={async () => {
-                    try {
-                      const text = await navigator.clipboard.readText();
-                      if (text) setCallback(text.trim());
-                    } catch {}
-                  }}
-                >
-                  <Icon name="copy" size={12} />
-                  从剪贴板粘贴
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="stack" style={{ gap: 10 }}>
-              {spec.oauthProviders ? (
-                <div className="stack" style={{ gap: 6 }}>
-                  <label className="muted tiny" style={{ fontWeight: 500 }}>
-                    授权渠道
-                  </label>
-                  <div className="gwset-options" role="radiogroup" aria-label="授权渠道">
-                    {spec.oauthProviders.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={oauthProvider === p.id}
-                        className={`gwset-option${oauthProvider === p.id ? " is-active" : ""}`}
-                        disabled={working}
-                        onClick={() => setOauthProvider(p.id)}
-                      >
-                        {p.label}
-                      </button>
-                    ))}
-                  </div>
-                  {spec.oauthProviders.find((p) => p.id === oauthProvider)?.desc ? (
-                    <span className="faint tiny">
-                      {spec.oauthProviders.find((p) => p.id === oauthProvider)?.desc}
-                    </span>
-                  ) : null}
-                </div>
-              ) : null}
-              <p className="muted" style={{ margin: 0 }}>
-                {spec.oauthHint}
-              </p>
-              <input className="input" placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
-            </div>
-          )
+      <div className="dev-add-body">
+        {modes.length > 1 ? (
+          <Segmented<Mode>
+            value={mode}
+            items={modes.map((m) => ({ ...m, disabled: locked && m.value !== mode }))}
+            onChange={setMode}
+            label="添加方式"
+          />
         ) : null}
 
+        {mode === "oauth" ? oauthBody : null}
+
         {mode === "cli" ? (
-          <div className="stack" style={{ gap: 10 }}>
-            <p className="muted" style={{ margin: 0 }}>
-              {spec.cliHint}
-            </p>
+          <div className="dev-add-sect">
+            <p className="muted dev-add-p">{spec.cliHint}</p>
             {probe ? (
               probe.present ? (
                 <Banner tone="ok" title="找到本机的凭证了，可以直接导入。" hint={probe.path} />
               ) : probe.also ? (
-                <Banner
-                  tone="warn"
-                  title="凭证文件不在，导入时会再读钥匙串。"
-                  hint={`${probe.path}；${probe.also}`}
-                />
+                <Banner tone="warn" title="凭证文件不在，导入时会再读钥匙串。" hint={`${probe.path}；${probe.also}`} />
               ) : (
                 <Banner
                   tone="warn"
                   title="这台电脑上没找到凭证文件。"
-                  hint={`先装官方客户端并登录一次，或者改用「粘贴」。找的位置：${probe.path}`}
+                  hint={`先装官方客户端并登录一次，或者改用「粘贴凭证」。找的位置：${probe.path}`}
                 />
               )
             ) : null}
@@ -1575,23 +977,15 @@ export function AddModal({
         ) : null}
 
         {mode === "paste" ? (
-          <div className="stack" style={{ gap: 10 }}>
+          <div className="dev-add-sect">
             {spec.pasteBackends ? (
-              <div className="gwset-options" role="radiogroup" aria-label={`${spec.title} 版本`}>
-                {spec.pasteBackends.map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={backend === b.id}
-                    className={`gwset-option${backend === b.id ? " is-active" : ""}`}
-                    disabled={working}
-                    onClick={() => setBackend(b.id)}
-                  >
-                    {b.label}
-                  </button>
-                ))}
-              </div>
+              <Segmented<string>
+                size="sm"
+                value={backend}
+                items={spec.pasteBackends.map((b) => ({ value: b.id, label: b.label, disabled: working }))}
+                onChange={setBackend}
+                label={`${spec.title} 版本`}
+              />
             ) : null}
             <textarea
               className="textarea mono"
@@ -1601,15 +995,13 @@ export function AddModal({
               onChange={(e) => setPaste(e.target.value)}
               spellCheck={false}
             />
-            <input className="input" placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
+            {noteInput}
           </div>
         ) : null}
 
         {mode === "apikey" ? (
-          <div className="stack" style={{ gap: 10 }}>
-            <p className="muted" style={{ margin: 0 }}>
-              {spec.apiKeyHint}
-            </p>
+          <div className="dev-add-sect">
+            <p className="muted dev-add-p">{spec.apiKeyHint}</p>
             <input
               className="input mono"
               type="password"
@@ -1619,10 +1011,48 @@ export function AddModal({
               spellCheck={false}
               autoComplete="off"
             />
-            <input className="input" placeholder="备注（可选）" value={note} onChange={(e) => setNote(e.target.value)} />
+            {noteInput}
           </div>
         ) : null}
+
+        {reauth ? null : (
+          <ChannelPickRow
+            status={status}
+            platform={spec.id}
+            platformLabel={spec.title}
+            value={pick}
+            disabled={working}
+            onChange={(next) => {
+              setPick(next);
+              saveAutoPlace(next.on);
+            }}
+          />
+        )}
       </div>
     </Modal>
+  );
+}
+
+/** 弹窗底部唯一的那枚主键。忙着的时候换成转圈和一句「正在……」。 */
+function PrimaryKey({
+  busy,
+  busyText,
+  icon,
+  disabled,
+  onClick,
+  children,
+}: {
+  busy: boolean;
+  busyText: string;
+  icon?: string;
+  disabled?: boolean;
+  onClick: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <button type="button" className="btn btn-primary" disabled={busy || disabled} onClick={onClick}>
+      {busy ? <Spinner /> : icon ? <Icon name={icon} size={13} /> : null}
+      {busy ? busyText : children}
+    </button>
   );
 }

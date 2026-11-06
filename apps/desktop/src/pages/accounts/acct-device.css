@@ -1,0 +1,139 @@
+/*
+ * 账号页 · 设备类平台（Grok Build / Kiro / ZCode / Qoder / Claude / Antigravity）：列表、抽屉和添加弹窗的小件。
+ *
+ * 页面样式比全局样式先加载，所以改老类时挂在页面根 `.acct-dev` 下面提高特异度；抽屉和弹窗挂在 body 上，
+ * 够不着页面根，抽屉用 `.drawer .xxx`，弹窗用它自己的 `.dev-add-modal`。抽屉的分区、通道、用量条、页脚
+ * 是 `acct-chatgpt-provider.css` 里那一套（`cgp-`），这里只放设备平台多出来的。
+ * 颜色只留给状态和数据：这里只往下收，不往上加。
+ */
+
+/* ── 卡片 ───────────────────────────────────────────────────────────────── */
+
+/* Antigravity 的「Gemini 4 Argon」分组标题原来是紫的：那是装饰，不是状态，回到和别的分组一样。 */
+.acct-dev .qc-group-title.is-argon,
+.acct-dev .qc-argon-star {
+  color: inherit;
+}
+
+/* ── 抽屉 ───────────────────────────────────────────────────────────────── */
+
+/* Antigravity 这个号能用的模型：一排等宽的中性小标。只是列出来，不能点，所以不给悬停态。 */
+.drawer .dd-models {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.drawer .dd-model {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 7px;
+  overflow: hidden;
+  border: 1px solid var(--line-soft);
+  border-radius: 7px;
+  color: var(--color-ink-2);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 键值行尾的控件（Grok 生图 / 生视频那枚开关、「改回自动」）：行里 4px 的间距是给复制键的，
+   开关贴着字读着像值的一部分，再让开一点。 */
+.drawer .cgp-sect .kv-v > .switch,
+.drawer .cgp-sect .kv-v > .btn {
+  margin-left: 8px;
+}
+
+/* ── 添加弹窗 ───────────────────────────────────────────────────────────── */
+
+.dev-add-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+/* 分段控件按内容取宽，不撑满一行。 */
+.dev-add-body > .seg,
+.dev-add-sect > .seg,
+.dev-add-field > .seg {
+  align-self: flex-start;
+}
+
+/* 一条路的内容：一句说明、输入框、几枚复制键，同一条左边线，不套框。 */
+.dev-add-sect {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.dev-add-p {
+  margin: 0;
+}
+
+.dev-add-field {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.dev-add-k {
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+/* 等浏览器那一行：转圈 + 一句话 + 弱字的「已等 N 秒」。 */
+.dev-add-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+}
+
+.dev-add-wait-t {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.dev-add-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+/* 设备码：这一屏唯一要人照着敲的东西，字大、等宽、拉开字距。 */
+.dev-add-code {
+  color: var(--color-ink);
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+}
+
+.dev-add-links {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.dev-add-links.is-split {
+  justify-content: space-between;
+}
+
+/* 地址、凭证这类输入框用等宽字。全局 `.input` / `.textarea` 的 `font: inherit` 排在 `.mono` 后面，
+   会把它盖掉，所以挂在弹窗自己的类下面再说一次。 */
+.dev-add-modal .input.mono,
+.dev-add-modal .textarea.mono {
+  font-family: var(--font-mono);
+}

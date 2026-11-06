@@ -12,6 +12,8 @@ import {
   persistSavedViews,
   saveSpec,
   upsertView,
+  viewIdOf,
+  viewNameProblem,
 } from "./views";
 
 let seq = 0;
@@ -97,6 +99,27 @@ describe("view matching", () => {
     const a = upsertView([], "主力", { ...DEFAULT_VIEW, plan: "pro" });
     const b = upsertView(a, "主力", { ...DEFAULT_VIEW, plan: "ultra" });
     expect(b.map((v) => v.spec.plan)).toEqual(["ultra"]);
+  });
+});
+
+describe("naming a view", () => {
+  const saved = upsertView([], "Pro 号", { ...DEFAULT_VIEW, plan: "pro" });
+
+  it("says nothing while the name is still empty — the disabled button is enough", () => {
+    expect(viewNameProblem("", saved)).toBeNull();
+    expect(viewNameProblem("   ", saved)).toBeNull();
+  });
+
+  it("refuses builtin names and names that collide with a saved view", () => {
+    expect(viewNameProblem("付费可用", saved)).toContain("内建视图");
+    expect(viewNameProblem("Pro 号", saved)).toContain("已经有叫「Pro 号」");
+    // 只差大小写 / 空格：id 会撞在一起，也算重名。
+    expect(viewIdOf(" pro  号 ")).toBe(viewIdOf("Pro 号"));
+    expect(viewNameProblem("pro 号", saved)).toContain("已经有叫「Pro 号」");
+  });
+
+  it("accepts a fresh name", () => {
+    expect(viewNameProblem("掉登录的 Ultra", saved)).toBeNull();
   });
 });
 

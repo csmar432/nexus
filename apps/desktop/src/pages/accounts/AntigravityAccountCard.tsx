@@ -1,140 +1,70 @@
 /**
- * Antigravity 账号卡。和 ChatGPT 同一副骨架：Gemini / Claude 各一行已用比例。
- * 没有查到的窗口不补一条 100%。
+ * Antigravity 账号卡。用量按模型族分组（Gemini / Claude & GPT / Gemini 4 Argon），每组 5 小时、7 天各一行；
+ * 没查到的窗口不补一条 100%。卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`。
+ *
+ * 切号到本机 Antigravity 客户端、启停、备注、删除都在抽屉里；卡上只说「客户端在用」，只留刷新和授权。
  */
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { timeAgo } from "../../ui/format";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { Icon, Spinner } from "../../ui/primitives";
-import { GatewayCard } from "./GatewayCard";
-import {
-  antigravityQuotaRows,
-  formatTierLabel,
-  hasArgon4Access,
-  planClassName,
-} from "./antigravity";
+import { DeviceCard, type DeviceCardBase } from "./DeviceListParts";
+import { antigravityQuotaRows, formatTierLabel, hasArgon4Access, planClassName } from "./antigravity";
 
 export function AntigravityAccountCard({
-  account: a,
   prefix,
-  lane,
   isClientActive,
-  switchingClient,
-  refreshing,
-  onSwitchClient,
-  onRelogin,
-  onRefresh,
-  onOpen,
-}: {
-  account: DeviceAccount;
+  // 网关页的号池还按老样子传这几样；这些动作都挪进了抽屉，卡上不再用。
+  disabled: _disabled,
+  switchingClient: _switchingClient,
+  onToggle: _onToggle,
+  onUse: _onUse,
+  onSwitchClient: _onSwitchClient,
+  onRemove: _onRemove,
+  onNote: _onNote,
+  ...base
+}: DeviceCardBase & {
   prefix: string;
-  lane: GatewayCandidate | null;
-  disabled: boolean;
+  /** 本机 Antigravity 客户端此刻登着的就是这个号。 */
   isClientActive?: boolean;
+  disabled?: boolean;
   switchingClient?: boolean;
-  refreshing?: boolean;
-  onToggle: (on: boolean) => void;
+  onToggle?: (on: boolean) => void;
   onUse?: () => void;
   onSwitchClient?: () => void;
-  onRelogin: () => void;
-  onRemove: () => void;
-  onRefresh?: () => void;
+  onRemove?: () => void;
   onNote?: (note: string | null) => void;
-  onOpen?: () => void;
 }) {
-  const needsLogin = a.status !== "active";
-  const title = a.label || a.email || (prefix && !a.accountRef.includes("@") ? `${prefix}…${a.accountRef.slice(-6)}` : a.accountRef);
+  const a = base.account;
+  const title =
+    a.label || a.email || (prefix && !a.accountRef.includes("@") ? `${prefix}…${a.accountRef.slice(-6)}` : a.accountRef);
   const usage = a.antigravityUsage;
-  const forbidden = usage?.lastStatus === "forbidden";
   const rawPlan = usage?.tierName || a.tier || a.planType;
-  const plan = rawPlan ? formatTierLabel(rawPlan) : null;
-  const planClass = planClassName(rawPlan);
   const rows = antigravityQuotaRows(usage);
-  const hasArgon = hasArgon4Access(usage);
+  const worst = rows.length ? Math.max(...rows.map((r) => r.percent ?? 0)) : null;
+  // 自己的 GCP 项目才值得写出来；默认那个 aicode-consumer 人人都一样。
+  const customProject = a.projectId && !a.projectId.includes("aicode-consumer") ? a.projectId : null;
 
-  const emptyState = needsLogin
-    ? { title: "需重新授权", tone: "warn" as const }
-    : forbidden
-      ? { title: "账号被拒绝", hint: "上游不再接受这个号", tone: "bad" as const }
-      : { title: "尚未同步用量" };
-
-  const isCustomProject = Boolean(
-    a.projectId && !a.projectId.includes("aicode-consumer")
-  );
-  const footSpend = (
-    <span className="qf-meta">
-      {isCustomProject ? <span className="mono">{a.projectId}</span> : null}
-      {isCustomProject && a.createdAt ? <i className="qf-sep">·</i> : null}
-      {a.createdAt ? <span className="qf-stamp">{timeAgo(a.createdAt)}添加</span> : null}
+  // 头上至多一枚：客户端在用比 Argon 4 更要紧（切号前要知道动的是不是 IDE 正在用的那个号）。
+  const tag = isClientActive ? (
+    <span className="pill pill-quiet" title="本机 Antigravity 客户端此刻登着这个号">
+      客户端在用
     </span>
-  );
-
-  const headerBadges = hasArgon ? (
-    <span className="pill pill-argon" title="账号支持 Gemini 4 Argon 前沿旗舰模型">
-      ✦ Argon 4
-    </span>
-  ) : null;
-
-  const channelPill = isClientActive ? (
-    <span
-      className="pill pill-client-active tiny"
-      title="本机反重力客户端当前正在登录此账号"
-    >
-      <i className="status-dot is-long_lived" style={{ width: 6, height: 6 }} />
-      反重力当前登录
+  ) : hasArgon4Access(usage) ? (
+    <span className="pill pill-quiet" title="这个号能用 Gemini 4 Argon">
+      Argon 4
     </span>
   ) : undefined;
 
-  const extraActions = onSwitchClient && !needsLogin ? (
-    <button
-      type="button"
-      className={`ibtn ibtn-switch-client${isClientActive ? " is-active" : ""}`}
-      disabled={switchingClient}
-      onClick={(e) => {
-        e.stopPropagation();
-        onSwitchClient();
-      }}
-      title={
-        isClientActive
-          ? "反重力客户端当前正在登录此账号"
-          : "一键切号登录到反重力客户端"
-      }
-      aria-label="切号到反重力客户端"
-    >
-      {switchingClient ? (
-        <Spinner />
-      ) : (
-        <Icon
-          name={isClientActive ? "check" : "switcher"}
-          size={13}
-          style={isClientActive ? { color: "var(--ok)" } : undefined}
-        />
-      )}
-    </button>
-  ) : null;
-
   return (
-    <GatewayCard
-      logo={<VendorLogo vendor="google" size={14} />}
+    <DeviceCard
+      {...base}
       title={title}
-      plan={plan}
-      planClass={planClass}
-      badges={headerBadges}
-      channelPill={channelPill}
-      current={lane?.state.kind === "current"}
-      dimmed={needsLogin || forbidden || a.status === "dead" || !a.enabled}
-      tone={needsLogin || forbidden || a.status === "dead" ? "bad" : !a.enabled ? "none" : rows.some((r) => (r.percent ?? 0) >= 90) ? "bad" : rows.some((r) => (r.percent ?? 0) >= 70) ? "warn" : rows.length ? "ok" : "none"}
+      logo={<VendorLogo vendor="google" size={14} />}
+      plan={rawPlan ? formatTierLabel(rawPlan) : null}
+      planClass={planClassName(rawPlan)}
+      tag={tag}
       rows={rows}
-      emptyState={rows.length === 0 ? emptyState : undefined}
-      spend={footSpend}
-      stamp={usage?.checkedAt ? `${timeAgo(usage.checkedAt)}更新` : null}
-      problem={needsLogin ? a.lastError : forbidden ? "上游拒绝了这个账号" : null}
-      needsLogin={needsLogin}
-      refreshing={refreshing}
-      extraActions={extraActions}
-      onOpen={onOpen}
-      onRefresh={onRefresh}
-      onRelogin={onRelogin}
+      worst={worst}
+      meta={customProject ? <span className="mono">{customProject}</span> : undefined}
+      checkedAt={usage?.checkedAt}
     />
   );
 }

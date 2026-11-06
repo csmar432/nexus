@@ -1,8 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { ChatGptAccount, GatewayCandidate } from "../../ipc/types";
 import {
+  chatgptAttentionDot,
+  chatgptBucket,
   chatgptGatewayMembership,
   chatgptHasCredits,
+  chatgptMatches,
+  chatgptPlanGroup,
+  compareChatGptPlan,
   chatgptLimitShort,
   chatgptOrgLabel,
   chatgptPlanLabel,
@@ -109,7 +114,8 @@ function account(overrides: Partial<ChatGptAccount> = {}): ChatGptAccount {
 
 describe("chatgptProblem / membership / tone", () => {
   it("names the states a card should surface", () => {
-    expect(chatgptProblem(account({ status: "dead" }))).toEqual({ label: "已停用", tone: "bad" });
+    // 「已停用」留给用户自己按的开关；上游作废的凭证叫「已失效」。
+    expect(chatgptProblem(account({ status: "dead" }))).toEqual({ label: "已失效", tone: "bad" });
     expect(chatgptProblem(account({ hasRefresh: false }))).toEqual({ label: "需要重新授权", tone: "warn" });
     expect(
       chatgptProblem(
@@ -147,6 +153,19 @@ describe("chatgptProblem / membership / tone", () => {
           usage: {
             primary: { usedPercent: 20, resetAtMs: 1, windowMinutes: 300 },
             secondary: { usedPercent: 92, resetAtMs: 2, windowMinutes: 10080 },
+            planType: "plus",
+            checkedAt: "t",
+            source: "wham/usage",
+          },
+        }),
+      ),
+    ).toBe("warn");
+    expect(
+      chatgptRailTone(
+        account({
+          usage: {
+            primary: { usedPercent: 100, resetAtMs: 1, windowMinutes: 300 },
+            secondary: { usedPercent: 40, resetAtMs: 2, windowMinutes: 10080 },
             planType: "plus",
             checkedAt: "t",
             source: "wham/usage",
@@ -194,7 +213,47 @@ describe("chatgptProblem / membership / tone", () => {
       ],
     });
     expect(rows.map((r) => r.label)).toEqual(["Codex 5 小时", "Codex 7 天", "Spark 5 小时", "Spark 7 天"]);
+    // 抽屉按组领标题，行上只写窗口长度。
+    expect(rows.map((r) => r.span)).toEqual(["5 小时", "7 天", "5 小时", "7 天"]);
+    expect(rows.map((r) => r.group)).toEqual(["Codex", "Codex", "GPT-5.3-Codex-Spark", "GPT-5.3-Codex-Spark"]);
     expect(rows[2]?.percent).toBe(100);
+  });
+});
+
+describe("toolbar buckets / search / plan filter", () => {
+  it("splits every account into exactly one bucket, paused first", () => {
+    expect(chatgptBucket(account())).toBe("ok");
+    expect(chatgptBucket(account({ hasRefresh: false }))).toBe("attention");
+    expect(chatgptBucket(account({ status: "dead" }))).toBe("attention");
+    expect(chatgptBucket(account({ status: "needs_login" }))).toBe("attention");
+    // 暂停的号不管好坏都算「已暂停」：网关反正不碰它，「需要处理」只数网关想用却用不上的。
+    expect(chatgptBucket(account({ enabled: false }))).toBe("paused");
+    expect(chatgptBucket(account({ enabled: false, status: "dead" }))).toBe("paused");
+  });
+
+  it("paints 需要处理 red only when nothing in it can be re-authorised", () => {
+    expect(chatgptAttentionDot([{ status: "dead" }, { status: "dead" }])).toBe("dead");
+    expect(chatgptAttentionDot([{ status: "dead" }, { status: "needs_login" }])).toBe("logged_out");
+    expect(chatgptAttentionDot([{ status: "active" }])).toBe("logged_out");
+  });
+
+  it("searches the shown label, the note and the workspace name", () => {
+    const a = account({ email: "Alice@Example.com", note: "团队共用", organizationTitle: "Acme Labs" });
+    expect(chatgptMatches(a, "")).toBe(true);
+    expect(chatgptMatches(a, "  alice ")).toBe(true);
+    expect(chatgptMatches(a, "共用")).toBe(true);
+    expect(chatgptMatches(a, "acme")).toBe(true);
+    expect(chatgptMatches(a, "bob")).toBe(false);
+    // 没邮箱的号卡上写的是 `chatgpt…尾号`，搜这个也得找得到；个人号按「个人账户」也能搜。
+    expect(chatgptMatches(account({ email: null, accountRef: "acct_0123456789" }), "456789")).toBe(true);
+    expect(chatgptMatches(account({ organizationTitle: "Personal" }), "个人")).toBe(true);
+  });
+
+  it("groups plans by the badge word and orders the dropdown pricey-first", () => {
+    expect(chatgptPlanGroup(account({ planType: "plus" }))).toBe("Plus");
+    expect(chatgptPlanGroup(account({ planType: "chatgptproplan" }))).toBe("Pro");
+    expect(chatgptPlanGroup(account({ planType: null }))).toBe("未知");
+    expect(["未知", "Plus", "Zeta", "Pro", "Free", "Team"].sort(compareChatGptPlan)).toEqual(["Pro", "Team", "Plus", "Free", "Zeta", "未知"]);
   });
 });
 
@@ -207,7 +266,7 @@ describe("identity helpers", () => {
     expect(chatgptLimitShort("GPT Reserve")).toBe("Reserve");
     expect(chatgptHasCredits({ hasCredits: false, unlimited: false, overageLimitReached: false, balance: "0", resetAvailable: 0 })).toBe(false);
     expect(chatgptHasCredits({ hasCredits: true, unlimited: false, overageLimitReached: false, balance: "12", resetAvailable: 1 })).toBe(true);
-    expect(chatgptTrafficText({ requests: 1600, tokens: 12_000_000, errors: 2, days: 90 })).toBe("1.6K 次 · 12M token");
+    expect(chatgptTrafficText({ requests: 1600, tokens: 12_000_000, errors: 2, days: 90 })).toBe("1.6K 次 · 12M Tokens");
     expect(chatgptTrafficText({ requests: 0, tokens: 0, errors: 0, days: 90 })).toBeNull();
   });
 });

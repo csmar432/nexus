@@ -20,15 +20,15 @@ import {
   togglePlanStep,
 } from "../../accounts/provision";
 import type { Account, ProvisionPlan, ProvisionReport, ProvisionStepReport } from "../../ipc/types";
-import { maskEmail } from "../../ui/format";
 import { Icon, Modal, Spinner } from "../../ui/primitives";
+import { shownEmail, useEmailMask } from "../../ui/privacy";
+import "./acct-cursor.css";
 
 export function ProvisionModal({
   accounts,
   initial,
   running,
   reports,
-  masked,
   onClose,
   onStart,
 }: {
@@ -38,10 +38,10 @@ export function ProvisionModal({
   running: boolean;
   /** 已经跑完的那几个号，按完成顺序（后端逐个推事件）。 */
   reports: ProvisionReport[];
-  masked: boolean;
   onClose: () => void;
   onStart: (plan: ProvisionPlan) => void;
 }) {
+  const [masked] = useEmailMask();
   const [plan, setPlan] = useState<ProvisionPlan>(initial);
   const targets = useMemo(() => estimateTargets(accounts), [accounts]);
   const started = running || reports.length > 0;
@@ -50,11 +50,12 @@ export function ProvisionModal({
   return (
     <Modal
       compact
+      className="cur-modal"
       title={`自动配置 ${accounts.length} 个账号`}
       subtitle={
         started
           ? "按顺序来：铸 Key 打头当保命绳。关掉弹窗不会停下，但看不到剩下的进度。"
-          : "按顺序挨着做，一个号出事不影响其余。已经配好的那几步会自己跳过。"
+          : "一个号出事不影响其余，已经配好的步骤会自己跳过。"
       }
       onClose={onClose}
       footer={
@@ -92,7 +93,10 @@ export function ProvisionModal({
                   className={`choice${on ? " is-on" : ""}`}
                   onClick={() => setPlan(togglePlanStep(plan, step.id))}
                 >
-                  <span className="choice-dot" aria-hidden />
+                  {/* 多选：勾选框里画一个勾，别和复制弹窗那种单选圆点长一个样子。 */}
+                  <span className="choice-dot" aria-hidden>
+                    {on ? <Icon name="check" size={10} /> : null}
+                  </span>
                   <span className="choice-copy">
                     <span className="choice-title">
                       {step.label}
@@ -121,7 +125,7 @@ export function ProvisionModal({
           <div className="stack" style={{ gap: 2 }}>
             {reports.map((r) => (
               <div key={r.id} className="prov-row">
-                <span className="prov-email mono">{masked ? maskEmail(r.email) : r.email}</span>
+                <span className="prov-email mono">{shownEmail(r.email, masked)}</span>
                 <span className="prov-steps">
                   {r.steps.map((s) => (
                     <StepPill key={s.step} report={s} />

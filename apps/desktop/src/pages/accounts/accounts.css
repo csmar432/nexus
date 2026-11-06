@@ -1,0 +1,357 @@
+/*
+ * 账号页共用的几样新东西：工具栏、小浮层、卡片末行的通道小标、添加弹窗里的「同时放入通道」。
+ *
+ * 这里只放**新类名**。老类（`.acct`、`.plan`、`.use-chip` 的配色）要改就改 styles.css 里它们的定义，
+ * `.pill-*` 在 framework.css 的 `.pill` 后面：页面样式比全局样式先加载，在这里写同名规则会被盖掉。
+ */
+
+/* ── 页头：平台页签 + 隐藏邮箱 ───────────────────────────────────────────── */
+
+/* 九枚页签放不下时折行，眼睛那枚键始终贴在第一行右边（页头不折行，否则窄窗口里它会掉到第三行）。 */
+.page-head.acct-head {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  margin-bottom: 14px;
+}
+
+.page-head.acct-head > .ti-tabs {
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+  min-width: 0;
+  margin-right: auto;
+}
+
+.page-head.acct-head > .acct-mask {
+  flex: none;
+}
+
+/* ── 工具栏 ─────────────────────────────────────────────────────────────── */
+
+.acct-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 16px;
+}
+
+/* 一行放不下时右边那组整组折到下一行、靠右，不拆散。 */
+.acct-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
+.acct-bar > .status-pills {
+  flex: 0 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.acct-bar-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.acct-bar-search {
+  width: 220px;
+  height: 30px;
+}
+
+.acct-bar-search > input {
+  font-size: 12.5px;
+}
+
+/* 批量查找生效时替换掉输入框的那枚标签，和搜索框同宽同高。 */
+.acct-bar-tools > .search.is-lookup {
+  width: 220px;
+  height: 30px;
+}
+
+.acct-bar-filter {
+  gap: 6px;
+}
+
+.acct-bar-filter.is-filtered {
+  color: var(--color-ink);
+}
+
+.acct-bar-n {
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--color-ink);
+  color: var(--color-canvas);
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.acct-bar-tools > .ti-key[aria-pressed="true"] {
+  background: var(--color-ink);
+  box-shadow: var(--lift-1);
+  color: var(--color-canvas);
+}
+
+.acct-bar-add {
+  gap: 6px;
+  margin-left: 4px;
+}
+
+/* ── 小浮层 ─────────────────────────────────────────────────────────────── */
+
+.acct-pop {
+  position: fixed;
+  z-index: 65;
+  display: flex;
+  flex-direction: column;
+  overflow: auto;
+  border: 1px solid var(--pop-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+  box-shadow: var(--lift-3);
+  animation: acct-pop-in 0.12s ease-out;
+}
+
+.acct-pop[role="menu"] {
+  padding: 4px;
+  border-radius: 10px;
+}
+
+@keyframes acct-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+
+.acct-pop.is-up {
+  animation-name: acct-pop-up;
+}
+
+@keyframes acct-pop-up {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .acct-pop {
+    animation: none;
+  }
+}
+
+/* 筛选与排序面板：一行一个维度，左边一个词、右边一个下拉。 */
+.acct-filter {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 14px 12px;
+}
+
+.acct-filter-row {
+  display: grid;
+  grid-template-columns: 48px minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+}
+
+.acct-filter-k {
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.acct-filter-v {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.acct-filter-v > .sel-btn {
+  flex: 1;
+}
+
+.acct-filter-foot {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+/* 菜单 */
+.acct-menu {
+  display: flex;
+  flex-direction: column;
+}
+
+.acct-menu-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px 7px 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.acct-menu-item:hover:not(:disabled),
+.acct-menu-item:focus-visible {
+  outline: none;
+  background: var(--ti-wash);
+}
+
+.acct-menu-item:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.acct-menu-item.is-danger {
+  color: var(--bad);
+}
+
+.acct-menu-ico {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 18px;
+  color: var(--color-muted);
+}
+
+.acct-menu-item.is-danger .acct-menu-ico {
+  color: currentColor;
+}
+
+.acct-menu-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  line-height: 18px;
+}
+
+.acct-menu-hint {
+  color: var(--color-faint);
+  font-size: 11px;
+  line-height: 15px;
+}
+
+.acct-menu-sep {
+  height: 1px;
+  margin: 4px 6px;
+  background: var(--line-soft);
+}
+
+/* ── 卡片末行的通道小标 ─────────────────────────────────────────────────── */
+
+.acct-chips {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.acct-chips > .use-chip {
+  max-width: 160px;
+}
+
+/* 网关此刻正用着它的那条通道：一颗绿点，不把整枚小标染绿。 */
+.use-chip-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+
+/* 一条通道都没进：虚线的「+ 放进通道」。平时很轻，指上去才像一枚键。 */
+.use-chip.is-add {
+  border-style: dashed;
+  background: transparent;
+  color: var(--color-muted);
+  cursor: pointer;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 16px;
+}
+
+.use-chip.is-add:hover:not(:disabled) {
+  border-color: var(--line-strong);
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.use-chip.is-add:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.use-chip.is-add .spinner {
+  width: 9px;
+  height: 9px;
+}
+
+/* 工具栏下那条「几个号还没进通道」。 */
+.chn-hint-row {
+  margin: -6px 0 16px;
+}
+
+/* ── 添加弹窗里的「同时放入通道」 ───────────────────────────────────────── */
+
+.chn-pick {
+  display: grid;
+  grid-template-columns: auto minmax(0, 220px) 1fr;
+  align-items: center;
+  gap: 4px 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-pick-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.chn-pick-hint {
+  min-width: 0;
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.chn-pick.is-off .chn-pick-hint {
+  color: var(--color-muted);
+}
+
+@media (max-width: 1100px) {
+  .chn-pick {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .chn-pick-hint {
+    grid-column: 1 / -1;
+  }
+}

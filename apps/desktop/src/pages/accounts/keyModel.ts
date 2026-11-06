@@ -1,10 +1,10 @@
 /**
  * 供应商表单用到的纯函数与预设。
  *
- * 供应商就是网关的一条通道：一把钥匙、一个兼容地址、一张模型清单。客户端怎么叫这些模型
+ * 供应商就是网关通道里的一个「号」：一把 API Key、一个兼容地址、一张模型清单。客户端怎么叫这些模型
  * （Claude Code 的四档、Codex 的一个模型）在「接入」里按客户端配，不存在供应商身上。
  */
-import type { ApiFormat, AuthField, KeyProvider } from "../../ipc/types";
+import type { ApiFormat, AuthField, GatewayCandidateState, KeyProvider, ProviderPing } from "../../ipc/types";
 
 export type { ApiFormat, AuthField };
 
@@ -17,6 +17,81 @@ export function formatLabel(format: ApiFormat): string {
     case "openai_responses":
       return "Responses";
   }
+}
+
+/** 筛子和下拉里的顺序。 */
+export const FORMAT_ORDER: ApiFormat[] = ["anthropic", "openai_chat", "openai_responses"];
+
+/** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
+export function formatPath(format: ApiFormat): string {
+  switch (format) {
+    case "anthropic":
+      return "/v1/messages";
+    case "openai_chat":
+      return "/chat/completions";
+    case "openai_responses":
+      return "/responses";
+  }
+}
+
+/** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
+export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
+  return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
+}
+
+/** 卡上只放主机名：完整地址在抽屉里。解析不了就原样给。 */
+export function hostOf(url: string): string {
+  try {
+    return new URL(url).host || url;
+  } catch {
+    return url;
+  }
+}
+
+/** 一次直连测试的结果。只在这次打开应用期间记着，不落盘。 */
+export type ProviderPingResult = { ok: true; r: ProviderPing; at: number } | { ok: false; error: string; at: number };
+
+export type ProviderHealth = { tone: "ok" | "warn" | "bad"; text: string } | null;
+
+/** 接力队里这家的处境。「待命」是常态，不标。 */
+export function providerHealth(state: GatewayCandidateState | null | undefined): ProviderHealth {
+  if (!state) return null;
+  switch (state.kind) {
+    case "current":
+      return { tone: "ok", text: "正在用" };
+    case "ready":
+      return null;
+    case "cooled":
+      return { tone: "warn", text: `${state.models.join("、")} 冷却中` };
+    case "exhausted":
+      return { tone: "bad", text: `${state.reason} · ${Math.max(1, Math.ceil(state.retryInSecs / 60))} 分钟后重试` };
+    case "quota_line":
+      return { tone: "bad", text: "额度到线" };
+  }
+}
+
+/**
+ * 工具栏状态胶囊的三档，互斥。暂停的排最前（用户自己关的）；「需要处理」是开着却出不了流量的：
+ * 直连测试没通，或者网关正因为报错把它晾着。冷却只是某几个模型歇一会儿，不算。
+ */
+export type ProviderBucket = "ok" | "attention" | "paused";
+
+export function providerBucket(
+  p: Pick<KeyProvider, "enabled">,
+  state: GatewayCandidateState | null | undefined,
+  ping: ProviderPingResult | undefined,
+): ProviderBucket {
+  if (!p.enabled) return "paused";
+  if (ping && !ping.ok) return "attention";
+  if (state?.kind === "exhausted" || state?.kind === "quota_line") return "attention";
+  return "ok";
+}
+
+/** 搜索框：名称、地址、模型 id，不分大小写。 */
+export function providerMatches(p: Pick<KeyProvider, "name" | "baseUrl" | "models">, query: string): boolean {
+  const q = query.trim().toLowerCase();
+  if (!q) return true;
+  return p.name.toLowerCase().includes(q) || p.baseUrl.toLowerCase().includes(q) || p.models.some((m) => m.toLowerCase().includes(q));
 }
 
 /** 地址框下面那句提示：各格式填什么形状的地址。 */

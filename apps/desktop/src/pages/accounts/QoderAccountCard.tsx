@@ -1,113 +1,66 @@
 /**
- * Qoder 账号卡。套餐额度、加购、组织额度各一行，和别的网关号同一副骨架。
+ * Qoder 账号卡。套餐额度、加购、组织席位各一行；头上一枚小标说是国际版还是国内版。
+ * 卡片骨架（打码、点的颜色、正在用、掉登录提示、末行）在 `DeviceCard`，这里只给用量那一块。
  */
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { timeAgo } from "../../ui/format";
 import { VendorLogo } from "../../relay/VendorLogo";
-import { GatewayCard } from "./GatewayCard";
+import { DeviceCard, deviceUsable, pct100, type DeviceCardBase } from "./DeviceListParts";
 import { bucketLabel, qoderPlan, qoderRegion, qoderTitle, usedPercent } from "./qoder";
 
-export function QoderAccountCard({
-  account: a,
-  lane,
-  refreshing,
-  onRelogin,
-  onRefresh,
-  onOpen,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  disabled: boolean;
-  refreshing?: boolean;
-  onToggle: (on: boolean) => void;
-  onRelogin: () => void;
-  onRemove: () => void;
-  onRefresh?: () => void;
-  onNote?: (note: string | null) => void;
-  onOpen?: () => void;
-}) {
-  const needsLogin = a.status !== "active" || !a.hasToken;
+export function QoderAccountCard(base: DeviceCardBase) {
+  const a = base.account;
   const usage = a.qoderUsage ?? null;
-  const title = qoderTitle(a);
   const plan = usage ? qoderPlan(a) : "Qoder";
-  const region = qoderRegion(a.backend);
   const pct = usedPercent(usage);
   const rawResetAt = usage?.resetAt ? Date.parse(usage.resetAt) : null;
+  // 上游偶尔给一个几年后的「重置日」（组织席位）：那不是额度周期，不上卡。
   const resetAt =
-    rawResetAt &&
-    Number.isFinite(rawResetAt) &&
-    rawResetAt > Date.now() &&
-    rawResetAt - Date.now() < 90 * 86_400_000
+    rawResetAt && Number.isFinite(rawResetAt) && rawResetAt > Date.now() && rawResetAt - Date.now() < 90 * 86_400_000
       ? rawResetAt
       : null;
 
-  const planClass = plan.toLowerCase().includes("pro")
+  const lower = plan.toLowerCase();
+  const planClass = lower.includes("pro")
     ? "plan plan-pro"
-    : plan.toLowerCase().includes("team") || plan.toLowerCase().includes("enterprise")
+    : lower.includes("team") || lower.includes("enterprise") || plan.includes("团队")
       ? "plan plan-team"
-      : plan.toLowerCase().includes("free")
-        ? "plan plan-free"
-        : "plan plan-free";
+      : "plan plan-free";
 
   const rows =
     usage?.buckets
       .filter((b) => b.percent != null)
       .slice(0, 3)
-      .map((b, idx) => ({
-        key: b.id,
-        label: bucketLabel(b),
-        hint: bucketLabel(b),
-        percent: Math.max(0, Math.min(100, Math.round(b.percent!))),
-        resetAt: idx === 0 ? resetAt : null,
-      })) ?? [];
+      .map((b, idx) => {
+        const p = pct100(b.percent!);
+        return {
+          key: b.id,
+          label: bucketLabel(b),
+          hint: `${bucketLabel(b)}已用 ${p}%`,
+          percent: p,
+          resetAt: idx === 0 ? resetAt : null,
+        };
+      }) ?? [];
 
-  const emptyState = needsLogin
-    ? { title: "需更新 PAT", tone: "warn" as const }
+  const usable = deviceUsable(a);
+  const empty = !usable
+    ? { title: "查不到用量", hint: "更新 PAT 后才查得到" }
     : usage?.unlimited
-      ? { title: "组织共享席位", tone: "default" as const }
-      : { title: "尚未同步用量" };
-
-  const footSpend = (
-    <span className="qf-meta">
-      {a.createdAt ? <span className="qf-stamp">{timeAgo(a.createdAt)}添加</span> : null}
-    </span>
-  );
+      ? { title: "组织共享席位", hint: "额度由组织统一分配，这里不计数" }
+      : undefined;
 
   return (
-    <GatewayCard
+    <DeviceCard
+      {...base}
+      title={qoderTitle(a)}
       logo={<VendorLogo vendor="qoder" size={14} />}
-      title={title}
       plan={plan}
       planClass={planClass}
-      badges={<span className="pill pill-quiet">{region}</span>}
-      current={lane?.state.kind === "current"}
-      dimmed={needsLogin || a.status === "dead" || !a.enabled}
-      tone={toneOf(needsLogin, a.status, a.enabled, usage?.exceeded ?? false, pct)}
+      tag={<span className="pill pill-quiet">{qoderRegion(a.backend)}</span>}
       rows={rows}
-      emptyState={rows.length === 0 ? emptyState : undefined}
-      spend={footSpend}
-      stamp={usage ? `${timeAgo(usage.checkedAt)}更新` : null}
-      problem={a.lastError}
-      needsLogin={needsLogin}
-      refreshing={refreshing}
-      onOpen={onOpen}
-      onRefresh={onRefresh}
-      onRelogin={onRelogin}
+      empty={empty}
+      worst={pct}
+      checkedAt={usage?.checkedAt}
+      problem={a.status === "active" && !a.hasToken ? "本机的 PAT 不在了" : undefined}
       reloginLabel="更新"
     />
   );
-}
-
-function toneOf(
-  needsLogin: boolean,
-  status: DeviceAccount["status"],
-  enabled: boolean,
-  exceeded: boolean,
-  pct: number | null,
-): "ok" | "warn" | "bad" | "none" {
-  if (status === "dead" || needsLogin) return "bad";
-  if (!enabled) return "none";
-  if (exceeded || (pct != null && pct >= 90)) return "bad";
-  if (pct != null && pct >= 70) return "warn";
-  return "ok";
 }

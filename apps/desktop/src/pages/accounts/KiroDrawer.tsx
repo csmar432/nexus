@@ -1,349 +1,192 @@
 /**
- * Kiro 账号详情抽屉。
+ * Kiro 账号详情抽屉。骨架（标题区、通道、页签、页脚）在 `DeviceDrawer`，这里给 Kiro 自己的几样：
+ * - 概览与用量：套餐点数（有试用 / 奖励时分开列），账期几时重置，超额扣费开没开；
+ * - 凭证与配置：登录方式、用户 ID、refresh / access token；
+ * - 标题区多一枚「切到本机客户端」：把这个号写进本机 Kiro IDE 的登录。
  *
- * 现代化、克制、精致质感（对标 Cursor 与 Antigravity 账号抽屉）：
- * - 账号身份、Kiro 标识、套餐档位与健康状态；
- * - 本地网关一键加入 / 移出 / 切为主用；
- * - 额度与用量明细（基础额度、试用额度、奖励额度、超额开启状态）；
- * - 凭证信息（授权方式、Token 有效期、账号唯一标识）；
- * - 页脚删除账号（安全二次确认）。
+ * 切本机客户端不先确认：后端只改写 `~/.aws/sso/cache/kiro-auth-token.json`，不退出也不重启 Kiro。
+ * Kiro 开着时要重载窗口才换过来，这一句放在完成提示里。
  */
-import { useEffect, useState } from "react";
-import type { DeviceAccount, GatewayCandidate } from "../../ipc/types";
-import { QuotaRows } from "../../ui/AccountLine";
-import { CopyButton, Drawer, Health, Icon, Spinner } from "../../ui/primitives";
-import { timeAgo } from "../../ui/format";
-import { VendorLogo } from "../../relay/VendorLogo";
-import { DeleteAccount, NoteLine } from "./AccountDrawer";
-import { GatewayLane } from "./GatewayCard";
+import type { DeviceAccount, KiroUsage } from "../../ipc/types";
 import { kiro } from "../../ipc/api";
+import { VendorLogo } from "../../relay/VendorLogo";
+import { timeUntil } from "../../ui/format";
+import { shortDateTime, untilText } from "../../ui/usage";
+import { DrawerSection } from "./ChatGptProviderParts";
+import {
+  ClientSwitchKey,
+  DeviceDrawer,
+  deviceHealth,
+  DrawerMeters,
+  DrawerRow,
+  qtyText,
+  ratioPercent,
+  TokenRows,
+  UsageEmpty,
+  usageStamp,
+  type DeviceDrawerBase,
+  type DeviceDrawerCtx,
+  type MeterRow,
+} from "./DeviceDrawer";
+import { deviceCanServe, pct100, stampText } from "./DeviceListParts";
 
 export function KiroDrawer({
-  account: a,
-  lane,
-  isClientActive,
+  clientActive,
   onSwitchedClient,
-  onClose,
-  onRefresh,
-  onRelogin,
-  onRemove,
-  onToggle,
-  onUse: _onUse,
-  onNote,
-}: {
-  account: DeviceAccount;
-  lane: GatewayCandidate | null;
-  isClientActive?: boolean;
-  onSwitchedClient?: () => void;
-  onClose: () => void;
-  onRefresh: () => Promise<void>;
-  onRelogin: () => void;
-  onRemove: () => Promise<void>;
-  onToggle: (on: boolean) => Promise<void>;
-  onUse: () => Promise<void>;
-  onNote: (note: string | null) => Promise<void>;
+  ...base
+}: DeviceDrawerBase & {
+  /** 本机 Kiro IDE 此刻登着的就是这个号。 */
+  clientActive: boolean;
+  /** 切完本机客户端之后：页面重读「IDE 登着哪个号」。 */
+  onSwitchedClient: () => Promise<void>;
 }) {
-  const [refreshing, setRefreshing] = useState(false);
-  const [switching, setSwitching] = useState(false);
-  const [switchNotice, setSwitchNotice] = useState<string | null>(null);
-  const [localClientActive, setLocalClientActive] = useState<boolean | null>(isClientActive ?? null);
-
-  useEffect(() => {
-    let alive = true;
-    void kiro
-      .activeClient()
-      .then((active) => {
-        if (!alive) return;
-        const matched = Boolean(
-          active?.accountId === a.id ||
-            (active?.email && a.email && active.email.toLowerCase() === a.email.toLowerCase()),
-        );
-        setLocalClientActive(matched);
-      })
-      .catch(() => {});
-    return () => {
-      alive = false;
-    };
-  }, [a.id, a.email]);
-
-  const activeInClient = localClientActive ?? isClientActive;
-
-  const handleSwitchClient = async () => {
-    if (switching) return;
-    setSwitching(true);
-    setSwitchNotice(null);
-    try {
-      const outcome = await kiro.switchToClient(a.id);
-      setLocalClientActive(true);
-      setSwitchNotice(outcome.message);
-      onSwitchedClient?.();
-    } catch (err: any) {
-      setSwitchNotice(`切号失败：${err?.message || err}`);
-    } finally {
-      setSwitching(false);
-    }
-  };
-
-  const isCurrent = lane?.state.kind === "current";
-  const needsLogin = a.status !== "active";
+  const a = base.account;
   const usage = a.kiroUsage ?? null;
-  const title = a.label || a.email || a.accountRef;
+  const title = labelOf(a, base.prefix);
   const plan = usage?.subscriptionTitle || a.planType || "Free";
+  const pct = usage ? pct100(usage.percent) : null;
   const auth = authLabel(a.authMethod);
-  const pct = usage ? Math.max(0, Math.min(100, Math.round(usage.percent))) : null;
-
-  const planLower = plan.toLowerCase();
-  const planClass = planLower.includes("power")
-    ? "plan plan-ultra"
-    : planLower.includes("pro+") || planLower.includes("pro plus") || planLower.includes("proplus")
-      ? "plan plan-proplus"
-      : planLower.includes("pro")
-        ? "plan plan-pro"
-        : planLower.includes("team") || planLower.includes("enterprise")
-          ? "plan plan-team"
-          : planLower.includes("free")
-            ? "plan plan-free"
-            : "plan plan-free";
-
-  const handleRefresh = async () => {
-    if (refreshing) return;
-    setRefreshing(true);
-    try {
-      await onRefresh();
-    } finally {
-      setRefreshing(false);
-    }
-  };
-
-  const quotaRows = usage
-    ? [
-        {
-          key: "base",
-          label: "基础额度",
-          hint: `基础套餐已用 ${qty(usage.baseUsed)} / ${qty(usage.baseLimit)}`,
-          percent: pct,
-          note: `${qty(usage.baseUsed)} / ${qty(usage.baseLimit)}`,
-        },
-        ...(usage.trialLimit != null
-          ? [
-              {
-                key: "trial",
-                label: "试用额度",
-                hint: `试用额度已用 ${qty(usage.trialUsed ?? 0)} / ${qty(usage.trialLimit)}`,
-                percent: Math.max(0, Math.min(100, Math.round(((usage.trialUsed ?? 0) / usage.trialLimit) * 100))),
-                note: `${qty(usage.trialUsed ?? 0)} / ${qty(usage.trialLimit)}`,
-              },
-            ]
-          : []),
-        ...(usage.bonusLimit != null
-          ? [
-              {
-                key: "bonus",
-                label: "奖励额度",
-                hint: `奖励额度已用 ${qty(usage.bonusUsed ?? 0)} / ${qty(usage.bonusLimit)}`,
-                percent: Math.max(0, Math.min(100, Math.round(((usage.bonusUsed ?? 0) / usage.bonusLimit) * 100))),
-                note: `${qty(usage.bonusUsed ?? 0)} / ${qty(usage.bonusLimit)}`,
-              },
-            ]
-          : []),
-      ]
-    : [];
-
-  const head = (
-    <div className="dr-id">
-      <div className="dr-title">
-        <VendorLogo vendor="kiro" size={18} />
-        <span className="dr-email selectable truncate" title={title}>
-          {title}
-        </span>
-        <CopyButton value={title} icon label="复制账号" />
-      </div>
-
-      <div className="dr-badges">
-        <span className={planClass}>{plan}</span>
-        {auth ? <span className="pill pill-quiet">{auth}</span> : null}
-        {activeInClient ? (
-          <span
-            className="pill tiny"
-            title="Kiro 客户端当前正在登录此账号"
-            style={{
-              background: "rgba(16, 185, 129, 0.12)",
-              color: "var(--ok)",
-              border: "1px solid rgba(16, 185, 129, 0.25)",
-              fontWeight: 600,
-            }}
-          >
-            ● Kiro 当前登录
-          </span>
-        ) : null}
-        <span className="dr-meta">
-          {needsLogin ? (
-            <Health tone="warn">需重新授权</Health>
-          ) : !a.enabled ? (
-            <Health tone="warn">已暂停调度</Health>
-          ) : (
-            <Health tone="ok">健康可用</Health>
-          )}
-          <span>{usage?.checkedAt ? `用量 ${timeAgo(usage.checkedAt)}更新` : "未同步用量"}</span>
-        </span>
-      </div>
-
-      <NoteLine key={a.id} note={a.note ?? ""} onSave={onNote} />
-
-      <div className="dr-actions">
-        <button
-          type="button"
-          className="btn btn-sm btn-icon btn-soft"
-          onClick={handleRefresh}
-          disabled={refreshing || needsLogin}
-          title="刷新最新配额与 Token"
-          aria-label="刷新"
-        >
-          <Icon name="refresh" size={13} className={refreshing ? "is-spinning" : undefined} />
-        </button>
-
-        {needsLogin ? (
-          <button type="button" className="btn btn-sm btn-primary" onClick={onRelogin}>
-            重新授权
-          </button>
-        ) : null}
-
-        {!needsLogin ? (
-          activeInClient ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-soft dr-cta"
-              disabled
-              title="Kiro 客户端当前登录的就是这个号"
-            >
-              <Icon name="check" size={13} style={{ color: "var(--ok)" }} />
-              <span>Kiro 当前登录</span>
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn btn-sm btn-primary dr-cta"
-              disabled={switching}
-              onClick={handleSwitchClient}
-              title="把这个号写入本机 Kiro 客户端"
-            >
-              {switching ? <Spinner /> : <Icon name="switcher" size={13} />}
-              <span>{switching ? "正在切号…" : "切号到 Kiro 客户端"}</span>
-            </button>
-          )
-        ) : null}
-      </div>
-
-      {switchNotice ? (
-        <div
-          className={`dr-notice ${switchNotice.includes("失败") ? "is-bad" : "is-ok"}`}
-          style={{
-            marginTop: 10,
-            padding: "8px 12px",
-            borderRadius: 6,
-            fontSize: 12,
-            background: switchNotice.includes("失败")
-              ? "rgba(239, 68, 68, 0.1)"
-              : "rgba(16, 185, 129, 0.1)",
-            color: switchNotice.includes("失败") ? "var(--bad)" : "var(--ok)",
-            border: `1px solid ${
-              switchNotice.includes("失败")
-                ? "rgba(239, 68, 68, 0.25)"
-                : "rgba(16, 185, 129, 0.25)"
-            }`,
-            display: "flex",
-            alignItems: "center",
-            gap: 6,
-          }}
-        >
-          <Icon name={switchNotice.includes("失败") ? "alert" : "check"} size={13} />
-          <span>{switchNotice}</span>
-        </div>
-      ) : null}
-    </div>
-  );
-
-  const foot = (
-    <footer className="dr-foot">
-      <DeleteAccount
-        onConfirm={async () => {
-          await onRemove();
-          onClose();
-        }}
-        warning="将从本地彻底清除该 Kiro 账号的所有凭证与额度缓存。"
-      />
-      <span className="faint tiny">
-        {a.createdAt ? `${timeAgo(a.createdAt)}添加` : "本地账号"}
-      </span>
-    </footer>
-  );
 
   return (
-    <Drawer label={`账号详情 ${title}`} onClose={onClose} head={head} footer={foot}>
-      <div className="dr-body">
-        {/* 本地网关调度 */}
-        <GatewayLane platform="kiro" accountId={a.id} enabled={a.enabled} current={isCurrent} onToggle={(on) => void onToggle(on)} />
-
-        {/* 额度与用量明细 */}
-        <div className="dr-panel">
-          <div className="strong small">使用配额</div>
-          {usage ? (
-            <>
-              <QuotaRows rows={quotaRows} />
-              <div className="stack" style={{ gap: 8, marginTop: 4, paddingTop: 8, borderTop: "1px solid var(--color-line)" }}>
-                {usage.resetAt ? (
-                  <div className="dr-row">
-                    <span className="k">重置周期</span>
-                    <span className="v strong">
-                      {day(usage.resetAt)} · {leftLabel(usage.resetAt)}
-                    </span>
-                  </div>
-                ) : null}
-                {usage.overageEnabled != null ? (
-                  <div className="dr-row">
-                    <span className="k">超额扣费</span>
-                    <span className="v">{usage.overageEnabled ? "已开启" : "未开启"}</span>
-                  </div>
-                ) : null}
-              </div>
-            </>
-          ) : (
-            <p className="faint tiny" style={{ margin: 0 }}>
-              {needsLogin ? "重新授权后方可获取套餐与额度信息。" : "尚未同步用量，可点击上方刷新按钮手动查询。"}
-            </p>
-          )}
-        </div>
-
-        {/* 凭证与会话状态 */}
-        <div className="dr-panel">
-          <div className="strong small">凭证与会话</div>
-          <div className="dr-row">
-            <span className="k">授权方式</span>
-            <span className="v">{auth || "AWS 身份认证"}</span>
-          </div>
-
-          <div className="dr-row">
-            <span className="k">访问令牌</span>
-            <span className="v">
-              {a.accessExpiresAt && !needsLogin
-                ? `有效期剩余 ${tokenLeft(a.accessExpiresAt)}`
-                : a.hasRefresh
-                  ? "具备自动续期凭证"
-                  : "凭证就绪"}
-            </span>
-          </div>
-
-          <div className="dr-row">
-            <span className="k">账号标识</span>
-            <span className="v row" style={{ gap: 6, alignItems: "center" }}>
-              <code className="tiny mono">{a.accountRef.slice(-12)}</code>
-              <CopyButton value={a.accountRef} label="复制标识" icon />
-            </span>
-          </div>
-        </div>
-      </div>
-    </Drawer>
+    <DeviceDrawer
+      {...base}
+      platform="kiro"
+      platformLabel="Kiro"
+      title={title}
+      logo={<VendorLogo vendor="kiro" size={18} />}
+      plan={plan}
+      planClass={planClass(plan)}
+      // 开了超额扣费，点数到顶也照样能用，不算「额度用尽」。
+      health={deviceHealth(a, usage?.overageEnabled ? null : pct)}
+      checked={usageStamp(usage?.checkedAt)}
+      reauth={{ label: deviceCanServe(a) ? "重新授权" : "授权" }}
+      actions={(ctx) =>
+        ctx.usable || clientActive ? (
+          <ClientSwitchKey
+            client="Kiro"
+            active={clientActive}
+            shown={ctx.shown}
+            onSwitch={async () => {
+              const out = await kiro.switchToClient(a.id);
+              // Kiro 开着时不会自己重读登录文件。
+              return out?.kiroRunning ? "Kiro 正开着：重载窗口或重启 Kiro 后生效。" : null;
+            }}
+            onSwitched={onSwitchedClient}
+          />
+        ) : null
+      }
+      overview={(ctx) => <UsageSections usage={usage} ctx={ctx} />}
+      config={(ctx) => (
+        <>
+          <DrawerSection title="身份">
+            <div className="kv">
+              <DrawerRow label="账号" value={ctx.shown} copy={title} mono />
+              {usage?.userId ? <DrawerRow label="用户 ID" value={usage.userId} copy={usage.userId} mono /> : null}
+              {a.accountRef !== title && a.accountRef !== a.email ? (
+                <DrawerRow label="账号 ID" value={ctx.mask(a.accountRef)} copy={a.accountRef} mono />
+              ) : null}
+            </div>
+          </DrawerSection>
+          <DrawerSection title="凭证" aside={stampText(a.lastCheckedAt, "检查过") ?? undefined}>
+            <div className="kv">
+              <DrawerRow label="登录方式" value={auth ?? "—"} faint={!auth} />
+              <TokenRows account={a} />
+              {ctx.usable && a.lastError ? <DrawerRow label="上次出错" value={a.lastError} tone="bad" /> : null}
+            </div>
+          </DrawerSection>
+        </>
+      )}
+      source={auth}
+      // 删的只是 Nexus 里这一份；本机 IDE 正登着它时补一句，免得以为 Kiro 也会被登出。
+      deleteWarning={
+        clientActive
+          ? "会连同它的凭证一起从 Nexus 删除，不可恢复；本机 Kiro 的登录不受影响。"
+          : "会连同它的凭证一起从 Nexus 删除，不可恢复。"
+      }
+    />
   );
+}
+
+/** 点数：合计一行；有试用 / 奖励时再把套餐、试用、奖励分开列（合计 = 三者相加）。 */
+function UsageSections({ usage, ctx }: { usage: KiroUsage | null; ctx: DeviceDrawerCtx }) {
+  if (!usage) return <UsageEmpty ctx={ctx} />;
+  const split = usage.trialLimit != null || usage.bonusLimit != null;
+  const left = Math.max(0, usage.limit - usage.used);
+  const rows: MeterRow[] = [
+    {
+      key: "all",
+      label: split ? "合计" : "套餐",
+      detail: `${qtyText(usage.used)} / ${qtyText(usage.limit)} 点`,
+      percent: pct100(usage.percent),
+    },
+  ];
+  if (split) {
+    rows.push({
+      key: "base",
+      label: "套餐",
+      detail: `${qtyText(usage.baseUsed)} / ${qtyText(usage.baseLimit)} 点`,
+      percent: ratioPercent(usage.baseUsed, usage.baseLimit),
+    });
+    if (usage.trialLimit != null) {
+      const ends = usage.trialExpiresAt ? Date.parse(usage.trialExpiresAt) : Number.NaN;
+      const tail = Number.isFinite(ends) ? (ends > Date.now() ? ` · ${timeUntil(ends)}到期` : " · 已到期") : "";
+      rows.push({
+        key: "trial",
+        label: "试用",
+        detail: `${qtyText(usage.trialUsed ?? 0)} / ${qtyText(usage.trialLimit)} 点${tail}`,
+        percent: ratioPercent(usage.trialUsed ?? 0, usage.trialLimit),
+      });
+    }
+    if (usage.bonusLimit != null) {
+      rows.push({
+        key: "bonus",
+        label: "奖励",
+        detail: `${qtyText(usage.bonusUsed ?? 0)} / ${qtyText(usage.bonusLimit)} 点`,
+        percent: ratioPercent(usage.bonusUsed ?? 0, usage.bonusLimit),
+      });
+    }
+  }
+  const resetMs = usage.resetAt ? Date.parse(usage.resetAt) : Number.NaN;
+
+  return (
+    <>
+      <DrawerSection title="用量" aside={`还剩 ${qtyText(left)} 点`}>
+        <DrawerMeters rows={rows} />
+      </DrawerSection>
+      <DrawerSection title="账期">
+        <div className="kv">
+          <DrawerRow
+            label="重置"
+            value={Number.isFinite(resetMs) ? `${shortDateTime(resetMs)} · ${untilText(resetMs)}` : "—"}
+            faint={!Number.isFinite(resetMs)}
+          />
+          <DrawerRow
+            label="超额扣费"
+            value={usage.overageEnabled == null ? "—" : usage.overageEnabled ? "已开启：点数用完按量计费" : "未开启：点数用完就停"}
+            faint={usage.overageEnabled == null}
+          />
+        </div>
+      </DrawerSection>
+    </>
+  );
+}
+
+/** 和卡片同一个名字：后端给了 `label` 就用它（同时是网关接力队里的键）。 */
+function labelOf(a: Pick<DeviceAccount, "email" | "accountRef" | "label">, prefix: string): string {
+  const given = a.label?.trim();
+  if (given) return given;
+  const email = a.email?.trim();
+  return email ? email : `${prefix}…${a.accountRef.slice(-6)}`;
+}
+
+/** 和卡片同一套档位配色（全局已收成中性，这里只管认得出是哪一档）。 */
+function planClass(plan: string): string {
+  const lower = plan.toLowerCase();
+  if (lower.includes("power")) return "plan plan-ultra";
+  if (lower.includes("pro+") || lower.includes("pro plus") || lower.includes("proplus")) return "plan plan-proplus";
+  if (lower.includes("pro")) return "plan plan-pro";
+  if (lower.includes("team") || lower.includes("enterprise")) return "plan plan-team";
+  return "plan plan-free";
 }
 
 function authLabel(method: string | null | undefined): string | null {
@@ -358,38 +201,4 @@ function authLabel(method: string | null | undefined): string | null {
   }
   if (m.includes("idc") || m.includes("sso")) return "IAM Identity Center";
   return method;
-}
-
-function qty(n: number): string {
-  if (!Number.isFinite(n)) return "—";
-  const rounded = Math.abs(n - Math.round(n)) < 0.05 ? Math.round(n) : Math.round(n * 10) / 10;
-  return rounded.toLocaleString("zh-CN");
-}
-
-function day(iso: string): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const d = new Date(t);
-  const m = String(d.getMonth() + 1).padStart(2, "0");
-  const dd = String(d.getDate()).padStart(2, "0");
-  return `${d.getFullYear()}-${m}-${dd}`;
-}
-
-function leftLabel(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const days = Math.ceil((t - now) / 86_400_000);
-  if (days <= 0) return "今天重置";
-  if (days === 1) return "剩 1 天";
-  return `剩 ${days} 天`;
-}
-
-function tokenLeft(iso: string, now = Date.now()): string {
-  const t = Date.parse(iso);
-  if (!Number.isFinite(t)) return "—";
-  const sec = Math.round((t - now) / 1000);
-  if (sec <= 0) return "即将续期";
-  if (sec < 3600) return `${Math.max(1, Math.floor(sec / 60))} 分钟`;
-  if (sec < 86400) return `${Math.floor(sec / 3600)} 小时`;
-  return `${Math.floor(sec / 86400)} 天`;
 }

@@ -7,7 +7,9 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { parseLookup } from "../../accounts/lookup";
+import { Kbd } from "../../ui/kbd";
 import { Icon, Modal } from "../../ui/primitives";
+import "./acct-cursor.css";
 
 export function LookupModal({
   initialText = "",
@@ -36,13 +38,14 @@ export function LookupModal({
   return (
     <Modal
       compact
+      className="cur-modal"
       title="批量查找"
-      subtitle="粘一份邮箱清单，列表只留这几个号。一行一个、逗号隔开、邮箱----密码 那种清单都行，只认邮箱。"
+      subtitle="粘一份邮箱清单，列表只留这几个号。一行一个、逗号隔开、「邮箱----密码」那种清单都行，只认邮箱。"
       onClose={onClose}
       footer={
         <>
-          <label className="lookup-refresh">
-            <input type="checkbox" checked={refresh} onChange={(e) => setRefresh(e.target.checked)} />
+          <label className="cur-enroll-check cur-lookup-refresh">
+            <input type="checkbox" className="tick" checked={refresh} onChange={(e) => setRefresh(e.target.checked)} />
             <span>找到后顺手刷新用量</span>
           </label>
           <span className="grow" />
@@ -52,6 +55,7 @@ export function LookupModal({
           <button type="button" className="btn btn-primary" disabled={emails.length === 0} onClick={submit}>
             <Icon name="search" size={13} />
             {emails.length > 0 ? `查找 ${emails.length} 个` : "查找"}
+            <Kbd keys={["mod", "enter"]} />
           </button>
         </>
       }

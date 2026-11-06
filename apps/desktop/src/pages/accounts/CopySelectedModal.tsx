@@ -16,14 +16,14 @@ import {
   type CopyFormat,
 } from "../../accounts/copy";
 import type { Account } from "../../ipc/types";
-import { maskEmail } from "../../ui/format";
-import { Icon, Modal } from "../../ui/primitives";
+import { Icon, Modal, Spinner } from "../../ui/primitives";
+import { shownEmail, useEmailMask } from "../../ui/privacy";
+import "./acct-cursor.css";
 
 export function CopySelectedModal({
   accounts,
   initial,
   busy,
-  masked,
   onClose,
   onCopy,
 }: {
@@ -31,11 +31,11 @@ export function CopySelectedModal({
   accounts: Account[];
   initial: CopyChoice;
   busy: boolean;
-  /** 页头小眼睛开着时，预览里的邮箱也打码。 */
-  masked: boolean;
   onClose: () => void;
   onCopy: (choice: CopyChoice) => void;
 }) {
+  // 页头那枚眼睛开着时，预览里的邮箱也打码（复制出去的仍是原文 —— 那是要给脚本吃的）。
+  const [masked] = useEmailMask();
   const [format, setFormat] = useState<CopyFormat>(initial.format);
   const [extras, setExtras] = useState<Set<CopyExtra>>(() => new Set(initial.extras));
 
@@ -43,7 +43,7 @@ export function CopySelectedModal({
   const sample = accounts[0];
   const preview = useMemo(() => {
     if (!sample) return "";
-    const email = masked ? maskEmail(sample.email) : sample.email;
+    const email = shownEmail(sample.email, masked);
     const info = copyInfoLine(sample, chosenExtras);
     if (format === "json") {
       const entry: Record<string, string> = { email, refreshToken: "…" };
@@ -73,6 +73,7 @@ export function CopySelectedModal({
   return (
     <Modal
       compact
+      className="cur-modal"
       title={`复制 ${accounts.length} 个账号`}
       subtitle="第一行是凭证，给脚本用；勾了说明就另起一行跟在后面。"
       onClose={onClose}
@@ -87,7 +88,7 @@ export function CopySelectedModal({
             disabled={busy || accounts.length === 0}
             onClick={() => onCopy({ format, extras: chosenExtras })}
           >
-            <Icon name="copy" size={13} />
+            {busy ? <Spinner /> : <Icon name="copy" size={13} />}
             复制
           </button>
         </>

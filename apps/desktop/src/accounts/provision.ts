@@ -128,6 +128,29 @@ export function saveAutoProvision(on: boolean, storage: Pick<Storage, "setItem">
   }
 }
 
+const AUTO_ENROLL_KEY = "nexus.accounts.autoEnroll";
+
+/**
+ * 添加弹窗底部「同时放进本地网关的 Cursor 号池」勾没勾。**默认勾上**，和上面那个「顺手配置」相反：
+ * 放进号池只是改本机网关的一份名单，不碰对方账号上的任何东西，随时能拿出来；
+ * 而加了号忘了放，网关就一直用不到它 —— 这是加号时最常漏的一步。勾选状态记住，下次照旧。
+ */
+export function loadAutoEnroll(storage: Pick<Storage, "getItem"> | null = safeStorage()): boolean {
+  try {
+    return storage?.getItem(AUTO_ENROLL_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+
+export function saveAutoEnroll(on: boolean, storage: Pick<Storage, "setItem"> | null = safeStorage()) {
+  try {
+    storage?.setItem(AUTO_ENROLL_KEY, on ? "1" : "0");
+  } catch {
+    // 记不住就记不住，下次弹窗还是默认勾上。
+  }
+}
+
 export function planIsEmpty(plan: ProvisionPlan): boolean {
   return (
     !plan.mintApiKey &&

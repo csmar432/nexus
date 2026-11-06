@@ -38,6 +38,25 @@ describe("antigravity usage & argon parsing", () => {
     expect(hasArgon4Access(usage)).toBe(false);
   });
 
+  it("labels quota rows like ChatGPT does: 5 小时 before 7 天, percent used", () => {
+    const usage: AntigravityUsage = {
+      quotaGroups: [
+        {
+          displayName: "Gemini",
+          buckets: [
+            { window: "Weekly", remainingFraction: 0.65, percentRemaining: 65 },
+            { window: "5h", remainingFraction: 0.85, percentRemaining: 85 },
+          ],
+        },
+      ],
+    };
+
+    const rows = antigravityQuotaRows(usage);
+    expect(rows.map((r) => r.label)).toEqual(["5 小时", "7 天"]);
+    expect(rows.map((r) => r.percent)).toEqual([15, 35]);
+    expect(rows.every((r) => r.group === "Gemini")).toBe(true);
+  });
+
   it("accurately isolates Gemini 4 Argon without duplicating Gemini", () => {
     const usage: AntigravityUsage = {
       quotaGroups: [

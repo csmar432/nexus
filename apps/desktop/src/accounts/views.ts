@@ -186,10 +186,29 @@ export function persistSavedViews(views: SavedView[], store: Store | null = stor
   }
 }
 
+/** 视图的 id：名字小写、空白换成连字符。只差大小写 / 空格的两个名字落到同一个 id 上。 */
+export function viewIdOf(label: string): string {
+  return `v-${label.trim().toLowerCase().replace(/\s+/g, "-")}`;
+}
+
 /** 同名视图覆盖而不是并存：用户改了筛子再存同一个名字，意图就是更新它。 */
 export function upsertView(views: SavedView[], label: string, spec: ViewSpec): SavedView[] {
   const name = label.trim();
   const rest = views.filter((v) => v.label !== name);
-  const id = `v-${name.toLowerCase().replace(/\s+/g, "-")}`;
-  return [...rest, { id, label: name, spec }];
+  return [...rest, { id: viewIdOf(name), label: name, spec }];
+}
+
+/**
+ * 「存为视图」弹窗里那句就地报错；名字还空着不算错（按钮灰着就够了）。
+ *
+ * 撞内建视图的名字不行：内建的那几个删不掉、改不了，同名之后分不清点的是哪一个。和已存的重名
+ * （只差大小写、空格也算，id 会撞）也不行：从一个输入框里悄悄盖掉一个还在用的视图，比让人换个名字糟。
+ */
+export function viewNameProblem(label: string, saved: readonly SavedView[]): string | null {
+  const name = label.trim();
+  if (!name) return null;
+  if (BUILTIN_VIEWS.some((v) => v.label === name)) return `「${name}」是内建视图的名字，换一个`;
+  const id = viewIdOf(name);
+  const clash = saved.find((v) => !v.builtin && (v.label === name || v.id === id));
+  return clash ? `已经有叫「${clash.label}」的视图了，换一个名字` : null;
 }

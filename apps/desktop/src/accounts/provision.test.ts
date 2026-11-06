@@ -4,11 +4,13 @@ import {
   DEFAULT_PROVISION_PLAN,
   batchSummary,
   estimateTargets,
+  loadAutoEnroll,
   loadAutoProvision,
   loadProvisionPlan,
   normalizePlan,
   planIsEmpty,
   reportLine,
+  saveAutoEnroll,
   saveAutoProvision,
   saveProvisionPlan,
   togglePlanStep,
@@ -157,6 +159,28 @@ describe("plan", () => {
     expect(loadAutoProvision(storage)).toBe(true);
     saveAutoProvision(false, storage);
     expect(loadAutoProvision(storage)).toBe(false);
+  });
+
+  it("「同时放进网关号池」默认勾上，勾掉一次就记住", () => {
+    const store = new Map<string, string>();
+    const storage = {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+    };
+    expect(loadAutoEnroll(storage)).toBe(true);
+    saveAutoEnroll(false, storage);
+    expect(store.get("nexus.accounts.autoEnroll")).toBe("0");
+    expect(loadAutoEnroll(storage)).toBe(false);
+    saveAutoEnroll(true, storage);
+    expect(loadAutoEnroll(storage)).toBe(true);
+    // 读不了本地存储时照默认：勾上。
+    expect(
+      loadAutoEnroll({
+        getItem: () => {
+          throw new Error("denied");
+        },
+      }),
+    ).toBe(true);
   });
 });
 
