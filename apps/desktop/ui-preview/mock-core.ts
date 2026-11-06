@@ -1778,6 +1778,15 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return delay({ accounts: [], skipped: [] } as T, 200);
     case "grok_list":
       return delay(GROK_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
+    case "grok_set_media_override": {
+      // 手动放行 / 关掉生图生视频；null 改回自动探测。生效的资格 = 覆盖 > 探测。
+      const a = GROK_ACCOUNTS.find((x) => x.id === args?.id);
+      if (!a) return Promise.reject({ code: "invalid", message: "这个号已经不在了。" });
+      const value = (args?.value ?? null) as boolean | null;
+      a.mediaOverride = value;
+      a.mediaEligible = value ?? a.mediaProbe ?? null;
+      return delay({ ...a } as T, 200);
+    }
     case "kiro_list":
       return delay(KIRO_ACCOUNTS.map((a) => ({ ...a })) as T, 120);
     case "zcode_list":

@@ -9,6 +9,8 @@ import { emitMock } from "./mock-event";
 
 const q = new URLSearchParams(location.search);
 const EMPTY = q.get("empty") === "1";
+/** `?seedfail=1`：模型页交过来的那一轮接不成会话，看体验页退回「填好提示词」的样子。 */
+const SEED_FAIL = q.get("seedfail") === "1";
 const NOW = Date.now();
 const iso = (msAgo: number) => new Date(NOW - msAgo).toISOString();
 const delay = <T>(v: T, ms = 120) => new Promise<T>((r) => setTimeout(() => r(v), ms));
@@ -241,7 +243,10 @@ function summary(t: Thread): ThreadSummary {
 function detail(id: string): ThreadDetail {
   const t = threads.find((x) => x.id === id);
   if (!t) throw { code: "invalid_input", message: "这个会话已经不存在了。", hint: "刷新列表再试。" };
-  return { thread: t, messages: messages.get(t.id) ?? [] };
+  // 消息列表每次给一份新的：真的 IPC 每次都是新反序列化出来的数组。给活数组的话，接着发一句之后
+  // 工作台拿回来的还是同一个引用，按它 memo 的列表不重算，新的一问一答落完库又从屏幕上没了。
+  // 会话对象照旧给原件：改名、换模型是在它上面改的。
+  return { thread: t, messages: [...(messages.get(t.id) ?? [])] };
 }
 
 function touch(t: Thread, title?: string) {
@@ -354,6 +359,24 @@ export function handlePlayground(cmd: string, args?: Record<string, unknown>): P
       threads.push(t);
       messages.set(t.id, []);
       return delay(t, 80);
+    }
+    case "playground_thread_seed": {
+      // 和 Rust 的 `seed_thread` 同一个形状：一个对话会话，第一轮是一条提问 + 一条标着模型的回复，先问后答。
+      const model = String(args?.model ?? "").trim();
+      const prompt = String(args?.prompt ?? "").trim();
+      const reply = String(args?.reply ?? "");
+      if (!model) throw { code: "invalid_input", message: "先选一个模型。" };
+      if (!prompt) throw { code: "invalid_input", message: "没有可以接上的提示词。" };
+      if (!reply.trim()) throw { code: "invalid_input", message: "没有可以接上的回复。", hint: "直接把这句提示词发出去就行。" };
+      if (SEED_FAIL) return delay(null, 80).then(() => Promise.reject({ code: "database", message: "本地数据库错误：database is locked" }));
+      const at = Date.now();
+      const t: Thread = { id: nid(), kind: "chat", title: "", model, createdAt: new Date(at - 1000).toISOString(), updatedAt: new Date(at).toISOString() };
+      threads.push(t);
+      messages.set(t.id, []);
+      msg(t, "user", prompt, { createdAt: t.createdAt });
+      msg(t, "assistant", reply, { createdAt: t.updatedAt });
+      t.title = (prompt.split("\n")[0] ?? prompt).slice(0, 40);
+      return delay(detail(t.id), 80);
     }
     case "playground_thread_rename": {
       const t = detail(String(args?.id)).thread;
