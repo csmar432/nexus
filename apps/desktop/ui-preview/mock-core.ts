@@ -1221,7 +1221,7 @@ const local = (id: string, series: string, variant: string, vendor: string, vend
 });
 
 const LOCAL_MODELS: LocalModel[] = [
-  local("cursor/auto", "cursor/auto", "standard", "cursor", "Cursor", ["claude-haiku-4", "haiku", "gpt-4o-mini", "gpt-4.1-mini", "gpt-3.5", "gpt-5-mini", "o1-mini"], "让 Cursor 按请求挑模型；认不出的客户端模型名也落到这里。"),
+  local("cursor/auto", "cursor/auto", "standard", "cursor", "Cursor", ["claude-haiku-4", "haiku", "gpt-4o-mini", "gpt-4.1-mini", "gpt-3.5", "gpt-5-mini", "o1-mini"]),
   local("cursor/claude-sonnet-5", "cursor/claude-sonnet-5", "standard", "anthropic", "Anthropic", ["claude-3-5-haiku", "claude-3-haiku", "claude-3-5-sonnet", "claude-3-7-sonnet", "claude-4-sonnet", "claude-sonnet-4"]),
   local("cursor/claude-opus-5", "cursor/claude-opus-5", "standard", "anthropic", "Anthropic", ["claude-3-opus", "claude-4-opus", "claude-opus-4"]),
   local("cursor/claude-opus-5-thinking-max-fast", "cursor/claude-opus-5", "thinking-max-fast", "anthropic", "Anthropic"),
@@ -1241,7 +1241,7 @@ const LOCAL_MODELS: LocalModel[] = [
   local("provider/deepseek-v4-flash", "provider/deepseek-v4-flash", "standard", "provider", "供应商"),
   local("provider/kimi-k3", "provider/kimi-k3", "standard", "provider", "供应商"),
   local("provider/qwen3.8-max", "provider/qwen3.8-max", "standard", "provider", "供应商"),
-  { ...local("grok/grok-imagine-image", "grok/grok-imagine-image", "standard", "xai", "xAI", [], "经 Grok 订阅号出图。"), modality: "image" },
+  { ...local("grok/grok-imagine-image", "grok/grok-imagine-image", "standard", "xai", "xAI", [], "免费档没有额度，付费档按订阅计。"), modality: "image" },
 ];
 
 // ── 活动 / 状态 ────────────────────────────────────────────────────────────

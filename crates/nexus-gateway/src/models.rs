@@ -279,15 +279,6 @@ pub fn catalog() -> Vec<CatalogEntry> {
                 .filter(|(_, to)| to == id)
                 .map(|(from, _)| *from)
                 .collect();
-            let note = match *id {
-                "auto" => Some("按请求自动调度最佳可用模型"),
-                "grok-4.7" => Some("xAI 最新一代前沿多模态模型，支持深度推理"),
-                "claude-sonnet-5" => Some("Anthropic 标杆级通用与代码模型"),
-                "claude-opus-5" => Some("Anthropic 旗舰深度推理模型"),
-                "gemini-3.7-flash" => Some("Google 新一代高性价比超低延迟模型"),
-                "gpt-5.6-sol" => Some("OpenAI 旗舰前沿模型"),
-                _ => None,
-            };
             CatalogEntry {
                 id: id.to_string(),
                 vendor,
@@ -296,44 +287,14 @@ pub fn catalog() -> Vec<CatalogEntry> {
                 series: series.to_string(),
                 variant,
                 aliases,
-                note,
+                // 目录备注只留给「用之前得知道」的限制（固定尺寸、要什么权限）。
+                // 「旗舰」「高性价比」这类介绍不写：用户挑模型看的是名字和价格，一行宣传语只是噪音。
+                note: None,
                 fixed_size: None,
             }
         })
         .chain(images)
         .collect()
-}
-
-fn chatgpt_model_note(id: &str) -> Option<&'static str> {
-    let raw = id.strip_prefix("chatgpt/").unwrap_or(id);
-    // GPT-6 代命名按体量分档：Astra > Sol > Terra > Luna。
-    if raw.contains("astra") && (raw.starts_with("gpt-6") || raw.starts_with("gpt-7")) {
-        Some("OpenAI 最大旗舰，复杂推理与深度研究的天花板")
-    } else if raw.starts_with("gpt-6") && raw.contains("terra") {
-        Some("高性价比多模态模型，擅长视觉理解与计算机使用，吞吐快")
-    } else if raw.starts_with("gpt-6") && raw.contains("luna") {
-        Some("轻量高吞吐模型，适合高频简单调用")
-    } else if raw.starts_with("gpt-6") && raw.contains("sol") {
-        Some("旗舰推理模型，复杂编程与智能体任务首选")
-    } else if raw.starts_with("gpt-6") {
-        Some("OpenAI GPT-6 代前沿模型")
-    } else if raw.starts_with("gpt-5-codex-mini") {
-        Some("高效代码特化模型，响应迅速且吞吐极高")
-    } else if raw.starts_with("gpt-5-codex") {
-        Some("OpenAI 编程特化模型，专为复杂代码与智能体任务调优")
-    } else if raw.starts_with("gpt-5-mini") {
-        Some("轻量级快速模型，兼顾智能与高性价比")
-    } else if raw.starts_with("gpt-5-preview") {
-        Some("前沿多模态大模型预览版")
-    } else if raw.starts_with("gpt-5.6") || raw.starts_with("gpt-5.4") {
-        Some("GPT-5 代主力模型，通用对话与代码均衡")
-    } else if raw.starts_with("gpt-5") {
-        Some("OpenAI 旗舰前沿模型，通用与复杂推理基准顶尖")
-    } else if raw.starts_with("gpt-4o") {
-        Some("经典全能模型，广泛兼容对话与工具调用")
-    } else {
-        None
-    }
 }
 
 /// ChatGPT 订阅号那一侧的目录：Codex 的对话模型（`chat_models`，静态表 ∪ 上游拉到的）+
@@ -348,7 +309,7 @@ pub fn chatgpt_catalog(chat_models: &[String]) -> Vec<CatalogEntry> {
         series: id.clone(),
         variant: "standard".to_string(),
         aliases: crate::codex::protocol::catalog_aliases(id),
-        note: chatgpt_model_note(id),
+        note: None,
         fixed_size: None,
     });
     let images = crate::codex::protocol::CODEX_IMAGE_MODELS
@@ -361,7 +322,7 @@ pub fn chatgpt_catalog(chat_models: &[String]) -> Vec<CatalogEntry> {
             series: id.to_string(),
             variant: "standard".to_string(),
             aliases: Vec::new(),
-            note: Some("OpenAI 图像创作模型，支持多风格与高质量渲染"),
+            note: None,
             fixed_size: None,
         });
     chat.chain(images).collect()
@@ -572,10 +533,9 @@ mod tests {
         assert_eq!(by_id("gpt-5.6-sol-max-fast").series, "gpt-5.6-sol");
 
         assert_eq!(by_id("auto").vendor, "cursor");
-        assert!(by_id("auto").note.is_some());
+        assert!(by_id("auto").note.is_none(), "介绍性的备注不进目录");
         assert_eq!(by_id("grok-4.6").vendor, "xai");
         assert_eq!(by_id("grok-4.7").vendor, "xai");
-        assert!(by_id("grok-4.7").note.is_some_and(|n| n.contains("xAI")));
         assert_eq!(by_id("gemini-3.7-flash").vendor, "google");
         assert_eq!(by_id("gemini-3.7-flash").modality, "chat");
     }
@@ -645,12 +605,15 @@ mod tests {
         assert_eq!(img.vendor, "openai");
         assert!(merged.iter().any(|e| e.id == "cursor/gpt-5.6-sol"));
         assert!(merged.iter().any(|e| e.id == "chatgpt/gpt-5.6-sol"));
-        assert!(merged
-            .iter()
-            .find(|e| e.id == "chatgpt/gpt-5.6-sol")
-            .unwrap()
-            .note
-            .is_some());
+        assert!(
+            merged
+                .iter()
+                .find(|e| e.id == "chatgpt/gpt-5.6-sol")
+                .unwrap()
+                .note
+                .is_none(),
+            "介绍性的备注不进目录"
+        );
         assert!(
             merged.iter().any(|e| e.id == "chatgpt/gpt-7-new"),
             "上游目录里的新模型不用改代码就进广场"

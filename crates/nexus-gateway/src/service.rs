@@ -1409,7 +1409,8 @@ impl GatewayService {
                     } else {
                         channel::qualify(ch.id, &series_id)
                     };
-                    let note = media_note.or_else(|| Self::channel_model_note(ch.platform, &id));
+                    // 只有媒体模型带一句限制（免费档没额度、异步出片）；介绍性的说法不写，见 `models::catalog`。
+                    let note = media_note;
                     out.push(crate::models::CatalogEntry {
                         id: qualified.clone(),
                         vendor: ch.vendor,
@@ -1429,77 +1430,14 @@ impl GatewayService {
             }
             if ch.gate.media_ready() {
                 for id in ch.gate.models(Capability::Image) {
-                    push(
-                        id,
-                        "image",
-                        Some("xAI Imagine 生图 / 改图。免费档没有额度；付费档按订阅计。"),
-                    );
+                    push(id, "image", Some("免费档没有额度，付费档按订阅计。"));
                 }
                 for id in ch.gate.models(Capability::Video) {
-                    push(
-                        id,
-                        "video",
-                        Some("xAI Imagine 生视频（异步：提交后轮询 /v1/videos/{id}）。"),
-                    );
+                    push(id, "video", Some("异步出片：提交后轮询 /v1/videos/{id}。"));
                 }
             }
         }
         out
-    }
-
-    /// 模型广场展示用：根据平台和具体模型生成精炼的说明
-    fn channel_model_note(platform_id: &str, model_id: &str) -> Option<&'static str> {
-        let raw = model_id.to_ascii_lowercase();
-        match platform_id {
-            channel::ANTIGRAVITY => {
-                if raw.contains("gemini-3") || raw.contains("gemini-2.5") {
-                    Some("Google 新一代多模态大模型，超长上下文与深度分析能力")
-                } else if raw.contains("claude-3-7") || raw.contains("claude-3.7") {
-                    Some("Anthropic 旗舰混合推理模型，支持思考与代码生成")
-                } else if raw.contains("claude-3-5") || raw.contains("claude-3.5") {
-                    Some("业界标杆级代码与通用分析模型")
-                } else {
-                    None
-                }
-            }
-            channel::CLAUDE => {
-                if raw.contains("opus") {
-                    Some("Anthropic 旗舰深度推理模型，攻坚复杂架构与数学分析")
-                } else if raw.contains("sonnet") {
-                    Some("主力高智能通用与编码模型，速度与智力俱佳")
-                } else if raw.contains("haiku") {
-                    Some("轻量低延迟模型，快速响应日常任务")
-                } else {
-                    None
-                }
-            }
-            channel::GROK => {
-                if raw.contains("imagine") {
-                    Some("xAI 图像创作模型")
-                } else if raw.contains("grok-3") || raw.contains("grok-4") {
-                    Some("xAI 旗舰前沿模型，知识库丰富且支持深度思考")
-                } else {
-                    None
-                }
-            }
-            channel::KIRO => {
-                if raw.contains("opus") {
-                    Some("Amazon Q 驱动的 Claude Opus 深度推理模型，攻坚复杂架构与系统设计")
-                } else if raw.contains("sonnet") {
-                    Some("Amazon Q 驱动的 Claude Sonnet 主力编程与通用模型")
-                } else if raw.contains("haiku") {
-                    Some("Amazon Q 驱动的 Claude Haiku 极速轻量模型")
-                } else if raw.contains("gpt") {
-                    Some("Amazon Q 驱动的 GPT 系列模型")
-                } else {
-                    Some("Amazon Q 开发者云端编码与分析模型")
-                }
-            }
-            channel::ZCODE => Some("智谱 GLM 编码特化模型，支持代码补全与技术分析"),
-            channel::QODER => Some("通义千问 Qwen 编码特化模型"),
-            channel::MESH => Some("来自 Nexus Mesh 远端节点共享的实时推理算力"),
-            _ => None,
-        }
     }
 
     /// 用户建的一条通道：手动指定当前号（按账号标签）。供应商通道：把这一家排到它所有模型的最前面。
