@@ -46,9 +46,12 @@ describe("pricing resolver", () => {
     expect(flash.cacheReadUsdPerMtok).toBe(0.025);
     expect(flash.cacheWriteUsdPerMtok).toBe(0.1);
 
-    const img = resolveModelPrice("nano-banana-2");
-    expect(img.mode).toBe("image");
-    expect(img.usdPerImage?.default).toBe(0.04);
+    // Cursor 那条出图：新名字和老名字都查得到价。
+    for (const id of ["cursor-image", "nano-banana-2", "cursor/cursor-image"]) {
+      const img = resolveModelPrice(id);
+      expect(img.mode, id).toBe("image");
+      expect(img.usdPerImage?.default, id).toBe(0.04);
+    }
   });
 
   it("resolves remote mesh prefixed models", () => {

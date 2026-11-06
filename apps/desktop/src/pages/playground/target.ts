@@ -67,8 +67,13 @@ export const DEFAULT_IMAGE_SIZES = [DEFAULT_IMAGE_SIZE, "1024x1536", "1536x1024"
 /** 对话会话没有规格可选。共用一个常量，免得每次渲染都造一个新数组去触发下游的 effect。 */
 const NO_SIZES: string[] = [];
 
-/** Cursor 那条生图链路固定出这么大。协议里没有尺寸字段，写进 prompt 也不听。 */
-export const CURSOR_IMAGE_SIZE = "1536x1024";
+/**
+ * Cursor 那条生图链路固定出这么大。协议里没有尺寸字段，写进 prompt 也不听。
+ *
+ * 只在**老网关**的目录上用（那时候出图只有 Cursor 一条路、也没有 `fixedSize` 字段）。
+ * 新网关自己在目录里报，不走这个常量。
+ */
+export const CURSOR_IMAGE_SIZE = "1024x1024";
 
 /**
  * 这个模型能选哪些规格。出图会话摆兜底的一排，对话没有。

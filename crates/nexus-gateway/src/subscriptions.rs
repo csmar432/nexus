@@ -41,6 +41,36 @@ pub fn channel_ready(accounts: &dyn SubscriptionAccounts) -> bool {
     !accounts.candidates().is_empty()
 }
 
+/// Cursor 的出图门禁：号池里有没有号带 Grok Bot（上游代号 sand）权限。
+///
+/// 判据就是账号卡上 Bot 那一行的来源——`get-sand-access-status` 报的放行状态。实测
+/// （2026-11-06，`examples/cursor_image_probe.rs`）放行的 pro / ultra 号出得了图，
+/// 被拦的免费号一律 `permission_denied`。
+///
+/// 一个号的用量都还没拉过时**算能出**：那是「不知道」，不是「不能」。按不知道把模型藏起来，
+/// 新装的应用会凭空少一个功能，而用户没有任何线索知道要先刷一次用量。
+impl crate::channel::ImageCapableAccounts for nexus_accounts::AccountsService {
+    fn any_image_capable(&self) -> bool {
+        let Ok(list) = self.repo.list() else {
+            return true;
+        };
+        let mut saw_snapshot = false;
+        for account in &list {
+            let Some(bot) = account.usage.as_ref().and_then(|u| u.bot.as_ref()) else {
+                continue;
+            };
+            let Some(access) = bot.access.as_deref() else {
+                continue;
+            };
+            saw_snapshot = true;
+            if access == "granted" && account.has_usable_session() {
+                return true;
+            }
+        }
+        !saw_snapshot
+    }
+}
+
 // ---------- ChatGPT ----------
 
 impl SubscriptionAccounts for ChatGptService {

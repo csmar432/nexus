@@ -932,14 +932,15 @@ fn settle_media<T>(
     });
 }
 
-/// OpenAI 的 `POST /v1/images/generations`。背后两条路：Cursor 的 `RunGenerateImage`
-/// （`nano-banana-2`），或 ChatGPT 订阅号的 `image_generation` 工具（`gpt-image-*`）。
+/// OpenAI 的 `POST /v1/images/generations`。背后三条路：Cursor 的 `RunGenerateImage`
+/// （`cursor-image`）、ChatGPT 订阅号的 `image_generation` 工具（`gpt-image-*`），
+/// 以及 Grok 的 Imagine。
 ///
-/// 协议一次一张，`n` 张就串行 `n` 次，**每张各自取号、各自记账**：一张出完再取下一张的号，
-/// 中途某个号没权限 / 被限流，lane 会自然接力到下一个。已经出来的图不因为后面一张失败而
-/// 作废——一张要等十几秒，扔掉等于让用户白等；`data` 的长度就是实际拿到的张数。
-/// 一张都没有才回错误。客户端要的 `size` Cursor 那条链路给不了（出图固定 1536×1024），
-/// 如实忽略并在响应头里说明，别回显一个没兑现的值；ChatGPT 那条认它，不加这个头。
+/// 协议一次一张，`n` 张就串行 `n` 次，**每张各自取号、各自记账**：一张出完再取下一张的号。
+/// 已经出来的图不因为后面一张失败而作废——一张要等十几秒，扔掉等于让用户白等；
+/// `data` 的长度就是实际拿到的张数。一张都没有才回错误。
+/// 客户端要的 `size` Cursor 那条链路给不了（出图固定 1024×1024），如实忽略并在响应头里
+/// 说明，别回显一个没兑现的值；讲 Responses 的那两家认它，不加这个头。
 async fn image_generations(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
     let dialect = Dialect::OpenAiChat;
     if !authorized(&gw, &headers) {
@@ -1024,32 +1025,51 @@ async fn run_images(
 
     let mut out: Vec<GeneratedImage> = Vec::with_capacity(req.n as usize);
     let mut last_err: Option<UpstreamError> = None;
-    for _ in 0..req.n {
-        let started = std::time::Instant::now();
-        let credential = match route.lane.acquire(&model_label).await {
-            Ok(c) => c,
-            Err(e) => {
-                last_err = Some(e);
+    'pictures: for _ in 0..req.n {
+        // 怪号的错误换号重来，和聊天、生视频同一套（`blames_account`）。
+        // 出图尤其需要：号池里免费号常常占大多数，而它们没有 Bot 权限、一律出不了图。
+        // 不换号的话，一次出图能不能成全看 lane 随手给了哪个号——用户看到的就是「时好时坏」。
+        // 同一个号不试两遍（lane 会把试过的号冷却掉，`tried` 只防它还没来得及生效）。
+        let mut tried: Vec<String> = Vec::new();
+        for _ in 0..MAX_ACCOUNT_ATTEMPTS {
+            let started = std::time::Instant::now();
+            let credential = match route.lane.acquire(&model_label).await {
+                Ok(c) => c,
+                Err(e) => {
+                    last_err = Some(e);
+                    break 'pictures;
+                }
+            };
+            if tried.contains(&credential.label) {
                 break;
             }
-        };
-        let result = route.upstream.image(&credential, &one).await;
-        settle_media(
-            gw,
-            route,
-            &credential,
-            &model_label,
-            "images",
-            &result,
-            started,
-        );
-        match result {
-            Ok(img) => out.push(img),
-            Err(e) => {
-                last_err = Some(e);
-                break;
+            tried.push(credential.label.clone());
+            let result = route.upstream.image(&credential, &one).await;
+            settle_media(
+                gw,
+                route,
+                &credential,
+                &model_label,
+                "images",
+                &result,
+                started,
+            );
+            match result {
+                Ok(img) => {
+                    out.push(img);
+                    continue 'pictures;
+                }
+                // 换号有戏：记下来，下一轮取号时 lane 已经把这个号冷却掉了。
+                Err(e) if e.kind.blames_account() => last_err = Some(e),
+                // 请求本身的问题（提示词被内容策略拒）换号必然重现，别拿一池号去撞。
+                Err(e) => {
+                    last_err = Some(e);
+                    break 'pictures;
+                }
             }
         }
+        // 这一张把号试完了都没出来：后面几张不必再试一遍同一池号。
+        break 'pictures;
     }
 
     if out.is_empty() {
@@ -3195,6 +3215,7 @@ mod tests {
             channels: ChannelRegistry::new(crate::channel::unavailable_cursor_channel(
                 cursor_lane.clone(),
                 cursor_upstream.clone(),
+                None,
             ))
             .with(provider)
             .into(),

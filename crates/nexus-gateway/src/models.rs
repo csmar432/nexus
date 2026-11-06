@@ -210,10 +210,14 @@ pub struct CatalogEntry {
     pub fixed_size: Option<&'static str>,
 }
 
-/// 本地网关能出图的模型。`RunGenerateImage` 服务端其实忽略 `model_id`（背后固定是
-/// Nano Banana 2 一档），所以只有一条；对外挂的名字与云端目录一致（`nano-banana-2`），
-/// 别名是 Google 自己的型号名——两边用户看到的是同一个东西。
-pub const IMAGE_MODELS: &[(&str, &[&str])] = &[("nano-banana-2", &["gemini-3.1-flash-image"])];
+/// 本地网关经 Cursor 能出图的模型，只有一条。
+///
+/// 对外就叫 `cursor-image`：出图模型**由服务端挑**，请求里那个 `model_id` 只能空着
+/// （见 `images` 模块开头第 2 条），我们并不知道背后是哪一个，所以不拿某个具体型号名
+/// 当对外名——那是在猜。`nano-banana-2` 留作别名：老会话、老客户端配置里写的是它。
+/// 原先的另一个别名 `gemini-3.1-flash-image` 撤掉了：那个名字现在是 Antigravity 通道
+/// 真实的出图模型，两边同名只会让人以为是同一个东西。
+pub const IMAGE_MODELS: &[(&str, &[&str])] = &[("cursor-image", &["nano-banana-2"])];
 
 /// 这个名字是不是本地目录里的生图模型（含别名）。server 用它决定要不要把
 /// `/v1/images/generations` 的请求放行到 lane。
@@ -244,7 +248,9 @@ fn vendor_of(id: &str) -> (&'static str, &'static str) {
 /// 也有的 `claude-opus-5`；一个名字若不是别的清单项的前缀延伸，它自己就是一个系列。
 pub fn catalog() -> Vec<CatalogEntry> {
     let images = IMAGE_MODELS.iter().map(|(id, aliases)| {
-        let (vendor, vendor_label) = vendor_of(aliases.first().copied().unwrap_or(id));
+        // 厂商按 id 认（落到 Cursor）：出图模型由服务端挑，我们不知道背后是谁，
+        // 挂一个厂商名就是在猜。
+        let (vendor, vendor_label) = vendor_of(id);
         CatalogEntry {
             id: id.to_string(),
             vendor,
@@ -254,9 +260,9 @@ pub fn catalog() -> Vec<CatalogEntry> {
             variant: "standard".to_string(),
             aliases: aliases.to_vec(),
             note: Some(
-                "固定 1536×1024。只有带 Developer / Sand 权限、且还有 Bot 额度的 Cursor 号出得了图，普通号一般没有这项权限。",
+                "固定 1024×1024。走 Bot 周额度，和对话的月额度分开算；要有带 Grok Bot 权限的号，付费号大多有、免费号没有。",
             ),
-            fixed_size: Some("1536x1024"),
+            fixed_size: Some(crate::images::FIXED_SIZE),
         }
     });
     CURSOR_MODELS
@@ -540,20 +546,26 @@ mod tests {
         assert_eq!(by_id("gemini-3.7-flash").modality, "chat");
     }
 
+    /// 出图模型由服务端挑，所以对外名不认某个具体型号；老名字留作别名，老会话还认得。
     #[test]
-    fn the_image_model_is_listed_under_its_public_name_with_googles_id_as_alias() {
+    fn the_image_model_is_listed_under_a_neutral_name_and_keeps_the_old_one_as_alias() {
         let cat = catalog();
-        let img = cat.iter().find(|e| e.id == "nano-banana-2").unwrap();
+        let img = cat.iter().find(|e| e.id == "cursor-image").unwrap();
         assert_eq!(img.modality, "image");
-        assert_eq!(img.vendor, "google");
+        assert_eq!(img.vendor, "cursor", "不挂厂商名：我们不知道背后是哪个模型");
         assert_eq!(img.variant, "standard");
-        assert!(img.aliases.contains(&"gemini-3.1-flash-image"));
-        assert!(img.note.is_some_and(|n| n.contains("1536")));
+        assert!(img.aliases.contains(&"nano-banana-2"), "老会话写的是这个");
+        assert!(
+            !img.aliases.contains(&"gemini-3.1-flash-image"),
+            "那个名字现在归 Antigravity 的真实出图模型"
+        );
+        assert_eq!(img.fixed_size, Some("1024x1024"));
+        assert!(img.note.is_some_and(|n| n.contains("1024×1024")));
         let v = serde_json::to_value(img).unwrap();
         assert_eq!(v["modality"], "image", "前端按这个字段分到图片会话");
 
-        assert!(is_image_model("nano-banana-2"));
-        assert!(is_image_model(" gemini-3.1-flash-image "));
+        assert!(is_image_model("cursor-image"));
+        assert!(is_image_model(" nano-banana-2 "));
         assert!(!is_image_model("claude-sonnet-5"));
         assert!(!is_image_model(""));
     }
@@ -619,17 +631,17 @@ mod tests {
             "上游目录里的新模型不用改代码就进广场"
         );
         assert!(
-            merged.iter().any(|e| e.id == "cursor/nano-banana-2"),
+            merged.iter().any(|e| e.id == "cursor/cursor-image"),
             "Cursor 的出图模型还在"
         );
         assert_eq!(img.fixed_size, None, "gpt-image 认 size，界面该摆规格菜单");
         assert_eq!(
             merged
                 .iter()
-                .find(|e| e.id == "cursor/nano-banana-2")
+                .find(|e| e.id == "cursor/cursor-image")
                 .unwrap()
                 .fixed_size,
-            Some("1536x1024"),
+            Some("1024x1024"),
             "Cursor 那条固定尺寸"
         );
         let v = serde_json::to_value(img).unwrap();

@@ -37,7 +37,7 @@ export interface LocalModel {
   aliases: string[];
   note: string | null;
   /**
-   * 出图模型固定出多大（`1536x1024`，Cursor 那条链路）；缺省 / 空 = 认 `size`（ChatGPT 的
+   * 出图模型固定出多大（`1024x1024`，Cursor 那条链路）；缺省 / 空 = 认 `size`（ChatGPT 的
    * gpt-image）。老版本网关的目录没有这个字段：本地出图当时只有 Cursor 一条路，按固定算。
    */
   fixedSize?: string | null;

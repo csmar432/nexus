@@ -190,14 +190,35 @@ pub fn cursor_channel(lane: Arc<dyn Lane>, upstream: Arc<dyn Upstream>) -> Chann
     cursor_channel_with_gate(lane, upstream, Arc::new(OpenGate))
 }
 
+/// 「号池里有号出得了图吗」。
+///
+/// Cursor 的出图要账号自己带 Grok Bot（上游代号 sand）权限：实测付费号大多有、免费号没有
+/// （见 `images` 模块开头第 4 条）。一个都没有就别把出图模型摆出来——一个点下去必然失败的
+/// 模型，用户只会以为是我们坏了，而他能做的只有去挨个试号。
+pub trait ImageCapableAccounts: Send + Sync {
+    fn any_image_capable(&self) -> bool;
+}
+
 /// 生产用的墓碑形态：`cursor/…` 与已有默认/客户端路由仍确定落在 Cursor，不会静默改投
 /// 另一条付费通道；聊天在取号之前稳定返回 503。生图是另一条 AiService RPC，不由这个
 /// Stream 判决代替它下结论，仍保留原目录和执行路径。
-pub fn unavailable_cursor_channel(lane: Arc<dyn Lane>, upstream: Arc<dyn Upstream>) -> Channel {
-    cursor_channel_with_gate(lane, upstream, Arc::new(CursorStreamUnavailableGate))
+///
+/// `images` 给 `None` 就一律认为出得了图（测试、研究探针）。
+pub fn unavailable_cursor_channel(
+    lane: Arc<dyn Lane>,
+    upstream: Arc<dyn Upstream>,
+    images: Option<Arc<dyn ImageCapableAccounts>>,
+) -> Channel {
+    cursor_channel_with_gate(
+        lane,
+        upstream,
+        Arc::new(CursorStreamUnavailableGate { images }),
+    )
 }
 
-struct CursorStreamUnavailableGate;
+struct CursorStreamUnavailableGate {
+    images: Option<Arc<dyn ImageCapableAccounts>>,
+}
 
 impl ChannelGate for CursorStreamUnavailableGate {
     fn ready(&self) -> bool {
@@ -208,12 +229,21 @@ impl ChannelGate for CursorStreamUnavailableGate {
         true
     }
 
-    fn models(&self, _cap: Capability) -> Vec<String> {
+    fn models(&self, cap: Capability) -> Vec<String> {
+        // 对话目录是空的（上游关了 Stream）；出图那条还在，而且只在真有号出得了图时才报。
+        if cap == Capability::Image && self.media_ready() {
+            return crate::models::IMAGE_MODELS
+                .iter()
+                .map(|(id, _)| (*id).to_string())
+                .collect();
+        }
         Vec::new()
     }
 
     fn media_ready(&self) -> bool {
-        true
+        self.images
+            .as_ref()
+            .is_none_or(|accounts| accounts.any_image_capable())
     }
 
     fn unavailable_reason(&self) -> Option<&'static str> {
@@ -725,6 +755,7 @@ mod tests {
         let unavailable = ChannelRegistry::new(unavailable_cursor_channel(
             lane(),
             Arc::new(CursorUpstream::new(Default::default())),
+            None,
         ))
         .with(channel(PROVIDER, &["provider/"], Arc::new(BareClaimGate)));
         let bare = unavailable.resolve("m", Capability::Chat);

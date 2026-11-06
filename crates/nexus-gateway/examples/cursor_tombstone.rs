@@ -17,6 +17,7 @@ async fn main() {
     let cursor = channel::unavailable_cursor_channel(
         lane,
         Arc::new(CursorUpstream::new(StreamConfig::default())),
+        None,
     );
     let gateway = Arc::new(Gateway {
         channels: ChannelRegistry::new(cursor).into(),

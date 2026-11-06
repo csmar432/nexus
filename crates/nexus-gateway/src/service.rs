@@ -282,6 +282,9 @@ pub struct GatewayService {
     roster: Arc<Roster>,
     /// Cursor 正登着的号。设置页改目录时换读者，接力队还是这一份。
     cursor_login: Arc<CursorLoginSource>,
+    /// 托管的 Cursor 号。号队已经通过 `StoredAccountsSource` 用着它；这里再留一份，
+    /// 是因为出图门禁要问「有没有号带 Grok Bot 权限」。
+    accounts: Arc<AccountsService>,
     /// Cursor 通道的接力队。接力状态（当前号、冷却）跨启停保留。
     lane: Arc<RelayLane>,
     /// 用户建的通道（平台 + 前缀 + 挑进来的号）。
@@ -543,6 +546,7 @@ impl GatewayService {
         let settings = read_settings(&db);
         let roster = Arc::new(Roster::load(db.clone()));
         let (cursor_login, lane) = build_lane(cursor, accounts.clone(), roster.clone());
+        let cursor_accounts = accounts;
         let store = Arc::new(ChannelStore::load(db.clone()));
         let ledger = Arc::new(Ledger::new(db.clone()));
         if let Err(err) = ledger.prune() {
@@ -804,6 +808,7 @@ impl GatewayService {
             mesh_lane: mesh_lane.clone(),
             roster,
             cursor_login,
+            accounts: cursor_accounts,
             lane: Arc::new(lane),
             store,
             lanes: Mutex::new(HashMap::new()),
@@ -900,6 +905,7 @@ impl GatewayService {
         let mut reg = ChannelRegistry::new(channel::unavailable_cursor_channel(
             self.lane(),
             Arc::new(CursorUpstream::new(cfg)),
+            Some(self.accounts.clone()),
         ));
         let stored = self.store.list();
         // 用户建的通道 id 各占一个前缀。平台自己的前缀和别名给这个平台排在最前的那条，
@@ -1376,9 +1382,17 @@ impl GatewayService {
                     .map(|e| crate::models::qualify_entry(ch.id, e)),
             );
         }
-        // Cursor 的生图是另一条 AiService RPC，保留；只有已经被上游关掉的 Stream 对话目录隐藏。
-        out.retain(|entry| {
-            !(entry.modality == "chat" && entry.id.strip_prefix("cursor/").is_some())
+        // Cursor 那条：对话目录被上游关掉了，隐藏；生图是另一条 AiService RPC，保留——
+        // 但只在真有号出得了图时（要账号带 Grok Bot 权限，见 `channel::ImageCapableAccounts`）。
+        // 摆一个点下去必然 403 的模型，用户只会以为是我们坏了。
+        let cursor_images = reg
+            .get(channel::CURSOR)
+            .is_none_or(|ch| ch.gate.media_ready());
+        out.retain(|entry| match entry.id.strip_prefix("cursor/") {
+            None => true,
+            Some(_) if entry.modality == "chat" => false,
+            Some(_) if entry.modality == "image" => cursor_images,
+            Some(_) => true,
         });
         for ch in reg.extras().filter(|ch| ch.platform != channel::CHATGPT) {
             let vendor_label: &'static str = match ch.platform {

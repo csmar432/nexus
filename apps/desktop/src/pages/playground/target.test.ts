@@ -96,7 +96,7 @@ describe("sizes and formatting", () => {
 
   it("knows which targets ignore the size parameter", () => {
     // 目录没带 fixedSize 的老网关：出图只有 Cursor 一条路，按固定算。
-    expect(fixedSizeOf("image", { model: "nano-banana-2" }, cat)).toBe("1536x1024");
+    expect(fixedSizeOf("image", { model: "nano-banana-2" }, cat)).toBe("1024x1024");
     // 新网关的目录自己说：Cursor 那条固定，ChatGPT 的 gpt-image 认规格。
     const newLocal: LocalModel[] = [
       { ...local[2]!, fixedSize: "1536x1024" },

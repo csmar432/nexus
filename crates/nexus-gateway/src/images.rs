@@ -17,16 +17,27 @@
 //! RunGenerateImageError        { 1 error, 2 model_restricted }
 //! ```
 //!
-//! 三件事值得先知道，否则会以为是我们哪里漏了：
+//! 四件事值得先知道，否则会以为是我们哪里漏了（2026-11-06 用本机号池实测，见
+//! `examples/cursor_image_probe.rs`）：
 //!
 //! 1. **一次一张**。协议没有张数字段，`n` 张就是串行调 `n` 次。
-//! 2. **尺寸卖不了**。请求里没有 size / aspect_ratio，出图固定 1536×1024（3:2）。写进 prompt
-//!    也没用：云端那份用 `scripts/probe-image-size.mjs` 实测过六种说法（16:9 / 9:16 / 1:1 /
-//!    4K / 2K+16:9 / 不提），线上六次全部回 1536×1024。所以客户端传来的 `size` 只能如实忽略，
-//!    出图的真实尺寸从字节里量（[`measure`]）——报客户要的那个值等于拿愿望冒充事实。
-//! 3. **账号级门禁**。认证凑齐之后服务端回的是 `permission_denied`「Developer or Sand access
-//!    required」：生图要账号自己带 Developer / Sand 权限（外加 Bot 额度），普通号（能聊天）一般
-//!    没有。代码是通的，但要有带这个权限的号才出得了图。
+//! 2. **`model_id` 只能空着**。服务端**会校验**这个字段：任何出图模型名（`nano-banana-2`、
+//!    `gemini-3.1-flash-image`、`imagen-4`…）都回 `ERROR_BAD_MODEL_NAME`，只有空串和它自己的
+//!    **对话**模型名（`composer-2.5`）过得去，而出的图三者一模一样——出图模型由服务端定，
+//!    这个字段对它没有意义。所以一律空着发，见 [`UPSTREAM_MODEL_ID`]。
+//!    （曾经这里把客户端要的名字原样带上去，于是我们自己目录里的 `nano-banana-2` 必然 400：
+//!    出图在界面上「一直是坏的」就是这么来的。）
+//! 3. **尺寸卖不了**。请求里没有 size / aspect_ratio，出图固定 1024×1024 JPEG（[`FIXED_SIZE`]；
+//!    早先云端那份量到的是 1536×1024，上游换过）。写进 prompt 也没用。所以客户端传来的
+//!    `size` 只能如实忽略，出图的真实尺寸从字节里量（[`measure`]）——报客户要的那个值
+//!    等于拿愿望冒充事实。
+//! 4. **账号级门禁认的是 sand（Bot）权限**。服务端对没权限的号回 `permission_denied`
+//!    「Developer or Sand access required」。实测：`get-sand-access-status` 放行
+//!    （`SAND_ACCESS_STATE_GRANTED`）的 pro / ultra 号出得了图；被拦的免费号出不了。
+//!    新的 X Subscription 里 Grok Bot 从 Premium 档起包含，所以「付费号大多出得了图」。
+//! 5. **花的是 Bot 的周额度**，不是对话那两个月额度。实测用一个月额度已经 100% 用满、
+//!    但 Bot 还剩着的 ultra 号，照样出得了图。所以「这个号聊天已经没额度了」不等于
+//!    「它出不了图」——界面上别把这两件事混成一个数。
 
 use crate::connect;
 use crate::error::{UpstreamError, UpstreamKind};
@@ -145,19 +156,15 @@ pub struct GeneratedImage {
     pub revised_prompt: Option<String>,
 }
 
-/// 客户端要的模型名 → 发给上游的 `model_id`。
+/// 发给上游的 `model_id`：**恒为空串**。
 ///
-/// 空 / `auto` 发空串（和 `protocol.js` 一致，让上游自己挑）。其余原样带上：这个端点服务端
-/// 其实**忽略 model_id**（背后固定是 Nano Banana 2 一档），但如实把客户要的名字带过去，
-/// 万一哪天它开始认，我们不需要改这里。
-pub fn upstream_model_id(model: &str) -> String {
-    let m = model.trim();
-    if m.is_empty() || m.eq_ignore_ascii_case("auto") {
-        String::new()
-    } else {
-        m.to_string()
-    }
-}
+/// 不是「懒得映射」，是实测的结论（见本模块开头第 2 条）：服务端校验这个字段，出图模型名
+/// 一律 `ERROR_BAD_MODEL_NAME`，而换成它认的名字出来的图完全一样。客户端要的那个名字
+/// （`nano-banana-2` / `cursor/cursor-image`）只是我们目录里的对外名，不往上游发。
+pub const UPSTREAM_MODEL_ID: &str = "";
+
+/// 出图的固定规格。请求里没有尺寸字段，上游就出这一种。
+pub const FIXED_SIZE: &str = "1024x1024";
 
 /// 出一张图。身份头与聊天同一套 [`ai_headers`]，只有 client-type 固定为 [`IMAGE_CLIENT_TYPE`]。
 ///
@@ -180,7 +187,7 @@ pub async fn generate(
     }
     let req = RunGenerateImageRequest {
         description: request.prompt.clone(),
-        model_id: upstream_model_id(&request.model),
+        model_id: UPSTREAM_MODEL_ID.to_string(),
         max_mode: false,
         reference_images: Vec::new(),
     };
@@ -297,10 +304,10 @@ fn clarify_permission(err: UpstreamError) -> UpstreamError {
         UpstreamKind::ModelUnsupported,
         403,
         // 「上游原话：」放在最后、用这几个字领头：界面认得它，把原话退到置灰的副行。
-        // 不再写「或切到云端中转」：桌面端已经没有云端中转可切，那是一条走不通的路。
-        // 写「权限」不写「计划」：Developer / Sand 是账号上的访问权限，不是能买的套餐。
+        // 说「Grok Bot」而不是上游那句「Developer / Sand」：sand 是 Cursor 的内部代号，
+        // 用户在账号卡和官网上看到的是 Grok Bot，而实测门禁认的就是这个权限。
         format!(
-            "这个 Cursor 号没有生图权限。Cursor 只让带 Developer / Sand 权限、且还有 Bot 额度的号出图，普通号一般没有；换一个有这项权限的号再试。上游原话：{}",
+            "这个 Cursor 号没有 Grok Bot 权限，出不了图。付费号（Premium 档起）大多有，免费号没有——换一个账号卡上 Bot 那一行不是「无权限」的号。上游原话：{}",
             err.message
         ),
     );
@@ -650,16 +657,25 @@ mod tests {
         assert_eq!(round.encode_to_vec(), unhex(RESPONSE_ERROR));
     }
 
+    /// 客户端要什么名字，上游那一栏都空着。服务端会校验它，带上出图模型名必然
+    /// `ERROR_BAD_MODEL_NAME`（实测，见模块开头第 2 条）。
     #[test]
-    fn auto_and_empty_model_go_upstream_as_an_empty_id() {
-        assert_eq!(upstream_model_id(""), "");
-        assert_eq!(upstream_model_id("  "), "");
-        assert_eq!(upstream_model_id("auto"), "");
-        assert_eq!(upstream_model_id("AUTO"), "");
-        assert_eq!(
-            upstream_model_id(" gemini-3.1-flash-image "),
-            "gemini-3.1-flash-image"
+    fn the_model_id_is_always_empty_whatever_the_client_asked_for() {
+        assert_eq!(UPSTREAM_MODEL_ID, "");
+        let wire = RunGenerateImageRequest {
+            description: "a red panda".into(),
+            model_id: UPSTREAM_MODEL_ID.to_string(),
+            max_mode: false,
+            reference_images: vec![],
+        }
+        .encode_to_vec();
+        // 空串在 proto3 里不占字节：报文里只剩 description 那一段。
+        assert!(
+            !wire.windows(2).any(|w| w == [0x1a, 0x00]),
+            "空 model_id 不该被编成一个空字段"
         );
+        let decoded = RunGenerateImageRequest::decode(&wire[..]).unwrap();
+        assert!(decoded.model_id.is_empty());
     }
 
     #[test]
@@ -692,7 +708,7 @@ mod tests {
             UpstreamKind::ModelUnsupported,
             "lane 只该冷却这一对（号 × 生图模型），不该把号整个标掉——它还能聊天"
         );
-        assert!(mapped.message.contains("Developer / Sand 权限"));
+        assert!(mapped.message.contains("Grok Bot 权限"));
         assert!(
             mapped
                 .message

@@ -175,7 +175,9 @@ export const CURATED_PRICES: PriceCard[] = [
   // ── Image Models ──
   { id: "gpt-image-2", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04, "1536x1024": 0.08 } },
   { id: "gpt-image-1", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
-  { id: "nano-banana-2", mode: "image", usdPerImage: { default: 0.04, "1536x1024": 0.04 } },
+  // Cursor 那条出图：模型由服务端挑，固定 1024×1024。`nano-banana-2` 是它的老名字，老会话还写着。
+  { id: "cursor-image", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
+  { id: "nano-banana-2", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04 } },
   { id: "dall-e-3", mode: "image", usdPerImage: { default: 0.04, "1024x1024": 0.04, "1792x1024": 0.08 } },
   { id: "dall-e-2", mode: "image", usdPerImage: { default: 0.02, "1024x1024": 0.02 } },
 

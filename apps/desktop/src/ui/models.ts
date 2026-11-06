@@ -128,6 +128,9 @@ export function formatModelName(raw: string): string {
     "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-3.1-flash-lite": "Gemini 3.1 Flash Lite",
     "gemini-3.1-flash-image": "Gemini 3.1 Flash Image",
+    // Cursor 的出图：背后哪个模型由服务端挑，名字里不挂具体型号。
+    "cursor-image": "Cursor 出图",
+    "nano-banana-2": "Cursor 出图",
     "gemini-2.5-pro": "Gemini 2.5 Pro",
     "gemini-2.5-flash": "Gemini 2.5 Flash",
     "gemini-2.5-flash-lite": "Gemini 2.5 Flash Lite",
