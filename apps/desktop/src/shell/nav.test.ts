@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { DEFAULT_ROUTE, go, NAV_GROUPS, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
+import { DEFAULT_ROUTE, go, NAV_GROUPS, navOwns, parseRoute, routeHash, SECTIONS, SETTINGS_TABS } from "./nav";
 
 describe("route ⇄ hash", () => {
   it("round-trips every section", () => {
@@ -163,7 +163,14 @@ describe("sidebar groups", () => {
       "models",
       "playground",
       "accounts",
+      "switcher",
     ]);
+  });
+
+  it("keeps Cursor 专属 lit on both of its pages", () => {
+    expect(navOwns("switcher", "switcher")).toBe(true);
+    expect(navOwns("switcher", "panel")).toBe(true);
+    expect(navOwns("accounts", "panel")).toBe(false);
   });
 
   it("organizes relay group", () => {
@@ -178,10 +185,10 @@ describe("sidebar groups", () => {
     expect(home.items).toEqual(["overview"]);
   });
 
-  it("organizes assets group for accounts", () => {
-    const assets = NAV_GROUPS.find((g) => g.id === "assets")!;
-    expect(assets.label).toBe("资产库");
-    expect(assets.items).toEqual(["accounts"]);
+  it("organizes the sources & tools group", () => {
+    const tools = NAV_GROUPS.find((g) => g.id === "tools")!;
+    expect(tools.label).toBe("号源与工具");
+    expect(tools.items).toEqual(["accounts", "switcher"]);
   });
 });
 

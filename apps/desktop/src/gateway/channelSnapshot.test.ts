@@ -1,9 +1,9 @@
 /**
- * 网关页的纯函数都在 `gateway/channels.ts`，这里只钉住页面对 `GatewayStatus` 形状的依赖：
- * 通道从 `status.channels` 来，不再有按平台写死的字段。
+ * 钉住界面对 `GatewayStatus` 形状的依赖：通道从 `status.channels` 来，不再有按平台写死的字段。
+ * （原来挂在已删掉的网关页 `GatewayPage.test.ts` 下，测的一直是这里的 `channelSummary`。）
  */
 import { describe, expect, it } from "vitest";
-import { channelSummary } from "../gateway/channels";
+import { channelSummary } from "./channels";
 import type { GatewayStatus } from "../ipc/types";
 
 const base: GatewayStatus = {

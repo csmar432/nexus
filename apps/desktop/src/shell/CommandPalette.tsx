@@ -1,139 +1,226 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { localChannels } from "../gateway/channels";
+import { setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
-import { go, SECTIONS, type Route } from "./nav";
+import { Kbd } from "../ui/kbd";
 import { Icon, Modal } from "../ui/primitives";
+import { T } from "../ui/terms";
+import { toast } from "../ui/toast";
+import { ACCOUNT_PLATFORMS, go, PLAYGROUND_VIEWS, SETTINGS_TABS, type ClientId, type Route } from "./nav";
+import { ShellIcon } from "./ShellIcon";
 
+interface Command {
+  id: string;
+  group: "页面" | "操作" | "通道" | "模型";
+  label: string;
+  meta?: string;
+  icon?: string;
+  /** 通道就绪点。 */
+  dot?: boolean;
+  /** 额外的搜索词（英文名、拼音缩写之外的同义词）。 */
+  keywords?: string;
+  run: () => void;
+}
+
+const CLIENTS: Array<{ id: ClientId; label: string }> = [
+  { id: "cursor", label: "Cursor IDE" },
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "Codex CLI" },
+  { id: "opencode", label: "OpenCode" },
+  { id: "grok", label: "Grok CLI" },
+  { id: "pi", label: "Pi" },
+  { id: "dsh", label: "DeepSeek Harness" },
+];
+
+const MODEL_LIMIT = 15;
+
+/**
+ * 快速导航（⌘K / Ctrl K）。所有页面和子页（包括 Cursor 专属、设置页签、账号平台）、几个常用操作、
+ * 通道、模型都能搜到。↑↓ 选择、↵ 打开、Esc 关闭。
+ */
 export function CommandPalette({
   open,
   onClose,
   onGo,
+  onOpenActivity,
 }: {
   open: boolean;
   onClose: () => void;
   onGo: (r: Route) => void;
+  onOpenActivity?: () => void;
 }) {
-  const [query, setQuery] = useState("");
-  const relay = useRelay({ catalogs: true });
-  const channels = useMemo(() => localChannels(relay.gateway, relay.local), [relay.gateway, relay.local]);
-
-  useEffect(() => {
-    function handleKeyDown(e: KeyboardEvent) {
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-        e.preventDefault();
-        if (open) onClose();
-        else setQuery("");
-      }
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [open, onClose]);
-
   if (!open) return null;
+  return <Palette onClose={onClose} onGo={onGo} onOpenActivity={onOpenActivity} />;
+}
+
+function Palette({ onClose, onGo, onOpenActivity }: { onClose: () => void; onGo: (r: Route) => void; onOpenActivity?: () => void }) {
+  const [query, setQuery] = useState("");
+  const [active, setActive] = useState(0);
+  const relay = useRelay({ catalogs: true });
+  const list = useRef<HTMLDivElement | null>(null);
+  const running = Boolean(relay.gateway?.running);
+
+  const commands = useMemo<Command[]>(() => {
+    const nav = (id: string, label: string, route: Route, icon: string, meta?: string, keywords?: string): Command => ({
+      id,
+      group: "页面",
+      label,
+      meta,
+      icon,
+      keywords,
+      run: () => onGo(route),
+    });
+    const pages: Command[] = [
+      nav("overview", "概览", go("overview"), "grid", undefined, "首页 用量 请求 gateway"),
+      nav("connect", "接入", go("connect"), "plug", undefined, "客户端 配置 client"),
+      ...CLIENTS.map((c) => nav(`connect-${c.id}`, `接入 · ${c.label}`, go("connect", { client: c.id }), "plug")),
+      nav("channels", "通道", go("channels"), "channels", undefined, "路由 前缀 mesh 出借"),
+      nav("models", "模型", go("models"), "layers", undefined, "模型广场 试一下 价格"),
+      ...PLAYGROUND_VIEWS.map((v) => nav(`playground-${v.id}`, `${T.playground} · ${v.label}`, go("playground", { view: v.id }), v.icon, undefined, "游乐场 playground")),
+      ...ACCOUNT_PLATFORMS.map((p) => nav(`accounts-${p.id}`, `账号 · ${p.label}`, go("accounts", { platform: p.id === "cursor" ? undefined : p.id }), "accounts", undefined, "号池 号源")),
+      nav("switcher", `${T.cursorHub} · IDE 切号`, go("switcher"), "switcher", undefined, "换号 机器码 cursor"),
+      nav("panel", `${T.cursorHub} · ${T.cursorPatch}`, go("panel"), "sand", undefined, "cursor 面板 agent crsr sand 补丁"),
+      nav("panel-crsr", `${T.cursorPatch} · CRSR`, go("panel", { mode: "crsr" }), "crsr"),
+      nav("panel-sand", `${T.cursorPatch} · Sand`, go("panel", { mode: "sand" }), "sand", undefined, "grok bot 远程主机"),
+      ...SETTINGS_TABS.map((t) => nav(`settings-${t.id}`, `设置 · ${t.label}`, go("settings", { tab: t.id }), t.icon)),
+    ];
+    const actions: Command[] = [
+      {
+        id: "gateway-toggle",
+        group: "操作",
+        label: running ? T.gatewayStop : T.gatewayStart,
+        icon: "power",
+        keywords: "网关 gateway 开关 启动 关闭",
+        run: () =>
+          void setGatewayRunning(!running).catch((e) => toast.error(running ? "网关没能停止" : "网关没能开启", { detail: e })),
+      },
+      ...(onOpenActivity
+        ? [{ id: "activity", group: "操作" as const, label: "打开实时请求流", icon: "list", keywords: "请求 日志 activity", run: onOpenActivity }]
+        : []),
+    ];
+    const channels: Command[] = localChannels(relay.gateway, relay.local).map((c) => ({
+      id: `channel-${c.id}`,
+      group: "通道",
+      label: c.label,
+      meta: c.prefixes[0] ?? `${c.id}/`,
+      dot: c.ready,
+      keywords: `${c.id} ${c.platform}`,
+      run: () => onGo(go("channels", { channel: c.id })),
+    }));
+    const models: Command[] = (relay.local ?? []).map((m) => ({
+      id: `model-${m.id}`,
+      group: "模型",
+      label: m.id,
+      meta: m.vendorLabel,
+      icon: "layers",
+      keywords: `${m.series ?? ""} ${(m.aliases ?? []).join(" ")}`,
+      run: () => onGo(go("models", { model: m.id })),
+    }));
+    return [...pages, ...actions, ...channels, ...models];
+  }, [relay.gateway, relay.local, running, onGo, onOpenActivity]);
 
   const q = query.trim().toLowerCase();
+  const { shown, hiddenModels } = useMemo(() => {
+    const hit = (c: Command) => !q || `${c.label} ${c.meta ?? ""} ${c.keywords ?? ""} ${c.id}`.toLowerCase().includes(q);
+    const matched = commands.filter(hit);
+    // 没输入时只摆页面和操作；模型太多，输了字再出来。
+    const base = q ? matched : matched.filter((c) => c.group === "页面" || c.group === "操作");
+    const models = base.filter((c) => c.group === "模型");
+    return {
+      shown: [...base.filter((c) => c.group !== "模型"), ...models.slice(0, MODEL_LIMIT)],
+      hiddenModels: Math.max(0, models.length - MODEL_LIMIT),
+    };
+  }, [commands, q]);
 
-  const matchingPages = SECTIONS.filter(
-    (s) => !q || s.label.toLowerCase().includes(q) || s.id.toLowerCase().includes(q)
-  );
+  useEffect(() => setActive(0), [q]);
 
-  const matchingChannels = channels.filter(
-    (c) => !q || c.label.toLowerCase().includes(q) || c.id.toLowerCase().includes(q) || c.prefixes.some((p) => p.includes(q))
-  );
+  useEffect(() => {
+    list.current?.querySelector<HTMLElement>(`[data-row="${active}"]`)?.scrollIntoView({ block: "nearest" });
+  }, [active]);
 
-  const matchingModels = (relay.local ?? [])
-    .filter((m) => !q || m.id.toLowerCase().includes(q) || (m.series && m.series.toLowerCase().includes(q)))
-    .slice(0, 15);
+  function run(c: Command | undefined) {
+    if (!c) return;
+    onClose();
+    c.run();
+  }
+
+  let lastGroup: string | null = null;
 
   return (
-    <Modal onClose={onClose} title="全局快速导航 (⌘K)" wide>
-      <div className="command-palette">
-        <div className="cmd-input-wrap">
-          <Icon name="search" size={16} className="cmd-search-icon" />
-          <input
-            type="text"
-            className="cmd-input"
-            placeholder="搜索功能页面、通道或模型 ID…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            autoFocus
-          />
-          {query ? (
-            <button
-              type="button"
-              className="btn btn-sm btn-icon btn-quiet"
-              onClick={() => setQuery("")}
-            >
-              <Icon name="close" size={12} />
-            </button>
-          ) : null}
-        </div>
+    <Modal onClose={onClose} title="快速导航" wide className="cmdk">
+      <div className="cmdk-input-wrap">
+        <Icon name="search" size={16} />
+        <input
+          className="cmdk-input"
+          placeholder="搜索页面、操作、通道或模型"
+          value={query}
+          autoFocus
+          data-autofocus
+          spellCheck={false}
+          role="combobox"
+          aria-expanded="true"
+          aria-controls="cmdk-list"
+          aria-activedescendant={shown[active] ? `cmdk-${active}` : undefined}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowDown") {
+              e.preventDefault();
+              setActive((i) => Math.min(shown.length - 1, i + 1));
+            } else if (e.key === "ArrowUp") {
+              e.preventDefault();
+              setActive((i) => Math.max(0, i - 1));
+            } else if (e.key === "Enter") {
+              e.preventDefault();
+              run(shown[active]);
+            } else if (e.key === "Escape" && query) {
+              // 先清空，再按一次才关。
+              e.preventDefault();
+              setQuery("");
+            }
+          }}
+        />
+        <Kbd keys={["mod", "K"]} />
+      </div>
 
-        <div className="cmd-results">
-          {matchingPages.length > 0 ? (
-            <div className="cmd-group">
-              <div className="cmd-group-title">功能页面</div>
-              {matchingPages.map((p) => (
-                <div
-                  key={p.id}
-                  className="cmd-item"
-                  onClick={() => {
-                    onGo(go(p.id));
-                    onClose();
-                  }}
-                >
-                  <Icon name={p.icon} size={14} className="cmd-item-icon" />
-                  <span className="cmd-item-label">{p.label}</span>
-                  <span className="cmd-item-meta mono">#{p.id}</span>
-                </div>
-              ))}
+      <div className="cmdk-list" id="cmdk-list" role="listbox" aria-label="快速导航结果" ref={list}>
+        {shown.length === 0 ? <div className="cmdk-empty">没有匹配的结果</div> : null}
+        {shown.map((c, i) => {
+          const header = c.group !== lastGroup ? c.group : null;
+          lastGroup = c.group;
+          return (
+            <div key={c.id}>
+              {header ? <div className="cmdk-group">{header}</div> : null}
+              <button
+                type="button"
+                id={`cmdk-${i}`}
+                data-row={i}
+                role="option"
+                aria-selected={i === active}
+                tabIndex={-1}
+                className={`cmdk-item${i === active ? " is-active" : ""}`}
+                onMouseMove={() => i !== active && setActive(i)}
+                onClick={() => run(c)}
+              >
+                {c.dot != null ? <span className={`cmdk-dot${c.dot ? " is-live" : ""}`} aria-hidden /> : <ShellIcon name={c.icon ?? "grid"} size={15} />}
+                <span className={`cmdk-item-label${c.group === "模型" ? " mono" : ""}`}>{c.label}</span>
+                {c.meta ? <span className={`cmdk-item-meta${c.group === "通道" ? " mono" : ""}`}>{c.meta}</span> : null}
+              </button>
             </div>
-          ) : null}
+          );
+        })}
+        {hiddenModels > 0 ? <div className="cmdk-more">还有 {hiddenModels} 个模型，继续输入以缩小范围</div> : null}
+      </div>
 
-          {matchingChannels.length > 0 ? (
-            <div className="cmd-group">
-              <div className="cmd-group-title">路由通道</div>
-              {matchingChannels.map((c) => (
-                <div
-                  key={c.id}
-                  className="cmd-item"
-                  onClick={() => {
-                    onGo(go("channels", { channel: c.id }));
-                    onClose();
-                  }}
-                >
-                  <span className={`pod-dot${c.ready ? " is-live" : ""}`} />
-                  <span className="cmd-item-label">{c.label}</span>
-                  <span className="cmd-item-meta mono">{c.prefixes[0] || `${c.id}/*`}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {matchingModels.length > 0 ? (
-            <div className="cmd-group">
-              <div className="cmd-group-title">模型</div>
-              {matchingModels.map((m) => (
-                <div
-                  key={m.id}
-                  className="cmd-item"
-                  onClick={() => {
-                    onGo(go("models", { model: m.id }));
-                    onClose();
-                  }}
-                >
-                  <Icon name="layers" size={14} className="cmd-item-icon" />
-                  <span className="cmd-item-label mono">{m.id}</span>
-                  <span className="cmd-item-meta">{m.vendorLabel}</span>
-                </div>
-              ))}
-            </div>
-          ) : null}
-
-          {matchingPages.length === 0 && matchingChannels.length === 0 && matchingModels.length === 0 ? (
-            <div className="cmd-empty">未找到匹配的结果</div>
-          ) : null}
-        </div>
+      <div className="cmdk-foot">
+        <span>
+          <Kbd keys={["↑", "↓"]} /> 选择
+        </span>
+        <span>
+          <Kbd keys={["enter"]} /> 打开
+        </span>
+        <span>
+          <Kbd keys={["esc"]} /> 关闭
+        </span>
       </div>
     </Modal>
   );

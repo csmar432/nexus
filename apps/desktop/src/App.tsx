@@ -11,10 +11,12 @@ import { ChannelsPage } from "./pages/ChannelsPage";
 import { PreflightModal } from "./pages/settings/PreflightModal";
 import { SettingsPage } from "./pages/SettingsPage";
 import { SwitcherPage } from "./pages/SwitcherPage";
-import { go, NAV_GROUPS, parseRoute, routeHash, sectionMeta, type Route } from "./shell/nav";
+import { go, NAV_GROUPS, navOwns, parseRoute, routeHash, sectionMeta, type Route } from "./shell/nav";
 import { ShellIcon } from "./shell/ShellIcon";
+import { installGroupArrows } from "./ui/a11y";
 import { ConfirmHost } from "./ui/confirm";
 import { Icon } from "./ui/primitives";
+import { ToastHost } from "./ui/toast";
 import { UpdateNotice } from "./UpdateNotice";
 import { GatewayPod } from "./shell/GatewayPod";
 import { LiveActivityDrawer } from "./shell/LiveActivityDrawer";
@@ -48,8 +50,12 @@ function useRoute(): [Route, (r: Route) => void] {
 function Shell() {
   const [route, navigate] = useRoute();
   const [status, setStatus] = useState<AppStatus | null>(null);
-  const [activityOpen, setActivityOpen] = useState(false);
-  const [cmdOpen, setCmdOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(() => {
+    return typeof window !== "undefined" && new URLSearchParams(window.location.search).get("drawer") === "activity";
+  });
+  const [cmdOpen, setCmdOpen] = useState(() => {
+    return typeof window !== "undefined" && new URLSearchParams(window.location.search).get("cmd") === "1";
+  });
 
   useEffect(() => {
     void app
@@ -57,6 +63,9 @@ function Shell() {
       .then(setStatus)
       .catch(() => setStatus(null));
   }, [route.section]);
+
+  // 页签、状态胶囊、分段控件：← / → 在组内走。
+  useEffect(() => installGroupArrows(), []);
 
   // 全局 ⌘K / Ctrl+K 唤出快捷搜索
   useEffect(() => {
@@ -94,7 +103,7 @@ function Shell() {
                     key={id}
                     type="button"
                     className="nav-item"
-                    aria-current={route.section === id ? "page" : undefined}
+                    aria-current={navOwns(id, route.section) ? "page" : undefined}
                     onClick={() => navigate(go(id))}
                   >
                     <ShellIcon name={s.icon} className="nav-icon" />
@@ -108,8 +117,8 @@ function Shell() {
 
         <div className="nav-spacer" />
 
-        {/* 全局常驻【本地网关与实时请求流底座】 */}
-        <GatewayPod onGo={navigate} onOpenActivity={() => navigate(go("overview"))} />
+        {/* 全局常驻：本地网关（开关、设置）+ 实时请求流入口 */}
+        <GatewayPod onGo={navigate} onOpenActivity={() => setActivityOpen(true)} />
 
         <button
           type="button"
@@ -142,14 +151,16 @@ function Shell() {
       {/* 实时请求流抽屉 */}
       <LiveActivityDrawer open={activityOpen} onClose={() => setActivityOpen(false)} />
 
-      {/* 全局 ⌘K 搜索浮层 */}
-      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onGo={navigate} />
+      {/* 全局 ⌘K 快速导航 */}
+      <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onGo={navigate} onOpenActivity={() => setActivityOpen(true)} />
 
       {/* 首次启动把会弹系统窗的权限一次问完 */}
       <PreflightModal />
       <UpdateNotice />
       {/* 所有「确认？」都从这里弹 */}
       <ConfirmHost />
+      {/* 所有「做完了 / 没做成」的一句话反馈 */}
+      <ToastHost />
     </div>
   );
 }

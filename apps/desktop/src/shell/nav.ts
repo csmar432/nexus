@@ -1,18 +1,15 @@
 /**
  * 导航模型。外壳、各页的跳转、预览脚手架的 `?route=` 都读这一份。
  *
- * 信息架构按「这东西是什么」分成三组，而不是按「谁在用」：
+ * 侧栏三组：
  *
- * - **中转 API**：对外只有一副面孔 —— 模型广场（能调什么）、游乐场（直接用起来：
- *   多轮对话、生图，记录都留在本机）、接入（怎么配客户端），再往下是本机那台引擎：
- *   本地网关（开关、地址、口令、号的接力）。
- * - **账号**：号池本身（按平台分：Cursor 的号、ChatGPT 的号——两种都是网关背后的号源），
- *   以及把 Cursor 的号写进 IDE 的切号。
- * - **补丁**：只有一页「Cursor 面板」——Agent 面板由谁付账，三选一：原生（不改）/ CRSR
- *   （账号的 `crsr_` API Key）/ Sand（Grok Bot 额度）。两条补丁改的是同一处、天然互斥，
- *   摆成一个选择器比两个平级页面诚实；它们跟号池、网关都没有关系，所以自己一组。
+ * - **概览**：默认首页。
+ * - **路由与网关**：接入（怎么配客户端）· 通道（号怎么组织成路由）· 模型（能调什么）·
+ *   体验（本机直接用起来：对话、绘图、视频、作品库）。
+ * - **号源与工具**：账号（9 个平台的号与供应商）· Cursor 专属（IDE 切号 `#switcher` 与
+ *   Agent 面板的计费补丁 `#panel`，两页顶上一组页签互通，侧栏是一项）。
  *
- * 概览压顶，设置压尾。
+ * 底部常驻本地网关底座（开关、设置、实时请求流）和设置。
  */
 
 export type Section =
@@ -108,8 +105,14 @@ export const SECTIONS: SectionMeta[] = [
   { id: "models", label: "模型", icon: "layers" },
   { id: "playground", label: "体验", icon: "flask" },
   { id: "accounts", label: "账号", icon: "accounts" },
+  { id: "switcher", label: "Cursor 专属", icon: "switcher" },
   { id: "settings", label: "设置", icon: "settings" },
 ];
+
+/** 侧栏一项可能同时代表几页：「Cursor 专属」在切号和计费补丁两页上都亮着。 */
+export function navOwns(item: Section, current: Section): boolean {
+  return item === current || (item === "switcher" && current === "panel");
+}
 
 export interface NavGroup {
   id: string;
@@ -122,7 +125,7 @@ export interface NavGroup {
 export const NAV_GROUPS: NavGroup[] = [
   { id: "home", label: null, items: ["overview"] },
   { id: "relay", label: "路由与网关", items: ["connect", "channels", "models", "playground"] },
-  { id: "assets", label: "资产库", items: ["accounts"] },
+  { id: "tools", label: "号源与工具", items: ["accounts", "switcher"] },
 ];
 
 export interface PlaygroundViewMeta {
@@ -131,12 +134,12 @@ export interface PlaygroundViewMeta {
   icon: string;
 }
 
-/** 侧栏里「游乐场」下面的四行。 */
+/** 「体验」页顶上的四个子项（地址里的 id 不变：chat / image / video / assets）。 */
 export const PLAYGROUND_VIEWS: PlaygroundViewMeta[] = [
   { id: "chat", label: "对话", icon: "chat" },
-  { id: "image", label: "图片", icon: "image" },
+  { id: "image", label: "绘图", icon: "image" },
   { id: "video", label: "视频", icon: "play" },
-  { id: "assets", label: "资产", icon: "gallery" },
+  { id: "assets", label: "作品库", icon: "gallery" },
 ];
 
 export interface AccountPlatformMeta {
@@ -224,7 +227,7 @@ const LEGACY_MODE: Record<string, PanelMode> = {
 };
 
 export function sectionMeta(id: Section): SectionMeta {
-  return SECTIONS.find((s) => s.id === id) ?? { id, label: id === "panel" ? "Cursor 面板" : id, icon: "settings" };
+  return SECTIONS.find((s) => s.id === id) ?? { id, label: id === "panel" ? "计费补丁" : id, icon: "sand" };
 }
 
 /**

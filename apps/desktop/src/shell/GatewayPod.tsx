@@ -1,117 +1,121 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { errorText, gateway as gatewayApi } from "../ipc/api";
 import type { GatewayStatus, UsageSummary } from "../ipc/types";
+import { gatewayChanged, onGatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
 import { confirm } from "../ui/confirm";
 import { compactNumber } from "../ui/traffic";
-import { Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
-import { go, type Route } from "./nav";
+import { Banner, Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
+import { T } from "../ui/terms";
+import { toast } from "../ui/toast";
+import type { Route } from "./nav";
 
+/**
+ * 侧栏左下角的本地网关底座。在任何页面都能：看网关开没开、开关它、进网关设置、打开实时请求流。
+ *
+ * - 上层：状态点 + 「本地网关」+ 地址，整块点开网关设置弹窗；右边是开关。
+ * - 下层：「实时请求流 · 今日 N tok」，点了从右侧滑出请求流抽屉，不再把人带离当前页。
+ *
+ * 开关走 `setGatewayRunning`：开 / 关完广播一声，概览、接入、模型页立即同步；失败用 toast 说出来。
+ */
 export function GatewayPod({
-  onGo,
+  onOpenActivity,
 }: {
-  onGo: (r: Route) => void;
-  onOpenActivity?: () => void;
+  /** 以前点名字去概览；现在名字这一块打开网关设置，概览在侧栏里就有。留着只为兼容调用方。 */
+  onGo?: (r: Route) => void;
+  onOpenActivity: () => void;
 }) {
   const [status, setStatus] = useState<GatewayStatus | null>(null);
-  const [usage, setUsage] = useState<UsageSummary | null>(null);
+  const [todayTokens, setTodayTokens] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const s = await gatewayApi.status();
-      setStatus(s);
-      if (s.running) {
-        const u = await gatewayApi.usage(1);
-        setUsage(u);
-      }
-    } catch {}
+      setStatus(await gatewayApi.status());
+    } catch {
+      // 读不到就保持上一次的样子；用户动手时的失败才值得打断他。
+    }
+    try {
+      const u = await gatewayApi.usage(1);
+      setTodayTokens(u.today ? u.today.inputTokens + u.today.outputTokens + u.today.cacheReadTokens : 0);
+    } catch {
+      setTodayTokens(null);
+    }
   }, []);
 
   useEffect(() => {
     void load();
-    const interval = setInterval(load, 5000);
-    return () => clearInterval(interval);
+    const t = window.setInterval(() => void load(), 5000);
+    return () => window.clearInterval(t);
   }, [load]);
 
-  const running = Boolean(status?.running);
-  const port = status?.running ? status.running.addr.split(":").pop() : status?.settings.port ?? 8787;
-  const todayTokens = usage?.today ? (usage.today.inputTokens + usage.today.outputTokens + usage.today.cacheReadTokens) : 0;
+  useEffect(() => onGatewayChanged(() => void load()), [load]);
 
-  async function handleToggle(next: boolean) {
+  const running = Boolean(status?.running);
+  const port = status?.running ? status.running.addr.split(":").pop() : status?.settings.port;
+
+  async function toggle(next: boolean) {
     setBusy(true);
     try {
-      if (next) {
-        await gatewayApi.start();
-      } else {
-        await gatewayApi.stop();
-      }
-      await load();
-    } catch {} finally {
+      setStatus(await setGatewayRunning(next));
+    } catch (e) {
+      toast.error(next ? "网关没能开启" : "网关没能停止", { detail: e });
+    } finally {
       setBusy(false);
+      void load();
     }
   }
 
   return (
     <div className="gateway-pod-wrap">
-      <div className={`gateway-stream-pod${running ? " is-running" : " is-stopped"}`}>
-        {/* 上半层：网关状态，点击直达概览 */}
-        <div
-          className="gsp-top-tier"
-          onClick={() => onGo(go("overview"))}
-          role="button"
-          tabIndex={0}
-          title="点击直达系统概览与网关面板"
-        >
-          <div className="gsp-top-left">
-            <div className="gsp-title-row">
-              <span className={`pod-dot${running ? " is-live" : ""}`} />
-              <span className="gsp-name">本地网关</span>
-            </div>
-            <div className="gsp-sub-row mono">
-              {running ? `127.0.0.1:${port}` : `已停用 · :${port}`}
-            </div>
-          </div>
-          <div
-            className="gateway-pod-switch"
-            onClick={(e) => e.stopPropagation()}
+      <div className={`gpod${running ? " is-running" : ""}`}>
+        <div className="gpod-top">
+          {/* 名字和地址这一整块就是「网关设置」的入口：常驻的小图标在 216px 的侧栏里只会是一粒对不齐的噪点。
+              指上去底色浅一档、名字后面浮出一个「›」，说这里点得开。 */}
+          <button
+            type="button"
+            className="gpod-id"
+            aria-haspopup="dialog"
+            aria-label={`${T.gateway}设置`}
+            disabled={!status}
+            onClick={() => setSettingsOpen(true)}
           >
-            <Switch
-              checked={running}
-              disabled={busy}
-              onChange={handleToggle}
-              label={running ? "关闭本地网关" : "启动本地网关"}
-            />
-          </div>
-        </div>
-
-        {/* 1px 微分割线 */}
-        <div className="gsp-divider" />
-
-        {/* 下半层：实时请求流入口，直接直达概览 */}
-        <div
-          className="gsp-bottom-tier"
-          onClick={() => onGo(go("overview"))}
-          role="button"
-          tabIndex={0}
-          title="点击前往概览与最近请求记录"
-        >
-          <div className="gsp-bottom-left">
-            <span className="gsp-stream-icon">⚡</span>
-            <span className="gsp-stream-label">实时请求流</span>
-            {running ? <span className="gsp-stream-pulse" /> : null}
-          </div>
-          <div className="gsp-bottom-right">
-            <span className="gsp-metric-pill">
-              今日 <span className="mono">{todayTokens > 0 ? compactNumber(todayTokens) : "0"}</span> tok
+            <span className="gpod-name">
+              <span className={`gpod-dot${running ? " is-live" : ""}`} aria-hidden />
+              {T.gateway}
+              <Icon name="chevron" size={11} className="gpod-more" />
             </span>
-            <span className="gsp-arrow">›</span>
-          </div>
+            <span className="gpod-addr truncate">
+              {!status ? "读取中…" : running ? status.running?.addr : `${T.gatewayStopped} · :${port}`}
+            </span>
+          </button>
+          <Switch checked={running} disabled={busy || !status} onChange={(v) => void toggle(v)} label={running ? T.gatewayStop : T.gatewayStart} />
         </div>
+        <button type="button" className="gpod-stream" onClick={onOpenActivity} title="今天经本地网关的 Tokens">
+          <BoltIcon />
+          <span>实时请求流</span>
+          {running ? <span className="gpod-pulse" aria-hidden /> : null}
+          <span className="gpod-metric">今日 {todayTokens == null ? "—" : `${compactNumber(todayTokens)} tok`}</span>
+        </button>
       </div>
+      {settingsOpen ? <GatewayInspectorModal status={status} onClose={() => setSettingsOpen(false)} onReload={load} /> : null}
     </div>
   );
 }
 
+function BoltIcon() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <path d="M13 3 5 13.5h6L10 21l8-10.5h-6L13 3Z" />
+    </svg>
+  );
+}
+
+/**
+ * 网关设置。端口、随应用启动、访问口令三样东西**一起**通过底部「保存」提交：
+ * 点「更换」只是把「保存时换一把新口令」记下来（可以撤回），不会当场让所有客户端 401。
+ * 保存时换了口令，弹窗留着、把新口令亮出来，方便复制去重新接入。
+ */
 export function GatewayInspectorModal({
   status,
   onClose,
@@ -120,7 +124,7 @@ export function GatewayInspectorModal({
   status: GatewayStatus | null;
   usage?: UsageSummary | null;
   onClose: () => void;
-  onReload: () => Promise<void>;
+  onReload: () => Promise<void> | void;
   onGo?: (r: Route) => void;
 }) {
   const savedPort = status?.settings.port ?? 8787;
@@ -128,6 +132,10 @@ export function GatewayInspectorModal({
   const [portInput, setPortInput] = useState<string>(String(savedPort));
   const [autostart, setAutostart] = useState<boolean>(savedAutostart);
   const [key, setKey] = useState<string | null>(null);
+  /** 待保存：保存时换一把新口令。 */
+  const [rotate, setRotate] = useState(false);
+  /** 刚保存时换出来的新口令；有它时弹窗停在「已更换」那一步。 */
+  const [rotated, setRotated] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -139,7 +147,8 @@ export function GatewayInspectorModal({
   const port = Number.parseInt(portInput.trim(), 10);
   const portValid = Number.isInteger(port) && port >= 1024 && port <= 65535;
   const portChanged = portValid && port !== savedPort;
-  const dirty = portChanged || autostart !== savedAutostart;
+  const settingsDirty = portChanged || autostart !== savedAutostart;
+  const dirty = settingsDirty || rotate;
   // 端口要重新绑定才算数：开着的网关改了端口，保存时顺手重启，用户不用再去找重启键。
   const restartOnSave = running && portChanged;
 
@@ -155,27 +164,17 @@ export function GatewayInspectorModal({
   }
 
   async function copyKey() {
-    const k = await revealKey();
+    const k = rotated ?? (await revealKey());
     if (!k) return;
-    await navigator.clipboard.writeText(k);
+    try {
+      await navigator.clipboard.writeText(k);
+    } catch {
+      toast.error("没能写进剪贴板", { detail: "可以点眼睛图标显示口令后手动选中复制。" });
+      return;
+    }
     setCopied(true);
     window.clearTimeout(copiedTimer.current);
-    copiedTimer.current = window.setTimeout(() => setCopied(false), 1100);
-  }
-
-  async function rotateKey() {
-    const ok = await confirm("已经配了旧口令的客户端会立刻 401，要重新填。", {
-      title: "换一把口令？",
-      okLabel: "换口令",
-      danger: true,
-    });
-    if (!ok) return;
-    try {
-      setKey(await gatewayApi.rotateKey());
-      await onReload();
-    } catch (e) {
-      setError(errorText(e));
-    }
+    copiedTimer.current = window.setTimeout(() => setCopied(false), 1400);
   }
 
   async function save() {
@@ -183,16 +182,34 @@ export function GatewayInspectorModal({
       setError("端口要在 1024 到 65535 之间");
       return;
     }
+    if (rotate) {
+      const ok = await confirm("已经填了旧口令的客户端会立刻收到 401，要到「接入」页重新接入。", {
+        title: "保存并更换访问口令？",
+        okLabel: "更换并保存",
+        danger: true,
+      });
+      if (!ok) return;
+    }
     setSaving(true);
     setError(null);
     try {
-      await gatewayApi.updateSettings({ port, autostart });
+      if (settingsDirty) await gatewayApi.updateSettings({ port, autostart });
       if (restartOnSave) {
         await gatewayApi.stop();
         await gatewayApi.start();
       }
+      const fresh = rotate ? await gatewayApi.rotateKey() : null;
+      gatewayChanged();
       await onReload();
-      onClose();
+      if (fresh) {
+        setRotated(fresh);
+        setKey(fresh);
+        setRotate(false);
+        toast.ok("访问口令已更换");
+      } else {
+        toast.ok(restartOnSave ? "已保存，网关已按新端口重启" : "已保存");
+        onClose();
+      }
     } catch (e) {
       setError(errorText(e));
     } finally {
@@ -208,24 +225,35 @@ export function GatewayInspectorModal({
       title="本地网关"
       subtitle={
         <span className="gw-modal-state">
-          <span className={`pod-dot${running ? " is-live" : ""}`} />
-          {running ? "运行中" : "已关闭"}
+          <span className={`gpod-dot${running ? " is-live" : ""}`} />
+          {running ? T.gatewayRunning : T.gatewayStopped}
           <span className="mono">{addr}</span>
         </span>
       }
       footer={
-        <>
-          {error ? <span className="gw-modal-err">{error}</span> : null}
-          <button type="button" className="btn" onClick={onClose}>
-            取消
+        rotated ? (
+          <button type="button" className="btn btn-primary" onClick={onClose}>
+            完成
           </button>
-          <button type="button" className="btn btn-primary" disabled={!dirty || saving} onClick={() => void save()}>
-            {saving ? <Spinner /> : null}
-            {restartOnSave ? "保存并重启" : "保存"}
-          </button>
-        </>
+        ) : (
+          <>
+            {error ? <span className="gw-modal-err">{error}</span> : null}
+            <button type="button" className="btn" onClick={onClose}>
+              取消
+            </button>
+            <button type="button" className="btn btn-primary" disabled={!dirty || saving} onClick={() => void save()}>
+              {saving ? <Spinner /> : null}
+              {restartOnSave ? "保存并重启" : "保存"}
+            </button>
+          </>
+        )
       }
     >
+      {rotated ? (
+        <div style={{ marginBottom: 12 }}>
+          <Banner tone="ok" title="新口令已生效" hint="旧口令已作废。到「接入」页给每个客户端点一次「修复接入」，配置里的口令会自动换成新的。" />
+        </div>
+      ) : null}
       <div className="opts is-flush">
         <Opt
           icon="globe"
@@ -238,6 +266,7 @@ export function GatewayInspectorModal({
             inputMode="numeric"
             aria-label="端口"
             aria-invalid={!portValid}
+            disabled={Boolean(rotated)}
             value={portInput}
             onChange={(e) => {
               setPortInput(e.target.value.replace(/[^\d]/g, "").slice(0, 5));
@@ -246,12 +275,21 @@ export function GatewayInspectorModal({
           />
         </Opt>
         <Opt icon="power" title="随应用启动" desc="打开 Nexus 时自动开启网关" tone={autostart ? "on" : undefined}>
-          <Switch checked={autostart} label="随应用启动" onChange={setAutostart} />
+          <Switch checked={autostart} disabled={Boolean(rotated)} label="随应用启动" onChange={setAutostart} />
         </Opt>
         <Opt
           icon="key"
-          title="访问口令"
-          desc={status?.apiKeySet ? "客户端的 API Key 填它" : "首次开启网关时生成"}
+          title={T.accessKey}
+          desc={
+            rotated
+              ? "这是新口令，复制后填进客户端"
+              : rotate
+                ? "保存后生成新口令，旧口令随即失效"
+                : status?.apiKeySet
+                  ? "客户端里的 API Key 填它"
+                  : "首次开启网关时生成"
+          }
+          tone={rotate ? "warn" : undefined}
           body={key ? <code className="gw-modal-key mono selectable">{key}</code> : undefined}
         >
           <span className="opt-acts">
@@ -260,8 +298,8 @@ export function GatewayInspectorModal({
               className="btn btn-sm btn-icon btn-quiet"
               disabled={!status?.apiKeySet}
               onClick={() => (key ? setKey(null) : void revealKey())}
-              data-tip={key ? "隐藏" : "显示"}
-              aria-label={key ? "隐藏口令" : "显示口令"}
+              data-tip={key ? T.hideKey : T.showKey}
+              aria-label={key ? T.hideKey : T.showKey}
             >
               <Icon name={key ? "eyeOff" : "eye"} size={13} />
             </button>
@@ -270,19 +308,22 @@ export function GatewayInspectorModal({
               className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`}
               disabled={!status?.apiKeySet}
               onClick={() => void copyKey()}
-              data-tip={copied ? "已复制" : "复制"}
+              data-tip={copied ? "已复制" : "复制口令"}
               aria-label="复制口令"
             >
               <Icon name={copied ? "check" : "copy"} size={13} />
             </button>
-            <button
-              type="button"
-              className="btn btn-sm btn-quiet"
-              disabled={!status?.apiKeySet}
-              onClick={() => void rotateKey()}
-            >
-              更换
-            </button>
+            {rotated ? null : (
+              <button
+                type="button"
+                className={`btn btn-sm${rotate ? "" : " btn-quiet"}`}
+                disabled={!status?.apiKeySet || saving}
+                aria-pressed={rotate}
+                onClick={() => setRotate((v) => !v)}
+              >
+                {rotate ? "撤回更换" : "更换"}
+              </button>
+            )}
           </span>
         </Opt>
       </div>
