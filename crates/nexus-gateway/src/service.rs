@@ -1425,6 +1425,9 @@ impl GatewayService {
                     };
                     // 只有媒体模型带一句限制（免费档没额度、异步出片）；介绍性的说法不写，见 `models::catalog`。
                     let note = media_note;
+                    // Gemini 网页出图的尺寸由它自己定，请求里的 size 管不到：界面不摆规格菜单。
+                    let fixed_size = (modality == "image" && ch.platform == channel::GEMINI_WEB)
+                        .then_some(crate::models::FIXED_SIZE_AUTO);
                     out.push(crate::models::CatalogEntry {
                         id: qualified.clone(),
                         vendor: ch.vendor,
@@ -1434,7 +1437,7 @@ impl GatewayService {
                         variant,
                         aliases: Vec::new(),
                         note,
-                        fixed_size: None,
+                        fixed_size,
                     });
                 };
             if ch.gate.ready() {
@@ -1443,8 +1446,15 @@ impl GatewayService {
                 }
             }
             if ch.gate.media_ready() {
+                // 出图的限制各家不一样，只写用之前得知道的那一句。
+                let image_note = match ch.platform {
+                    channel::GROK => Some("免费档没有额度，付费档按订阅计。"),
+                    channel::ANTIGRAVITY => Some("按所选规格的画幅出图，确切像素由上游定。"),
+                    channel::GEMINI_WEB => Some("尺寸由 Gemini 自己定；只做文生图，不能改图。"),
+                    _ => None,
+                };
                 for id in ch.gate.models(Capability::Image) {
-                    push(id, "image", Some("免费档没有额度，付费档按订阅计。"));
+                    push(id, "image", image_note);
                 }
                 for id in ch.gate.models(Capability::Video) {
                     push(id, "video", Some("异步出片：提交后轮询 /v1/videos/{id}。"));

@@ -206,9 +206,13 @@ pub struct CatalogEntry {
     pub note: Option<&'static str>,
     /// 出图模型固定出多大（`1536x1024`）；`None` = 认请求里的 `size`，界面该摆规格菜单。
     /// 对话模型恒为 `None`。Cursor 那条出图链路没有尺寸字段；ChatGPT 的 gpt-image 认。
+    /// [`FIXED_SIZE_AUTO`]：尺寸由上游自己定、事先不知道多大（Gemini 网页），同样不认 size。
     /// **一律序列化**（null 也发）：前端靠「键在不在」区分「新目录说不固定」和「老网关没这个字段」。
     pub fixed_size: Option<&'static str>,
 }
+
+/// `fixed_size` 的一个取值：不认 size，出多大由上游定。
+pub const FIXED_SIZE_AUTO: &str = "auto";
 
 /// 本地网关经 Cursor 能出图的模型，只有一条。
 ///

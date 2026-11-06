@@ -4,11 +4,12 @@
 //! 导入后先打 accounts.google.com 的哨兵轮转把它换出来，再去要页面里的 XSRF。
 
 use crate::protocol::{
-    extract_bl, extract_upstream_model, extract_xsrf, is_xsrf_error, merge_set_cookie,
+    extract_bl, extract_upstream_model, extract_xsrf, full_size_image_url,
+    generated_images_in_line, image_host_allowed, is_xsrf_error, merge_set_cookie,
     normalize_cookie, parse_follow, prepare_follow, reasoning_in_line, texts_in_line, DeltaTracker,
-    FollowUp, CHROME_UA, DEFAULT_BL, PAGE_URL,
+    FollowUp, WebImage, CHROME_UA, DEFAULT_BL, PAGE_URL,
 };
-use reqwest::header::SET_COOKIE;
+use reqwest::header::{CONTENT_TYPE, LOCATION, SET_COOKIE};
 
 /// 生成时两片之间最多等多久。整段不限时：带思考的长回答本来就要好几分钟，按总时长掐会把
 /// 正在稳定出字的回答一起杀掉。
@@ -95,6 +96,8 @@ pub struct TurnOutput {
     pub upstream_model: Option<String>,
     pub cookie: String,
     pub follow: Option<FollowUp>,
+    /// 这一轮生成的图（开着出图工具时才有）。地址要带登录态去拉，见 [`download_image`]。
+    pub images: Vec<WebImage>,
 }
 
 pub async fn generate(
@@ -135,6 +138,7 @@ pub async fn generate(
     let mut text = String::new();
     let mut thinking = String::new();
     let mut upstream = None;
+    let mut images = Vec::new();
     let mut raw = String::new();
     // 按字节攒、按整行解码：一个汉字的三个字节可能被拆在两片里，逐片解码会变成乱码。
     let mut buf: Vec<u8> = Vec::new();
@@ -160,6 +164,7 @@ pub async fn generate(
                 &mut text,
                 &mut thinking,
                 &mut upstream,
+                &mut images,
                 on_piece,
             );
         }
@@ -174,10 +179,11 @@ pub async fn generate(
             &mut text,
             &mut thinking,
             &mut upstream,
+            &mut images,
             on_piece,
         );
     }
-    if text.is_empty() && thinking.is_empty() {
+    if text.is_empty() && thinking.is_empty() && images.is_empty() {
         return Err(format!("Gemini 网页没有返回内容帧（{} 字节）", raw.len()));
     }
     let next_turn = follow.map(|f| f.turn + 1).unwrap_or(1);
@@ -187,9 +193,11 @@ pub async fn generate(
         upstream_model: upstream,
         cookie,
         follow: parse_follow(&raw, next_turn),
+        images,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn ingest(
     line: &str,
     text_tracker: &mut DeltaTracker,
@@ -197,10 +205,16 @@ fn ingest(
     text: &mut String,
     thinking: &mut String,
     upstream: &mut Option<String>,
+    images: &mut Vec<WebImage>,
     on_piece: &mut (dyn FnMut(bool, String) + Send),
 ) {
     if let Some(name) = extract_upstream_model(line) {
         *upstream = Some(name);
+    }
+    // 每一帧都是目前为止的全量：有图的最后一帧说了算。
+    let found = generated_images_in_line(line);
+    if !found.is_empty() {
+        *images = found;
     }
     if let Some(full) = reasoning_in_line(line) {
         let delta = think_tracker.push(&full);
@@ -215,6 +229,123 @@ fn ingest(
             text.push_str(&delta);
             on_piece(false, delta);
         }
+    }
+}
+
+/// 一张生成图的字节上限。原图（`=s2048`）一般一两 MB，40 MB 已经是「不对劲」的量。
+const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
+
+/// 拉图最多跟几次跳转。
+const MAX_IMAGE_HOPS: usize = 5;
+
+/// 拉图专用的客户端：**不自动跟跳转**。原图地址会跳到另一个 Google 域名，reqwest 自动跳转
+/// 时一换主机就把 Cookie 头摘掉，那一跳就成了匿名请求。所以手动跟：每一跳都先确认还是
+/// Google 的域名，再带上登录态。
+fn image_client() -> reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15))
+                .build()
+                .unwrap_or_else(|_| reqwest::Client::new())
+        })
+        .clone()
+}
+
+/// 把网页生成的一张图拉回来，返回字节和 MIME。地址要带登录态才拉得到；只往 Google 的域名带。
+pub async fn download_image(cookie: &str, url: &str) -> Result<(Vec<u8>, String), String> {
+    let client = image_client();
+    let mut next = full_size_image_url(url);
+    for _ in 0..=MAX_IMAGE_HOPS {
+        if !image_host_allowed(&next) {
+            return Err(format!(
+                "Gemini 给的图片地址不在 Google 的域名下，没去拉：{}",
+                clip(&next, 120)
+            ));
+        }
+        let resp = client
+            .get(&next)
+            .header("User-Agent", CHROME_UA)
+            .header("Referer", "https://gemini.google.com/")
+            .header("Cookie", cookie)
+            .timeout(std::time::Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|err| format!("拉 Gemini 生成的图失败：{err}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let location = resp
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or_else(|| format!("拉 Gemini 生成的图失败：{status} 没有给跳转地址"))?;
+            next = resp
+                .url()
+                .join(location)
+                .map_err(|err| format!("拉 Gemini 生成的图失败：跳转地址不对（{err}）"))?
+                .to_string();
+            continue;
+        }
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(format!("Gemini 不让拉这张生成的图（HTTP {status}）"));
+        }
+        if !status.is_success() {
+            return Err(format!("拉 Gemini 生成的图失败：HTTP {status}"));
+        }
+        let declared = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                v.split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| format!("拉 Gemini 生成的图中断：{err}"))?;
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err("Gemini 生成的图超过 40MB，拒收".into());
+        }
+        let mime = if declared.starts_with("image/") {
+            declared
+        } else if let Some(sniffed) = sniff_image(&bytes) {
+            sniffed.to_string()
+        } else {
+            // 多半是一张登录页：拉图这一步没认这份登录态。
+            return Err(format!(
+                "拉回来的不是图片（{}），Gemini 可能没认这份登录态",
+                if declared.is_empty() {
+                    "没有类型"
+                } else {
+                    declared.as_str()
+                }
+            ));
+        };
+        return Ok((bytes.to_vec(), mime));
+    }
+    Err(format!(
+        "拉 Gemini 生成的图跳转了 {MAX_IMAGE_HOPS} 次还没到头"
+    ))
+}
+
+/// 没写 Content-Type 时按文件头认：只认常见的三种。
+fn sniff_image(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
     }
 }
 

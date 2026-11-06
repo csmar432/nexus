@@ -8,6 +8,7 @@
 //! 5. `countTokens` 预检，失败时退回本地估算。
 
 use crate::error::{UpstreamError, UpstreamKind};
+use crate::images::{GeneratedImage, ImageRequest};
 use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
 use crate::lane::{BoxFuture, Credential};
 use crate::normalized::{
@@ -17,12 +18,13 @@ use crate::normalized::{
 use crate::sse::SseDecoder;
 use crate::upstream::{DeltaSink, Upstream};
 use nexus_antigravity::protocol::{
-    cap_max_output, clean_tool_schema, derive_session_id, official_request_id,
-    should_try_next_endpoint, thinking_config_for, upstream_model, upstream_user_agent, v1_url,
-    wrap_system_reminder, ContentMessage, ContentPart, FunctionCall, FunctionCallingConfig,
-    FunctionDeclaration, FunctionResponse, GenerateContentRequest, GenerateContentResponse,
-    GenerationConfig, InlineData, ThinkingTagParser, ToolConfig, ToolDeclaration, CLAUDE_BETA,
-    CONTENT_ORIGINS, ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS, RPC_STREAM_GENERATE_CONTENT,
+    cap_max_output, clean_tool_schema, derive_session_id, image_config_for, is_image_model,
+    official_request_id, should_try_next_endpoint, thinking_config_for, upstream_model,
+    upstream_user_agent, v1_url, wrap_system_reminder, ContentMessage, ContentPart, FunctionCall,
+    FunctionCallingConfig, FunctionDeclaration, FunctionResponse, GenerateContentRequest,
+    GenerateContentResponse, GenerationConfig, InlineData, ThinkingTagParser, ToolConfig,
+    ToolDeclaration, ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA, CONTENT_ORIGINS, ENVELOPE_USER_AGENT,
+    RPC_COUNT_TOKENS, RPC_GENERATE_CONTENT, RPC_STREAM_GENERATE_CONTENT,
 };
 use nexus_antigravity::signatures::{seal_model_turns, signature_for_client};
 use nexus_antigravity::usage::{is_auth_expired, model_cooldown_ms};
@@ -30,6 +32,17 @@ use nexus_antigravity::{AntigravityService, SignatureLedger};
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// 一张图最多等多久。出图普遍十几到几十秒，2K / 4K 更慢；三分钟还没回来多半是上游卡住了。
+const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// 一张图最多打几发。
+///
+/// 实测（2026-11-06，`examples/google_image_probe.rs`，十个 PRO 号各打一发）：
+/// 五发里有一发读正文时挂在 `error decoding response body` 上，而同一个号下一发就好了——
+/// 是上游传大正文（base64 的图，每张约 500 KB）时自己抖，不是这个号或这段提示词的问题。
+/// 这种错误退回去换号没有意义（换的号打的是同一个上游），立刻原地再来一发就行。
+const IMAGE_ATTEMPTS: usize = 2;
 
 pub struct AntigravityUpstream {
     client: reqwest::Client,
@@ -483,6 +496,284 @@ impl Upstream for AntigravityUpstream {
             Ok(count)
         })
     }
+
+    /// 出**一张**图：`v1internal:generateContent`，信封标成 `image_gen`，画幅和清晰度写在
+    /// `generationConfig.imageConfig`，图以 `inlineData` 回来。参考图（改图）作为 `inlineData`
+    /// 跟在提示词后面。
+    fn image<'a>(
+        &'a self,
+        credential: &'a Credential,
+        request: &'a ImageRequest,
+    ) -> BoxFuture<'a, Result<GeneratedImage, UpstreamError>> {
+        Box::pin(async move {
+            if request.mask.is_some() {
+                return Err(UpstreamError::new(
+                    UpstreamKind::BadRequest,
+                    400,
+                    "Antigravity 出图不认遮罩（mask）：把要改的地方写进提示词，参考图照常带上",
+                ));
+            }
+            let model = image_model(&request.model)?;
+            let project = self.project_for(&credential.label);
+            let payload = image_envelope(&project, &model, request)?;
+            let mut last: Option<UpstreamError> = None;
+            for attempt in 1..=IMAGE_ATTEMPTS {
+                let run = async {
+                    let resp = self
+                        .post_v1(
+                            RPC_GENERATE_CONTENT,
+                            &credential.access_token,
+                            &model,
+                            &payload,
+                            false,
+                            &credential.label,
+                        )
+                        .await?;
+                    resp.text().await.map_err(|err| {
+                        UpstreamError::new(
+                            UpstreamKind::Upstream,
+                            502,
+                            format!("读取 Google Antigravity 的出图结果失败：{err}"),
+                        )
+                    })
+                };
+                let outcome = match tokio::time::timeout(IMAGE_TIMEOUT, run).await {
+                    Err(_) => {
+                        return Err(UpstreamError::new(
+                            UpstreamKind::Timeout,
+                            504,
+                            format!(
+                                "Google Antigravity {} 秒还没把图画出来",
+                                IMAGE_TIMEOUT.as_secs()
+                            ),
+                        ))
+                    }
+                    Ok(Ok(body)) => read_image(&body, &model, &credential.label),
+                    Ok(Err(err)) => Err(err),
+                };
+                match outcome {
+                    Ok(img) => return Ok(img),
+                    // 这一发是上游自己抖了（见 `IMAGE_ATTEMPTS`）：同一个号立刻再试一次就好，
+                    // 不必退回去换号——换号也是打同一个上游，而且会把一个好号记成坏号。
+                    Err(err) if err.kind == UpstreamKind::Upstream && attempt < IMAGE_ATTEMPTS => {
+                        tracing::warn!(%model, attempt, error = %err.message, "Antigravity 出图这一发没成，再试一次");
+                        last = Some(err);
+                    }
+                    Err(err) => return Err(clarify_image_error(err, &model)),
+                }
+            }
+            Err(clarify_image_error(last.expect("循环至少跑过一轮"), &model))
+        })
+    }
+}
+
+impl AntigravityUpstream {
+    /// 这个号绑的 GCP 项目；没绑就用官方客户端的缺省项目。
+    fn project_for(&self, label: &str) -> String {
+        self.accounts
+            .list()
+            .ok()
+            .and_then(|list| {
+                list.into_iter()
+                    .find(|a| a.label == label || a.email.as_deref() == Some(label))
+                    .and_then(|a| a.project_id)
+            })
+            .unwrap_or_else(|| "aicode-consumers".to_string())
+    }
+}
+
+/// 客户端要的模型 → 发上去的生图模型。没写 / `auto` 用缺省那一个；写了个对话模型就直说，
+/// 不悄悄换成生图模型——那样客户以为自己用的是 Flash，账单和结果都对不上。
+fn image_model(requested: &str) -> Result<String, UpstreamError> {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        return Ok(ANTIGRAVITY_IMAGE_MODELS[0].to_string());
+    }
+    if !is_image_model(trimmed) {
+        return Err(UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            format!(
+                "{trimmed} 不是 Antigravity 的出图模型；出图用 {}",
+                ANTIGRAVITY_IMAGE_MODELS[0]
+            ),
+        ));
+    }
+    Ok(upstream_model(trimmed))
+}
+
+/// 出图的信封。会话 id 每张图各一个：同一句提示词连出几张时，上游不该把它们当成同一段对话。
+fn image_envelope(
+    project: &str,
+    model: &str,
+    request: &ImageRequest,
+) -> Result<Value, UpstreamError> {
+    let mut parts = vec![ContentPart::text(&request.prompt)];
+    for reference in &request.references {
+        parts.push(reference_part(reference)?);
+    }
+    let session = format!(
+        "session-{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..16]
+    );
+    let inner = GenerateContentRequest {
+        contents: vec![ContentMessage::user(parts)],
+        system_instruction: None,
+        generation_config: Some(GenerationConfig {
+            candidate_count: Some(1),
+            image_config: image_config_for(request.size.as_deref()),
+            ..GenerationConfig::default()
+        }),
+        tools: None,
+        tool_config: None,
+        session_id: Some(session.clone()),
+    };
+    Ok(json!({
+        "project": project,
+        "requestId": official_request_id(&session, 1),
+        "request": inner,
+        "model": model,
+        "userAgent": ENVELOPE_USER_AGENT,
+        "requestType": "image_gen",
+    }))
+}
+
+/// `data:image/png;base64,…` → `inlineData`。网关入口已经校验过形状，这里只拆。
+fn reference_part(data_url: &str) -> Result<ContentPart, UpstreamError> {
+    let bad = || {
+        UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            "参考图要是 data URL（data:image/png;base64,…）",
+        )
+    };
+    let rest = data_url.trim().strip_prefix("data:").ok_or_else(bad)?;
+    let (meta, data) = rest.split_once(',').ok_or_else(bad)?;
+    let mime = meta.strip_suffix(";base64").ok_or_else(bad)?;
+    if !mime.starts_with("image/") || data.is_empty() {
+        return Err(bad());
+    }
+    Ok(ContentPart {
+        text: None,
+        thought: None,
+        thought_signature: None,
+        function_call: None,
+        function_response: None,
+        inline_data: Some(InlineData {
+            mime_type: mime.to_string(),
+            data: data.to_string(),
+        }),
+    })
+}
+
+/// 读 `generateContent` 的结果，拿第一张图。没有图时分清是被内容策略拒了、模型只回了一段话，
+/// 还是上游什么都没给——三种的处置不一样（前两种换号也没用）。
+fn read_image(body: &str, model: &str, label: &str) -> Result<GeneratedImage, UpstreamError> {
+    let parsed = serde_json::from_str::<Value>(body.trim()).map_err(|err| {
+        UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            format!("Google Antigravity 的出图结果不是 JSON：{err}"),
+        )
+    })?;
+    // generateContent 回一个对象；流式口的非 SSE 形态是一组对象。两种都认。
+    let frames: Vec<GenerateContentResponse> = match parsed {
+        Value::Array(items) => items
+            .into_iter()
+            .filter_map(|item| serde_json::from_value(item).ok())
+            .collect(),
+        other => serde_json::from_value(other).into_iter().collect(),
+    };
+    let mut said = String::new();
+    let mut refusal: Option<String> = None;
+    for frame in frames {
+        let outer_error = frame.error.clone();
+        let frame = frame.unwrap_envelope();
+        if let Some(err) = outer_error.or_else(|| frame.error.clone()) {
+            return Err(stream_error(&err, model, label));
+        }
+        for cand in frame.candidates.unwrap_or_default() {
+            if let Some(reason) = cand.finish_reason.as_deref().filter(|r| is_refusal(r)) {
+                refusal = Some(reason.to_string());
+            }
+            let parts = cand.content.and_then(|c| c.parts).unwrap_or_default();
+            for part in parts {
+                if let Some(inline) = part
+                    .inline_data
+                    .filter(|d| d.mime_type.starts_with("image/") && !d.data.is_empty())
+                {
+                    let size = crate::images::probe_dimensions_b64(&inline.data);
+                    tracing::info!(
+                        %model,
+                        size = %size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "未知".into()),
+                        "Antigravity 出图"
+                    );
+                    return Ok(GeneratedImage {
+                        b64: inline.data,
+                        mime: inline.mime_type,
+                        size,
+                        revised_prompt: None,
+                    });
+                }
+                if part.thought != Some(true) {
+                    if let Some(text) = part.text {
+                        said.push_str(&text);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(reason) = refusal {
+        return Err(UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            format!("上游拒绝了这个提示词（{reason}，多半是内容策略）"),
+        ));
+    }
+    let said: String = said.trim().chars().take(300).collect();
+    if !said.is_empty() {
+        return Err(UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            format!("模型没有出图，只回了一段话：{said}"),
+        ));
+    }
+    Err(UpstreamError::new(
+        UpstreamKind::Upstream,
+        502,
+        "Google Antigravity 既没给图也没说原因",
+    ))
+}
+
+/// 内容策略一类的收尾原因：换号必然重现。
+fn is_refusal(reason: &str) -> bool {
+    let r = reason.to_ascii_uppercase();
+    r.contains("SAFETY")
+        || r.contains("PROHIBITED")
+        || r.contains("BLOCKLIST")
+        || r.contains("SPII")
+        || r.contains("RECITATION")
+}
+
+/// 「这个号出不了图」改归 [`UpstreamKind::ModelUnsupported`]。
+///
+/// 403 原本归 Forbidden，lane 会把整个号标掉——可这个号照样能聊天，没有生图额度只是
+/// 「这个号 × 生图模型」的事；404 是这个号的目录里没有这个生图模型。两种都只冷却这一对，
+/// 下一张图自动换别的号。原话接在「上游原话：」后面，界面把它退到置灰的副行。
+fn clarify_image_error(err: UpstreamError, model: &str) -> UpstreamError {
+    let (status, head) = if err.kind == UpstreamKind::Forbidden {
+        (403, "这个 Antigravity 号没有生图权限，换一个号再试。")
+    } else if err.status == 404 {
+        (404, "这个 Antigravity 号用不了这个生图模型，换一个号再试。")
+    } else {
+        return err;
+    };
+    tracing::warn!(%model, status, "Antigravity 这个号出不了图");
+    UpstreamError::new(
+        UpstreamKind::ModelUnsupported,
+        status,
+        format!("{head}上游原话：{}", err.message),
+    )
 }
 
 fn envelope(project: &str, model: &str, request: &GenerateContentRequest) -> Value {
@@ -753,6 +1044,8 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
             Some(request.sampling.stop_sequences.clone())
         },
         thinking_config: thinking_config_for(model),
+        candidate_count: None,
+        image_config: None,
     });
 
     let derived = derive_session_id(
@@ -1156,5 +1449,181 @@ mod tests {
                     part.thought_signature.as_deref() != Some("skip_thought_signature_validator")
                 })
             }));
+    }
+
+    // ── 出图 ───────────────────────────────────────────────────────────────
+
+    /// 一张 1×1 的 PNG，好让「量尺寸」那条路也走到。
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    type Seen = Arc<std::sync::Mutex<Vec<(String, Value)>>>;
+
+    /// 假 Cloud Code：记下每一发的路径和请求体，回给定的状态码和 JSON。
+    async fn serve_json(status: u16, body: String) -> (AntigravityUpstream, Seen) {
+        let seen: Seen = Arc::default();
+        let log = seen.clone();
+        let app = axum::Router::new().fallback(
+            move |uri: axum::http::Uri, payload: axum::body::Bytes| {
+                let log = log.clone();
+                let body = body.clone();
+                async move {
+                    let sent = serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                    log.lock().unwrap().push((uri.to_string(), sent));
+                    (
+                        axum::http::StatusCode::from_u16(status).unwrap(),
+                        [("content-type", "application/json")],
+                        body,
+                    )
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets = Arc::new(nexus_store::MemorySecrets::new());
+        let accounts = Arc::new(AntigravityService::new(db, secrets));
+        (
+            AntigravityUpstream::with_endpoint(accounts, format!("http://{addr}")),
+            seen,
+        )
+    }
+
+    fn image_request(model: &str) -> ImageRequest {
+        ImageRequest {
+            model: model.into(),
+            prompt: "a red panda".into(),
+            size: Some("1536x1024".into()),
+            ..ImageRequest::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_image_goes_out_as_image_gen_and_comes_back_from_inline_data() {
+        let body = json!({ "response": { "candidates": [{
+            "content": { "parts": [
+                { "text": "Here you go" },
+                { "inlineData": { "mimeType": "image/png", "data": PNG_1X1 } },
+            ] },
+            "finishReason": "STOP",
+        }] } });
+        let (upstream, seen) = serve_json(200, body.to_string()).await;
+        let mut req = image_request("gemini-3.1-flash-image");
+        req.references = vec![format!("data:image/jpeg;base64,{PNG_1X1}")];
+        let img = upstream.image(&credential(), &req).await.unwrap();
+        assert_eq!(img.mime, "image/png");
+        assert_eq!(img.b64, PNG_1X1, "上游的 base64 原样带出");
+        assert_eq!(img.size, Some((1, 1)), "宽高从字节里量");
+
+        let seen = seen.lock().unwrap();
+        let (path, sent) = &seen[0];
+        assert_eq!(path, "/v1internal:generateContent");
+        assert_eq!(sent["requestType"], "image_gen");
+        assert_eq!(sent["model"], "gemini-3.1-flash-image");
+        assert_eq!(sent["userAgent"], ENVELOPE_USER_AGENT);
+        assert_eq!(
+            sent["request"]["generationConfig"],
+            json!({ "candidateCount": 1, "imageConfig": { "aspectRatio": "3:2" } }),
+            "1536x1024 只说画幅；1K 是缺省，不写清晰度"
+        );
+        let parts = sent["request"]["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "a red panda");
+        assert_eq!(
+            parts[1]["inlineData"]["mimeType"], "image/jpeg",
+            "参考图跟在提示词后面"
+        );
+        assert!(sent["request"]["sessionId"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("session-")));
+    }
+
+    #[tokio::test]
+    async fn an_account_without_image_access_cools_one_model_not_the_whole_account() {
+        let (upstream, _) = serve_json(
+            403,
+            r#"{"error":{"code":403,"message":"The caller does not have permission","status":"PERMISSION_DENIED"}}"#.into(),
+        )
+        .await;
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.1-flash-image"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::ModelUnsupported, "{}", err.message);
+        assert_eq!(err.status, 403, "客户端看到的仍是权限问题");
+        assert!(err.message.contains("上游原话："), "{}", err.message);
+
+        let (upstream, _) = serve_json(
+            404,
+            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#.into(),
+        )
+        .await;
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.1-flash-image"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::ModelUnsupported, "{}", err.message);
+        assert_eq!(err.status, 404);
+    }
+
+    #[tokio::test]
+    async fn refusals_and_text_only_replies_do_not_blame_the_account() {
+        let (upstream, _) = serve_json(
+            200,
+            r#"{"response":{"candidates":[{"finishReason":"IMAGE_SAFETY"}]}}"#.into(),
+        )
+        .await;
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.1-flash-image"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::BadRequest);
+        assert!(err.message.contains("IMAGE_SAFETY"), "{}", err.message);
+
+        let (upstream, _) = serve_json(
+            200,
+            r#"{"response":{"candidates":[{"content":{"parts":[{"text":"I can't draw that."}]},"finishReason":"STOP"}]}}"#.into(),
+        )
+        .await;
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.1-flash-image"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::BadRequest);
+        assert!(
+            err.message.contains("I can't draw that."),
+            "{}",
+            err.message
+        );
+
+        let (upstream, _) = serve_json(200, r#"{"response":{"candidates":[]}}"#.into()).await;
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.1-flash-image"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::Upstream);
+    }
+
+    #[tokio::test]
+    async fn masks_and_chat_models_are_refused_and_auto_means_the_image_model() {
+        let (upstream, seen) = serve_json(200, "{}".into()).await;
+        let mut masked = image_request("gemini-3.1-flash-image");
+        masked.mask = Some(format!("data:image/png;base64,{PNG_1X1}"));
+        let err = upstream.image(&credential(), &masked).await.unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::BadRequest);
+
+        let err = upstream
+            .image(&credential(), &image_request("gemini-3.8-flash-high"))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::BadRequest);
+        assert!(
+            err.message.contains("gemini-3.1-flash-image"),
+            "{}",
+            err.message
+        );
+        assert!(seen.lock().unwrap().is_empty(), "这两种都不该打到上游");
+
+        let _ = upstream.image(&credential(), &image_request("auto")).await;
+        assert_eq!(seen.lock().unwrap()[0].1["model"], "gemini-3.1-flash-image");
     }
 }

@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LocalModel } from "../../ipc/models";
 import type { ThreadSummary } from "../../ipc/playground";
-import { aspectOf, DEFAULT_IMAGE_SIZES, defaultTarget, fixedSizeOf, fmtBytes, fmtLatency, fmtSize, kindNoun, kindOfModel, modelIds, plainPreview, retarget, sizeChip, sizeOptionsOf, threadTitle, tokensPerSecond } from "./target";
+import { aspectOf, DEFAULT_IMAGE_SIZES, defaultTarget, fixedSizeLabel, fixedSizeOf, fmtBytes, fmtLatency, fmtSize, kindNoun, kindOfModel, modelIds, plainPreview, retarget, sizeChip, sizeOptionsOf, threadTitle, tokensPerSecond } from "./target";
 
 const local: LocalModel[] = [
   { id: "auto", vendor: "cursor", vendorLabel: "Cursor", series: "auto", variant: "standard", aliases: [], note: null },
@@ -105,6 +105,11 @@ describe("sizes and formatting", () => {
     expect(fixedSizeOf("image", { model: "nano-banana-2" }, { local: newLocal })).toBe("1536x1024");
     expect(fixedSizeOf("image", { model: "gpt-image-2" }, { local: newLocal })).toBeNull();
     expect(fixedSizeOf("chat", { model: "auto" }, cat)).toBeNull();
+    // Gemini 网页：也不认 size，但出多大事先不知道——说「由模型定」，不编一个数。
+    const web: LocalModel[] = [{ id: "gemini-web/gemini-image", vendor: "google", vendorLabel: "Google", modality: "image", series: "gemini-web/gemini-image", variant: "standard", aliases: [], note: null, fixedSize: "auto" }];
+    expect(fixedSizeOf("image", { model: "gemini-web/gemini-image" }, { local: web })).toBe("auto");
+    expect(fixedSizeLabel("auto")).toBe("由模型定");
+    expect(fixedSizeLabel("1536x1024")).toBe("1536 × 1024 · 固定");
   });
 
   it("formats latency, bytes and throughput", () => {

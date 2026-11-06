@@ -26,7 +26,7 @@ import {
 } from "./attachments";
 import { PgIcon } from "./PgIcon";
 import { PillMenu } from "./PillMenu";
-import { DEFAULT_IMAGE_SIZE, fixedSizeOf, fmtSize, modelIds, sizeChip, sizeOptionsOf, type Catalogs, type Target } from "./target";
+import { DEFAULT_IMAGE_SIZE, fixedSizeLabel, fixedSizeOf, fmtSize, modelIds, sizeChip, sizeOptionsOf, type Catalogs, type Target } from "./target";
 import "./composer.css";
 
 export interface ImageOptions {
@@ -389,9 +389,16 @@ export function Composer({
           {kind === "image" ? (
             <>
               {fixedSize ? (
-                <span className="pg-pill-btn pg-pill-static num" title="这个模型走 Cursor 的出图协议，请求里没有尺寸参数，选什么都出这个规格">
+                <span
+                  className="pg-pill-btn pg-pill-static num"
+                  title={
+                    fixedSize === "auto"
+                      ? "这个模型自己定尺寸，请求里不带规格"
+                      : "这个模型走 Cursor 的出图协议，请求里没有尺寸参数，选什么都出这个规格"
+                  }
+                >
                   <span className="pg-pill-k">规格</span>
-                  <span className="pg-pill-v">{fmtSize(fixedSize)} · 固定</span>
+                  <span className="pg-pill-v">{fixedSizeLabel(fixedSize)}</span>
                 </span>
               ) : (
                 <PillMenu<string>

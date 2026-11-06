@@ -809,17 +809,20 @@ impl ChannelGate for AntigravityGate {
     }
 
     fn owns(&self, cap: Capability, base_model: &str) -> bool {
-        cap == Capability::Chat && nexus_antigravity::owns_model(base_model)
+        match cap {
+            Capability::Chat => nexus_antigravity::owns_model(base_model),
+            Capability::Image => nexus_antigravity::is_image_model(base_model),
+            Capability::Video => false,
+        }
     }
 
     fn models(&self, cap: Capability) -> Vec<String> {
-        match cap {
-            Capability::Chat => nexus_antigravity::ANTIGRAVITY_MODELS
-                .iter()
-                .map(|s| (*s).to_string())
-                .collect(),
-            _ => Vec::new(),
-        }
+        let list: &[&str] = match cap {
+            Capability::Chat => nexus_antigravity::ANTIGRAVITY_MODELS,
+            Capability::Image => nexus_antigravity::ANTIGRAVITY_IMAGE_MODELS,
+            Capability::Video => &[],
+        };
+        list.iter().map(|s| (*s).to_string()).collect()
     }
 }
 
@@ -880,13 +883,22 @@ impl ChannelGate for GeminiWebGate {
     }
 
     fn owns(&self, cap: Capability, base_model: &str) -> bool {
-        cap == Capability::Chat && nexus_gemini_web::owns_model(base_model)
+        match cap {
+            Capability::Chat => nexus_gemini_web::owns_model(base_model),
+            Capability::Image => nexus_gemini_web::is_image_model(base_model),
+            Capability::Video => false,
+        }
     }
 
     fn models(&self, cap: Capability) -> Vec<String> {
         match cap {
-            Capability::Chat => nexus_gemini_web::catalog_ids(),
-            _ => Vec::new(),
+            // 出图那一项走 `/v1/images`，不摆在对话目录里（拿对话口调它照样能走）。
+            Capability::Chat => nexus_gemini_web::catalog_ids()
+                .into_iter()
+                .filter(|id| !nexus_gemini_web::is_image_model(id))
+                .collect(),
+            Capability::Image => vec![nexus_gemini_web::IMAGE_MODEL.to_string()],
+            Capability::Video => Vec::new(),
         }
     }
 }

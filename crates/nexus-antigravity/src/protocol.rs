@@ -146,7 +146,9 @@ pub fn detect_system_proxy() -> Option<String> {
 /// - 深度思考与推理: claude-opus-4-6-thinking, claude-sonnet-4-6-thinking
 /// - 高频编程主力: gemini-3.8-flash-high, claude-sonnet-4-6
 /// - 经济高吞吐: gemini-3.8-flash-medium, gemini-3.8-flash-low, gemini-3.1-flash-lite
-/// - 生图与开源: gemini-3.1-flash-image, gpt-oss-120b-medium
+/// - 开源: gpt-oss-120b-medium
+///
+/// 生图模型不在这一张：它们走 `/v1/images`，见 [`ANTIGRAVITY_IMAGE_MODELS`]。
 pub const ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-4-argon",
     "gemini-4-argon-thinking",
@@ -157,10 +159,70 @@ pub const ANTIGRAVITY_MODELS: &[&str] = &[
     "gemini-3.8-flash-medium",
     "gemini-3.8-flash-low",
     "gemini-3.8-flash-tiered",
-    "gemini-3.1-flash-image",
     "gemini-3.1-flash-lite",
     "gpt-oss-120b-medium",
 ];
+
+/// 能出图的模型。`fetchAvailableModels` 的 `imageGenerationModelIds` 现在给的就是这一个；
+/// 旧名 `gemini-3-pro-image` 上游已经 404，[`upstream_model`] 把它收到这里。
+pub const ANTIGRAVITY_IMAGE_MODELS: &[&str] = &["gemini-3.1-flash-image"];
+
+/// 这个名字是不是 Antigravity 的生图模型（带不带通道前缀都认）。
+pub fn is_image_model(model: &str) -> bool {
+    let id = strip_route_prefix(model).trim().to_ascii_lowercase();
+    ANTIGRAVITY_IMAGE_MODELS.contains(&id.as_str())
+        || id == "gemini-3-pro-image"
+        || id.starts_with("imagen")
+}
+
+/// `imageConfig` 认的画幅。客户端按 OpenAI 的写法给像素（`1536x1024`），这里换成最接近的一档。
+pub const IMAGE_ASPECT_RATIOS: &[&str] = &[
+    "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9",
+];
+
+/// `size`（`宽x高`）→ `imageConfig`：画幅取最接近的一档，清晰度 1K / 2K / 4K 按短边算
+/// （`短边 / 1024` 四舍五入，和桌面端规格芯片上写的档位同一个算法：`1536x1024` 是 1K）。
+///
+/// 1K 是上游的缺省，不写 `imageSize`；认不出的 `size`（`auto`、空）整个不写，让上游自己定。
+/// 像素不会和客户要的一模一样：上游只认画幅和档位，同一档里的确切宽高由它自己挑。
+pub fn image_config_for(size: Option<&str>) -> Option<ImageConfig> {
+    let (w, h) = parse_pixels(size?)?;
+    let ratio = f64::from(w) / f64::from(h);
+    let aspect = IMAGE_ASPECT_RATIOS
+        .iter()
+        .min_by(|a, b| {
+            let off = |r: &&str| (ratio.ln() - aspect_value(r).ln()).abs();
+            off(a).total_cmp(&off(b))
+        })
+        .map(|r| (*r).to_string());
+    let tier = (f64::from(w.min(h)) / 1024.0).round();
+    let image_size = if tier >= 3.0 {
+        Some("4K".to_string())
+    } else if tier >= 2.0 {
+        Some("2K".to_string())
+    } else {
+        None
+    };
+    Some(ImageConfig {
+        aspect_ratio: aspect,
+        image_size,
+    })
+}
+
+fn parse_pixels(size: &str) -> Option<(u32, u32)> {
+    let lower = size.trim().to_ascii_lowercase().replace('×', "x");
+    let (w, h) = lower.split_once('x')?;
+    let w: u32 = w.trim().parse().ok()?;
+    let h: u32 = h.trim().parse().ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+fn aspect_value(ratio: &str) -> f64 {
+    let (w, h) = ratio.split_once(':').unwrap_or(("1", "1"));
+    let w: f64 = w.parse().unwrap_or(1.0);
+    let h: f64 = h.parse().unwrap_or(1.0);
+    w / h
+}
 
 pub const ROUTE_PREFIXES: &[&str] = &["antigravity/", "agy/", "google/"];
 
@@ -580,6 +642,23 @@ pub struct GenerationConfig {
     pub stop_sequences: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_config: Option<ThinkingConfig>,
+    /// 出图请求一次要一张（服务端一次一张，多张由调用方串行）。对话不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_count: Option<i32>,
+    /// 出图的画幅与清晰度，见 [`image_config_for`]。对话不写。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_config: Option<ImageConfig>,
+}
+
+/// `generationConfig.imageConfig`。
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aspect_ratio: Option<String>,
+    /// `1K` / `2K` / `4K`。缺省 1K。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_size: Option<String>,
 }
 
 /// 客户端明确要求工具策略时才带。默认 Auto 不写这个字段，和官方报文一致。
@@ -1354,6 +1433,47 @@ mod tests {
         assert!(should_try_next_endpoint(503));
         assert!(!should_try_next_endpoint(400));
         assert!(!should_try_next_endpoint(429));
+    }
+
+    #[test]
+    fn image_models_live_apart_from_the_chat_list() {
+        assert!(is_image_model("gemini-3.1-flash-image"));
+        assert!(is_image_model("antigravity/Gemini-3.1-Flash-Image"));
+        assert!(
+            is_image_model("gemini-3-pro-image"),
+            "旧名照认，发出去时收到新名"
+        );
+        assert_eq!(
+            upstream_model("gemini-3-pro-image"),
+            "gemini-3.1-flash-image"
+        );
+        assert!(!is_image_model("gemini-3.8-flash-high"));
+        assert!(
+            !ANTIGRAVITY_MODELS.iter().any(|m| is_image_model(m)),
+            "对话目录里不摆生图模型"
+        );
+        assert!(
+            owns_model("gemini-3.1-flash-image"),
+            "老客户端拿对话口调它仍然能走"
+        );
+    }
+
+    #[test]
+    fn pixel_sizes_become_the_nearest_aspect_and_a_resolution_tier() {
+        let cfg = |s: &str| image_config_for(Some(s)).unwrap();
+        assert_eq!(cfg("1024x1024").aspect_ratio.as_deref(), Some("1:1"));
+        assert_eq!(cfg("1024x1024").image_size, None, "1K 是缺省，不写");
+        assert_eq!(cfg("1536x1024").aspect_ratio.as_deref(), Some("3:2"));
+        assert_eq!(cfg("1024x1536").aspect_ratio.as_deref(), Some("2:3"));
+        assert_eq!(cfg("1792x1024").aspect_ratio.as_deref(), Some("16:9"));
+        assert_eq!(cfg("2304×1728").aspect_ratio.as_deref(), Some("4:3"));
+        assert_eq!(cfg("2048x2048").image_size.as_deref(), Some("2K"));
+        assert_eq!(cfg("4096x4096").image_size.as_deref(), Some("4K"));
+        assert_eq!(image_config_for(Some("auto")), None);
+        assert_eq!(image_config_for(Some("0x10")), None);
+        assert_eq!(image_config_for(None), None);
+        let wire = serde_json::to_value(cfg("2304x1728")).unwrap();
+        assert_eq!(wire, json!({ "aspectRatio": "4:3", "imageSize": "2K" }));
     }
 
     #[test]

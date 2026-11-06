@@ -71,7 +71,11 @@ export function ModelCard({
             {source}
             {chat ? null : <span className="mdl-kind">{MODALITY_LABEL[g.modality]}</span>}
             {/* 轻参数：目录里写了才有（出图的固定尺寸），没写的不猜。 */}
-            {g.fixedSize ? <span className="mdl-kind mono">{g.fixedSize.replace(/x/i, "×")}</span> : null}
+            {g.fixedSize === "auto" ? (
+              <span className="mdl-kind">尺寸自动</span>
+            ) : g.fixedSize ? (
+              <span className="mdl-kind mono">{g.fixedSize.replace(/x/i, "×")}</span>
+            ) : null}
           </span>
         </div>
         <button

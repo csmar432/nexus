@@ -1,15 +1,17 @@
 //! Gemini 网页协议后端。和反重力通道互不共用账号、端点、凭证。
 
 use crate::error::{UpstreamError, UpstreamKind};
+use crate::images::{GeneratedImage, ImageRequest};
 use crate::lane::{BoxFuture, Credential};
 use crate::normalized::{
     estimate_tokens, ChatRequest, Completion, Delta, FinishReason, InputBasis, Message, Role,
     ToolCall, ToolChoice, Usage,
 };
 use crate::upstream::{DeltaSink, Upstream};
-use nexus_gemini_web::protocol::{normalize_cookie, parse_tool_calls, FollowUp};
+use base64::Engine as _;
+use nexus_gemini_web::protocol::{normalize_cookie, parse_tool_calls, strip_artifacts, FollowUp};
 use nexus_gemini_web::session;
-use nexus_gemini_web::GeminiWebService;
+use nexus_gemini_web::{GeminiWebService, IMAGE_MODEL};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -74,10 +76,7 @@ impl Upstream for GeminiWebUpstream {
             };
             if output.cookie != cookie {
                 cookie = output.cookie.clone();
-                let id = account_id(&self.accounts, &credential.label);
-                if !id.is_empty() {
-                    let _ = self.accounts.update_cookie(&id, &cookie);
-                }
+                self.keep_cookie(&credential.label, &cookie);
             }
             if let Some(next) = output.follow.clone() {
                 let child = child_key(&request.messages, &output.text);
@@ -128,9 +127,107 @@ impl Upstream for GeminiWebUpstream {
             })
         })
     }
+
+    /// 出**一张**图：开着网页的「生成图片」工具发一轮，从回复里取第一张图，再带登录态把原图拉回来。
+    ///
+    /// 网页版只做文生图：上传参考图要走另一套上传协议，这里没接，带了参考图就明说。
+    /// 尺寸也由 Gemini 自己定，`size` 管不到（网关会在响应头里说「已忽略」）。
+    fn image<'a>(
+        &'a self,
+        credential: &'a Credential,
+        request: &'a ImageRequest,
+    ) -> BoxFuture<'a, Result<GeneratedImage, UpstreamError>> {
+        Box::pin(async move {
+            if !request.references.is_empty() || request.mask.is_some() {
+                return Err(UpstreamError::new(
+                    UpstreamKind::BadRequest,
+                    400,
+                    "Gemini 网页这条路只做文生图，不支持改图；要改图用 Antigravity 或 gpt-image-2",
+                ));
+            }
+            let asked = request.model.trim();
+            if !(asked.is_empty()
+                || asked.eq_ignore_ascii_case("auto")
+                || nexus_gemini_web::is_image_model(asked))
+            {
+                return Err(UpstreamError::new(
+                    UpstreamKind::BadRequest,
+                    400,
+                    format!("{asked} 不是 Gemini 网页的出图模型；出图用 {IMAGE_MODEL}"),
+                ));
+            }
+            let cookie =
+                session::refresh_session(&self.client, &normalize_cookie(&credential.access_token))
+                    .await;
+            let output = session::generate(
+                &self.client,
+                &cookie,
+                IMAGE_MODEL,
+                &request.prompt,
+                None,
+                &mut |_, _| {},
+            )
+            .await
+            .map_err(web_error)?;
+            if output.cookie != cookie {
+                self.keep_cookie(&credential.label, &output.cookie);
+            }
+            let Some(first) = output.images.first() else {
+                let said: String = strip_artifacts(&output.text).chars().take(300).collect();
+                return Err(if said.trim().is_empty() {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        "Gemini 网页这一轮没给图，也没说原因",
+                    )
+                } else {
+                    // 多半是内容策略拒了，或者今天的出图次数用完了：模型的原话最说得清。
+                    UpstreamError::new(
+                        UpstreamKind::BadRequest,
+                        400,
+                        format!("Gemini 没有出图，只回了一段话：{said}"),
+                    )
+                });
+            };
+            // 图已经画出来了、只是没拉回来：这一步失败不算号的问题，不把号标成登录失效。
+            let (bytes, mime) = session::download_image(&output.cookie, &first.url)
+                .await
+                .map_err(|err| UpstreamError::new(UpstreamKind::Upstream, 502, err))?;
+            let size = crate::images::measure(&bytes);
+            tracing::info!(
+                %mime,
+                size = %size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "未知".into()),
+                "Gemini 网页出图"
+            );
+            Ok(GeneratedImage {
+                b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                mime,
+                size,
+                revised_prompt: None,
+            })
+        })
+    }
+}
+
+/// 网页那边的错误一律是一句话：认出登录态失效的那几种换号，其余算上游的问题。
+fn web_error(err: String) -> UpstreamError {
+    let auth = err.contains("Cookie") || err.contains("令牌") || err.contains("失效");
+    if auth {
+        UpstreamError::new(UpstreamKind::Auth, 401, err)
+    } else {
+        UpstreamError::new(UpstreamKind::Upstream, 502, err)
+    }
 }
 
 impl GeminiWebUpstream {
+    /// 网页换过票，把新的登录态写回这个号，下一轮接着用。
+    fn keep_cookie(&self, label: &str, cookie: &str) {
+        let id = account_id(&self.accounts, label);
+        if !id.is_empty() {
+            let _ = self.accounts.update_cookie(&id, cookie);
+        }
+    }
+
     async fn drive(
         &self,
         request: &ChatRequest,
@@ -164,16 +261,7 @@ impl GeminiWebUpstream {
             },
         )
         .await
-        .map_err(|err| {
-            let kind = if err.contains("Cookie") || err.contains("令牌") || err.contains("失效")
-            {
-                UpstreamKind::Auth
-            } else {
-                UpstreamKind::Upstream
-            };
-            let code = if kind == UpstreamKind::Auth { 401 } else { 502 };
-            UpstreamError::new(kind, code, err)
-        })?;
+        .map_err(web_error)?;
         Ok(output)
     }
 

@@ -932,15 +932,15 @@ fn settle_media<T>(
     });
 }
 
-/// OpenAI 的 `POST /v1/images/generations`。背后三条路：Cursor 的 `RunGenerateImage`
-/// （`cursor-image`）、ChatGPT 订阅号的 `image_generation` 工具（`gpt-image-*`），
-/// 以及 Grok 的 Imagine。
+/// OpenAI 的 `POST /v1/images/generations`。背后四条路：Cursor 的 `RunGenerateImage`
+/// （`cursor-image`）、ChatGPT 订阅号的 `image_generation` 工具（`gpt-image-*`）、
+/// Grok 的 Imagine，以及 Antigravity / Gemini 网页那两条 Google 的路。
 ///
 /// 协议一次一张，`n` 张就串行 `n` 次，**每张各自取号、各自记账**：一张出完再取下一张的号。
 /// 已经出来的图不因为后面一张失败而作废——一张要等十几秒，扔掉等于让用户白等；
 /// `data` 的长度就是实际拿到的张数。一张都没有才回错误。
-/// 客户端要的 `size` Cursor 那条链路给不了（出图固定 1024×1024），如实忽略并在响应头里
-/// 说明，别回显一个没兑现的值；讲 Responses 的那两家认它，不加这个头。
+/// 客户端要的 `size` 有的链路给不了（Cursor 固定 1024×1024、Gemini 网页自己定），
+/// 如实忽略并在响应头里说明，别回显一个没兑现的值。
 async fn image_generations(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
     let dialect = Dialect::OpenAiChat;
     if !authorized(&gw, &headers) {
@@ -1077,7 +1077,10 @@ async fn run_images(
         return err_json(dialect, e.status, &e.message);
     }
     let mut res = Json(images::generations_body(&out)).into_response();
-    if let (Some(size), false) = (&req.size, route.passthrough) {
+    // 认 `size` 的：讲 Responses 的两家（gpt-image、xAI Imagine），和把它换成画幅的 Antigravity。
+    // Cursor、Gemini 网页收不下这个参数，如实说「已忽略」。
+    let honors_size = route.passthrough || route.platform == crate::channel::ANTIGRAVITY;
+    if let (Some(size), false) = (&req.size, honors_size) {
         if let Ok(v) = size.parse::<axum::http::HeaderValue>() {
             res.headers_mut().insert("x-nexus-size-ignored", v);
         }

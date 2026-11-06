@@ -39,6 +39,7 @@ export interface LocalModel {
   /**
    * 出图模型固定出多大（`1024x1024`，Cursor 那条链路）；缺省 / 空 = 认 `size`（ChatGPT 的
    * gpt-image）。老版本网关的目录没有这个字段：本地出图当时只有 Cursor 一条路，按固定算。
+   * `"auto"`：同样不认 size，但出多大由模型自己定、事先不知道（Gemini 网页）。
    */
   fixedSize?: string | null;
 }

@@ -150,6 +150,13 @@ pub fn owns_model(model: &str) -> bool {
     MODELS.iter().any(|m| m.id.eq_ignore_ascii_case(id))
 }
 
+/// 网页版的出图入口：同一个 Flash，开着「生成图片」工具（[`TOOL_IMAGE`]）。走 `/v1/images`。
+pub const IMAGE_MODEL: &str = "gemini-image";
+
+pub fn is_image_model(model: &str) -> bool {
+    strip_prefix(model).eq_ignore_ascii_case(IMAGE_MODEL)
+}
+
 pub fn resolve_model(model: &str) -> ModelSpec {
     let id = strip_prefix(model);
     MODELS
@@ -454,6 +461,122 @@ pub fn texts_in_line(line: &str) -> Vec<String> {
     .unwrap_or_default()
 }
 
+/// 网页回复里的一张生成图：预览地址（要带登录态去拉）和图注。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebImage {
+    pub url: String,
+    pub alt: String,
+}
+
+/// 这一帧里生成的图。
+///
+/// 候选（`inner[4][i]`）的 `[12]` 是富内容块，生成图是它的第 7 号字段，`[0]` 是图的列表；
+/// 每张图的地址在 `[0][3][3]`，图注在 `[0][3][2]`。网页把序号大的字段收进数组末尾的一个
+/// 对象（键是「字段号 + 1」），第 7 号字段可能在第 7 格，也可能在那个对象的 `"8"` 里，两处都看。
+/// 每一帧都是目前为止的全量，取最后一帧有图的就行。
+pub fn generated_images_in_line(line: &str) -> Vec<WebImage> {
+    walk_frame(line, |inner| {
+        let mut found = Vec::new();
+        for cand in inner.get(4)?.as_array()? {
+            let Some(list) = cand
+                .get(12)
+                .and_then(|rich| jspb_field(rich, 7))
+                .and_then(|field| field.get(0))
+                .and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for img in list {
+                let Some(meta) = img.get(0).and_then(|v| v.get(3)) else {
+                    continue;
+                };
+                let Some(url) = meta
+                    .get(3)
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.is_empty())
+                else {
+                    continue;
+                };
+                found.push(WebImage {
+                    url: url.to_string(),
+                    alt: meta
+                        .get(2)
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                });
+            }
+        }
+        Some(found)
+    })
+    .unwrap_or_default()
+}
+
+/// JSPB 数组的第 `index` 号字段：先看那一格，空的就看数组末尾那个收稀疏字段的对象（键是 `index + 1`）。
+fn jspb_field(container: &Value, index: usize) -> Option<&Value> {
+    let arr = container.as_array()?;
+    let empty = |v: &&Value| {
+        v.is_null() || v.as_array().is_some_and(|a| a.is_empty()) || v.as_object().is_some()
+    };
+    if let Some(v) = arr.get(index).filter(|v| !empty(v)) {
+        return Some(v);
+    }
+    arr.last()?
+        .as_object()?
+        .get(&(index + 1).to_string())
+        .filter(|v| !v.is_null())
+}
+
+/// 预览地址 → 原图地址。网页给的是缩略档（`=s1024-rj`），换成 `=s2048-rj`；没带尺寸参数就补上。
+pub fn full_size_image_url(url: &str) -> String {
+    if url.contains("=s1024-rj") {
+        url.replace("=s1024-rj", "=s2048-rj")
+    } else if url.contains("=s2048-rj") {
+        url.to_string()
+    } else {
+        format!("{url}=s2048-rj")
+    }
+}
+
+/// 只往 Google 自己的域名带登录态去拉图：地址来自网页回复，不能让它把 Cookie 带到别处。
+pub fn image_host_allowed(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default()
+        .rsplit('@')
+        .next()
+        .unwrap_or_default()
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ["googleusercontent.com", "google.com", "gstatic.com"]
+        .iter()
+        .any(|d| host == *d || host.ends_with(&format!(".{d}")))
+}
+
+/// 回复正文里留给附件的占位链接（`http://googleusercontent.com/image_generation_content/0`）。
+/// 出图失败时要把模型的话转给用户，这些链接只是噪音。
+pub fn strip_artifacts(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            line.split_whitespace()
+                .filter(|tok| {
+                    !(tok.starts_with("http://googleusercontent.com/")
+                        || tok.starts_with("https://googleusercontent.com/"))
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn reasoning_in_line(line: &str) -> Option<String> {
     walk_frame(line, |inner| {
         let text = inner.get(4)?.get(0)?.get(37)?.get(0)?.get(0)?.as_str()?;
@@ -699,6 +822,92 @@ mod tests {
         let line = json!([["wrb.fr", Value::Null, inner.to_string()]]).to_string();
         assert_eq!(texts_in_line(&line), vec!["hello".to_string()]);
         assert_eq!(reasoning_in_line(&line).as_deref(), Some("ponder"));
+    }
+
+    /// 一个候选：正文是占位链接，富内容块里挂着生成图（`positional` = 第 7 格，否则收在末尾对象的 "8" 里）。
+    fn image_line(url: &str, positional: bool) -> String {
+        let img = json!([[
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            [Value::Null, Value::Null, "a red panda", url]
+        ]]);
+        let field = json!([[img]]);
+        let rich = if positional {
+            let mut slots = vec![Value::Null; 8];
+            slots[7] = field;
+            Value::Array(slots)
+        } else {
+            json!([Value::Null, { "8": field }])
+        };
+        let mut part = vec![Value::Null; 13];
+        part[1] = json!(["http://googleusercontent.com/image_generation_content/0"]);
+        part[12] = rich;
+        let inner = json!([Value::Null, Value::Null, Value::Null, Value::Null, [part]]);
+        json!([["wrb.fr", Value::Null, inner.to_string()]]).to_string()
+    }
+
+    #[test]
+    fn generated_images_are_read_from_either_slot_of_the_rich_content() {
+        let url = "https://lh3.googleusercontent.com/gg/AAI-abc";
+        for positional in [true, false] {
+            let found = generated_images_in_line(&image_line(url, positional));
+            assert_eq!(
+                found,
+                vec![WebImage {
+                    url: url.into(),
+                    alt: "a red panda".into()
+                }],
+                "positional = {positional}"
+            );
+        }
+        assert!(generated_images_in_line("not a frame").is_empty());
+        // 没有图的普通回复帧：一张都不报。
+        let mut part = vec![Value::Null; 2];
+        part[1] = json!(["hello"]);
+        let inner = json!([Value::Null, Value::Null, Value::Null, Value::Null, [part]]);
+        let line = json!([["wrb.fr", Value::Null, inner.to_string()]]).to_string();
+        assert!(generated_images_in_line(&line).is_empty());
+    }
+
+    #[test]
+    fn image_urls_are_upsized_and_only_google_hosts_get_the_cookie() {
+        assert_eq!(
+            full_size_image_url("https://lh3.googleusercontent.com/gg/x=s1024-rj"),
+            "https://lh3.googleusercontent.com/gg/x=s2048-rj"
+        );
+        assert_eq!(
+            full_size_image_url("https://lh3.googleusercontent.com/gg/x"),
+            "https://lh3.googleusercontent.com/gg/x=s2048-rj"
+        );
+        assert!(image_host_allowed("https://lh3.googleusercontent.com/gg/x"));
+        assert!(image_host_allowed(
+            "https://work.fife.usercontent.google.com/a"
+        ));
+        assert!(
+            !image_host_allowed("http://lh3.googleusercontent.com/gg/x"),
+            "只走 https"
+        );
+        assert!(!image_host_allowed(
+            "https://evil.example/googleusercontent.com/x"
+        ));
+        assert!(!image_host_allowed(
+            "https://googleusercontent.com.evil.example/x"
+        ));
+        assert!(!image_host_allowed("https://user@evil.example/x"));
+        assert_eq!(
+            strip_artifacts(
+                "I can't make that.\nhttp://googleusercontent.com/image_generation_content/0\n"
+            ),
+            "I can't make that."
+        );
+    }
+
+    #[test]
+    fn the_image_entry_is_its_own_model() {
+        assert!(is_image_model("gemini-image"));
+        assert!(is_image_model("gweb/Gemini-Image"));
+        assert!(!is_image_model("gemini-3.6-flash"));
     }
 
     #[test]

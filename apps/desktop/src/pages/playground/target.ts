@@ -122,6 +122,14 @@ export function fmtSize(size: string): string {
   return size.replace(/\s*[x×]\s*/i, " × ");
 }
 
+/**
+ * 不认 size 的模型那一枚说明里写什么：固定多大，或者（目录写 `auto`）由模型自己定。
+ * `auto` 是 Gemini 网页那条：尺寸它自己挑，事先不知道多大，不能编一个数。
+ */
+export function fixedSizeLabel(fixed: string): string {
+  return fixed === "auto" ? "由模型定" : `${fmtSize(fixed)} · 固定`;
+}
+
 /** `1024x1536` → 宽高比（CSS `aspect-ratio` 用）。认不出按 1。 */
 export function aspectOf(size: string | null | undefined): number {
   const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(size ?? "");

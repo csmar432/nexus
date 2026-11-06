@@ -798,7 +798,7 @@ const MOCK_PLATFORMS: Record<string, { vendor: string; prefixes: string[]; chat:
   zcode: { vendor: "zhipu", prefixes: ["zcode/", "glm/"], chat: ["glm-5.2", "glm-4.7"] },
   qoder: { vendor: "qoder", prefixes: ["qoder/"], chat: ["Qwen3.8-Max", "Auto"] },
   claude: { vendor: "anthropic", prefixes: ["claude/"], chat: ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"] },
-  antigravity: { vendor: "google", prefixes: ["antigravity/", "agy/", "google/"], chat: ["gemini-3.1-pro", "claude-sonnet-4-6"] },
+  antigravity: { vendor: "google", prefixes: ["antigravity/", "agy/", "google/"], chat: ["gemini-3.1-pro", "claude-sonnet-4-6"], image: ["gemini-3.1-flash-image"] },
   provider: { vendor: "provider", prefixes: ["provider/"], chat: [] },
 };
 
@@ -1242,6 +1242,9 @@ const LOCAL_MODELS: LocalModel[] = [
   local("provider/kimi-k3", "provider/kimi-k3", "standard", "provider", "供应商"),
   local("provider/qwen3.8-max", "provider/qwen3.8-max", "standard", "provider", "供应商"),
   { ...local("grok/grok-imagine-image", "grok/grok-imagine-image", "standard", "xai", "xAI", [], "免费档没有额度，付费档按订阅计。"), modality: "image" },
+  { ...local("chatgpt/gpt-image-2", "chatgpt/gpt-image-2", "standard", "openai", "OpenAI"), modality: "image" },
+  { ...local("antigravity/gemini-3.1-flash-image", "antigravity/gemini-3.1-flash-image", "standard", "google", "Google", [], "按所选规格的画幅出图，确切像素由上游定。"), modality: "image" },
+  { ...local("gemini-web/gemini-image", "gemini-web/gemini-image", "standard", "google", "Google", [], "尺寸由 Gemini 自己定；只做文生图，不能改图。"), modality: "image", fixedSize: "auto" },
 ];
 
 // ── 活动 / 状态 ────────────────────────────────────────────────────────────

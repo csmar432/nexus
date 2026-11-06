@@ -25,8 +25,9 @@ pub use model::{
 };
 pub use oauth::{TokenSet, OAUTH_CLIENT_ID, OAUTH_SCOPES};
 pub use protocol::{
-    derive_session_id, owns_model, upstream_model, GenerateContentRequest, GenerateContentResponse,
-    ThinkingTagParser, ANTIGRAVITY_MODELS, DEFAULT_ENDPOINT, ROUTE_PREFIXES,
+    derive_session_id, image_config_for, is_image_model, owns_model, upstream_model,
+    GenerateContentRequest, GenerateContentResponse, ImageConfig, ThinkingTagParser,
+    ANTIGRAVITY_IMAGE_MODELS, ANTIGRAVITY_MODELS, DEFAULT_ENDPOINT, ROUTE_PREFIXES,
 };
 pub use repo::AntigravityAccounts;
 pub use service::{AntigravityService, REFRESH_AHEAD};
