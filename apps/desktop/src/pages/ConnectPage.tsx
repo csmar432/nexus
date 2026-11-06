@@ -6,19 +6,21 @@
  * Claude Code 的四档（Sonnet / Opus / Haiku / Fable）可以分开配，比如后台标题、摘要走的 Haiku
  * 那档换成便宜的模型；档与档之间可以跨通道。
  *
- * 顶上一排客户端卡同时是状态总览：谁接好了、谁指着别处、谁的口令 / 端口已经和网关对不上。
+ * 顶上一条客户端选择条同时是状态总览：每项一颗状态点，谁接好了、谁指着别处、谁的口令 / 端口
+ * 已经和网关对不上。状态词和详情放在悬停提示与下面面板的头部，条本身不写字。
  * 「其他客户端」给 Cline、SDK 这类没有配置文件的：地址、口令、模型名手抄。
  *
- * 钥匙不常驻在界面上：配置里先摆占位，点「显示」或「复制」才去取（取过记活动日志，
- * 和账号凭证同一套规矩）；一键接入时钥匙根本不经过前端。
+ * 访问口令不常驻在界面上：配置里先摆占位，点「显示口令」或「复制」才去取（取过记活动日志，
+ * 和账号凭证同一套规矩）；一键接入时口令根本不经过前端。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { channelOfModel, defaultChannelId, isChannelId, localChannels, modelsOf, splitModelId, type LocalChannel, type LocalChannelId } from "../gateway/channels";
 import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, perms as permsApi, type ConnectTool } from "../ipc/api";
-import type { LocalModel } from "../ipc/models";
-import type { Account, ClientRoute, ClientState, ConnectResult, ConnectTest, CrsrStatus, GatewayStatus, MeshPeer, MeshStatus, PermItem } from "../ipc/types";
-import { planLabel, planTone } from "../ui/usage";
-import { ChannelSelect } from "../relay/ChannelPicker";
+import type { LocalModel, ModelVendor } from "../ipc/models";
+import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, GatewayStatus, MeshPeer, MeshStatus, PermItem } from "../ipc/types";
+import { planLabel } from "../ui/usage";
+import { ChannelSelect, routeBlockReason } from "../relay/ChannelPicker";
+import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
 import { Highlight } from "../relay/Highlight";
 import { ModelPicker, type PickerOption } from "../relay/ModelPicker";
 import {
@@ -51,6 +53,12 @@ import { ShellIcon } from "../shell/ShellIcon";
 import { confirm } from "../ui/confirm";
 import { homePath } from "../ui/platform";
 import { Banner, Icon, Spinner } from "../ui/primitives";
+import { Segmented } from "../ui/Segmented";
+import { Select, type SelectOption } from "../ui/Select";
+import { T } from "../ui/terms";
+import { toast } from "../ui/toast";
+import { fmtMs } from "../ui/traffic";
+import "./connect/connect.css";
 
 type Pane = ClientId | "other";
 
@@ -60,12 +68,12 @@ interface ClientMeta {
   /** 它对网关讲哪种方言。 */
   dialect: string;
   file: string;
-  vendor?: "anthropic" | "openai" | "xai";
+  vendor?: ModelVendor;
   glyph: string;
 }
 
 const CLIENTS: Record<ClientId, ClientMeta> = {
-  cursor: { id: "cursor", label: "Cursor IDE", dialect: "Connect-RPC", file: "cursor-agent-host/dist/main.js", glyph: "⌘" },
+  cursor: { id: "cursor", label: "Cursor IDE", dialect: "Connect-RPC", file: "cursor-agent-host/dist/main.js", vendor: "cursor", glyph: "⌘" },
   claude: { id: "claude", label: "Claude Code", dialect: "Anthropic", file: ".claude/settings.json", vendor: "anthropic", glyph: "C" },
   codex: { id: "codex", label: "Codex CLI", dialect: "Responses", file: ".codex/config.toml", vendor: "openai", glyph: "≥" },
   opencode: { id: "opencode", label: "OpenCode", dialect: "OpenAI", file: ".config/opencode/opencode.json", glyph: "○" },
@@ -161,7 +169,9 @@ function healthOf(s: ClientState | undefined): Health {
   return "live";
 }
 
-const HEALTH_TEXT: Record<Health, { label: string; tone: "ok" | "warn" | "bad" | "flat" }> = {
+type Tone = "ok" | "warn" | "bad" | "flat";
+
+const HEALTH_TEXT: Record<Health, { label: string; tone: Tone }> = {
   live: { label: "已接入", tone: "ok" },
   stale: { label: "需要修复", tone: "bad" },
   legacy: { label: "旧版接入", tone: "warn" },
@@ -172,6 +182,13 @@ const HEALTH_TEXT: Record<Health, { label: string; tone: "ok" | "warn" | "bad" |
 function hostOf(url: string | null | undefined): string {
   if (!url) return "";
   return url.replace(/^https?:\/\//, "").split("/")[0] ?? url;
+}
+
+/** 按 id 找通道（大小写不敏感）。 */
+function channelById(channels: LocalChannel[], id: string | null | undefined): LocalChannel | null {
+  if (!id) return null;
+  const lower = id.toLowerCase();
+  return channels.find((c) => c.id.toLowerCase() === lower) ?? null;
 }
 
 export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
@@ -227,13 +244,14 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   );
   const running = Boolean(relay.gateway?.running);
 
+  /** 就地开启：开好后网关状态会广播，横幅自己消失；客户端的口令 / 端口对不对也重读一遍。 */
   async function startGateway() {
     setStarting(true);
     try {
-      await gatewayApi.start();
-      await reloadAll();
+      await setGatewayRunning(true);
+      await loadStates();
     } catch (e) {
-      setStateError(errorText(e));
+      toast.error("开启网关失败", { detail: e });
     } finally {
       setStarting(false);
     }
@@ -243,6 +261,8 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
     setPane(p);
     onGo(go("connect", p === "other" ? {} : { client: p }));
   };
+
+  const loading = states == null;
 
   return (
     <div className="connect">
@@ -267,53 +287,46 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
 
       {relay.gateway && !running ? (
         <Banner
-          title="本地网关未开启"
-          hint="一键接入时会自动开启。"
+          tone="warn"
+          title={`网关${T.gatewayStopped}`}
+          hint="客户端的请求现在到不了 Nexus；一键接入时也会自动开启。"
           action={
             <button type="button" className="btn btn-sm btn-primary" disabled={starting} onClick={() => void startGateway()}>
               {starting ? <Spinner /> : null}
-              立即开启本地网关
+              {T.gatewayStartNow}
             </button>
           }
         />
       ) : null}
       {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
 
-      {/* 客户端卡片区（包含各客户端与通用 SDK，稳定排列、点击不乱跳） */}
-      <section className="connect-section" style={{ marginBottom: 16 }}>
-        <div className="ctiles">
-          {CLIENT_IDS.map((id) => (
-            <ClientTile
+      {/* 客户端选择条：一项一颗状态点；← → 切换（全局给 role=tablist 装了方向键）。 */}
+      <div className="cstrip" role="tablist" aria-label="客户端">
+        {CLIENT_IDS.map((id) => {
+          const meta = CLIENTS[id];
+          const saved = relay.gateway?.routes?.[id] ?? null;
+          const look = id === "cursor" ? cursorLook(cursorStatus, saved) : clientLook(byTool.get(id), saved);
+          return (
+            <ClientTab
               key={id}
-              meta={CLIENTS[id]}
-              state={byTool.get(id)}
-              saved={relay.gateway?.routes?.[id] ?? null}
-              loading={states == null}
+              label={meta.label}
+              glyph={meta.vendor ? <VendorLogo vendor={meta.vendor} size={14} mono={pane !== id} /> : <span className="mono">{meta.glyph}</span>}
+              look={look}
+              loading={loading}
               active={pane === id}
-              cursorStatus={cursorStatus}
               onPick={() => choose(id)}
             />
-          ))}
-          <button
-            type="button"
-            className={`card ctile${pane === "other" ? " is-active" : ""}`}
-            aria-pressed={pane === "other"}
-            onClick={() => choose("other")}
-          >
-            <TileFace
-              glyph={
-                <span className="toolcard-glyph">
-                  <span className="mono">{"{}"}</span>
-                </span>
-              }
-              name="其他客户端 / SDK"
-              detail="Cline、cURL、OpenAI / Anthropic SDK"
-            />
-          </button>
-        </div>
-      </section>
+          );
+        })}
+        <ClientTab
+          label="其他客户端 / SDK"
+          glyph={<span className="mono">{"{}"}</span>}
+          hint="Cline、cURL、OpenAI / Anthropic SDK"
+          active={pane === "other"}
+          onPick={() => choose("other")}
+        />
+      </div>
 
-      {/* 紧密咬合的详情配置面板 (Master-Detail 联动整体) */}
       {pane === "other" ? (
         <OtherClients gateway={relay.gateway} local={relay.local} channels={channels} peers={peers} onGo={onGo} />
       ) : pane === "cursor" ? (
@@ -327,7 +340,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           onChanged={reloadAll}
           onGo={onGo}
         />
-      ) : !relay.gateway || states == null ? (
+      ) : !relay.gateway || loading ? (
         <div className="skeleton" style={{ height: 320 }} />
       ) : (
         <ClientPanel
@@ -347,54 +360,26 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   );
 }
 
-/* ── 客户端卡 ─────────────────────────────────────────────────────────────── */
+/* ── 客户端选择条 ─────────────────────────────────────────────────────────── */
 
-function ClientTile({
-  meta,
-  state,
-  saved,
-  loading,
-  active,
-  cursorStatus,
-  onPick,
-}: {
-  meta: ClientMeta;
-  state: ClientState | undefined;
-  saved: ClientRoute | null;
-  loading: boolean;
-  active: boolean;
-  cursorStatus?: CrsrStatus | null;
-  onPick: () => void;
-}) {
-  if (meta.id === "cursor") {
-    const isLive = Boolean(cursorStatus?.installed && cursorStatus?.complete);
-    const isMock = cursorStatus?.credential?.gatewayUrl?.includes("/mock");
-    const h = isLive
-      ? { tone: "ok" as const, label: "已接入" }
-      : cursorStatus?.sandConflict
-        ? { tone: "warn" as const, label: "有冲突" }
-        : { tone: "flat" as const, label: "未接管" };
+/** 选择条上一项的状态：条上只画一颗点，状态词和详情进悬停提示。 */
+interface TabLook {
+  tone: Tone;
+  label: string;
+  detail?: string;
+  /** 有会架空配置的环境变量。 */
+  env?: boolean;
+}
 
-    const detail = isLive ? (isMock ? (saved?.model ? splitModelId(saved.model).name : "自选异构模型") : "Cursor 原生号池") : "官方直连";
+/** Cursor 不写配置文件，看补丁装没装全；接管后有扩展路由就写它走的模型。 */
+function cursorLook(status: CrsrStatus | null, saved: ClientRoute | null): TabLook {
+  const live = Boolean(status?.installed && status?.complete);
+  if (live) return { tone: "ok", label: "已接入", detail: saved?.model ? `扩展模型 ${splitModelId(saved.model).name}` : "原生直通" };
+  if (status?.sandConflict) return { tone: "warn", label: "有旧补丁冲突", detail: status.sandConflict };
+  return { tone: "flat", label: "未接管", detail: "官方直连" };
+}
 
-    return (
-      <button type="button" className={`card ctile${active ? " card-hot is-active" : ""}`} aria-pressed={active} onClick={onPick}>
-        <TileFace
-          glyph={
-            <span className="toolcard-glyph">
-              <span className="mono">{meta.glyph}</span>
-            </span>
-          }
-          name={meta.label}
-          tone={loading ? "flat" : h.tone}
-          state={loading ? "读取中…" : h.label}
-          detail={loading ? undefined : detail}
-          mono={Boolean(isLive && isMock && saved?.model)}
-        />
-      </button>
-    );
-  }
-
+function clientLook(state: ClientState | undefined, saved: ClientRoute | null): TabLook {
   const health = healthOf(state);
   const h = HEALTH_TEXT[health];
   // 「未配置」本身就说完了；别的状态后面跟一句它现在指着哪儿。
@@ -406,86 +391,65 @@ function ClientTile({
         : health === "other"
           ? hostOf(state?.baseUrl)
           : undefined;
-  return (
-    <button type="button" className={`card ctile${active ? " card-hot is-active" : ""}`} aria-pressed={active} onClick={onPick}>
-      <TileFace
-        glyph={
-          <span className={`toolcard-glyph${meta.vendor ? ` is-${meta.vendor}` : ""}`}>
-            {meta.vendor ? <VendorLogo vendor={meta.vendor} size={16} mono={!active} /> : <span className="mono">{meta.glyph}</span>}
-          </span>
-        }
-        name={meta.label}
-        tone={loading ? "flat" : h.tone}
-        state={loading ? "读取中…" : h.label}
-        env={!loading && Boolean(state?.env.length)}
-        detail={loading ? undefined : detail || undefined}
-        mono
-      />
-    </button>
-  );
+  return { tone: h.tone, label: h.label, detail: detail || undefined, env: Boolean(state?.env.length) };
 }
 
-type Tone = "ok" | "warn" | "bad" | "flat";
-
-/**
- * 卡面：图标占两行，右边是名字和一行状态。状态只给一个点上色，
- * 名字一整行都归它，「DeepSeek Harness」这种长名不再被徽章挤成省略号。
- */
-function TileFace({
+function ClientTab({
+  label,
   glyph,
-  name,
-  tone = "flat",
-  state,
-  env,
-  detail,
-  mono,
+  look,
+  hint,
+  loading,
+  active,
+  onPick,
 }: {
+  label: string;
   glyph: ReactNode;
-  name: string;
-  tone?: Tone;
-  state?: string;
-  env?: boolean;
-  detail?: string;
-  mono?: boolean;
+  look?: TabLook;
+  /** 没有状态的那一项（其他客户端）悬停时说什么。 */
+  hint?: string;
+  loading?: boolean;
+  active: boolean;
+  onPick: () => void;
 }) {
+  const title = loading ? `${label} · 读取中…` : [label, look?.label ?? hint, look?.detail].filter(Boolean).join(" · ");
   return (
-    <>
-      {glyph}
-      <span className="ctile-body">
-        <span className="ctile-name" title={name}>
-          {name}
-        </span>
-        <span className="ctile-meta">
-          {state ? (
-            <span className={`ctile-state is-${tone}`}>
-              <span className={`ctile-dot is-${tone}`} aria-hidden />
-              {state}
-              {env ? (
-                <span className="ctile-env" title="有环境变量可能架空这份配置">
-                  !
-                </span>
-              ) : null}
-            </span>
-          ) : null}
-          {detail ? (
-            <span className={`ctile-detail truncate${mono ? " mono" : ""}`} title={detail}>
-              {detail}
-            </span>
-          ) : null}
-        </span>
+    <button
+      type="button"
+      role="tab"
+      aria-selected={active}
+      aria-label={title}
+      tabIndex={active ? 0 : -1}
+      title={title}
+      className={`cstrip-tab${active ? " is-active" : ""}`}
+      onClick={onPick}
+    >
+      <span className="cstrip-glyph" aria-hidden>
+        {glyph}
       </span>
-    </>
+      <span className="cstrip-name">{label}</span>
+      {look?.env && !loading ? <span className="cstrip-env" title="有环境变量会架空这份配置" aria-hidden /> : null}
+      {look ? <span className={`cstrip-dot is-${loading ? "flat" : look.tone}`} aria-hidden /> : null}
+    </button>
   );
 }
 
 /* ── 一个客户端的路由与接入 ───────────────────────────────────────────────── */
 
 function channelModels(local: LocalModel[] | null, channels: LocalChannel[], id: LocalChannelId): string[] {
-  const ch = channels.find((c) => c.id.toLowerCase() === id.toLowerCase());
+  const ch = channelById(channels, id);
   if (ch && ch.vendor === "nexus-mesh") {
     return modelsOf(ch);
   }
   return (local ?? []).filter((m) => (m.modality ?? "chat") === "chat" && channelOfModel(channels, m.id) === id).map((m) => m.id);
+}
+
+/** 能接对话的通道里先给哪条：默认通道、有号的、有模型的。没有一条能用时为 `null`。 */
+function fallbackChannel(gateway: GatewayStatus, local: LocalModel[] | null, channels: LocalChannel[]): LocalChannel | null {
+  const usable = channels.filter((c) => !routeBlockReason(c));
+  const withModels = usable.filter((c) => channelModels(local, channels, c.id).length > 0);
+  const def = defaultChannelId(gateway, usable);
+  return withModels.find((c) => c.id === def) ?? withModels.find((c) => c.ready) ?? withModels[0] ?? usable[0] ?? null;
 }
 
 function initialRoute(
@@ -496,30 +460,38 @@ function initialRoute(
   local: LocalModel[] | null,
   channels: LocalChannel[],
 ): { route: ClientRoute; channel: LocalChannelId } {
-  // 排除不可做网关标准推理的通道（如 Cursor）
-  const validChannels = channels.filter((c) => !c.unavailableReason && c.id !== "cursor");
-  const fallback = defaultChannelId(gateway, validChannels);
+  // 新路由只往能接对话的通道上落（Cursor 的标准对话中转在平台层停着，见 routeBlockReason）。
+  const usable = channels.filter((c) => !routeBlockReason(c));
+  const fallback = defaultChannelId(gateway, usable);
+  /**
+   * 已有的路由按它自己的前缀认通道——那条通道现在不可用也照认，不悄悄换成别的：网关同样
+   * 不会把已有路由改投别家，界面得如实摆出「它在一条不可用的通道上」，让用户自己决定换到哪。
+   * 平台前缀（`claude/…`）落到这个平台排在最前的那条通道，和网关选路一致。
+   */
+  const routeChannel = (model: string): LocalChannelId | null => {
+    const head = splitModelId(model, channels).channel;
+    if (!head) return null;
+    return (channelById(channels, head) ?? channels.find((c) => c.platform === head))?.id ?? head;
+  };
 
   if (preset.model) {
-    const parsed = splitModelId(preset.model, channels).channel;
-    const ch = (parsed && validChannels.some((c) => c.id === parsed)) ? parsed : (isChannelId(preset.channel, validChannels) ? preset.channel : fallback);
+    const ch = routeChannel(preset.model) ?? (isChannelId(preset.channel, usable) ? preset.channel : fallback);
     return { route: { ...(saved ?? { model: "" }), model: qualify(preset.model, ch, channels) }, channel: ch };
   }
   if (saved?.model) {
-    const parsed = splitModelId(saved.model, channels).channel;
-    const ch = (parsed && validChannels.some((c) => c.id === parsed)) ? parsed : fallback;
-    if (!isChannelId(preset.channel, validChannels) || preset.channel === ch) return { route: saved, channel: ch };
+    const ch = routeChannel(saved.model) ?? fallback;
+    if (!isChannelId(preset.channel, usable) || preset.channel === ch) return { route: saved, channel: ch };
   }
   // 没配过：优先地址里带来的通道，其次这个客户端的「本家」平台的通道（有号时），再其次默认通道、第一条有模型的可用通道
   const homePlatform = HOME_PLATFORM[client];
-  const homes = homePlatform ? validChannels.filter((c) => c.platform === homePlatform) : [];
+  const homes = homePlatform ? usable.filter((c) => c.platform === homePlatform) : [];
   const order: LocalChannelId[] = [
-    ...(isChannelId(preset.channel, validChannels) ? [preset.channel] : []),
+    ...(isChannelId(preset.channel, usable) ? [preset.channel] : []),
     ...homes.filter((c) => c.ready).map((c) => c.id),
     ...homes.map((c) => c.id),
     fallback,
-    ...validChannels.filter((c) => c.ready).map((c) => c.id),
-    ...validChannels.map((c) => c.id),
+    ...usable.filter((c) => c.ready).map((c) => c.id),
+    ...usable.map((c) => c.id),
   ];
   const ch = order.find((id) => channelModels(local, channels, id).length > 0) ?? order[0] ?? fallback;
   const inCh = channelModels(local, channels, ch);
@@ -561,9 +533,9 @@ function ClientPanel({
   const [init] = useState(() => initialRoute(client, saved, preset, gateway, local, channels));
   const [draft, setDraft] = useState<ClientRoute>(init.route);
   const [channel, setChannel] = useState<LocalChannelId>(init.channel);
+  /** Claude Code 的分档是「分别配置」还是「同主模型」。换通道时要看它：同主模型时不往三档里写值。 */
+  const [tiersOpen, setTiersOpen] = useState(() => Boolean(init.route.opus || init.route.haiku || init.route.fable || init.route.context1m));
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<{ kind: "applied"; r: ConnectResult; update: boolean } | { kind: "reverted" } | null>(null);
   const [test, setTest] = useState<ConnectTest | null>(null);
   const [testing, setTesting] = useState(false);
 
@@ -571,7 +543,7 @@ function ClientPanel({
   useEffect(() => {
     if (draft.model) return;
     const ids = channelModels(local, channels, channel);
-    if (ids.length) setDraft((d) => ({ ...d, model: pickDefault(client, ids) }));
+    if (ids.length) setDraft((d) => ({ ...d, model: pickDefault(client, ids, channels) }));
   }, [local, channels, channel, client, draft.model]);
 
   const health = healthOf(state);
@@ -579,53 +551,60 @@ function ClientPanel({
   const dirty = !sameRoute(draft, saved);
   const inChannel = useMemo(() => channelModels(local, channels, channel), [local, channels, channel]);
   /** 一条能接标准推理的通道都没有（全新安装、或都删了）：路由没处落脚，先去建一条。 */
-  const noChannels = !channels.some((c) => !c.unavailableReason && c.id !== "cursor");
-  const channelLabel = (id: string | null) => channels.find((c) => c.id === id)?.label ?? id ?? "";
-  const blockedRouteFields = [
-    [client === "claude" ? "主模型" : "模型", draft.model],
-    ["Opus", draft.opus],
-    ["Haiku", draft.haiku],
-    ["Fable", draft.fable],
-  ].flatMap(([label, value]) => {
-    if (!value) return [];
-    const target = splitModelId(value, channels).channel ?? channel;
-    return channels.find((c) => c.id === target)?.unavailableReason ? [label] : [];
-  });
-  const blockedRouteReason = blockedRouteFields.length
-    ? channels.find((c) => c.unavailableReason && (c.id === channel || [draft.model, draft.opus, draft.haiku, draft.fable].some((v) => v && splitModelId(v, channels).channel === c.id)))?.unavailableReason ?? "这条路由包含不可用通道。"
-    : null;
+  const noChannels = !channels.some((c) => !routeBlockReason(c));
+  const channelLabel = (id: string | null) => channelById(channels, id)?.label ?? id ?? "";
+  const currentCh = channelById(channels, channel);
+  const fallback = useMemo(() => fallbackChannel(gateway, local, channels), [gateway, local, channels]);
+
+  /** 某个模型落在哪条通道上、那条通道为什么接不了；能接时为 null。认不出的前缀交给网关，不在这里拦。 */
+  const blockOfModel = (v: string | null | undefined): string | null => {
+    if (!v?.trim()) return null;
+    const target = channelById(channels, splitModelId(v, channels).channel ?? channel);
+    return target ? routeBlockReason(target) : null;
+  };
+  /** 路由的主通道本身接不了（不可用，或者已经被删了）。 */
+  const mainBlock = noChannels ? null : currentCh ? routeBlockReason(currentCh) : `通道「${channel}」已不存在，路由里的模型会被网关拒掉。`;
+  const tierFields: Array<[string, string | null | undefined]> =
+    client === "claude"
+      ? [
+          ["Opus", draft.opus],
+          ["Haiku", draft.haiku],
+          ["Fable", draft.fable],
+        ]
+      : [];
+  const blockedTiers = tierFields.filter(([, v]) => blockOfModel(v));
+  const tierBlock = blockedTiers.length ? blockOfModel(blockedTiers[0]![1]) : null;
+  const routeBlocked = Boolean(mainBlock || blockOfModel(draft.model) || tierBlock);
 
   const options: PickerOption[] = useMemo(() => inChannel.map((id) => ({ id })), [inChannel]);
-  /** Claude 的分档可以跨通道：全部对话模型，右边标上通道。 */
+  /** Claude 的分档可以跨通道：全部对话模型，右边标上通道；不可用通道里的压暗。 */
   const allOptions: PickerOption[] = useMemo(
     () =>
       (local ?? [])
         .filter((m) => (m.modality ?? "chat") === "chat")
         .map((m) => {
-          const id = channelOfModel(channels, m.id);
-          return { id: m.id, meta: channels.find((c) => c.id === id)?.label ?? id };
+          const ch = channelById(channels, channelOfModel(channels, m.id));
+          const blocked = ch ? Boolean(routeBlockReason(ch)) : false;
+          return { id: m.id, meta: `${ch?.label ?? channelOfModel(channels, m.id)}${blocked ? " · 不可用" : ""}`, dim: blocked };
         }),
     [local, channels],
   );
 
   function pickChannel(id: string | null) {
-    const next = isChannelId(id, channels) ? id : defaultChannelId(gateway, channels);
+    const next = isChannelId(id, channels) ? id : (fallback?.id ?? defaultChannelId(gateway, channels));
     setChannel(next);
-    setDone(null);
     const ids = channelModels(local, channels, next);
-    const defModel = ids.includes(draft.model) ? draft.model : pickDefault(client, ids, channels);
-    if (client === "claude") {
-      const suggested = suggestRoles(ids, defModel, channels);
-      setDraft((d) => ({
-        ...d,
-        model: defModel,
-        opus: suggested.opus,
-        haiku: suggested.haiku,
-        fable: suggested.fable,
-      }));
-    } else {
-      setDraft((d) => (ids.includes(d.model) ? d : { ...d, model: defModel }));
-    }
+    setDraft((d) => {
+      const model = ids.includes(d.model) ? d.model : pickDefault(client, ids, channels);
+      // 「同主模型」时另外三档本来就空着、跟主模型走，换通道不替用户往里写值；
+      // 只有「分别配置」展开着，才按新通道给一组建议。
+      if (client === "claude" && tiersOpen) return { ...d, model, ...suggestRoles(ids, model, channels) };
+      return { ...d, model };
+    });
+  }
+
+  function suggestTiers() {
+    setDraft((d) => ({ ...d, ...suggestRoles(inChannel, qualify(d.model, channel, channels), channels) }));
   }
 
   const routeToSave = (): ClientRoute => {
@@ -634,53 +613,61 @@ function ClientPanel({
     return { ...r, opus: q(r.opus), haiku: q(r.haiku), fable: q(r.fable) };
   };
 
+  const primary =
+    health === "stale"
+      ? "修复接入"
+      : health === "legacy"
+        ? "升级接入"
+        : live
+          ? (dirty ? "保存" : null)
+          : health === "other"
+            ? "改接到 Nexus"
+            : "一键接入";
+
   async function apply() {
     const next = routeToSave();
-    if (blockedRouteReason) {
-      setError(`不能保存：${blockedRouteFields.join("、")} 包含不可用通道。${blockedRouteReason}`);
-      return;
-    }
     if (!next.model) {
-      setError("先选一个模型。");
+      toast.error("先选一个模型");
       return;
     }
+    const verb = primary ?? "保存";
     setBusy(true);
-    setError(null);
-    setDone(null);
     setTest(null);
     try {
-      if (!gateway.running) {
-        try {
-          await gatewayApi.start();
-        } catch {}
-      }
+      // 网关关着时 connect_apply 自己会开；开了就广播一声，侧栏底座和别的页立即看到。
       const r = await connectApi.apply(client as ConnectTool, next);
-      setDone({ kind: "applied", r, update: live });
+      if (r.gatewayStarted) gatewayChanged();
       setDraft(next);
+      if (live) {
+        toast.ok("路由已保存，下一条请求就按新的走");
+      } else {
+        toast.ok(`已接入 ${meta.label}`, {
+          detail: `${r.gatewayStarted ? "网关已顺带开启；" : ""}重开 ${meta.label} 后生效，之后改路由不用再重开。`,
+        });
+      }
       await onChanged();
     } catch (e) {
-      setError(errorText(e));
+      toast.error(`${verb}失败`, { detail: e });
     } finally {
       setBusy(false);
     }
   }
 
   async function revert() {
-    const ok = await confirm(`${meta.label} 的配置还原到接入前，Nexus 新建的文件会删掉。`, {
-      title: `撤销 ${meta.label} 的接入？`,
-      okLabel: "撤销",
+    const ok = await confirm(`${meta.label} 的配置恢复成接入前的样子，Nexus 新建的文件会删掉；之后它不再经过本地网关。`, {
+      title: `断开 ${meta.label} 的接入？`,
+      okLabel: T.disconnect,
       danger: true,
     });
     if (!ok) return;
     setBusy(true);
-    setError(null);
     try {
       await connectApi.revert(client as ConnectTool);
-      setDone({ kind: "reverted" });
       setTest(null);
+      toast.ok(`已断开 ${meta.label} 的接入`);
       await onChanged();
     } catch (e) {
-      setError(errorText(e));
+      toast.error("断开接入失败", { detail: e });
     } finally {
       setBusy(false);
     }
@@ -698,94 +685,87 @@ function ClientPanel({
     }
   }
 
-  const primary =
-    health === "stale"
-      ? "修复接入"
-      : health === "legacy"
-        ? "升级接入"
-        : live
-          ? (dirty ? "保存" : null)
-          : health === "other"
-            ? "改接到 Nexus"
-            : "一键接入";
-
   const gatewayPort = gateway.running ? Number(gateway.running.addr.split(":").pop()) : gateway.settings.port;
-  const statusHint = useMemo(() => {
-    if (error) return { tone: "bad", text: error, full: error };
-    if (done?.kind === "applied") {
-      return {
-        tone: "ok",
-        text: done.update ? "路由已更新，即时生效" : "配置已写入，重开生效",
-        full: done.update ? "路由已更新，下一条请求就按新的走，不用重启。" : "已写入配置，重开客户端即可生效。",
-      };
-    }
-    if (done?.kind === "reverted") {
-      return { tone: "flat", text: "已还原配置", full: "已撤销接入，客户端不再走本地网关" };
-    }
-    if (health === "stale") {
-      if (state?.portOk === false) {
-        return {
-          tone: "bad",
-          text: `配置端口与网关 (${gatewayPort}) 不符，请点击「修复接入」`,
-          full: `配置里的端口和网关的（${gatewayPort}）不一致，客户端连不上。点「修复接入」重写。`,
-        };
+  /** 头部那一句：此刻最该知道的一件事。操作的结果走 toast，不在这里留。 */
+  const hint: { text: string; bad?: boolean } | null = noChannels
+    ? { text: "先建一条能接对话的通道" }
+    : routeBlocked
+      ? { text: "路由里有不可用的通道，改好才能保存", bad: true }
+      : health === "stale"
+        ? state?.portOk === false
+          ? { text: `配置里的端口和网关的（${gatewayPort}）对不上，点「修复接入」重写`, bad: true }
+          : state?.keyOk === false
+            ? { text: "配置里的口令和网关的不一致，请求会被拒，点「修复接入」重写", bad: true }
+            : { text: "配置已过时，点「修复接入」重新写一遍", bad: true }
+        : health === "legacy"
+          ? { text: `旧版接入走全局默认通道（${channelLabel(defaultChannelId(gateway, channels))}），点「升级接入」改成按这里的路由走` }
+          : health === "other"
+            ? { text: `现在指向 ${hostOf(state?.baseUrl)}；接入前会先备份原文件，断开接入时恢复` }
+            : health === "none"
+              ? { text: `一键接入会写入 ${homePath(meta.file)}` }
+              : dirty
+                ? { text: "有未保存的改动，保存后下一条请求就按新的走" }
+                : { text: "换通道、换模型即时生效，不用重启客户端" };
+
+  /** 通道下面那一条：为什么不行、下一步按哪个。同一处最多一条。 */
+  const routeNote = noChannels ? (
+    <Banner
+      tone="warn"
+      title="还没有能接对话的通道"
+      hint="先到「通道」页新建一条，挑几个号放进去。"
+      action={
+        <button type="button" className="btn btn-sm" onClick={() => onGo(go("channels", { sub: "new" }))}>
+          新建通道
+        </button>
       }
-      if (state?.keyOk === false) {
-        return {
-          tone: "bad",
-          text: "网关口令已失效，请点击「修复接入」",
-          full: "配置里的口令和网关的不一致，请求会 401。点「修复接入」重写。",
-        };
+    />
+  ) : mainBlock ? (
+    <Banner
+      tone="warn"
+      title={currentCh ? `${currentCh.label} 通道现在接不了这条路由` : "路由所在的通道已不存在"}
+      hint={mainBlock}
+      action={
+        fallback ? (
+          <button type="button" className="btn btn-sm" onClick={() => pickChannel(fallback.id)}>
+            改用 {fallback.label}
+          </button>
+        ) : undefined
       }
-      return { tone: "bad", text: "配置已过时，请点击「修复接入」", full: "配置已过时，点「修复接入」重新同步。" };
-    }
-    if (health === "legacy") {
-      return {
-        tone: "warn",
-        text: `旧版全局路由 (${channelLabel(defaultChannelId(gateway, channels))})，建议「升级接入」`,
-        full: "旧版接入走全局默认通道，不按这里的路由。点「升级接入」改为按客户端路由。",
-      };
-    }
-    if (health === "other") {
-      return {
-        tone: "flat",
-        text: `当前指向 ${hostOf(state?.baseUrl)}`,
-        full: `现在指向 ${hostOf(state?.baseUrl)}。接入会先把原文件备份，撤销能还原。`,
-      };
-    }
-    return null;
-  }, [error, done, health, state?.portOk, state?.keyOk, state?.baseUrl, gatewayPort, gateway, channels]);
+    />
+  ) : tierBlock ? (
+    <Banner
+      tone="warn"
+      title={`${blockedTiers.map(([label]) => label).join("、")} 指向不可用的通道`}
+      hint={tierBlock}
+      action={
+        <button type="button" className="btn btn-sm" onClick={suggestTiers}>
+          按当前通道重配
+        </button>
+      }
+    />
+  ) : null;
 
   return (
     <section className="connect-section">
-      <div className="card card-flush cfg">
-        <div className="cfg-head">
+      <div className="cfg">
+        <header className="cfg-head">
           <div className="cfg-identity">
             <strong className="cfg-client">{meta.label}</strong>
-            <span className="pill cfg-protocol">{meta.dialect}</span>
-            <span className={`ctile-status is-inline`}>
+            <span className="cfg-proto">{meta.dialect}</span>
+            <span className="cfg-state">
               <span className={`ctile-dot is-${HEALTH_TEXT[health].tone}`} aria-hidden />
               {HEALTH_TEXT[health].label}
             </span>
-            {statusHint ? (
-              <span
-                className={`cfg-inline-status-hint is-${statusHint.tone} truncate`}
-                title={statusHint.full}
-              >
-                {statusHint.text}
+            {hint ? (
+              <span className={`cfg-hint truncate${hint.bad ? " is-bad" : ""}`} title={hint.text}>
+                {hint.text}
               </span>
             ) : null}
           </div>
           <div className="cfg-acts">
-            {dirty && live ? (
-              <span className="cfg-dirty-badge">
-                <span className="cfg-dirty-dot" />
-                未保存变更
-              </span>
-            ) : null}
             {state?.revertible || live ? (
-              <button type="button" className="btn btn-sm btn-quiet" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份还原；是我们建的文件就删掉">
-                还原
+              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；Nexus 建的文件会删掉">
+                {T.disconnect}
               </button>
             ) : null}
             {live ? (
@@ -797,11 +777,11 @@ function ClientPanel({
             {primary ? (
               <button
                 type="button"
-                className={`btn btn-sm ${dirty || !live ? "btn-primary cfg-save-btn" : "btn-soft"}`}
-                disabled={busy || !draft.model.trim() || Boolean(blockedRouteReason)}
+                className="btn btn-sm btn-primary"
+                disabled={busy || !draft.model.trim() || routeBlocked}
                 onClick={() => void apply()}
               >
-                {busy ? <Spinner /> : <Icon name="check" size={13} />}
+                {busy ? <Spinner /> : null}
                 {primary}
               </button>
             ) : (
@@ -811,33 +791,10 @@ function ClientPanel({
               </span>
             )}
           </div>
-        </div>
+        </header>
 
-        {test ? (
-          <div className={`cfg-probe-banner is-${test.ok ? "ok" : "err"}`}>
-            <span className={`pod-dot${test.ok ? " is-live" : ""}`} />
-            {test.ok ? (
-              <span>
-                ✓ 通了 · <b>{test.channel || channel}</b> → <b>{test.account || "默认凭证"}</b> · {test.durationMs}ms
-              </span>
-            ) : (
-              <span>▲ 没通：{test.error || "请求没能经过本地网关"}</span>
-            )}
-          </div>
-        ) : null}
-
-        {blockedRouteReason ? (
-          <p className="cfg-note is-bad">
-            <i aria-hidden />
-            <span>
-              {blockedRouteFields.join("、")} 包含不可用通道。{blockedRouteReason}
-            </span>
-          </p>
-        ) : null}
-
-        {/* 宽屏双栏工作台布局 */}
         <div className="cpanel-workbench">
-          {/* 左栏：路由与模型编排 */}
+          {/* 左栏：路由 */}
           <div className="cpanel-editor">
             <div className="cpanel-section-title">
               <span>路由</span>
@@ -857,18 +814,8 @@ function ClientPanel({
                     peers={peers}
                     filterUnavailable
                   />
-                  {noChannels ? (
-                    <p className="cfg-note">
-                      <i aria-hidden />
-                      <span>
-                        还没有能接入的通道：先到「通道」页新建一条，挑几个号放进去。
-                        <button type="button" className="linkish" onClick={() => onGo(go("channels", { sub: "new" }))}>
-                          新建通道
-                        </button>
-                      </span>
-                    </p>
-                  ) : null}
                 </div>
+                {routeNote}
               </div>
 
               <div className="croute-v-item">
@@ -879,15 +826,8 @@ function ClientPanel({
                   <ModelPicker
                     value={draft.model}
                     options={options}
-                    placeholder={
-                      inChannel.length
-                        ? "选一个模型，或直接输入 id"
-                        : "这条通道还没有可用的模型——先去添加号"
-                    }
-                    onChange={(v) => {
-                      setDraft((d) => ({ ...d, model: v }));
-                      setDone(null);
-                    }}
+                    placeholder={inChannel.length ? "选一个模型，或直接输入 id" : "这条通道还没有可用的模型，先去添加号"}
+                    onChange={(v) => setDraft((d) => ({ ...d, model: v }))}
                   />
                 </div>
               </div>
@@ -896,26 +836,24 @@ function ClientPanel({
                 <ClaudeRoles
                   draft={draft}
                   options={allOptions}
-                  onChange={(patch) => {
-                    setDraft((d) => ({ ...d, ...patch }));
-                    setDone(null);
-                  }}
-                  onSuggest={() => setDraft((d) => ({ ...d, ...suggestRoles(inChannel, qualify(d.model, channel)) }))}
+                  open={tiersOpen}
+                  onOpenChange={setTiersOpen}
+                  onChange={(patch) => setDraft((d) => ({ ...d, ...patch }))}
+                  onSuggest={suggestTiers}
                 />
               ) : null}
             </div>
           </div>
 
-          {/* 右栏：实时写入预览与链路状态 */}
+          {/* 右栏：写进去的配置，测一下的结果也落在这里（只此一处）。 */}
           <div className="cpanel-inspector">
             <div className="cpanel-section-title">
               <span>配置</span>
-              <span className="mono faint tiny truncate" title={meta.file}>{homePath(meta.file)}</span>
             </div>
 
             {test ? <TestResult test={test} channelLabel={channelLabel} /> : null}
 
-            {state?.env.length ? <EnvWarnings env={state.env} client={meta.label} /> : null}
+            {state?.env.length ? <EnvWarnings env={state.env} /> : null}
 
             <ConfigLiveBlock meta={meta} gateway={gateway} route={routeToSave()} />
           </div>
@@ -925,105 +863,66 @@ function ClientPanel({
   );
 }
 
-/** Claude Code 另外三档：标准钛白分段控制器 (Segmented Control)。 */
+/** Claude Code 另外三档：同主模型 / 分别配置。展开状态在外面管，换通道时要看它。 */
 function ClaudeRoles({
   draft,
   options,
+  open,
+  onOpenChange,
   onChange,
   onSuggest,
 }: {
   draft: ClientRoute;
   options: PickerOption[];
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
   onChange: (patch: Partial<ClientRoute>) => void;
   onSuggest: () => void;
 }) {
-  const custom = Boolean(draft.opus || draft.haiku || draft.fable || draft.context1m);
-  const [open, setOpen] = useState(custom);
-
   return (
     <div className="croute-tier-section">
       <div className="croute-tier-header">
         <div className="croute-tier-label">
           <span className="croute-v-title">分档</span>
         </div>
-        <div className="croute-seg-ctrl" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={!open}
-            className={`croute-seg-btn${!open ? " is-active" : ""}`}
-            onClick={() => {
-              onChange({ opus: null, haiku: null, fable: null, context1m: false });
-              setOpen(false);
-            }}
-          >
-            同主模型
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={open}
-            className={`croute-seg-btn${open ? " is-active" : ""}`}
-            onClick={() => setOpen(true)}
-          >
-            分别配置
-          </button>
-        </div>
+        <Segmented
+          size="sm"
+          label="分档"
+          value={open ? "split" : "same"}
+          items={[
+            { value: "same", label: "同主模型" },
+            { value: "split", label: "分别配置" },
+          ]}
+          onChange={(v) => {
+            if (v === "same") onChange({ opus: null, haiku: null, fable: null, context1m: false });
+            onOpenChange(v === "split");
+          }}
+        />
       </div>
 
       {open ? (
         <div className="croute-tiers-grid">
           <div className="crole-grid-item">
-            <label className="crole-label">
-              <span className="crole-title">Opus</span>
-            </label>
-            <ModelPicker
-              value={draft.opus ?? ""}
-              options={options}
-              placeholder="留空则跟主模型"
-              onChange={(v) => onChange({ opus: v || null })}
-            />
+            <span className="crole-title">Opus</span>
+            <ModelPicker value={draft.opus ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ opus: v || null })} />
           </div>
 
           <div className="crole-grid-item">
-            <label className="crole-label">
-              <span className="crole-title">Haiku</span>
-            </label>
-            <ModelPicker
-              value={draft.haiku ?? ""}
-              options={options}
-              placeholder="留空则跟主模型"
-              onChange={(v) => onChange({ haiku: v || null })}
-            />
+            <span className="crole-title">Haiku</span>
+            <ModelPicker value={draft.haiku ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ haiku: v || null })} />
           </div>
 
           <div className="crole-grid-item">
-            <label className="crole-label">
-              <span className="crole-title">Fable</span>
-            </label>
-            <ModelPicker
-              value={draft.fable ?? ""}
-              options={options}
-              placeholder="留空则跟随 Opus"
-              onChange={(v) => onChange({ fable: v || null })}
-            />
+            <span className="crole-title">Fable</span>
+            <ModelPicker value={draft.fable ?? ""} options={options} placeholder="留空则跟随 Opus" onChange={(v) => onChange({ fable: v || null })} />
           </div>
 
-          <div className="crole-grid-item crole-extra-item">
+          <div className="crole-extra-item">
             <label className="crole-check-label">
-              <input
-                type="checkbox"
-                className="tick"
-                checked={Boolean(draft.context1m)}
-                onChange={(e) => onChange({ context1m: e.target.checked })}
-              />
+              <input type="checkbox" className="tick" checked={Boolean(draft.context1m)} onChange={(e) => onChange({ context1m: e.target.checked })} />
               <span>1M 上下文</span>
             </label>
-            <button
-              type="button"
-              className="btn btn-xs btn-quiet"
-              onClick={onSuggest}
-            >
+            <button type="button" className="btn btn-xs btn-quiet" onClick={onSuggest}>
               自动分配
             </button>
           </div>
@@ -1032,8 +931,6 @@ function ClaudeRoles({
     </div>
   );
 }
-
-
 
 /** 越小越该先说。换配置目录会让整份接入作废，比盖住一个模型名严重。 */
 function envRank(name: string): number {
@@ -1054,6 +951,7 @@ function envRank(name: string): number {
   return 4;
 }
 
+/** 一句话说清最要紧的那个变量会怎样。整句里「可能」最多出现一次。 */
 function envHeadline(name: string): string {
   switch (name) {
     case "CLAUDE_CONFIG_DIR":
@@ -1072,30 +970,24 @@ function envHeadline(name: string): string {
       return "ANTHROPIC_BASE_URL 会改走另一个地址";
     case "ANTHROPIC_API_KEY":
     case "ANTHROPIC_AUTH_TOKEN":
-      return `${name} 可能盖住口令`;
+      return `${name} 可能盖住访问口令`;
     default:
       return `${name} 可能盖住模型名`;
   }
 }
 
-function EnvWarnings({ env, client }: { env: ClientState["env"]; client: string }) {
+function EnvWarnings({ env }: { env: ClientState["env"] }) {
   const [open, setOpen] = useState(false);
   const lead = [...env].sort((a, b) => envRank(a.name) - envRank(b.name) || a.name.localeCompare(b.name))[0];
   if (!lead) return null;
   const rest = env.length - 1;
-  const summary = `${envHeadline(lead.name)}${rest > 0 ? `，还有 ${rest} 个` : ""}`;
+  const summary = `${envHeadline(lead.name)}${rest > 0 ? `；另有 ${rest} 个环境变量` : ""}`;
   return (
     <div className="cenv">
-      <button
-        type="button"
-        className="cenv-head"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <Icon name="alert" size={12} />
-        <span className="cenv-summary">
-          {summary}，可能让 {client} 不照配置走
-        </span>
+      <button type="button" className="cenv-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
+        <span className="cenv-dot" aria-hidden />
+        <span className="cenv-summary">{summary}</span>
+        <span className="cenv-more">{open ? "收起" : "详情"}</span>
         <Icon name="chevron" size={12} className={`opt-chev${open ? " is-open" : ""}`} />
       </button>
       {open
@@ -1104,7 +996,7 @@ function EnvWarnings({ env, client }: { env: ClientState["env"]; client: string 
               <code className="mono">
                 {e.name}={e.value}
               </code>
-              <span className="faint tiny">{e.source}</span>
+              <span className="faint tiny mono">{e.source}</span>
               <span className="cenv-effect">{e.effect}</span>
             </div>
           ))
@@ -1113,41 +1005,50 @@ function EnvWarnings({ env, client }: { env: ClientState["env"]; client: string 
   );
 }
 
+/** 测一下的结果卡：通道写名字，耗时按全局规则（<1s 用 ms）。 */
 function TestResult({ test, channelLabel }: { test: ConnectTest; channelLabel: (id: string | null) => string }) {
+  const model = test.target ?? test.requested;
   return (
-    <div className={`ctest ${test.ok ? "is-ok" : "is-bad"}`}>
+    <div className={`ctest ${test.ok ? "is-ok" : "is-bad"}`} role="status">
       <div className="ctest-head">
         <span className={`ctile-dot is-${test.ok ? "ok" : "bad"}`} aria-hidden />
-        {test.ok ? "通了" : "没通"}
-        {test.target ?? test.requested ? <code className="mono">{test.target ?? test.requested}</code> : null}
+        <span>{test.ok ? "通了" : "没通"}</span>
+        {model ? <code className="mono truncate">{model}</code> : null}
         {test.channel ? <span className="faint tiny">{channelLabel(test.channel)}</span> : null}
-        {test.account ? <span className="faint tiny truncate">{test.account}</span> : null}
-        {test.durationMs ? <span className="faint tiny">{(test.durationMs / 1000).toFixed(1)}s</span> : null}
+        {test.account ? <span className="faint tiny truncate mono">{test.account}</span> : null}
+        {test.durationMs ? <span className="faint tiny mono">{fmtMs(test.durationMs)}</span> : null}
       </div>
-      {test.ok ? <p className="ctest-text selectable">{test.text || "（没有文本）"}</p> : <p className="ctest-text is-bad selectable">{test.error}</p>}
+      {test.ok ? (
+        <p className="ctest-text selectable">{test.text || "模型没有返回文字"}</p>
+      ) : (
+        <p className="ctest-text is-bad selectable">{test.error || "请求没能经过本地网关"}</p>
+      )}
     </div>
   );
 }
 
 /* ── 配置正文预览（复制用）───────────────────────────────────────────────── */
 
+/** 访问口令：点「显示口令」或「复制」时才去取，取到就记着；取不到用 toast 说原因。 */
 function useRevealedKey() {
   const [key, setKey] = useState<string | undefined>(undefined);
   const [visible, setVisible] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   const ensure = useCallback(async (): Promise<string | null> => {
-    setError(null);
     try {
       if (key) return key;
       const k = await gatewayApi.revealKey();
       setKey(k);
       return k;
     } catch (e) {
-      setError(errorText(e));
+      toast.error("取访问口令失败", { detail: e });
       return null;
     }
   }, [key]);
-  return { key, visible, setVisible, error, ensure };
+  const toggle = useCallback(() => {
+    if (visible) setVisible(false);
+    else void ensure().then((v) => v && setVisible(true));
+  }, [visible, ensure]);
+  return { key, visible, ensure, toggle };
 }
 
 function useCopied() {
@@ -1162,12 +1063,29 @@ function useCopied() {
   return { copied, mark };
 }
 
+/** 复制一段带真口令的文本：先取口令，复制成功在键上打勾，失败 toast。 */
+function useCopyWithKey() {
+  const k = useRevealedKey();
+  const { copied, mark } = useCopied();
+  const copyWith = (id: string, build: (key: string) => string) =>
+    void k.ensure().then(async (key) => {
+      if (!key) return;
+      try {
+        await navigator.clipboard.writeText(build(key));
+        mark(id);
+      } catch (e) {
+        toast.error("复制失败", { detail: e });
+      }
+    });
+  return { k, copied, copyWith };
+}
+
 function gatewayEndpoint(gateway: GatewayStatus | null): Endpoint {
   if (gateway?.running) return endpointOf(gateway.running.baseUrl);
   return endpointOf(`http://127.0.0.1:${gateway?.settings.port ?? 8787}`);
 }
 
-/** 预览里的一份文件。一键接入改几份文件就摆几块：Pi、DeepSeek Harness 的钥匙 / 默认模型在第二份里。 */
+/** 预览里的一份文件。一键接入改几份文件就摆几块：Pi、DeepSeek Harness 的口令 / 默认模型在第二份里。 */
 interface PreviewFile {
   id: string;
   /** 相对家目录。 */
@@ -1209,15 +1127,22 @@ function formatOf(file: string): string {
   return "JSON";
 }
 
+function KeyToggle({ visible, onToggle }: { visible: boolean; onToggle: () => void }) {
+  return (
+    <button type="button" className="btn btn-xs btn-quiet cfg-keybtn" onClick={onToggle}>
+      <Icon name={visible ? "eyeOff" : "eye"} size={12} />
+      {visible ? T.hideKey : T.showKey}
+    </button>
+  );
+}
+
 function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: GatewayStatus; route: ClientRoute }) {
-  const k = useRevealedKey();
-  const { copied, mark } = useCopied();
+  const { k, copied, copyWith } = useCopyWithKey();
   const ep = gatewayEndpoint(gateway);
   const files = previewFiles(meta, ep, route);
   const shown = k.visible && k.key ? k.key : KEY_PLACEHOLDER;
   return (
     <div className="cpreview-live">
-      {k.error ? <span className="tiny" style={{ color: "var(--bad)" }}>{k.error}</span> : null}
       {files.map((f, i) => (
         <ConfigBlock
           key={f.id}
@@ -1225,35 +1150,17 @@ function ConfigLiveBlock({ meta, gateway, route }: { meta: ClientMeta; gateway: 
           format={formatOf(f.file)}
           code={f.build(shown)}
           copied={copied === f.id}
-          onCopy={() =>
-            void k.ensure().then(async (key) => {
-              if (!key) return;
-              await navigator.clipboard.writeText(f.build(key)).catch(() => {});
-              mark(f.id);
-            })
-          }
-          extraAction={
-            i === 0 ? (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                onClick={() => void (k.visible ? k.setVisible(false) : k.ensure().then((v) => v && k.setVisible(true)))}
-                title={k.visible ? "隐藏真实口令" : "显示真实口令"}
-                style={{ fontSize: 11.5, gap: 4, height: 24, padding: "0 6px" }}
-              >
-                <Icon name={k.visible ? "eyeOff" : "eye"} size={12} />
-                {k.visible ? "隐藏口令" : "显示口令"}
-              </button>
-            ) : undefined
-          }
+          onCopy={() => copyWith(f.id, f.build)}
+          extraAction={i === 0 ? <KeyToggle visible={k.visible} onToggle={k.toggle} /> : undefined}
         />
       ))}
     </div>
   );
 }
 
-/* ── Cursor 极客双模控制面板 ────────────────────────────────────────────── */
+/* ── Cursor IDE ──────────────────────────────────────────────────────────── */
 
+/** IDE 底座账号：统一的可搜下拉（键盘、Esc 栈、挂到 body 都由 ui/Select 管）。 */
 function BaseAccountPicker({
   accounts,
   currentEmail,
@@ -1267,160 +1174,49 @@ function BaseAccountPicker({
   onSelect: (accId: string) => void;
   onGoAccounts: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const popoverRef = useRef<HTMLDivElement>(null);
+  // 已归档的号不出现在这里。
+  const active = useMemo(() => accounts.filter((a) => !a.archivedAt), [accounts]);
+  const current = active.find((a) => a.email === currentEmail) ?? null;
+  const options: SelectOption[] = useMemo(
+    () =>
+      active.map((a) => {
+        const plan = a.usage?.plan ?? a.membership ?? null;
+        return {
+          value: a.id,
+          label: <span className="mono">{a.email}</span>,
+          // 搜索按邮箱、档位、标签。
+          text: [a.email, plan ? planLabel(plan) : "", ...(a.tags ?? [])].join(" "),
+          meta: plan ? planLabel(plan) : undefined,
+          hint: a.email,
+        };
+      }),
+    [active],
+  );
 
-  // 1. 过滤掉已归档账号
-  const activeAccounts = useMemo(() => {
-    return accounts.filter((a) => !a.archivedAt);
-  }, [accounts]);
-
-  // 2. 搜索过滤（支持邮箱、档位、标签）
-  const filteredAccounts = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return activeAccounts;
-    return activeAccounts.filter((a) => {
-      const emailHit = a.email.toLowerCase().includes(q);
-      const planHit = (a.usage?.plan || a.membership || "").toLowerCase().includes(q);
-      const tagHit = a.tags?.some((t) => t.toLowerCase().includes(q));
-      return emailHit || planHit || tagHit;
-    });
-  }, [activeAccounts, query]);
-
-  // 当前绑定的账号对象
-  const currentAccount = useMemo(() => {
-    if (!currentEmail) return null;
-    return activeAccounts.find((a) => a.email === currentEmail) ?? null;
-  }, [activeAccounts, currentEmail]);
-
-  // 点击外部和按 Esc 关闭
-  useEffect(() => {
-    if (!open) return;
-    function handleClickOutside(e: MouseEvent) {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    }
-    function handleKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") setOpen(false);
-    }
-    document.addEventListener("mousedown", handleClickOutside);
-    document.addEventListener("keydown", handleKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", handleClickOutside);
-      document.removeEventListener("keydown", handleKeyDown);
-    };
-  }, [open]);
-
-  const currentPlan = currentAccount?.usage?.plan ?? currentAccount?.membership ?? null;
-
+  if (!active.length) {
+    return (
+      <p className="cfg-empty-line">
+        号池里还没有可用的 Cursor 账号。
+        <button type="button" className="linkish" onClick={onGoAccounts}>
+          去添加
+        </button>
+      </p>
+    );
+  }
   return (
-    <div className="base-acc-picker-wrap" ref={popoverRef}>
-      <button
-        type="button"
-        className={`base-acc-trigger${currentEmail ? " is-bound" : " is-empty"}`}
-        disabled={disabled}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <div className="base-acc-trigger-main">
-          {currentEmail ? (
-            <>
-              <span className="base-acc-trigger-email mono truncate">{currentEmail}</span>
-              {currentPlan ? (
-                <span className={`plan ${planTone(currentPlan)}`}>
-                  {planLabel(currentPlan)}
-                </span>
-              ) : null}
-            </>
-          ) : (
-            <span className="base-acc-placeholder">选择账号</span>
-          )}
-        </div>
-        <span className="base-acc-trigger-arrow">▾</span>
-      </button>
-
-      {open && (
-        <div className="base-acc-popover">
-          <div className="base-acc-search-box">
-            <Icon name="search" size={13} />
-            <input
-              type="text"
-              className="base-acc-search-input"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder="搜索邮箱、档位 (Pro/Free) 或标签…"
-              autoFocus
-            />
-            {query ? (
-              <button
-                type="button"
-                className="base-acc-search-clear"
-                onClick={() => setQuery("")}
-                aria-label="清空搜索"
-              >
-                ×
-              </button>
-            ) : null}
-          </div>
-
-          <div className="base-acc-list">
-            {activeAccounts.length === 0 ? (
-              <div className="base-acc-empty">
-                <span>号池暂无可用 Cursor 账号</span>
-                <button
-                  type="button"
-                  className="linkish"
-                  onClick={() => {
-                    setOpen(false);
-                    onGoAccounts();
-                  }}
-                >
-                  前往添加
-                </button>
-              </div>
-            ) : filteredAccounts.length === 0 ? (
-              <div className="base-acc-empty">没有匹配的账号</div>
-            ) : (
-              filteredAccounts.map((acc) => {
-                const isSelected = acc.email === currentEmail;
-                const plan = acc.usage?.plan ?? acc.membership ?? null;
-                return (
-                  <button
-                    key={acc.id}
-                    type="button"
-                    className={`base-acc-item${isSelected ? " is-selected" : ""}`}
-                    onClick={() => {
-                      setOpen(false);
-                      onSelect(acc.id);
-                    }}
-                  >
-                    <div className="base-acc-item-left">
-                      <span className="base-acc-item-email mono truncate">{acc.email}</span>
-                      <div className="base-acc-item-meta">
-                        {plan ? (
-                          <span className={`plan ${planTone(plan)}`}>
-                            {planLabel(plan)}
-                          </span>
-                        ) : null}
-                        {acc.tags?.slice(0, 2).map((t) => (
-                          <span key={t} className="tag tag-sm">{t}</span>
-                        ))}
-                      </div>
-                    </div>
-                    <div className="base-acc-item-right">
-                      {isSelected ? (
-                        <span className="base-acc-current-badge">✓ 当前绑定</span>
-                      ) : null}
-                    </div>
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-      )}
-    </div>
+    <Select
+      value={current?.id ?? null}
+      options={options}
+      onChange={(id) => {
+        if (id !== current?.id) onSelect(id);
+      }}
+      label="IDE 底座账号"
+      placeholder={currentEmail ? <span className="mono">{currentEmail}</span> : "选择账号"}
+      searchable
+      searchPlaceholder="搜索邮箱、档位或标签"
+      disabled={disabled}
+      className="is-block"
+    />
   );
 }
 
@@ -1445,8 +1241,6 @@ function CursorClientPanel({
 }) {
   const [cursorAccounts, setCursorAccounts] = useState<Account[]>([]);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [cursorAppPerm, setCursorAppPerm] = useState<PermItem | null>(null);
   const [checkingPerm, setCheckingPerm] = useState(false);
@@ -1486,12 +1280,6 @@ function CursorClientPanel({
   const gatewayPort = gateway?.running
     ? Number(gateway.running.addr.split(":").pop())
     : (gateway?.settings?.port ?? 8787);
-
-  // 过滤可用异构通道
-  const validChannels = useMemo(
-    () => channels.filter((c) => !c.unavailableReason && c.id !== "cursor"),
-    [channels],
-  );
 
   // 初始算力来源推导
   const initialSource = useMemo(() => {
@@ -1548,21 +1336,62 @@ function CursorClientPanel({
     );
   }, [peers]);
 
+  /**
+   * 模型下拉的三组：Cursor 原生直通、各条本地通道、Mesh 共享。
+   * Mesh 节点的模型只从 Mesh 那一组出：节点本身也是一条通道，按通道再列一遍就成了两份。
+   */
+  const sourceOptions: SelectOption[] = useMemo(() => {
+    const native = "Cursor 原生直通";
+    const opts: SelectOption[] = [
+      { value: "cursor:local", label: "本机 Cursor 号池", group: native },
+      ...meshCursorPeers.map((p) => ({
+        value: `cursor:mesh:${p.node_id}`,
+        label: `Mesh · ${p.device_name}`,
+        meta: p.latency_ms > 0 ? <span className="mono">{p.latency_ms}ms</span> : undefined,
+        group: native,
+      })),
+    ];
+    for (const ch of channels) {
+      if (ch.vendor === "nexus-mesh" || routeBlockReason(ch)) continue;
+      for (const m of channelModels(local, channels, ch.id)) {
+        const name = splitModelId(m, channels).name;
+        opts.push({ value: `mock:${m}`, label: <span className="mono">{name}</span>, text: `${name} ${ch.label}`, group: ch.label });
+      }
+    }
+    for (const ch of channels) {
+      if (ch.vendor !== "nexus-mesh") continue;
+      const where = `${ch.label}${ch.latencyMs ? ` · ${ch.latencyMs}ms` : ""}`;
+      for (const m of modelsOf(ch)) {
+        const name = splitModelId(m, channels).name;
+        opts.push({ value: `mock:${m}`, label: <span className="mono">{name}</span>, text: `${name} ${ch.label}`, meta: where, group: "Mesh 共享" });
+      }
+    }
+    // 存着的路由不在上面任何一组里（通道删了、停了）：照样列出来并选中，不悄悄换成第一项。
+    if (!opts.some((o) => o.value === selectedSource)) {
+      const raw = selectedSource.startsWith("mock:") ? selectedSource.slice(5) : selectedSource;
+      opts.unshift({ value: selectedSource, label: <span className="mono">{raw}</span>, text: raw, meta: "当前路由 · 不可用", group: "当前" });
+    }
+    return opts;
+  }, [channels, local, meshCursorPeers, selectedSource]);
+
+  /** 扩展模型走哪条通道：写名字，不写 id。 */
+  const targetChannelLabel = targetModel ? (channelById(channels, channelOfModel(channels, targetModel))?.label ?? null) : null;
+
   async function handleSyncCustomModel() {
     if (!cursorDisplayName) return;
     setSyncingModel(true);
-    setError(null);
     try {
       await crsrApi.syncCustomModel(cursorDisplayName);
       if (bareModel && bareModel !== cursorDisplayName) {
+        // 裸名是给旧版 Cursor 的别名，加不上不影响主名。
         try {
           await crsrApi.syncCustomModel(bareModel);
         } catch {}
       }
       await refreshCustomModels();
-      setNotice(`「${cursorDisplayName}」已加入 Cursor，Reload Window 后可在模型列表里选。`);
+      toast.ok(`已把「${cursorDisplayName}」加入 Cursor`, { detail: "在 Cursor 里 Reload Window 后就能在模型列表里选。" });
     } catch (e) {
-      setError(errorText(e));
+      toast.error("加入 Cursor 失败", { detail: e });
     } finally {
       setSyncingModel(false);
     }
@@ -1578,23 +1407,19 @@ function CursorClientPanel({
       } catch {}
     }
     if (perm?.status === "denied") {
-      setError("需要「修改 Cursor 安装」权限：在上方「打开系统设置」里放行 Nexus 后重试。");
+      toast.error("没有修改 Cursor 的权限", { detail: "在「系统设置 → 隐私与安全性 → App 管理」里允许 Nexus 后重试。" });
       return;
     }
+    const verb = isLive ? "保存" : status?.sandConflict ? "清理并接管" : "接管 Cursor";
     setBusy(true);
-    setError(null);
-    setNotice(null);
     setTestResult(null);
     try {
-      if (gateway && !gateway.running) {
-        try {
-          await gatewayApi.start();
-        } catch {}
-      }
+      if (gateway && !gateway.running) await setGatewayRunning(true);
       if (!status?.installed || !status?.complete) {
         await crsrApi.install(false);
       }
       await crsrApi.setGatewayUrl(targetGatewayUrl);
+      let syncError: unknown = null;
       if (isSelectedMock && targetModel) {
         await gatewayApi.setRoute("cursor", { model: targetModel });
         if (cursorDisplayName) {
@@ -1606,43 +1431,50 @@ function CursorClientPanel({
               } catch {}
             }
             await refreshCustomModels();
-          } catch (syncErr) {
-            console.warn("syncCustomModel warning:", syncErr);
+          } catch (e) {
+            syncError = e;
           }
         }
       } else {
         await gatewayApi.setRoute("cursor", null);
       }
-      setNotice(isLive ? "已生效，无需重开 Cursor。" : "已接管 Cursor 路由。");
+      gatewayChanged();
+      toast.ok(isLive ? "已保存，不用重开 Cursor" : "已接管 Cursor");
+      // 路由已经生效，只是模型名没能自动写进 Cursor 的列表：单独说，给一个重试。
+      if (syncError) {
+        toast.error(`「${cursorDisplayName}」没能加入 Cursor 的模型列表`, {
+          detail: syncError,
+          action: { label: "重试", onClick: () => void handleSyncCustomModel() },
+        });
+      }
       await onChanged();
       void checkPerm();
     } catch (e) {
-      setError(errorText(e));
+      toast.error(`${verb}失败`, { detail: e });
     } finally {
       setBusy(false);
     }
   }
 
   async function handleRevert() {
-    const ok = await confirm("Cursor 恢复官方直连，不再经过本地网关。", {
-      title: "还原 Cursor？",
-      okLabel: "还原官方",
+    const ok = await confirm("Cursor 恢复官方直连，请求不再经过本地网关。", {
+      title: "断开 Cursor IDE 的接入？",
+      okLabel: T.disconnect,
       danger: true,
     });
     if (!ok) return;
     setBusy(true);
-    setError(null);
-    setNotice(null);
     setTestResult(null);
     try {
       await crsrApi.setGatewayUrl(null);
       await crsrApi.uninstall(false);
       await gatewayApi.setRoute("cursor", null);
-      setNotice("已还原官方直连。");
+      gatewayChanged();
+      toast.ok("已断开 Cursor IDE 的接入", { detail: "Cursor 恢复官方直连。" });
       await onChanged();
       void checkPerm();
     } catch (e) {
-      setError(errorText(e));
+      toast.error("断开接入失败", { detail: e });
     } finally {
       setBusy(false);
     }
@@ -1650,18 +1482,28 @@ function CursorClientPanel({
 
   async function handleSwitchBaseAccount(accId: string) {
     setBusy(true);
-    setError(null);
     try {
       await crsrApi.mintForAccount(accId);
       if (isLive) {
         await crsrApi.setGatewayUrl(targetGatewayUrl);
       }
-      setNotice("已切换底座账号。");
+      toast.ok("已切换底座账号");
       await onChanged();
     } catch (e) {
-      setError(errorText(e));
+      toast.error("切换底座账号失败", { detail: e });
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function copyModelName() {
+    if (!cursorDisplayName) return;
+    try {
+      await navigator.clipboard.writeText(cursorDisplayName);
+      setCopiedModel(true);
+      window.setTimeout(() => setCopiedModel(false), 2000);
+    } catch (e) {
+      toast.error("复制失败", { detail: e });
     }
   }
 
@@ -1669,6 +1511,7 @@ function CursorClientPanel({
     setTesting(true);
     setTestResult(null);
     const start = performance.now();
+    const target = isSelectedMock ? `扩展模型 ${bareModel} · 官方模型直通` : "Cursor 原生号池";
     try {
       const probeEndpoint = `http://127.0.0.1:${gatewayPort}/cursor/route/aiserver.v1.InferenceService/Stream`;
       const res = await fetch(probeEndpoint, {
@@ -1679,103 +1522,59 @@ function CursorClientPanel({
         },
         body: new Uint8Array(0),
       });
-      const durationMs = Math.round(performance.now() - start);
-      setTestResult({
-        ok: res.status < 500,
-        target: isSelectedMock ? `双轨路由 (${bareModel} + 官方直通)` : "Cursor 原生号池",
-        durationMs,
-      });
-    } catch (err: any) {
-      const durationMs = Math.round(performance.now() - start);
-      setTestResult({
-        ok: false,
-        target: isSelectedMock ? `双轨路由 (${bareModel} + 官方直通)` : "Cursor 原生号池",
-        durationMs,
-        error: err?.message || String(err),
-      });
+      setTestResult({ ok: res.status < 500, target, durationMs: Math.round(performance.now() - start), error: res.status < 500 ? undefined : `网关回了 ${res.status}` });
+    } catch (err) {
+      setTestResult({ ok: false, target, durationMs: Math.round(performance.now() - start), error: errorText(err) });
     } finally {
       setTesting(false);
     }
   }
 
-  const primaryBtn =
-    !isLive
-      ? "接管 Cursor"
-      : dirty
-        ? "保存"
-        : null;
+  const primaryBtn = !isLive ? (status?.sandConflict ? "清理并接管" : "接管 Cursor") : dirty ? "保存" : null;
 
-  const statusHint = useMemo(() => {
-    if (error) return { tone: "bad" as const, text: error, full: error };
-    if (notice) return { tone: "ok" as const, text: notice, full: notice };
-    if (status?.sandConflict) {
-      return { tone: "warn" as const, text: "有旧版独立补丁，建议接管", full: `装着 ${status.sandConflict} 独立补丁，接管后统一走网关` };
-    }
-    if (!isLive) {
-      return { tone: "flat" as const, text: "未接管 · Cursor 官方直连", full: "Cursor 仍直连官方，没有经过本地网关" };
-    }
-    if (isSelectedMock) {
-      return { tone: "ok" as const, text: `已接管 · 扩展模型 ${cursorDisplayName}`, full: `官方模型照常直通；选 ${cursorDisplayName} 时由 Nexus 转译` };
-    }
-    return { tone: "ok" as const, text: "原生直通已生效", full: "Connect-RPC 原样转发，算力来自本机号池或 Mesh" };
-  }, [error, notice, status?.sandConflict, isLive, isSelectedMock, cursorDisplayName]);
+  const stateLook = cursorLook(status, savedRoute);
+  const hint = status?.sandConflict
+    ? `装着旧版独立补丁（${status.sandConflict}），接管时会一并清理`
+    : !isLive
+      ? "Cursor 现在直连官方，没有经过本地网关"
+      : dirty
+        ? "有未保存的改动，保存后即时生效，不用重开 Cursor"
+        : isSelectedMock
+          ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
+          : "Connect-RPC 原样转发，算力来自本机号池或 Mesh";
 
   return (
     <section className="connect-section">
-      <div className="card card-flush cfg">
-        {/* 与 Claude Code / Codex 完全一致的精炼头部 */}
-        <div className="cfg-head">
+      <div className="cfg">
+        {/* 与其他客户端同一副头部 */}
+        <header className="cfg-head">
           <div className="cfg-identity">
             <strong className="cfg-client">Cursor IDE</strong>
-            <span className="pill cfg-protocol">Connect-RPC</span>
-            <span className="ctile-status is-inline">
-              <span className={`ctile-dot is-${isLive ? "ok" : status?.sandConflict ? "warn" : "flat"}`} aria-hidden />
-              {isLive ? "已接入" : status?.sandConflict ? "有旧补丁冲突" : "未接管"}
+            <span className="cfg-proto">Connect-RPC</span>
+            <span className="cfg-state">
+              <span className={`ctile-dot is-${stateLook.tone}`} aria-hidden />
+              {stateLook.label}
             </span>
-            {statusHint ? (
-              <span className={`cfg-inline-status-hint is-${statusHint.tone} truncate`} title={statusHint.full}>
-                {statusHint.text}
-              </span>
-            ) : null}
+            <span className="cfg-hint truncate" title={hint}>
+              {hint}
+            </span>
           </div>
 
           <div className="cfg-acts">
-            {dirty && isLive ? (
-              <span className="cfg-dirty-badge">
-                <span className="cfg-dirty-dot" />
-                未保存变更
-              </span>
-            ) : null}
             {isLive ? (
-              <button
-                type="button"
-                className="btn btn-sm btn-quiet"
-                disabled={busy}
-                onClick={() => void handleRevert()}
-                data-tip="还原官方直连"
-              >
-                还原默认
+              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void handleRevert()} data-tip="恢复官方直连">
+                {T.disconnect}
               </button>
             ) : null}
             {isLive ? (
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={testing || busy}
-                onClick={() => void runTest()}
-              >
+              <button type="button" className="btn btn-sm" disabled={testing || busy} onClick={() => void runTest()}>
                 {testing ? <Spinner /> : <ShellIcon name="play" size={12} />}
                 测一下
               </button>
             ) : null}
             {primaryBtn ? (
-              <button
-                type="button"
-                className={`btn btn-sm ${dirty || !isLive ? "btn-primary cfg-save-btn" : "btn-soft"}`}
-                disabled={busy}
-                onClick={() => void handleApply()}
-              >
-                {busy ? <Spinner /> : <Icon name="check" size={13} />}
+              <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void handleApply()}>
+                {busy ? <Spinner /> : null}
                 {primaryBtn}
               </button>
             ) : (
@@ -1785,175 +1584,108 @@ function CursorClientPanel({
               </span>
             )}
           </div>
-        </div>
+        </header>
 
-        {/* 权限缺失警示横幅 */}
-        {cursorAppPerm?.status === "denied" ? (
-          <div className="cfg-notice-banner is-warn">
-            <div className="row" style={{ gap: 8, alignItems: "center", flex: 1 }}>
-              <Icon name="shield" size={15} />
-              <span>
-                <b>没有修改 Cursor 的权限</b>：在「系统设置 → 隐私与安全性 → App 管理」里允许 Nexus。
-              </span>
+        <div className="ccur-body">
+          {cursorAppPerm?.status === "denied" ? (
+            <Banner
+              tone="warn"
+              title="没有修改 Cursor 的权限"
+              hint="在「系统设置 → 隐私与安全性 → App 管理」里允许 Nexus。"
+              action={
+                <span className="row" style={{ gap: 6 }}>
+                  <button type="button" className="btn btn-sm" onClick={() => void permsApi.openSettings("cursor_app")}>
+                    打开系统设置
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-quiet"
+                    disabled={checkingPerm}
+                    onClick={async () => {
+                      setCheckingPerm(true);
+                      try {
+                        const rep = await permsApi.request("cursor_app");
+                        setCursorAppPerm(rep.items.find((i) => i.id === "cursor_app") ?? null);
+                      } catch (e) {
+                        toast.error("检测权限失败", { detail: e });
+                      } finally {
+                        setCheckingPerm(false);
+                      }
+                    }}
+                  >
+                    {checkingPerm ? <Spinner /> : null}
+                    重新检测
+                  </button>
+                </span>
+              }
+            />
+          ) : null}
+
+          <div className="croute-v-item">
+            <div className="croute-v-head">
+              <span className="croute-v-title">模型</span>
             </div>
-            <div className="row" style={{ gap: 8, flex: "none" }}>
-              <button
-                type="button"
-                className="btn btn-xs btn-primary"
-                onClick={() => void permsApi.openSettings("cursor_app")}
-              >
-                <Icon name="external" size={12} />
-                打开系统设置
-              </button>
-              <button
-                type="button"
-                className="btn btn-xs btn-soft"
-                disabled={checkingPerm}
-                onClick={async () => {
-                  setCheckingPerm(true);
-                  try {
-                    const rep = await permsApi.request("cursor_app");
-                    const p = rep.items.find((i) => i.id === "cursor_app") ?? null;
-                    setCursorAppPerm(p);
-                  } finally {
-                    setCheckingPerm(false);
-                  }
-                }}
-              >
-                {checkingPerm ? <Spinner /> : "重新检测"}
-              </button>
-            </div>
-          </div>
-        ) : null}
-
-        {/* 轻量测一下测试横幅 (与 Claude Code 一致) */}
-        {testResult ? (
-          <div className={`cfg-probe-banner is-${testResult.ok ? "ok" : "err"}`}>
-            <span className={`pod-dot${testResult.ok ? " is-live" : ""}`} />
-            {testResult.ok ? (
-              <span>
-                ✓ 通了 · <b>{testResult.target}</b> · {testResult.durationMs}ms
-              </span>
-            ) : (
-              <span>▲ 没通：{testResult.error || "请求没能经过本地网关"}</span>
-            )}
-          </div>
-        ) : null}
-
-        {/* 旧版独立补丁冲突提示 */}
-        {status?.sandConflict ? (
-          <div className="cfg-notice-banner is-warn">
-            <span>装着旧版独立补丁（{status.sandConflict}），接管时会一并清理。</span>
-            <button type="button" className="btn btn-xs btn-primary" onClick={() => void handleApply()}>
-              清理并接管
-            </button>
-          </div>
-        ) : null}
-
-        {/* 单栏清爽工作台布局 */}
-        <div style={{ padding: "18px 20px 24px", maxWidth: 780 }}>
-          <div className="croute-v-flow">
-            {/* 模型选择器 */}
-            <div className="croute-v-item">
-              <div className="croute-v-head">
-                <span className="croute-v-title">模型</span>
-              </div>
-              <div className="croute-v-control">
-                <select
-                  className="input select select-lg select-fluid"
-                  value={selectedSource}
-                  onChange={(e) => setSelectedSource(e.target.value)}
-                >
-                  <optgroup label="Cursor 原生直通">
-                    <option value="cursor:local">
-                      本机 Cursor 号池
-                    </option>
-                    {meshCursorPeers.map((p) => (
-                      <option key={p.node_id} value={`cursor:mesh:${p.node_id}`}>
-                        Mesh · {p.device_name}{p.latency_ms > 0 ? ` (${p.latency_ms}ms)` : ""}
-                      </option>
-                    ))}
-                  </optgroup>
-                  {validChannels.map((ch) => {
-                    const mList = channelModels(local, channels, ch.id);
-                    if (mList.length === 0) return null;
-                    return (
-                      <optgroup key={ch.id} label={`${ch.label} 通道`}>
-                        {mList.map((m) => (
-                          <option key={m} value={`mock:${m}`}>
-                            {splitModelId(m, channels).name} ({ch.label})
-                          </option>
-                        ))}
-                      </optgroup>
-                    );
-                  })}
-                  {/* Mesh 远端与共享通道模型 */}
-                  {peers.filter((p) => (p.remote_models?.length ?? 0) > 0).map((p) => (
-                    <optgroup key={p.node_id} label={`Mesh 共享模型 · ${p.device_name}${p.latency_ms > 0 ? ` (${p.latency_ms}ms)` : ""}`}>
-                      {p.remote_models.map((rm) => {
-                        const scoped = rm.toLowerCase().startsWith(`${p.device_name.toLowerCase()}/`)
-                          ? rm
-                          : `${p.device_name.toLowerCase()}/${rm}`;
-                        return (
-                          <option key={rm} value={`mock:${scoped}`}>
-                            {rm} (Mesh · {p.device_name})
-                          </option>
-                        );
-                      })}
-                    </optgroup>
-                  ))}
-                </select>
-                {isSelectedMock && cursorDisplayName && (
-                  <div style={{ marginTop: 8, display: "flex", alignItems: "center", gap: 10, fontSize: 12, flexWrap: "wrap" }}>
-                    <span style={{ color: "var(--color-muted)" }}>
-                      在 Cursor 里选：<code className="mono" style={{ color: "var(--color-ink)", fontWeight: 600 }}>{cursorDisplayName}</code>
+            <div className="croute-v-control">
+              <Select
+                value={selectedSource}
+                options={sourceOptions}
+                onChange={setSelectedSource}
+                label="Cursor 模型"
+                searchable
+                searchPlaceholder="搜索模型或通道"
+                className="is-block"
+              />
+              {isSelectedMock && cursorDisplayName ? (
+                <div className="ccur-pickline">
+                  <span>
+                    在 Cursor 里选 <code className="mono">{cursorDisplayName}</code>
+                  </span>
+                  <button type="button" className="btn btn-xs btn-quiet" onClick={() => void copyModelName()}>
+                    {copiedModel ? <Icon name="check" size={12} /> : <Icon name="copy" size={12} />}
+                    {copiedModel ? "已复制" : "复制模型名"}
+                  </button>
+                  {isModelSynced ? (
+                    <span className="ccur-synced">
+                      <span className="ctile-dot is-ok" aria-hidden />
+                      已在 Cursor 模型列表
                     </span>
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-soft"
-                      onClick={async () => {
-                        await navigator.clipboard.writeText(cursorDisplayName);
-                        setCopiedModel(true);
-                        setTimeout(() => setCopiedModel(false), 2000);
-                      }}
-                    >
-                      {copiedModel ? "✓ 已复制" : "复制模型名"}
+                  ) : (
+                    <button type="button" className="btn btn-xs" disabled={syncingModel || busy} onClick={() => void handleSyncCustomModel()}>
+                      {syncingModel ? <Spinner /> : null}
+                      加入 Cursor
                     </button>
-                    {isModelSynced ? (
-                      <span className="tag tag-ok" style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                        ✓ 已在 Cursor 模型列表
-                      </span>
-                    ) : (
-                      <button
-                        type="button"
-                        className="btn btn-xs btn-outline"
-                        disabled={syncingModel || busy}
-                        onClick={() => void handleSyncCustomModel()}
-                      >
-                        {syncingModel ? "写入中…" : "+ 加入 Cursor"}
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-
-            {/* IDE 底座账号 */}
-            <div className="croute-v-item">
-              <div className="croute-v-head">
-                <span className="croute-v-title">IDE 底座账号</span>
-              </div>
-              <div className="croute-v-control">
-                <BaseAccountPicker
-                  accounts={cursorAccounts}
-                  currentEmail={status?.credential?.accountEmail}
-                  disabled={busy}
-                  onSelect={(accId) => void handleSwitchBaseAccount(accId)}
-                  onGoAccounts={() => onGo(go("accounts"))}
-                />
-              </div>
+                  )}
+                </div>
+              ) : null}
             </div>
           </div>
+
+          <div className="croute-v-item">
+            <div className="croute-v-head">
+              <span className="croute-v-title">IDE 底座账号</span>
+            </div>
+            <div className="croute-v-control">
+              <BaseAccountPicker
+                accounts={cursorAccounts}
+                currentEmail={status?.credential?.accountEmail}
+                disabled={busy}
+                onSelect={(accId) => void handleSwitchBaseAccount(accId)}
+                onGoAccounts={() => onGo(go("accounts"))}
+              />
+            </div>
+          </div>
+
+          {testResult ? (
+            <div className={`ctest ${testResult.ok ? "is-ok" : "is-bad"}`} role="status">
+              <div className="ctest-head">
+                <span className={`ctile-dot is-${testResult.ok ? "ok" : "bad"}`} aria-hidden />
+                <span>{testResult.ok ? "通了" : "没通"}</span>
+                <span className="faint tiny truncate">{testResult.target}</span>
+                <span className="faint tiny mono">{fmtMs(testResult.durationMs)}</span>
+              </div>
+              {!testResult.ok ? <p className="ctest-text is-bad selectable">{testResult.error || "请求没能经过本地网关"}</p> : null}
+            </div>
+          ) : null}
         </div>
       </div>
     </section>
@@ -1968,8 +1700,7 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
   const [kind, setKind] = useState<"cline" | "sdk">("cline");
   const [protocol, setProtocol] = useState<Protocol>("openai");
   const [lang, setLang] = useState<Lang>("curl");
-  const k = useRevealedKey();
-  const { copied, mark } = useCopied();
+  const { k, copied, copyWith } = useCopyWithKey();
   const ep = gatewayEndpoint(gateway);
   const ch = channel ?? defaultChannelId(gateway, channels);
   const ids = useMemo(() => channelModels(local, channels, ch), [local, channels, ch]);
@@ -1980,32 +1711,23 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
   }, [ids]);
 
   const keyText = k.visible && k.key ? k.key : KEY_PLACEHOLDER;
-  const copyWith = (id: string, build: (key: string) => string) =>
-    void k.ensure().then(async (key) => {
-      if (!key) return;
-      await navigator.clipboard.writeText(build(key)).catch(() => {});
-      mark(id);
-    });
 
   return (
     <section className="connect-section">
-      <div className="card card-flush cfg">
-        <div className="cfg-head">
+      <div className="cfg">
+        <header className="cfg-head">
           <div className="cfg-identity">
-            <strong className="cfg-client">其他客户端</strong>
-            <span className="pill cfg-protocol">OpenAI / Anthropic 兼容</span>
+            <strong className="cfg-client">其他客户端 / SDK</strong>
+            <span className="cfg-proto">OpenAI / Anthropic 兼容</span>
+            <span className="cfg-hint truncate">
+              不带通道前缀的模型名走默认通道
+              <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
+                {defaultLocal?.label ?? "未设置"}
+              </button>
+              {defaultLocal?.unavailableReason ? "，它现在不可用" : ""}
+            </span>
           </div>
-        </div>
-        <p className="cfg-note is-flat">
-          <i aria-hidden />
-          <span>
-            不带通道前缀的模型名走默认通道：
-            <button type="button" className="linkish" onClick={() => onGo(go("channels"))}>
-              {defaultLocal?.label ?? "未设置"}
-            </button>
-            {defaultLocal?.unavailableReason ? "（当前不可用）" : ""}
-          </span>
-        </p>
+        </header>
         <div className="cpanel-workbench">
           {/* 左栏：通道、模型与协议选择 */}
           <div className="cpanel-editor">
@@ -2029,59 +1751,60 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                   <ModelPicker value={model} options={ids.map((id) => ({ id }))} onChange={setModel} />
                 </div>
               </div>
-            </div>
 
-            <div className="cpanel-section-title" style={{ marginTop: 20 }}>
-              <span>客户端</span>
-            </div>
-            <div className="tabs" role="tablist" aria-label="客户端" style={{ marginBottom: 12 }}>
-              <button type="button" role="tab" aria-selected={kind === "cline"} className={kind === "cline" ? "tab is-active" : "tab"} onClick={() => setKind("cline")}>
-                Cline / 兼容客户端
-              </button>
-              <button type="button" role="tab" aria-selected={kind === "sdk"} className={kind === "sdk" ? "tab is-active" : "tab"} onClick={() => setKind("sdk")}>
-                SDK / cURL
-              </button>
-            </div>
-
-            {kind === "sdk" ? (
-              <div className="croute-v-flow" style={{ gap: 14 }}>
-                <div className="croute-v-item">
-                  <div className="croute-v-head">
-                    <span className="croute-v-title">协议</span>
-                  </div>
-                  <div className="tabs" role="tablist" aria-label="协议">
-                    {(Object.keys(PROTOCOL_INFO) as Protocol[]).map((p) => (
-                      <button key={p} type="button" role="tab" aria-selected={protocol === p} className={protocol === p ? "tab is-active" : "tab"} onClick={() => setProtocol(p)}>
-                        {PROTOCOL_INFO[p].label}
-                      </button>
-                    ))}
-                  </div>
+              <div className="croute-v-item">
+                <div className="croute-v-head">
+                  <span className="croute-v-title">客户端</span>
                 </div>
-
-                <div className="croute-v-item">
-                  <div className="croute-v-head">
-                    <span className="croute-v-title">语言 / 工具</span>
-                  </div>
-                  <div className="row" style={{ gap: 6, flexWrap: "wrap" }}>
-                    {(Object.keys(LANG_LABEL) as Lang[]).map((l) => (
-                      <button key={l} type="button" className="chip" aria-pressed={lang === l} onClick={() => setLang(l)}>
-                        {LANG_LABEL[l]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <Segmented
+                  size="sm"
+                  label="客户端"
+                  value={kind}
+                  items={[
+                    { value: "cline", label: "Cline / 兼容客户端" },
+                    { value: "sdk", label: "SDK / cURL" },
+                  ]}
+                  onChange={setKind}
+                />
               </div>
-            ) : null}
+
+              {kind === "sdk" ? (
+                <>
+                  <div className="croute-v-item">
+                    <div className="croute-v-head">
+                      <span className="croute-v-title">协议</span>
+                    </div>
+                    <Segmented
+                      size="sm"
+                      label="协议"
+                      value={protocol}
+                      items={(Object.keys(PROTOCOL_INFO) as Protocol[]).map((p) => ({ value: p, label: PROTOCOL_INFO[p].label }))}
+                      onChange={setProtocol}
+                    />
+                  </div>
+
+                  <div className="croute-v-item">
+                    <div className="croute-v-head">
+                      <span className="croute-v-title">语言 / 工具</span>
+                    </div>
+                    <Segmented
+                      size="sm"
+                      label="语言 / 工具"
+                      value={lang}
+                      items={(Object.keys(LANG_LABEL) as Lang[]).map((l) => ({ value: l, label: LANG_LABEL[l] }))}
+                      onChange={setLang}
+                    />
+                  </div>
+                </>
+              ) : null}
+            </div>
           </div>
 
           {/* 右栏：生成的配置与代码 */}
           <div className="cpanel-inspector">
             <div className="cpanel-section-title">
               <span>配置</span>
-              <button type="button" className="btn btn-xs btn-quiet" onClick={() => void (k.visible ? k.setVisible(false) : k.ensure().then((v) => v && k.setVisible(true)))}>
-                <Icon name={k.visible ? "eyeOff" : "eye"} size={12} />
-                {k.visible ? "隐藏口令" : "显示口令"}
-              </button>
+              <KeyToggle visible={k.visible} onToggle={k.toggle} />
             </div>
 
             {kind === "cline" ? (
@@ -2102,7 +1825,6 @@ function OtherClients({ gateway, local, channels, peers, onGo }: { gateway: Gate
                 />
               </div>
             )}
-            {k.error ? <span className="tiny" style={{ color: "var(--bad)" }}>{k.error}</span> : null}
           </div>
         </div>
       </div>
@@ -2134,13 +1856,13 @@ function ConfigBlock({
     <div className="codeblock">
       <div className="codeblock-head">
         <span className="codeblock-file" aria-hidden />
-        <span className="codeblock-path truncate" title={`${title}（写入仅修改网关路由键，原配置其余项不动）`}>
+        <span className="codeblock-path truncate" title={`${title}（写入时只改网关相关的键，其余配置不动）`}>
           {directory ? <span className="codeblock-directory">{directory}</span> : null}
           <span className="codeblock-name">{name}</span>
         </span>
         <span className="codeblock-format">{format}</span>
         {extraAction}
-        <button type="button" className={`btn btn-sm btn-quiet codeblock-copy${copied ? " is-done" : ""}`} onClick={onCopy} title="复制的是带真口令的版本">
+        <button type="button" className={`btn btn-sm btn-quiet codeblock-copy${copied ? " is-done" : ""}`} onClick={onCopy} title="复制时带上真实的访问口令">
           <Icon name={copied ? "check" : "copy"} size={13} />
           {copied ? "已复制" : "复制"}
         </button>
@@ -2159,7 +1881,7 @@ function FieldRow({ label, value, copied, onCopy }: { label: string; value: stri
       <code className="frow-v selectable truncate" title={value}>
         {value}
       </code>
-      <button type="button" className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`} onClick={onCopy} aria-label="复制">
+      <button type="button" className={`btn btn-sm btn-icon btn-quiet${copied ? " is-done" : ""}`} onClick={onCopy} aria-label="复制" title="复制时带上真实的访问口令">
         <Icon name={copied ? "check" : "copy"} size={13} />
       </button>
     </div>

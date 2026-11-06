@@ -1,0 +1,413 @@
+/* ============================================================
+   接入页
+   ------------------------------------------------------------
+   全局 framework.css / styles.css 里的 .cfg、.cpanel-*、.cenv、.ctest 是按「卡片」画的：
+   外框、灰底、卡里再套小卡。这里把它们挂到 .connect 下面改画——页面 CSS 比全局先加载，
+   所以每条都带 .connect 前缀，特异度高一档。
+   原则：客户端选择是一条选择条，不是一墙卡片；配置面板不套框，分区只靠 1px 发丝线；
+   颜色只留给状态点。
+   ============================================================ */
+
+/* ── 客户端选择条 ──────────────────────────────────────────────────────────
+   一项 = 图标 + 名字 + 一颗状态点。选中的浮起一枚钛白键帽，其余透明、悬停一层雾。
+   窄窗口自动换行，不出横向滚动条。 */
+
+.connect .cstrip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
+  margin: 0 0 24px;
+}
+
+/* 尺寸压到默认窗宽（1240）下八项排得进一行；再窄就换行。 */
+.connect .cstrip-tab {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 10px 0 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.14s ease,
+    box-shadow 0.14s ease,
+    color 0.14s ease;
+}
+
+.connect .cstrip-tab:hover:not(.is-active) {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.connect .cstrip-tab.is-active {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+.connect .cstrip-glyph {
+  display: inline-grid;
+  flex: none;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--color-faint);
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.connect .cstrip-tab:hover .cstrip-glyph,
+.connect .cstrip-tab.is-active .cstrip-glyph {
+  color: var(--color-ink-2);
+}
+
+/* 状态点：只有它上色。「未配置 / 指向别处」是一颗淡灰点，不抢眼。 */
+.connect .cstrip-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--color-faint);
+  opacity: 0.7;
+}
+
+.connect .cstrip-dot.is-ok,
+.connect .cstrip-dot.is-warn,
+.connect .cstrip-dot.is-bad {
+  opacity: 1;
+}
+
+.connect .cstrip-dot.is-ok {
+  background: var(--ok);
+}
+
+.connect .cstrip-dot.is-warn {
+  background: var(--warn);
+}
+
+.connect .cstrip-dot.is-bad {
+  background: var(--bad);
+}
+
+/* 环境变量告警：贴在名字右上角的一颗小琥珀点，和状态点分得开。 */
+.connect .cstrip-env {
+  flex: none;
+  align-self: flex-start;
+  width: 5px;
+  height: 5px;
+  margin: 8px 0 0 -3px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+
+/* ── 配置面板：去框 ───────────────────────────────────────────────────────── */
+
+.connect .cfg,
+.connect .card-flush.cfg {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* 头部一行：名字 · 协议 · 状态 | 一句提示 …… 右侧动作。底下一道发丝线。 */
+.connect .cfg-head {
+  min-height: 0;
+  gap: 16px;
+  padding: 0 0 12px;
+  border-bottom: 1px solid var(--color-line);
+  border-radius: 0;
+  background: none;
+}
+
+.connect .cfg-identity {
+  flex: 1;
+  gap: 10px;
+  min-width: 0;
+}
+
+.connect .cfg-client {
+  font-size: 15px;
+}
+
+.connect .cfg-proto {
+  flex: none;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.connect .cfg-state {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.connect .cfg-hint {
+  min-width: 0;
+  padding-left: 10px;
+  border-left: 1px solid var(--color-line);
+  color: var(--color-muted);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.connect .cfg-hint.is-bad {
+  color: var(--bad);
+}
+
+.connect .cfg-hint .linkish {
+  margin-left: 4px;
+  font-size: inherit;
+}
+
+.connect .cfg-acts {
+  gap: 8px;
+}
+
+@media (max-width: 820px) {
+  .connect .cfg-head {
+    padding: 0 0 12px;
+  }
+
+  .connect .cfg-identity {
+    flex-wrap: wrap;
+  }
+}
+
+/* ── 两栏：左「路由」右「配置」，中间一道竖发丝线 ───────────────────────── */
+
+.connect .cpanel-workbench {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  align-items: stretch;
+  gap: 0;
+  padding: 16px 0 0;
+}
+
+.connect .cpanel-editor {
+  padding-right: 24px;
+}
+
+.connect .cpanel-inspector {
+  padding-left: 24px;
+  border-left: 1px solid var(--color-line);
+}
+
+@media (max-width: 1040px) {
+  .connect .cpanel-workbench {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0;
+    padding: 16px 0 0;
+  }
+
+  .connect .cpanel-editor {
+    padding: 0 0 20px;
+  }
+
+  .connect .cpanel-inspector {
+    padding: 16px 0 0;
+    border-top: 1px solid var(--color-line);
+    border-left: 0;
+  }
+}
+
+/* 栏标题只是一枚小字，不再画下划线：头部和栏间已经各有一道线。 */
+.connect .cpanel-section-title {
+  min-height: 24px;
+  margin-bottom: 12px;
+  padding-bottom: 0;
+  border-bottom: 0;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.connect .cpanel-inspector > .cpanel-section-title {
+  margin-bottom: 0;
+}
+
+/* 内联状态条：透明底 + 带色发丝边（规范里的样子）。全局 styles.css 的 .banner-warn 还垫着一层
+   浅黄底，在这页里压回去。 */
+.connect .banner {
+  background: transparent;
+}
+
+/* 通道下面的状态条贴着控件，不另起一段。 */
+.connect .croute-v-item > .banner {
+  margin: 2px 0 0;
+}
+
+/* 分段控件按内容宽，不被纵向 flex 拉满整栏。 */
+.connect .croute-v-item > .seg {
+  align-self: flex-start;
+}
+
+/* 下拉里不可用的那一项（只有它是当前路由时才会出现）：压暗。 */
+.connect .cselect-opt.is-off {
+  color: var(--color-muted);
+}
+
+.connect .cselect-opt.is-off .cselect-logo {
+  opacity: 0.5;
+}
+
+/* ── Claude Code 分档：不套卡，一行一档 ───────────────────────────────────── */
+
+.connect .croute-tier-section {
+  margin-top: 20px;
+  padding-top: 16px;
+}
+
+.connect .croute-tier-header {
+  margin-bottom: 0;
+}
+
+.connect .croute-tiers-grid {
+  gap: 8px;
+  margin-top: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  animation: none;
+}
+
+.connect .crole-grid-item {
+  display: grid;
+  grid-template-columns: 52px minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+
+.connect .crole-title {
+  color: var(--color-ink-2);
+  font-weight: 500;
+}
+
+.connect .crole-extra-item {
+  margin: 4px 0 0 64px;
+  padding-top: 0;
+  border-top: 0;
+}
+
+/* ── 右栏：环境变量告警 / 测一下结果，都是内联状态条的样子 ─────────────────── */
+
+.connect .cenv {
+  gap: 8px;
+  padding: 8px 10px 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, transparent);
+  border-radius: 10px;
+  background: transparent;
+}
+
+.connect .cenv-head {
+  align-items: center;
+  gap: 10px;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.connect .cenv-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+
+.connect .cenv-more {
+  flex: none;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.connect .cenv-head .opt-chev {
+  margin-top: 0;
+  color: var(--color-faint);
+}
+
+.connect .cenv-row {
+  padding: 8px 0 0 16px;
+  border-top: 1px solid var(--color-line);
+}
+
+.connect .ctest {
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: transparent;
+}
+
+.connect .ctest-head {
+  font-weight: 500;
+}
+
+.connect .ctest-head > code {
+  min-width: 0;
+}
+
+/* 代码块头上的「显示口令」：和「复制」同一档轻键。 */
+.connect .cfg-keybtn {
+  gap: 4px;
+}
+
+/* ── Cursor IDE：单栏 ─────────────────────────────────────────────────────── */
+
+.connect .ccur-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  max-width: 640px;
+  padding: 16px 0 0;
+}
+
+.connect .ccur-body > .banner {
+  margin: 0;
+}
+
+.connect .ccur-pickline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin-top: 8px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.connect .ccur-pickline code {
+  color: var(--color-ink);
+  font-weight: 600;
+}
+
+.connect .ccur-synced {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+}
+
+.connect .cfg-empty-line {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+}
+
+.connect .cfg-empty-line .linkish {
+  margin-left: 6px;
+  font-size: inherit;
+}
