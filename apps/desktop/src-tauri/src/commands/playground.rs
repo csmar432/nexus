@@ -38,6 +38,20 @@ pub fn playground_thread_create(
         .create_thread(kind, Source::Local, &model, None)
 }
 
+/// 把模型页「试一下」跑完的那一轮接成一个对话会话：提示词和回复原样写成第一轮，
+/// 返回整个会话。之后照常 `playground_chat_send`，这一轮就在上下文里，不用再跑一遍。
+#[tauri::command(async)]
+pub fn playground_thread_seed(
+    state: State<'_, AppState>,
+    model: String,
+    prompt: String,
+    reply: String,
+) -> Result<ThreadDetail> {
+    state
+        .playground
+        .seed_thread(Source::Local, &model, &prompt, &reply, None)
+}
+
 #[tauri::command(async)]
 pub fn playground_thread_rename(
     state: State<'_, AppState>,

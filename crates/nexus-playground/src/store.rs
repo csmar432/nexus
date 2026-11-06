@@ -75,22 +75,25 @@ pub fn get_thread_in(c: &Connection, id: &str) -> rusqlite::Result<Option<Thread
 }
 
 pub fn insert_thread(db: &Db, t: &Thread) -> Result<()> {
-    db.with(|c| {
-        c.execute(
-            "INSERT INTO playground_threads (id, kind, title, source, model, token_id, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                t.id,
-                t.kind.as_str(),
-                t.title,
-                t.source.as_str(),
-                t.model,
-                t.token_id,
-                t.created_at,
-                t.updated_at
-            ],
-        )
-    })?;
+    db.with(|c| insert_thread_in(c, t))
+}
+
+/// 建会话的那一句。单拎出来是为了能和头几条消息进同一个事务（`seed_thread`）。
+pub fn insert_thread_in(c: &Connection, t: &Thread) -> rusqlite::Result<()> {
+    c.execute(
+        "INSERT INTO playground_threads (id, kind, title, source, model, token_id, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            t.id,
+            t.kind.as_str(),
+            t.title,
+            t.source.as_str(),
+            t.model,
+            t.token_id,
+            t.created_at,
+            t.updated_at
+        ],
+    )?;
     Ok(())
 }
 

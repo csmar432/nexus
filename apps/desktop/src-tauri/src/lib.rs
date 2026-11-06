@@ -524,6 +524,7 @@ pub fn run() {
             commands::playground::playground_threads,
             commands::playground::playground_thread,
             commands::playground::playground_thread_create,
+            commands::playground::playground_thread_seed,
             commands::playground::playground_thread_rename,
             commands::playground::playground_thread_set_target,
             commands::playground::playground_thread_delete,

@@ -16,14 +16,14 @@ use crate::model::{
 use crate::store;
 use crate::videos;
 use base64::Engine;
-use nexus_core::{now_iso, AppError, ErrorCode, Result};
+use nexus_core::{iso_from_system_time, now_iso, AppError, ErrorCode, Result};
 use nexus_gateway::playground::{self, ChatMessage, Content, ImageUrl, Part, TryEvent};
 use nexus_store::{Db, SqlExt};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
 
 /// 标题最多取第一句话的这么多字符。
@@ -207,6 +207,97 @@ impl PlaygroundService {
         };
         store::insert_thread(&self.db, &t)?;
         Ok(t)
+    }
+
+    /// 把别处已经跑完的一轮接成一个新的对话会话：提示词记成 user 消息，回复记成 assistant
+    /// 消息（标着 `model`），标题照发第一句话的规则取。模型页「试一下」→「在体验页继续」用它：
+    /// 那一轮已经花过一次钱，不该为了让它进上下文再跑一遍。
+    ///
+    /// 写下去的就是两条普通消息。之后在这个会话里 [`chat`](Self::chat)，`history()` 从库里
+    /// 按 seq 读整段，这一轮自然在上下文里。会话和两条消息一个事务写，不会留下
+    /// 「有提问没回复」的半截。
+    pub fn seed_thread(
+        &self,
+        source: Source,
+        model: &str,
+        prompt: &str,
+        reply: &str,
+        token_id: Option<&str>,
+    ) -> Result<ThreadDetail> {
+        let model = model.trim();
+        if model.is_empty() {
+            return Err(AppError::invalid("先选一个模型。"));
+        }
+        let prompt = prompt.trim();
+        if prompt.is_empty() {
+            return Err(AppError::invalid("没有可以接上的提示词。"));
+        }
+        // 回复照原样存（和 `chat()` 落库一样不修剪），只拦全空的：空回复本来就不进上下文。
+        if reply.trim().is_empty() {
+            return Err(
+                AppError::invalid("没有可以接上的回复。").with_hint("直接把这句提示词发出去就行。")
+            );
+        }
+
+        // 提问记早一秒。真正发问的时刻在模型页那边，没带过来；而 `now_iso` 的小数位是变长的，
+        // 挨得太近的两个时刻按字符串比（SQLite 的 ORDER BY、前端的 localeCompare 都这么比）
+        // 可能排反。差一整秒，两串在定长的秒位上就分出了先后。
+        let answered = SystemTime::now();
+        let asked = answered
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or(answered);
+        let asked_at = iso_from_system_time(asked).unwrap_or_else(now_iso);
+        let answered_at = iso_from_system_time(answered).unwrap_or_else(now_iso);
+
+        let thread = Thread {
+            id: new_id(),
+            kind: Kind::Chat,
+            title: title_from(prompt, TITLE_CHARS),
+            source,
+            model: model.to_string(),
+            token_id: token_id.map(str::to_string).filter(|t| !t.is_empty()),
+            created_at: asked_at.clone(),
+            updated_at: answered_at.clone(),
+        };
+        let question = Message {
+            id: new_id(),
+            thread_id: thread.id.clone(),
+            seq: 1,
+            role: Role::User,
+            content: prompt.to_string(),
+            thinking: None,
+            model: None,
+            routed: None,
+            usage: None,
+            error: None,
+            duration_ms: None,
+            ttft_ms: None,
+            created_at: asked_at,
+            images: Vec::new(),
+        };
+        let answer = Message {
+            id: new_id(),
+            thread_id: thread.id.clone(),
+            seq: 2,
+            role: Role::Assistant,
+            content: reply.to_string(),
+            thinking: None,
+            model: Some(thread.model.clone()),
+            routed: None,
+            usage: None,
+            error: None,
+            duration_ms: None,
+            ttft_ms: None,
+            created_at: answered_at,
+            images: Vec::new(),
+        };
+        self.db.tx(|tx| {
+            store::insert_thread_in(tx, &thread).sql()?;
+            store::insert_message_in(tx, &question).sql()?;
+            store::insert_message_in(tx, &answer).sql()?;
+            Ok(())
+        })?;
+        self.thread(&thread.id)
     }
 
     pub fn rename_thread(&self, id: &str, title: &str) -> Result<Thread> {
@@ -1249,5 +1340,105 @@ mod tests {
         assert!(m.error.is_some());
         assert!(m.images.is_empty());
         assert_eq!(s.thread(&img.id).unwrap().messages.len(), 2);
+    }
+
+    #[test]
+    fn seed_thread_writes_the_first_round_and_titles_it_like_a_first_message() {
+        let (s, _d) = service();
+        let d = s
+            .seed_thread(
+                Source::Local,
+                " cursor/auto ",
+                "  用一句话介绍你自己\n再说出模型名 ",
+                "我是经本地网关转过来的模型。\n",
+                Some(""),
+            )
+            .unwrap();
+        assert_eq!(d.thread.kind, Kind::Chat);
+        assert_eq!(d.thread.model, "cursor/auto");
+        assert_eq!(
+            d.thread.title, "用一句话介绍你自己",
+            "和发第一句话同一个取标题的规则"
+        );
+        assert!(d.thread.token_id.is_none(), "空的密钥 id 当没有");
+
+        let [question, answer] = &d.messages[..] else {
+            panic!("第一轮应该正好两条：{:?}", d.messages);
+        };
+        assert_eq!((question.seq, question.role), (1, Role::User));
+        assert_eq!(question.content, "用一句话介绍你自己\n再说出模型名");
+        assert!(question.model.is_none());
+        assert_eq!((answer.seq, answer.role), (2, Role::Assistant));
+        assert_eq!(
+            answer.content, "我是经本地网关转过来的模型。\n",
+            "回复原样存"
+        );
+        assert_eq!(answer.model.as_deref(), Some("cursor/auto"));
+        assert!(answer.error.is_none());
+        // 按字符串比：库里排序、前端比较都是这么比的。
+        assert!(
+            question.created_at < answer.created_at,
+            "先问后答：{} / {}",
+            question.created_at,
+            answer.created_at
+        );
+        assert_eq!(d.thread.created_at, question.created_at);
+        assert_eq!(d.thread.updated_at, answer.created_at);
+
+        // 会话列表里看得到它。
+        let list = s.threads(Some(Kind::Chat)).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].thread.id, d.thread.id);
+        assert_eq!(list[0].message_count, 2);
+        assert_eq!(
+            list[0].preview.as_deref(),
+            Some("我是经本地网关转过来的模型。")
+        );
+    }
+
+    #[test]
+    fn seed_thread_refuses_a_missing_model_prompt_or_reply_and_writes_nothing() {
+        let (s, _d) = service();
+        assert!(s
+            .seed_thread(Source::Local, "  ", "问", "答", None)
+            .is_err());
+        assert!(s
+            .seed_thread(Source::Local, "m", " \n ", "答", None)
+            .is_err());
+        assert!(s
+            .seed_thread(Source::Local, "m", "问", " \n", None)
+            .is_err());
+        assert!(s.threads(None).unwrap().is_empty(), "一个会话都不该建出来");
+    }
+
+    #[tokio::test]
+    async fn chatting_on_in_a_seeded_thread_sends_the_seeded_round_as_context() {
+        let (s, _d) = service();
+        let d = s
+            .seed_thread(Source::Local, "auto", "你是谁", "我是 auto。", None)
+            .unwrap();
+        let ep = Endpoint {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: "k".into(),
+        };
+        let reply = s
+            .chat("req", &d.thread.id, Some("再说短一点"), &[], &ep, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.seq, 4, "接在交接那一轮后面");
+
+        // `chat()` 发上去的就是 `history()`：交接的两条在前，新问的一句在后。
+        // 这一轮的失败回复是空的，不进上下文。
+        assert_eq!(
+            s.history(&d.thread.id).unwrap(),
+            vec![
+                ChatMessage::user("你是谁"),
+                ChatMessage::assistant("我是 auto。"),
+                ChatMessage::user("再说短一点"),
+            ]
+        );
+        let after = s.thread(&d.thread.id).unwrap();
+        assert_eq!(after.messages.len(), 4);
+        assert_eq!(after.thread.title, "你是谁", "接着问不改标题");
     }
 }

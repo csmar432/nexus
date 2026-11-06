@@ -127,6 +127,11 @@ export const playground = {
   threads: (kind?: Kind) => invoke<ThreadSummary[]>("playground_threads", { kind: kind ?? null }),
   thread: (id: string) => invoke<ThreadDetail>("playground_thread", { id }),
   createThread: (kind: Kind, model: string) => invoke<Thread>("playground_thread_create", { kind, model }),
+  /**
+   * 把模型页「试一下」跑完的那一轮接成一个对话会话：提示词记成 user、回复记成 assistant（标着 `model`），
+   * 返回整个会话。之后照常 `send`，这一轮就在上下文里，不用再跑一遍。
+   */
+  seedThread: (model: string, prompt: string, reply: string) => invoke<ThreadDetail>("playground_thread_seed", { model, prompt, reply }),
   renameThread: (id: string, title: string) => invoke<Thread>("playground_thread_rename", { id, title }),
   /** 换这个会话下一次发送用的模型。 */
   setTarget: (id: string, model: string) => invoke<Thread>("playground_thread_set_target", { id, model }),
