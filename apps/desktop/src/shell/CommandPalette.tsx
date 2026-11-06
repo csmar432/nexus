@@ -35,8 +35,8 @@ const CLIENTS: Array<{ id: ClientId; label: string }> = [
 const MODEL_LIMIT = 15;
 
 /**
- * 快速导航（⌘K / Ctrl K）。所有页面和子页（包括 Cursor 专属、设置页签、账号平台）、几个常用操作、
- * 通道、模型都能搜到。↑↓ 选择、↵ 打开、Esc 关闭。
+ * 快速导航（⌘K / Ctrl K）。所有页面和子页（设置页签、账号平台）、几个常用操作、通道、模型都能搜到。
+ * ↑↓ 选择、↵ 打开、Esc 关闭。Cursor 切号 / 计费补丁准备下线，和侧栏一样不在这里摆。
  */
 export function CommandPalette({
   open,
@@ -78,10 +78,6 @@ function Palette({ onClose, onGo, onOpenActivity }: { onClose: () => void; onGo:
       nav("models", "模型", go("models"), "layers", undefined, "模型广场 试一下 价格"),
       ...PLAYGROUND_VIEWS.map((v) => nav(`playground-${v.id}`, `${T.playground} · ${v.label}`, go("playground", { view: v.id }), v.icon, undefined, "游乐场 playground")),
       ...ACCOUNT_PLATFORMS.map((p) => nav(`accounts-${p.id}`, `账号 · ${p.label}`, go("accounts", { platform: p.id === "cursor" ? undefined : p.id }), "accounts", undefined, "号池 号源")),
-      nav("switcher", `${T.cursorHub} · IDE 切号`, go("switcher"), "switcher", undefined, "换号 机器码 cursor"),
-      nav("panel", `${T.cursorHub} · ${T.cursorPatch}`, go("panel"), "sand", undefined, "cursor 面板 agent crsr sand 补丁"),
-      nav("panel-crsr", `${T.cursorPatch} · CRSR`, go("panel", { mode: "crsr" }), "crsr"),
-      nav("panel-sand", `${T.cursorPatch} · Sand`, go("panel", { mode: "sand" }), "sand", undefined, "grok bot 远程主机"),
       ...SETTINGS_TABS.map((t) => nav(`settings-${t.id}`, `设置 · ${t.label}`, go("settings", { tab: t.id }), t.icon)),
     ];
     const actions: Command[] = [

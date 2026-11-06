@@ -163,14 +163,15 @@ describe("sidebar groups", () => {
       "models",
       "playground",
       "accounts",
-      "switcher",
     ]);
   });
 
-  it("keeps Cursor 专属 lit on both of its pages", () => {
-    expect(navOwns("switcher", "switcher")).toBe(true);
-    expect(navOwns("switcher", "panel")).toBe(true);
+  it("Cursor 专属准备下线：侧栏不摆它，两页地址照旧认", () => {
+    expect(NAV_GROUPS.flatMap((g) => g.items)).not.toContain("switcher");
     expect(navOwns("accounts", "panel")).toBe(false);
+    expect(navOwns("accounts", "switcher")).toBe(false);
+    expect(parseRoute("#switcher")).toEqual({ section: "switcher" });
+    expect(parseRoute("#panel/sand")).toEqual({ section: "panel", mode: "sand" });
   });
 
   it("organizes relay group", () => {
@@ -185,10 +186,10 @@ describe("sidebar groups", () => {
     expect(home.items).toEqual(["overview"]);
   });
 
-  it("organizes the sources & tools group", () => {
+  it("organizes the sources group", () => {
     const tools = NAV_GROUPS.find((g) => g.id === "tools")!;
-    expect(tools.label).toBe("号源与工具");
-    expect(tools.items).toEqual(["accounts", "switcher"]);
+    expect(tools.label).toBe("号源");
+    expect(tools.items).toEqual(["accounts"]);
   });
 });
 

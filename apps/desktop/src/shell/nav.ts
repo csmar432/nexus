@@ -6,10 +6,12 @@
  * - **概览**：默认首页。
  * - **路由与网关**：接入（怎么配客户端）· 通道（号怎么组织成路由）· 模型（能调什么）·
  *   体验（本机直接用起来：对话、绘图、视频、作品库）。
- * - **号源与工具**：账号（9 个平台的号与供应商）· Cursor 专属（IDE 切号 `#switcher` 与
- *   Agent 面板的计费补丁 `#panel`，两页顶上一组页签互通，侧栏是一项）。
+ * - **号源**：账号（9 个平台的号与供应商）。
  *
  * 底部常驻本地网关底座（开关、设置、实时请求流）和设置。
+ *
+ * Cursor 专属（IDE 切号 `#switcher`、Agent 面板的计费补丁 `#panel`）准备下线，侧栏和 ⌘K 都不摆它。
+ * 两页和地址还在：账号抽屉里的「切号」进得去，两页顶上的页签互通——装过 CRSR / Sand 的人还找得到卸载。
  */
 
 export type Section =
@@ -109,9 +111,9 @@ export const SECTIONS: SectionMeta[] = [
   { id: "settings", label: "设置", icon: "settings" },
 ];
 
-/** 侧栏一项可能同时代表几页：「Cursor 专属」在切号和计费补丁两页上都亮着。 */
+/** 侧栏这一项该不该亮。一项只代表一页；切号、计费补丁两页不在侧栏上，进去时侧栏没有亮着的项。 */
 export function navOwns(item: Section, current: Section): boolean {
-  return item === current || (item === "switcher" && current === "panel");
+  return item === current;
 }
 
 export interface NavGroup {
@@ -125,7 +127,7 @@ export interface NavGroup {
 export const NAV_GROUPS: NavGroup[] = [
   { id: "home", label: null, items: ["overview"] },
   { id: "relay", label: "路由与网关", items: ["connect", "channels", "models", "playground"] },
-  { id: "tools", label: "号源与工具", items: ["accounts", "switcher"] },
+  { id: "tools", label: "号源", items: ["accounts"] },
 ];
 
 export interface PlaygroundViewMeta {
