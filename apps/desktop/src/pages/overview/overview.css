@@ -1,0 +1,847 @@
+/* ============================================================
+   概览。类名一律 `ovw-` 前缀；页签、搜索、键帽用 framework.css 的 `.ti-*` 基元，
+   走势图沿用 `.chart-*`（只在这里用），尺寸在本文件里按 `.ovw-usage-chart` 收。
+
+   和体验、模型、通道三页同一套说法：卡片白面一道发丝线；不垫灰底 —— 以前的灰表头、
+   灰底徽记、灰框里的命中率、带边框的状态码药丸都撤掉了，层级交给字的轻重与发丝线。
+   颜色只留给状态和数据：绿 = 成功 / 在跑，琥珀 = 限流 / 待登录，红 = 失败。
+   ============================================================ */
+
+.ovw {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-bottom: 32px;
+}
+
+.ovw > .banner {
+  margin: 0;
+}
+
+/* ── 状态带：一张卡四格 ─────────────────────────────────────────────────── */
+
+.ovw-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.ovw-cell {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding: 15px 18px 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.ovw-cell + .ovw-cell {
+  border-left: 1px solid var(--line-soft);
+}
+
+.ovw-cell:first-child {
+  border-radius: 13px 0 0 13px;
+}
+
+.ovw-cell:last-child {
+  border-radius: 0 13px 13px 0;
+}
+
+.ovw-cell.is-link {
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.ovw-cell.is-link:hover {
+  background: var(--ti-wash);
+}
+
+.ovw-cell-k {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+/* 右上角的小箭头：说「点了去哪」，常态不出声。 */
+.ovw-cell-go {
+  flex: none;
+  color: var(--color-dim);
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease;
+}
+
+.ovw-cell.is-link:hover .ovw-cell-go,
+.ovw-cell.is-link:focus-visible .ovw-cell-go {
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+.ovw-cell-v {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--color-ink);
+}
+
+.ovw-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+
+.ovw-dot.is-on {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.ovw-cell-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: 18px;
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+.ovw-cell-sub .is-warn {
+  color: var(--warn);
+}
+
+/* 网关设置：一枚安静的齿轮，钉在格子右下角。
+   写成 `.ovw-cell .ovw-cell-gear`：全局的 `[data-tip] { position: relative }` 后加载，单个类压不过它。
+   注那一行右边让出齿轮的宽，窄窗里地址先省略，不钻到齿轮底下。 */
+.ovw-cell .ovw-cell-gear {
+  position: absolute;
+  right: 10px;
+  bottom: 11px;
+}
+
+.ovw-cell.is-gw .ovw-cell-sub {
+  padding-right: 24px;
+}
+
+/* ── 卡片 ───────────────────────────────────────────────────────────────── */
+
+.ovw-card {
+  border: 1px solid var(--color-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+}
+
+.ovw-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  padding: 12px 14px 4px 20px;
+}
+
+.ovw-card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+.ovw-blank {
+  display: grid;
+  place-items: center;
+  gap: 8px;
+  padding: 44px 24px 52px;
+  text-align: center;
+}
+
+.ovw-blank p {
+  margin: 0;
+}
+
+.ovw-blank-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--color-ink-2);
+}
+
+/* ── 首次使用：四步引导 ─────────────────────────────────────────────────── */
+
+/* 一张白卡、横排四格，格与格之间一道发丝线，和顶上的状态带同一种分法。
+   「下一步」只靠序号圈填墨和那枚墨色键标出来，格子本身不垫底色。 */
+.ovw-setup .ovw-card-head {
+  gap: 12px;
+  padding-right: 20px;
+}
+
+.ovw-setup-note {
+  min-width: 0;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--color-faint);
+}
+
+.ovw-setup-count {
+  flex: none;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+.ovw-setup-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin: 8px 0 0;
+  padding: 0;
+  border-top: 1px solid var(--line-soft);
+  list-style: none;
+}
+
+.ovw-step {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
+  padding: 16px 20px 20px;
+}
+
+.ovw-step + .ovw-step {
+  border-left: 1px solid var(--line-soft);
+}
+
+.ovw-step p {
+  margin: 0;
+}
+
+/* 序号圈：常态一道细边；下一步填墨；完成换成勾，边和勾都是成功色。 */
+.ovw-step-n {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  margin-bottom: 8px;
+  border: 1px solid var(--color-line);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--color-muted);
+}
+
+.ovw-step.is-next .ovw-step-n {
+  border-color: var(--color-ink);
+  background: var(--color-ink);
+  color: var(--color-surface);
+}
+
+.ovw-step.is-done .ovw-step-n {
+  border-color: color-mix(in srgb, var(--ok) 45%, transparent);
+  color: var(--ok);
+}
+
+.ovw-step-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+/* 做完的那步退到背景里：标题降一档，眼睛自然落到还没做的格子上。 */
+.ovw-step.is-done .ovw-step-title {
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+/* 说明下面留出键的间距；键贴格子底边 —— 四格的说明长短不一，键还是落在同一条线上。 */
+.ovw-step-desc {
+  padding-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--color-faint);
+}
+
+.ovw-step-key {
+  margin-top: auto;
+}
+
+/* 窄窗仍是横排四格（顺序要一眼看完），只把格内留白收一档。 */
+@media (max-width: 1100px) {
+  .ovw-step {
+    padding: 14px 16px 16px;
+  }
+}
+
+/* ── 用量 ───────────────────────────────────────────────────────────────── */
+
+.ovw-usage-body {
+  display: grid;
+  grid-template-columns: minmax(260px, 340px) minmax(0, 1fr);
+  gap: 32px;
+  padding: 12px 20px 20px;
+}
+
+@media (max-width: 1100px) {
+  .ovw-usage-body {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 24px;
+  }
+}
+
+.ovw-usage-stats {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  min-width: 0;
+}
+
+.ovw-total {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.ovw-total-v {
+  font-size: 34px;
+  font-weight: 600;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  color: var(--color-ink);
+}
+
+.ovw-total-unit {
+  font-size: 13px;
+  color: var(--color-faint);
+}
+
+.ovw-total-sub {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  color: var(--color-muted);
+}
+
+/* 构成：一条分段条（段与段之间留 3px 白缝），下面三格图例带数。三种颜色只在这里用。 */
+.ovw-mix {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ovw-mix-bar {
+  display: flex;
+  gap: 3px;
+  height: 8px;
+}
+
+.ovw-mix-bar > i {
+  flex: 1 1 0;
+  min-width: 4px;
+  border-radius: 999px;
+}
+
+/* 输入 / 缓存读取 / 输出是 Tokens 的三类，不是三种状态：一支品牌色的深浅加一段墨色分开，
+   不再多出一段靛蓝。颜色只留给「要注意」的那几档。 */
+.ovw-mix .is-input {
+  background: var(--accent);
+}
+
+.ovw-mix .is-cache {
+  background: color-mix(in srgb, var(--accent) 38%, var(--color-surface));
+}
+
+.ovw-mix .is-output {
+  background: color-mix(in srgb, var(--color-ink) 55%, transparent);
+}
+
+.ovw-mix-legend,
+.ovw-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0;
+}
+
+.ovw-mix-legend dt,
+.ovw-facts dt {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.ovw-mix-legend dt > i {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+}
+
+.ovw-mix-legend dd,
+.ovw-facts dd {
+  margin: 4px 0 0;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--color-ink);
+}
+
+.ovw-facts {
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.ovw-facts dd.is-warn {
+  color: var(--warn);
+}
+
+.ovw-facts dd.is-bad {
+  color: var(--bad);
+}
+
+/* 走势：图例在右上，图把剩下的高度用满。 */
+.ovw-usage-chart {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.ovw-legend {
+  display: flex;
+  justify-content: flex-end;
+  gap: 14px;
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+
+.ovw-legend > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ovw-legend > .ovw-legend-note {
+  margin-right: auto;
+  color: var(--color-faint);
+}
+
+.ovw-legend i {
+  width: 8px;
+  height: 8px;
+  border-radius: 3px;
+}
+
+.ovw-legend i.is-ok {
+  background: var(--accent);
+}
+
+.ovw-legend i.is-err {
+  background: var(--bad);
+}
+
+.ovw-usage-chart .chart {
+  grid-template-columns: 30px minmax(0, 1fr);
+  padding: 10px 0 0;
+}
+
+.ovw-usage-chart .chart-y,
+.ovw-usage-chart .chart-plot {
+  height: 178px;
+}
+
+/* 刻度用正文字（等宽字在这里像打字机），各自居中压在自己那条线上：顶、中线、底下的 0。 */
+.ovw-usage-chart .chart-y {
+  font-family: inherit;
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.ovw-usage-chart .chart-y > span:nth-child(n) {
+  transform: none;
+}
+
+.ovw-usage-chart .chart-y > span:first-child {
+  transform: translateY(-50%);
+}
+
+.ovw-usage-chart .chart-y > span:last-child {
+  transform: translateY(50%);
+}
+
+.ovw-usage-chart .chart-grid.is-base {
+  background: var(--color-line);
+}
+
+.ovw-usage-chart .chart-line {
+  stroke-width: 1.75;
+}
+
+/* ── 模型筛选 ───────────────────────────────────────────────────────────── */
+
+.ovw-pick {
+  position: relative;
+}
+
+.ovw-pick-btn {
+  max-width: 200px;
+  padding: 0 9px 0 11px;
+}
+
+.ovw-pick-chev {
+  color: var(--color-faint);
+  transform: rotate(90deg);
+  transition: transform 0.16s ease;
+}
+
+.ovw-pick-btn.is-open .ovw-pick-chev {
+  transform: rotate(270deg);
+}
+
+.ovw-pick-pop {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 260px;
+  padding: 6px;
+  border: 1px solid var(--pop-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  box-shadow: var(--lift-2);
+  animation: rise 0.13s ease-out;
+}
+
+.ovw-pick-list {
+  display: flex;
+  flex-direction: column;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.ovw-pick-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ovw-pick-opt:hover {
+  background: var(--ti-wash);
+}
+
+.ovw-pick-opt.is-on {
+  font-weight: 600;
+}
+
+.ovw-pick-name {
+  flex: 1;
+  min-width: 0;
+}
+
+.ovw-pick-meta {
+  flex: none;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--color-faint);
+}
+
+/* ── 最近请求 ───────────────────────────────────────────────────────────── */
+
+/* 卡片裁圆角：最后一行的悬停底要跟着卡片的圆角走。详情是 Portal 出去的，不受影响。 */
+.ovw-log {
+  overflow: hidden;
+}
+
+.ovw-log-search {
+  width: 220px;
+}
+
+/* 没有记录（或搜不到）：一行淡字，不再摆第二个标题 —— 上面用量那块已经说过「还没有」了。 */
+.ovw-log-none {
+  margin: 0;
+  padding: 18px 20px 30px;
+  font-size: 12.5px;
+  color: var(--color-faint);
+  text-align: center;
+}
+
+.ovw-table {
+  display: flex;
+  flex-direction: column;
+  margin-top: 6px;
+}
+
+/* 一行：时间 · 状态 · 模型 · 账号 · tokens · 耗时 · 箭头。字的两列在左，数字两列靠右贴着右缘，好上下对着比。 */
+.ovw-tr {
+  display: grid;
+  grid-template-columns: 76px 58px minmax(0, 1.4fr) minmax(0, 1fr) 104px 96px 12px;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 54px;
+  padding: 8px 18px 8px 20px;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+/* 悬停与「抽屉里开着的这一行」同一层浅底：开着详情一行行点过去时，知道眼下看的是哪笔。 */
+.ovw-tr:hover,
+.ovw-tr.is-on {
+  background: var(--ti-wash);
+}
+
+/* 表头：一行淡字，没有底色，下面也只是一道极淡的线。 */
+.ovw-tr.is-head {
+  min-height: 34px;
+  padding-top: 0;
+  padding-bottom: 0;
+  border-top: 0;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--color-faint);
+  cursor: default;
+}
+
+.ovw-tr.is-head:hover {
+  background: transparent;
+}
+
+.ovw-tr.is-head + .ovw-tr {
+  border-top: 0;
+}
+
+.ovw-tr .is-num {
+  text-align: right;
+}
+
+.ovw-td-time {
+  font-size: 12px;
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+
+/* 状态：一颗点 + 状态码。成功的码压到最淡，出错的才上色。 */
+.ovw-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--color-faint);
+}
+
+.ovw-status > i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+
+.ovw-status.is-warn {
+  color: var(--warn);
+}
+
+.ovw-status.is-warn > i {
+  background: var(--warn);
+}
+
+.ovw-status.is-bad {
+  color: var(--bad);
+}
+
+.ovw-status.is-bad > i {
+  background: var(--bad);
+}
+
+.ovw-td-model {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ovw-model {
+  flex: 0 1 auto;
+  min-width: 3em;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+/* 通道 · 失败原因：一行淡字。挤的时候它先省略，模型名最后才让。 */
+.ovw-meta {
+  flex: 0 100 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 11.5px;
+  color: var(--color-faint);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 两行的数字格行高收紧一点，让带注的行和只有一个数（失败、没报用量）的行一样高。 */
+.ovw-td-num {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--color-ink);
+  white-space: nowrap;
+}
+
+.ovw-sub {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+.ovw-none {
+  color: var(--color-dim);
+}
+
+/* 邮箱、Tokens、耗时用等宽字（数据字体）；等宽字面宽，字号比正文收半档，行高不变。 */
+.ovw-td-acc {
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+
+.ovw-td-num > .mono {
+  font-size: 12px;
+}
+
+.ovw-tr-go {
+  color: var(--color-dim);
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    transform 0.12s ease;
+}
+
+.ovw-tr:hover .ovw-tr-go,
+.ovw-tr:focus-visible .ovw-tr-go {
+  opacity: 1;
+  transform: translateX(2px);
+}
+
+/* 窄窗：账号一列先让出去（详情里有）。 */
+@media (max-width: 1100px) {
+  .ovw-tr {
+    grid-template-columns: 70px 54px minmax(0, 1fr) 96px 88px 12px;
+    gap: 12px;
+  }
+
+  .ovw-tr > :nth-child(4) {
+    display: none;
+  }
+}
+
+/* ── 请求详情：右侧抽屉 ─────────────────────────────────────────────────── */
+/* 详情是伴随检视、不是阻塞对话：`<Drawer modeless>` 让遮罩透明也不接点击，列表照常能滚、
+   能点另一行换内容（「点外面收起」由 RequestStreamTable 自己听）。 */
+
+/* 标题右边让出角上的关闭键。 */
+.ovw-rq {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  padding-right: 36px;
+}
+
+.ovw-rq-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--color-ink);
+}
+
+.ovw-rq-status {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--color-muted);
+}
+
+.ovw-rq-verdict {
+  color: var(--color-ink-2);
+}
+
+.ovw-rq-sep,
+.ovw-rq-ago {
+  color: var(--color-faint);
+}
+
+/* 两组字段（路由 / 用量），组间一道发丝线；每组两列名目 / 值。 */
+.ovw-rq-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px 24px;
+  margin: 0;
+  padding: 4px 0 20px;
+}
+
+.ovw-rq-grid + .ovw-rq-grid {
+  padding-top: 20px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.ovw-rq-grid dt {
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+.ovw-rq-grid dd {
+  margin: 4px 0 0;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+.ovw-rq-grid dd.mono {
+  font-size: 12.5px;
+}
+
+.ovw-rq-grid dd.is-none {
+  color: var(--color-dim);
+}

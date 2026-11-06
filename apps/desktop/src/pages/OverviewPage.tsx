@@ -1,25 +1,24 @@
 /**
- * 概览——打开应用第一眼看到的综合调度看板。
+ * 概览：打开应用第一眼看到的那一页。
  *
- * 摒弃单一 Cursor 账号的狭隘视角，提升为多平台、多协议 Local-First 网关全景中心：
- *   1. 顶栏 5 联关键指标矩阵（网关核心、路由通道、托管账号、可用模型、Token 吞吐）；
- *   2. 中间 LLM Token 消耗与网关吞吐分析面板（Token 构成、缓存命中率、实时曲线、模型选择器）；
- *   3. 下方双栏对称布局：
- *      - 左栏：网关实时活动流（请求账本与系统审计事件，支持微筛）；
- *      - 右栏：通道就绪矩阵（Cursor, ChatGPT, Claude, Kiro, Antigravity, Grok 等健康态）。
+ * 从上到下三块：一条状态带（网关 / 通道 / 账号 / 模型）、用量（tokens、请求、命中率与走势）、
+ * 最近的请求。只摆真实的数：每一格点了就去管它的那一页，算不出来的写「—」，不编一个凑数。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { accounts, app, gateway as gatewayApi, meshGetStatus, switcher } from "../ipc/api";
+import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
+import { accounts, app, meshGetStatus, switcher } from "../ipc/api";
 import type { Account, ActivityEntry, AppStatus, MeshStatus, Overview, UsageSummary } from "../ipc/types";
+import { setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
+import { localChannels } from "../gateway/channels";
 import { go, type Route } from "../shell/nav";
-import { ShellIcon } from "../shell/ShellIcon";
 import { summarize } from "../ui/accounts";
-import { Banner, Icon, Switch, Tag } from "../ui/primitives";
-import { compactNumber } from "../ui/traffic";
+import { Banner, Icon, Switch } from "../ui/primitives";
+import { T } from "../ui/terms";
+import { toast } from "../ui/toast";
 import { UsagePanel, type UsageRange } from "./overview/UsagePanel";
 import { RequestStreamTable } from "./overview/RequestStreamTable";
 import { GatewayInspectorModal } from "../shell/GatewayPod";
+import "./overview/overview.css";
 
 interface Snapshot {
   app: AppStatus | null;
@@ -28,8 +27,6 @@ interface Snapshot {
   activity: ActivityEntry[];
   mesh: MeshStatus | null;
 }
-
-const EMPTY: Snapshot = { app: null, overview: null, accounts: [], activity: [], mesh: null };
 
 const RECENT_ROWS = 8;
 
@@ -63,220 +60,137 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
     void reload();
   }, [reload]);
 
-  const s = snap ?? EMPTY;
-  const live = useMemo(() => s.accounts.filter((a) => !a.archivedAt), [s.accounts]);
+  const live = useMemo(() => (snap?.accounts ?? []).filter((a) => !a.archivedAt), [snap?.accounts]);
   const summary = useMemo(() => summarize(live), [live]);
   const needsLogin = live.filter((a) => a.status === "needs_login").length;
-  const cursorMissing = s.app != null && !s.app.cursor.dbPresent;
+  const usable = (summary.by.long_lived ?? 0) + (summary.by.session ?? 0);
+  const cursorMissing = snap?.app != null && !snap.app.cursor.dbPresent;
 
+  // 走 gatewayBus：开关完广播一声，侧栏底座和别的页立刻同步，本页的 useRelay 也跟着重读。
+  // 失败说出来（端口被占、权限不够），不吞 —— 以前开关拨回去了却一声不吭，用户只当没点上。
   async function toggleGateway(next: boolean) {
     setBusy(true);
     try {
-      await (next ? gatewayApi.start() : gatewayApi.stop());
+      await setGatewayRunning(next);
+    } catch (e) {
+      toast.error(next ? "开启网关失败" : "停止网关失败", { detail: e, action: { label: "重试", onClick: () => void toggleGateway(next) } });
     } finally {
       setBusy(false);
-      await relay.reload();
       setTick((n) => n + 1);
     }
   }
 
   const g = relay.gateway;
   const running = Boolean(g?.running);
+  // 用量那张卡空着时的四步引导看这两样；本页已经读着，不让它另读一遍。
+  const setupFacts = useMemo(() => ({ gateway: g, cursorAccounts: live.length }), [g, live.length]);
 
-  // 目录统计
+  // 目录：按类型数。
   const catalog = useMemo(() => {
-    const acc = { total: 0, image: 0, video: 0 };
+    const acc = { total: 0, chat: 0, image: 0, video: 0 };
     for (const m of relay.local ?? []) {
       acc.total += 1;
       if (m.modality === "image") acc.image += 1;
       else if (m.modality === "video") acc.video += 1;
+      else acc.chat += 1;
     }
     return acc;
   }, [relay.local]);
 
-  // 通道就绪数与活跃度统计
-  const channelsList = useMemo(() => {
-    return g?.channels ?? [];
-  }, [g?.channels]);
+  // 通道：本地就绪的（Cursor 号池算一条）+ 接进来的 Mesh 设备。
+  const localReady = (g?.channels ?? []).filter((c) => c.ready).length + (g?.lane?.candidates?.length ? 1 : 0);
+  const remote = snap?.mesh?.peers?.length ?? 0;
 
-  const readyChannelsCount = useMemo(() => {
-    let count = channelsList.filter((c) => c.ready).length;
-    if (g?.lane?.candidates?.length) count += 1;
-    if (s.mesh?.peers?.length || s.mesh?.host_channels?.some((h) => h.enabled)) count += 1;
-    return count;
-  }, [channelsList, g?.lane?.candidates?.length, s.mesh]);
+  // 请求记录里的通道写名字（「Cursor」「Grok Build」），不写账本里的 id。
+  const channelNames = useMemo(() => new Map(localChannels(g).map((c) => [String(c.id), c.label])), [g]);
+  const channelLabel = useCallback((id: string) => channelNames.get(id) ?? id, [channelNames]);
 
-  const totalChannelsCount = useMemo(() => {
-    return Math.max(channelsList.length + 2, 9);
-  }, [channelsList.length]);
-
-  const meshPeersCount = s.mesh?.peers?.length ?? 0;
-
-  // Token 用量
-  const tokenTotals = useMemo(() => {
-    if (!usageData) {
-      return { total: 0, input: 0, output: 0, cache: 0 };
-    }
-    const cur = range === 1 ? usageData.today : usageData.window;
-    const inp = cur.inputTokens;
-    const out = cur.outputTokens;
-    const cch = cur.cacheReadTokens;
-    return {
-      total: inp + out + cch,
-      input: inp,
-      output: out,
-      cache: cch,
-    };
-  }, [usageData, range]);
+  const modelsSub =
+    relay.local == null
+      ? "读取中…"
+      : [catalog.chat ? `对话 ${catalog.chat}` : "", catalog.image ? `图片 ${catalog.image}` : "", catalog.video ? `视频 ${catalog.video}` : ""].filter(Boolean).join(" · ") || "网关还没给目录";
 
   return (
-    <div className="overview-container">
-
+    <div className="ovw">
       {cursorMissing ? (
-        <div style={{ marginBottom: 14 }}>
-          <Banner
-            tone="bad"
-            title="没找到本机的 Cursor"
-            action={
-              <button type="button" className="btn btn-sm" onClick={() => onGo(go("settings", { tab: "advanced" }))}>
-                设置路径
-              </button>
-            }
-          />
-        </div>
+        <Banner
+          tone="bad"
+          title="没找到本机的 Cursor"
+          action={
+            <button type="button" className="ti-key is-sm" onClick={() => onGo(go("settings", { tab: "advanced" }))}>
+              设置路径
+            </button>
+          }
+        />
       ) : null}
 
-      {/* 顶层 5 联关键指标矩阵 */}
-      <section className="ov-kpis-grid" aria-label="核心指标">
-        {/* 卡 1: 本地网关 */}
-        <div className="card ov-kpi-card ov-kpi-gateway">
-          <div className="ov-kpi-top">
-            <span className="ov-kpi-k">本地网关</span>
-            <div className="ov-kpi-ctl" role="presentation">
-              {g ? (
-                <Switch
-                  checked={running}
-                  disabled={busy}
-                  label={running ? "关闭网关" : "开启网关"}
-                  onChange={(next) => void toggleGateway(next)}
-                />
-              ) : null}
-            </div>
+      {/* 状态带：一张卡四格，格与格之间一道发丝线。 */}
+      <section className="ovw-strip" aria-label="状态">
+        <div className="ovw-cell is-gw">
+          <div className="ovw-cell-k">
+            本地网关
+            {g ? (
+              <Switch checked={running} disabled={busy} label={running ? T.gatewayStop : T.gatewayStart} onChange={(next) => void toggleGateway(next)} />
+            ) : null}
           </div>
-          <div className="ov-kpi-v-row">
-            <span className={`ov-status-dot ${running ? "is-live" : "is-off"}`} />
-            <strong className="ov-kpi-v">{running ? "运行中" : "待命"}</strong>
+          <div className="ovw-cell-v">
+            <span className={`ovw-dot${running ? " is-on" : ""}`} aria-hidden />
+            {g ? (running ? T.gatewayRunning : T.gatewayStopped) : "—"}
           </div>
-          <div className="ov-kpi-bottom">
-            <div className="ov-kpi-sub truncate">
-              {g ? (running ? `http://${g.running?.addr ?? "127.0.0.1"}` : `端口 :${g.settings?.port ?? 8787}`) : "加载中..."}
-              {g?.lane?.candidates?.length ? ` · ${g.lane.candidates.length} 号就绪` : ""}
-            </div>
-            <button
-              type="button"
-              className="ov-gw-settings-btn"
-              onClick={() => setGatewayModalOpen(true)}
-              aria-label="网关设置"
-              data-tip="端口、口令、随应用启动"
-            >
-              <Icon name="settings" size={12} />
-              <span>设置</span>
+          <div className="ovw-cell-sub">
+            {/* 地址用等宽字；停着时只写端口，「端口」两个字仍是正文字，不让等宽的空格撑出一道缝。 */}
+            {!g ? (
+              <span>读取中…</span>
+            ) : running ? (
+              <span className="mono truncate">{g.running?.addr ?? "127.0.0.1"}</span>
+            ) : (
+              <span className="truncate">
+                端口 <span className="num">{g.settings?.port ?? 8787}</span>
+              </span>
+            )}
+            <button type="button" className="ti-key is-sm is-icon is-quiet ovw-cell-gear" onClick={() => setGatewayModalOpen(true)} aria-label="网关设置" data-tip="网关设置">
+              <Icon name="settings" size={13} />
             </button>
           </div>
         </div>
 
-        {/* 卡 2: 路由通道 */}
-        <div
-          className="card ov-kpi-card is-interactive"
-          onClick={() => onGo(go("channels"))}
-          role="button"
-          tabIndex={0}
-        >
-          <div className="ov-kpi-top">
-            <span className="ov-kpi-k">路由通道</span>
-            <ShellIcon name="channels" size={14} className="ov-kpi-icon" />
-          </div>
-          <div className="ov-kpi-v-row">
-            <strong className="ov-kpi-v num">{readyChannelsCount}</strong>
-            <span className="ov-kpi-unit">/ {totalChannelsCount}</span>
-          </div>
-          <div className="ov-kpi-sub truncate">
-            {meshPeersCount > 0 ? `${meshPeersCount} 个 Mesh 互联节点` : "8 本地 · 1 Mesh 共享"}
-          </div>
-        </div>
+        {/* 只数此刻能接请求的：通道页的「全部」还包括没号可用的，两处的数不是一回事，标签得说清。 */}
+        <CellLink label="可用通道" value={g ? String(localReady + remote) : "—"} sub={g ? `本地 ${localReady} · 远端 ${remote}` : "读取中…"} onClick={() => onGo(go("channels"))} />
 
-        {/* 卡 3: 托管账号 */}
-        <div
-          className="card ov-kpi-card is-interactive"
+        <CellLink
+          label="账号"
+          value={snap ? String(summary.total) : "—"}
+          sub={
+            !snap ? (
+              "读取中…"
+            ) : summary.total === 0 ? (
+              "还没有账号"
+            ) : (
+              <>
+                {usable} 个可用
+                {needsLogin > 0 ? <span className="is-warn"> · {needsLogin} 个待登录</span> : null}
+              </>
+            )
+          }
           onClick={() => onGo(go("accounts"))}
-          role="button"
-          tabIndex={0}
-        >
-          <div className="ov-kpi-top">
-            <span className="ov-kpi-k">托管账号</span>
-            <ShellIcon name="accounts" size={14} className="ov-kpi-icon" />
-          </div>
-          <div className="ov-kpi-v-row">
-            <strong className="ov-kpi-v num">{summary.total}</strong>
-            <span className="ov-kpi-unit">个号</span>
-            {needsLogin > 0 ? <Tag tone="warn">{needsLogin} 待登录</Tag> : null}
-          </div>
-          <div className="ov-kpi-sub truncate">
-            {summary.total === 0 ? "未配置号池" : `${(summary.by.long_lived ?? 0) + (summary.by.session ?? 0)} 可用 · ${needsLogin > 0 ? `${needsLogin} 待登录` : "号池健康"}`}
-          </div>
-        </div>
+        />
 
-        {/* 卡 4: 可用模型 */}
-        <div
-          className="card ov-kpi-card is-interactive"
-          onClick={() => onGo(go("models"))}
-          role="button"
-          tabIndex={0}
-        >
-          <div className="ov-kpi-top">
-            <span className="ov-kpi-k">可用模型</span>
-            <ShellIcon name="models" size={14} className="ov-kpi-icon" />
-          </div>
-          <div className="ov-kpi-v-row">
-            <strong className="ov-kpi-v num">{catalog.total}</strong>
-            <span className="ov-kpi-unit">款</span>
-          </div>
-          <div className="ov-kpi-sub truncate">
-            多厂商聚合 · 全协议兼容
-          </div>
-        </div>
-
-        {/* 卡 5: Token 吞吐 */}
-        <div className="card ov-kpi-card">
-          <div className="ov-kpi-top">
-            <span className="ov-kpi-k">Token 用量</span>
-            <ShellIcon name="gateway" size={14} className="ov-kpi-icon" />
-          </div>
-          <div className="ov-kpi-v-row">
-            <strong className="ov-kpi-v num">{compactNumber(tokenTotals.total)}</strong>
-            <span className="ov-kpi-unit">tokens</span>
-          </div>
-          <div className="ov-kpi-sub truncate">
-            入 {compactNumber(tokenTotals.input)} · 缓存 {compactNumber(tokenTotals.cache)} · 出 {compactNumber(tokenTotals.output)}
-          </div>
-        </div>
+        <CellLink label="模型" value={relay.local == null ? "—" : String(catalog.total)} sub={modelsSub} onClick={() => onGo(go("models"))} />
       </section>
 
-      {/* 中部：LLM Token 消耗与网关吞吐面板 */}
       <UsagePanel
         range={range}
         onRange={setRange}
         gatewayRunning={running}
         reloadKey={tick}
-        onGoConnect={() => onGo(go("connect"))}
-        onGoGateway={() => onGo(go("channels"))}
+        setup={setupFacts}
+        startingGateway={busy}
+        onStartGateway={() => void toggleGateway(true)}
+        onGo={onGo}
         onDataLoaded={setUsageData}
       />
 
-      {/* 下部：全宽最近请求记录 */}
-      <div className="ov-stream-section">
-        <RequestStreamTable requests={usageData?.recent ?? []} />
-      </div>
+      <RequestStreamTable requests={usageData?.recent ?? []} channelLabel={channelLabel} />
 
       {gatewayModalOpen ? (
         <GatewayInspectorModal
@@ -291,5 +205,19 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
         />
       ) : null}
     </div>
+  );
+}
+
+/** 状态带里能点进去的一格：标签 + 一个大数 + 一行注。右上角一枚小箭头，指上去才亮。 */
+function CellLink({ label, value, sub, onClick }: { label: string; value: string; sub: ReactNode; onClick: () => void }) {
+  return (
+    <button type="button" className="ovw-cell is-link" onClick={onClick}>
+      <span className="ovw-cell-k">
+        {label}
+        <Icon name="chevron" size={12} className="ovw-cell-go" />
+      </span>
+      <span className="ovw-cell-v num">{value}</span>
+      <span className="ovw-cell-sub truncate">{sub}</span>
+    </button>
   );
 }

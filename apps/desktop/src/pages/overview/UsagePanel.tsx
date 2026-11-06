@@ -1,20 +1,23 @@
 /**
- * 概览上的「LLM Token 消耗与网关吞吐」：
- * 本地网关处理请求与 Token 吞吐分析面板。
+ * 概览上的「用量」：本地网关处理过的请求与 tokens。
  *
- * 架构：
- *   1. 头部：统计范围切换（今天 / 7 天 / 30 天）+ 精致模型下拉选择器（ModelSelect）；
- *   2. 主体左右分栏：
- *      - 左栏：Token 消耗构成（输入、缓存读取、输出）+ 缓存命中率与首字时延；
- *      - 右栏：网关调用吞吐走势图（SVG 曲线、平滑渐变面积、网格与悬停详情）；
- *   3. 页脚：最近一次请求状态与记录起始点。
+ * 头上一行：标题、模型筛选、统计范围（今天 / 7 天 / 30 天）。
+ * 左边是数：tokens 合计与构成（一条分段条）、请求数、缓存命中、首字、失败率；右边是请求走势。
+ * 选了某个模型时只摆这一模型真有的数（tokens、请求、失败率）—— 账本里按模型只记了这几样，
+ * 输入 / 输出的拆分和首字中位数都是全局的，不能按比例编一个出来。走势图始终是全部模型。
+ *
+ * 账本里一条都还没有（`since == null`）时，整张卡换成四步引导（`SetupGuide`）：
+ * 这时候摆一张空图没有用，告诉用户还差哪一步才有用。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { gateway } from "../../ipc/api";
 import type { UsageNamed, UsageSummary, UsageTotals } from "../../ipc/types";
-import { ShellIcon } from "../../shell/ShellIcon";
+import type { Route } from "../../shell/nav";
 import { formatModelName } from "../../ui/models";
+import { Icon, useEscapeLayer } from "../../ui/primitives";
 import { compactNumber, errorRate, errorTone, fmtMs, isUnused, niceMax, trafficPoints, type TrafficPoint, type UsageRange } from "../../ui/traffic";
+import { SetupGuide } from "./SetupGuide";
+import type { SetupFacts } from "./setup";
 
 export type { UsageRange } from "../../ui/traffic";
 
@@ -28,16 +31,21 @@ export function UsagePanel({
   range,
   onRange,
   gatewayRunning,
-  onGoConnect,
-  onGoGateway,
+  setup,
+  startingGateway,
+  onStartGateway,
+  onGo,
   reloadKey,
   onDataLoaded,
 }: {
   range: UsageRange;
   onRange: (r: UsageRange) => void;
   gatewayRunning: boolean;
-  onGoConnect: () => void;
-  onGoGateway: () => void;
+  /** 四步引导要看的数：网关快照与 Cursor 账号数，父级已经读着，传进来不再另读一遍。 */
+  setup: SetupFacts;
+  startingGateway: boolean;
+  onStartGateway: () => void;
+  onGo: (r: Route) => void;
   /** 变了就重拉：父级按「刷新」时递增。 */
   reloadKey: number;
   onDataLoaded?: (data: UsageSummary) => void;
@@ -73,56 +81,46 @@ export function UsagePanel({
     return range === 1 ? data.today : data.window;
   }, [data, range]);
 
+  // 账本里一条都没有：换范围也还是空的，整张卡换成四步引导。网关开着时上面的轮询照跑，
+  // 第一条请求一进账本，这里自己变回用量走势。
+  if (isUnused(data)) {
+    return <SetupGuide facts={setup} startingGateway={startingGateway} onStartGateway={onStartGateway} onGo={onGo} />;
+  }
+
   return (
-    <section className="usage card card-flush ov-usage-card">
-      <header className="usage-head">
-        <div className="usage-title">
-          <div className="usage-title-main">
-            <ShellIcon name="gateway" size={15} className="faint" />
-            <h3>网关用量统计</h3>
-          </div>
-        </div>
-
-        <div className="usage-head-controls">
-          {data && data.byModel.length > 0 ? (
-            <ModelSelect
-              models={data.byModel}
-              selectedModel={selectedModel}
-              onSelect={setSelectedModel}
-            />
-          ) : null}
-
-          <div className="tabs" role="tablist" aria-label="统计范围">
-            {RANGES.map((r) => (
-              <button
-                key={r.id}
-                type="button"
-                role="tab"
-                className="tab"
-                aria-selected={range === r.id}
-                onClick={() => onRange(r.id)}
-              >
-                {r.label}
-              </button>
-            ))}
-          </div>
+    <section className="ovw-card ovw-usage" aria-label="用量">
+      <header className="ovw-card-head">
+        <h2 className="ovw-card-title">用量</h2>
+        <span className="grow" />
+        {data && data.byModel.length > 0 ? <ModelSelect models={data.byModel} selectedModel={selectedModel} onSelect={setSelectedModel} /> : null}
+        <div className="ti-tabs is-sm" role="tablist" aria-label="统计范围">
+          {RANGES.map((r) => (
+            <button
+              key={r.id}
+              type="button"
+              role="tab"
+              className={`ti-tab${range === r.id ? " is-active" : ""}`}
+              aria-selected={range === r.id}
+              onClick={() => onRange(r.id)}
+            >
+              {r.label}
+            </button>
+          ))}
         </div>
       </header>
 
       {failed ? (
-        <div className="usage-blank">
-          <p>读不到用量记录。</p>
-          <button type="button" className="btn btn-sm" onClick={() => void load()}>
+        <div className="ovw-blank">
+          <p className="ovw-blank-title">读不到用量记录</p>
+          <button type="button" className="ti-key is-sm" onClick={() => void load()}>
             重试
           </button>
         </div>
       ) : !data ? (
-        <div className="usage-loading">
-          <div className="skeleton" style={{ height: 58 }} />
-          <div className="skeleton" style={{ height: 180 }} />
+        <div className="ovw-usage-body">
+          <div className="skeleton" style={{ height: 196 }} />
+          <div className="skeleton" style={{ height: 196 }} />
         </div>
-      ) : isUnused(data) ? (
-        <Unused gatewayRunning={gatewayRunning} onGoConnect={onGoConnect} onGoGateway={onGoGateway} />
       ) : (
         <Body data={data} range={range} activeTotals={activeTotals} selectedModel={selectedModel} />
       )}
@@ -130,7 +128,7 @@ export function UsagePanel({
   );
 }
 
-/** 精致下拉选择器组件：替换原先杂乱拥挤的药丸横排 */
+/** 模型筛选：一枚键帽，点开一列候选（多于 5 个时带搜索）。选回「全部模型」就是清除。 */
 function ModelSelect({
   models,
   selectedModel,
@@ -144,153 +142,74 @@ function ModelSelect({
   const [search, setSearch] = useState("");
   const popoverRef = useRef<HTMLDivElement>(null);
 
-  // 点击外部关闭下拉菜单
+  // Esc 走全局的层栈：只收这一层，不连带关掉底下开着的请求详情或弹窗。
+  useEscapeLayer(open, () => setOpen(false));
+
+  // 点外面收起。
   useEffect(() => {
     if (!open) return;
-    function handleClickOutside(e: MouseEvent) {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+    function onDown(e: MouseEvent) {
+      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) setOpen(false);
     }
-    window.addEventListener("mousedown", handleClickOutside);
-    return () => window.removeEventListener("mousedown", handleClickOutside);
+    window.addEventListener("mousedown", onDown);
+    return () => window.removeEventListener("mousedown", onDown);
   }, [open]);
 
   const filtered = useMemo(() => {
     if (!search.trim()) return models;
     const q = search.trim().toLowerCase();
-    return models.filter(
-      (m) =>
-        m.name.toLowerCase().includes(q) ||
-        formatModelName(m.name).toLowerCase().includes(q)
-    );
+    return models.filter((m) => m.name.toLowerCase().includes(q) || formatModelName(m.name).toLowerCase().includes(q));
   }, [models, search]);
 
-  const activeLabel = selectedModel ? formatModelName(selectedModel) : "全部模型";
+  const pick = (m: string | null) => {
+    onSelect(m);
+    setOpen(false);
+    setSearch("");
+  };
 
   return (
-    <div className="ov-model-picker" ref={popoverRef}>
+    <div className="ovw-pick" ref={popoverRef}>
       <button
         type="button"
-        className={`ov-model-trigger ${open ? "is-open" : ""} ${selectedModel ? "is-selected" : ""}`}
+        className={`ti-key is-sm ovw-pick-btn${open ? " is-open" : ""}`}
         onClick={() => setOpen((v) => !v)}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
-        <ShellIcon name="models" size={13} className="ov-picker-icon" />
-        <span className="ov-picker-label truncate">{activeLabel}</span>
-        {selectedModel ? (
-          <span
-            className="ov-picker-clear"
-            role="button"
-            tabIndex={0}
-            onClick={(e) => {
-              e.stopPropagation();
-              onSelect(null);
-            }}
-            title="恢复全部模型"
-          >
-            ×
-          </span>
-        ) : null}
-        <svg
-          width={10}
-          height={10}
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2.2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className={`ov-picker-chevron ${open ? "is-up" : ""}`}
-          aria-hidden="true"
-        >
-          <polyline points="6 9 12 15 18 9" />
-        </svg>
+        <span className="truncate">{selectedModel ? formatModelName(selectedModel) : "全部模型"}</span>
+        <Icon name="chevron" size={11} className="ovw-pick-chev" />
       </button>
 
       {open ? (
-        <div className="ov-model-menu card" role="listbox">
+        <div className="ovw-pick-pop" role="listbox">
           {models.length > 5 ? (
-            <div className="ov-menu-search">
-              <input
-                type="text"
-                className="input input-sm"
-                placeholder="搜索模型..."
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                autoFocus
-              />
-            </div>
+            <label className="ti-search">
+              <Icon name="search" size={13} />
+              <input type="text" placeholder="搜索模型" spellCheck={false} value={search} onChange={(e) => setSearch(e.target.value)} autoFocus />
+            </label>
           ) : null}
-
-          <div className="ov-menu-list">
-            <button
-              type="button"
-              className={`ov-menu-item ${selectedModel === null ? "is-active" : ""}`}
-              onClick={() => {
-                onSelect(null);
-                setOpen(false);
-              }}
-            >
-              <span className="ov-menu-name">全部模型</span>
-              <span className="ov-menu-meta faint">
-                {models.reduce((acc, m) => acc + m.calls, 0)} 次
-              </span>
+          <div className="ovw-pick-list">
+            <button type="button" role="option" aria-selected={selectedModel === null} className={`ovw-pick-opt${selectedModel === null ? " is-on" : ""}`} onClick={() => pick(null)}>
+              <span className="ovw-pick-name">全部模型</span>
+              <span className="ovw-pick-meta num">{models.reduce((acc, m) => acc + m.calls, 0)} 次</span>
             </button>
-
-            {filtered.map((m) => {
-              const friendly = formatModelName(m.name);
-              const isSelected = selectedModel === m.name;
-              return (
-                <button
-                  key={m.name}
-                  type="button"
-                  className={`ov-menu-item ${isSelected ? "is-active" : ""}`}
-                  onClick={() => {
-                    onSelect(m.name);
-                    setOpen(false);
-                  }}
-                >
-                  <div className="ov-menu-main truncate">
-                    <span className="ov-menu-name truncate">{friendly}</span>
-                    {friendly !== m.name ? (
-                      <span className="ov-menu-slug mono faint truncate">{m.name}</span>
-                    ) : null}
-                  </div>
-                  <div className="ov-menu-stats">
-                    <span className="ov-menu-calls num">{m.calls} 次</span>
-                    <span className="ov-menu-tok num faint">{compactNumber(m.tokens)}</span>
-                  </div>
-                </button>
-              );
-            })}
+            {filtered.map((m) => (
+              <button
+                key={m.name}
+                type="button"
+                role="option"
+                aria-selected={selectedModel === m.name}
+                className={`ovw-pick-opt${selectedModel === m.name ? " is-on" : ""}`}
+                onClick={() => pick(m.name)}
+                title={m.name}
+              >
+                <span className="ovw-pick-name truncate">{formatModelName(m.name)}</span>
+                <span className="ovw-pick-meta num">{m.calls} 次</span>
+              </button>
+            ))}
           </div>
         </div>
       ) : null}
-    </div>
-  );
-}
-
-function Unused({ gatewayRunning, onGoConnect, onGoGateway }: { gatewayRunning: boolean; onGoConnect: () => void; onGoGateway: () => void }) {
-  return (
-    <div className="usage-blank">
-      <span className="usage-blank-mark">
-        <ShellIcon name="gateway" size={18} />
-      </span>
-      <p className="usage-blank-title">网关还没处理过请求</p>
-      <p>把 Claude Code、Codex 或 SDK 指到本地网关上，请求数、token 和耗时会在这里累计。</p>
-      <div className="row" style={{ gap: 8, marginTop: 4 }}>
-        {!gatewayRunning ? (
-          <button type="button" className="btn btn-sm" onClick={onGoGateway}>
-            开启网关
-          </button>
-        ) : null}
-        <button type="button" className="btn btn-sm btn-primary" onClick={onGoConnect}>
-          去接入
-          <ShellIcon name="arrow" size={12} />
-        </button>
-      </div>
     </div>
   );
 }
@@ -306,108 +225,101 @@ function Body({
   activeTotals: UsageTotals;
   selectedModel: string | null;
 }) {
-  const modelStat = useMemo(() => {
-    if (!selectedModel) return null;
-    return data.byModel.find((m) => m.name === selectedModel) ?? null;
-  }, [data.byModel, selectedModel]);
+  const modelStat = useMemo(() => (selectedModel ? (data.byModel.find((m) => m.name === selectedModel) ?? null) : null), [data.byModel, selectedModel]);
 
   const calls = modelStat ? modelStat.calls : activeTotals.calls;
   const errors = modelStat ? modelStat.errors : activeTotals.errors;
-  const input = modelStat ? Math.round(modelStat.tokens * 0.7) : activeTotals.inputTokens;
-  const cache = modelStat ? 0 : activeTotals.cacheReadTokens;
-  const output = modelStat ? Math.round(modelStat.tokens * 0.3) : activeTotals.outputTokens;
+  const input = activeTotals.inputTokens;
+  const cache = activeTotals.cacheReadTokens;
+  const output = activeTotals.outputTokens;
   const totalTokens = modelStat ? modelStat.tokens : input + output + cache;
-
-  const cacheHitRatio = cache + input > 0 ? Math.round((cache / (cache + input)) * 100) : 0;
-  const maxTokenVal = Math.max(input, cache, output, 1);
-  const inputPct = Math.max(input > 0 ? 3 : 0, Math.min(100, (input / maxTokenVal) * 100));
-  const cachePct = Math.max(cache > 0 ? 3 : 0, Math.min(100, (cache / maxTokenVal) * 100));
-  const outputPct = Math.max(output > 0 ? 3 : 0, Math.min(100, (output / maxTokenVal) * 100));
-
+  // 一笔缓存读取都没记到（多半是上游不报）时命中率无从说起：写「—」，不写一个像量出来的「0%」。
+  const cacheHit = cache > 0 ? hitRate(cache, cache + input) : "—";
   const tone = errorTone(errors, calls);
   const points = useMemo(() => trafficPoints(data, range, new Date().getHours()), [data, range]);
 
+  const parts = [
+    { id: "input", label: "输入", n: input },
+    { id: "cache", label: "缓存读取", n: cache },
+    { id: "output", label: "输出", n: output },
+  ];
+
   return (
-    <>
-      <div className="usage-split-box">
-        {/* 左栏：Token 构成与命中率 */}
-        <div className="usage-breakdown">
-          <div className="ub-total-wrap">
-            <span className="ub-total-label">合计 (输入 + 输出)</span>
-            <div className="ub-total-val num">{compactNumber(totalTokens)}</div>
-            <span className="ub-total-sub">
-              {calls} 次请求累计{selectedModel ? ` · ${formatModelName(selectedModel)}` : ""}
-            </span>
+    <div className="ovw-usage-body">
+      <div className="ovw-usage-stats">
+        <div>
+          <div className="ovw-total">
+            <span className="ovw-total-v num">{compactNumber(totalTokens)}</span>
+            <span className="ovw-total-unit">Tokens</span>
           </div>
-
-          <div className="ub-bars">
-            <div className="ub-bar-row">
-              <div className="ub-bar-head">
-                <span className="ub-dot is-input" />
-                <span className="ub-bar-name">输入 (未命中)</span>
-                <span className="ub-bar-num num">{compactNumber(input)}</span>
-              </div>
-              <div className="ub-bar-track">
-                <i className="is-input" style={{ width: `${inputPct}%` }} />
-              </div>
-            </div>
-
-            <div className="ub-bar-row">
-              <div className="ub-bar-head">
-                <span className="ub-dot is-cache" />
-                <span className="ub-bar-name">缓存命中 (Cache Read)</span>
-                <span className="ub-bar-num num">{compactNumber(cache)}</span>
-              </div>
-              <div className="ub-bar-track">
-                <i className="is-cache" style={{ width: `${cachePct}%` }} />
-              </div>
-            </div>
-
-            <div className="ub-bar-row">
-              <div className="ub-bar-head">
-                <span className="ub-dot is-output" />
-                <span className="ub-bar-name">输出 (Output)</span>
-                <span className="ub-bar-num num">{compactNumber(output)}</span>
-              </div>
-              <div className="ub-bar-track">
-                <i className="is-output" style={{ width: `${outputPct}%` }} />
-              </div>
-            </div>
-          </div>
-
-          <div className="ub-badge-card">
-            <div className="ub-badge-left">
-              <span className="ub-badge-k">缓存命中率</span>
-              <span className="ub-badge-v num is-accent">{cacheHitRatio}%</span>
-            </div>
-            <div className="ub-badge-right">
-              <div className="ub-mini-stat">
-                <span className="faint">首字延迟</span>
-                <b className="num">{fmtMs(activeTotals.ttftP50Ms)}</b>
-              </div>
-              <div className="ub-mini-stat">
-                <span className="faint">失败率</span>
-                <b className={`num${tone ? ` is-${tone}` : ""}`}>{errorRate(errors, calls)}</b>
-              </div>
-            </div>
-          </div>
+          <p className="ovw-total-sub num">
+            {calls.toLocaleString()} 次请求
+            {modelStat ? ` · ${formatModelName(modelStat.name)}` : ""}
+          </p>
         </div>
 
-        {/* 右栏：SVG 吞吐走势图 */}
-        <div className="usage-chart-wrap">
-          <div className="chart-legend">
-            <span className="cleg-item">
-              <i className="is-chart-call" /> 调度请求
-            </span>
-            <span className="cleg-item">
-              <i className="is-chart-err" /> 异常调用
-            </span>
+        {modelStat ? null : (
+          <div className="ovw-mix">
+            <div className="ovw-mix-bar" role="img" aria-label={parts.map((x) => `${x.label} ${compactNumber(x.n)}`).join("，")}>
+              {parts.map((x) => (x.n > 0 ? <i key={x.id} className={`is-${x.id}`} style={{ flexGrow: x.n }} /> : null))}
+            </div>
+            <dl className="ovw-mix-legend">
+              {parts.map((x) => (
+                <div key={x.id}>
+                  <dt>
+                    <i className={`is-${x.id}`} aria-hidden />
+                    {x.label}
+                  </dt>
+                  <dd className="num">{x.n > 0 ? compactNumber(x.n) : "—"}</dd>
+                </div>
+              ))}
+            </dl>
           </div>
-          <Chart points={points} empty={range === 1 ? "今天还没有请求" : `这 ${range} 天没有请求`} />
-        </div>
+        )}
+
+        <dl className="ovw-facts">
+          {modelStat ? null : (
+            <div>
+              <dt>缓存命中</dt>
+              <dd className="num">{cacheHit}</dd>
+            </div>
+          )}
+          {modelStat ? null : (
+            <div>
+              <dt>首字</dt>
+              <dd className="num">{fmtMs(activeTotals.ttftP50Ms)}</dd>
+            </div>
+          )}
+          <div>
+            <dt>失败率</dt>
+            <dd className={`num${tone ? ` is-${tone}` : ""}`}>{errorRate(errors, calls)}</dd>
+          </div>
+        </dl>
       </div>
-    </>
+
+      <div className="ovw-usage-chart">
+        <div className="ovw-legend" aria-hidden>
+          {/* 筛了模型时左边那些数变了、图没变：说一句它画的是谁，免得两边对不上。 */}
+          {modelStat ? <span className="ovw-legend-note">走势：全部模型</span> : null}
+          <span>
+            <i className="is-ok" />
+            请求
+          </span>
+          <span>
+            <i className="is-err" />
+            失败
+          </span>
+        </div>
+        <Chart points={points} empty={range === 1 ? "今天还没有请求" : `这 ${range} 天没有请求`} />
+      </div>
+    </div>
   );
+}
+
+/** 命中率：不到 1% 写「<1%」，免得四舍五入成「0%」又像没命中过。 */
+function hitRate(hit: number, total: number): string {
+  const pct = (hit / total) * 100;
+  return pct < 1 ? "<1%" : `${Math.round(pct)}%`;
 }
 
 /* ── 折线图 ───────────────────────────────────────────────────────────────── */
@@ -445,7 +357,7 @@ function Chart({ points, empty }: { points: TrafficPoint[]; empty: string }) {
   const flip = at != null && n > 1 && at / (n - 1) > 0.5;
 
   return (
-    <div className="chart ov-chart">
+    <div className="chart">
       <div className="chart-y">
         <span className="num">{compactNumber(max)}</span>
         <span className="num">{max >= 2 ? compactNumber(max / 2) : ""}</span>
@@ -462,8 +374,8 @@ function Chart({ points, empty }: { points: TrafficPoint[]; empty: string }) {
           <svg className="chart-svg" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden>
             <defs>
               <linearGradient id="usage-fill-ok" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" className="chart-stop-ok" style={{ stopOpacity: 0.28 }} />
-                <stop offset="100%" className="chart-stop-ok" style={{ stopOpacity: 0.02 }} />
+                <stop offset="0%" className="chart-stop-ok" style={{ stopOpacity: 0.18 }} />
+                <stop offset="100%" className="chart-stop-ok" style={{ stopOpacity: 0 }} />
               </linearGradient>
             </defs>
             <path d={areaPath(okPts)} fill="url(#usage-fill-ok)" />
