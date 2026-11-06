@@ -96,6 +96,22 @@ describe("planLabel", () => {
     expect(new Set(["ultra", "pro_plus", "pro", "team", "free"].map(tone)).size).toBe(5);
   });
 
+  /// X Subscription 只有一个按周刷新的池子，没有旧版那两个月度池。真遇到这种号时，
+  /// 卡片不该因为认不出 Auto / API 就一个数都不摆。
+  it("shows the single pool when the legacy Auto/API pair has no numbers", () => {
+    const only = cardBuckets(usage({ totalPercentUsed: 37 }));
+    expect(only.map((b) => b.key)).toEqual(["total", "bot"]);
+    expect(only[0]?.percent).toBe(37);
+
+    // 旧版的号照旧：Auto / API 在，总额度不上卡（它由左上那颗状态点说）。
+    const legacy = cardBuckets(usage({ totalPercentUsed: 50, autoPercentUsed: 10, apiPercentUsed: 20 }));
+    expect(legacy.map((b) => b.key)).toEqual(["auto", "api", "bot"]);
+
+    // 一个数都没有时不编一个总额度出来。
+    expect(cardBuckets(usage()).map((b) => b.key)).toEqual(["auto", "api", "bot"]);
+    expect(cardBuckets(null)).toEqual([]);
+  });
+
   it("marks a trial with a dashed outline on top of its tier", () => {
     expect(planTone(usage({ plan: "pro", subscriptionStatus: "trialing" }))).toBe("plan-pro is-trial");
     expect(planTone(usage({ plan: "free_trial" }))).toBe("plan-free is-trial");

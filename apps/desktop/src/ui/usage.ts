@@ -618,7 +618,20 @@ export function cardBuckets(usage?: AccountUsage | null): BucketView[] {
   const all = allBuckets(usage);
   const byKey = new Map(all.map((b) => [b.key, b]));
   const order: Bucket["key"][] = ["auto", "api", "bot"];
-  return order.map((k) => byKey.get(k)).filter((b): b is BucketView => b != null);
+  const rows = order.map((k) => byKey.get(k)).filter((b): b is BucketView => b != null);
+  // Auto / API 是**旧版**套餐那两个月度池；2026-10-12 起的 X Subscription 只有一个按周
+  // 刷新的池子。两个池子一个数都没有时，把总额度摆上来顶替它们 —— 否则那两行都是「—」，
+  // 而真查到的那个数反倒不露面。Bot 照旧（它是单独计量的，和这两个池子无关）。
+  // 新版的号长什么样我们还没拿到过（手上没有新版的号），所以不去猜它报哪些字段，
+  // 只保证真遇到这种号时卡片上摆的是它真有的那个数。
+  const hasSplit = rows.some((b) => (b.key === "auto" || b.key === "api") && b.percent != null);
+  if (!hasSplit) {
+    const total = byKey.get("total");
+    if (total?.percent != null) {
+      return [total, ...rows.filter((b) => b.key === "bot")];
+    }
+  }
+  return rows;
 }
 
 function tightest(list: Bucket[]): Bucket | null {
