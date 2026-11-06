@@ -1,5 +1,5 @@
 /**
- * Cursor 面板 —— 一个问题、三个答案：**IDE 里的 Agent 面板由谁付账？**
+ * 计费补丁页（侧栏「Cursor 专属」的第二个页签）—— 一个问题、三个答案：**IDE 里的 Agent 面板由谁付账？**
  *
  *  - 原生：不改 Cursor。面板用它自己登着的号、按那个号的额度扣。要换号用「切号」。
  *  - CRSR：只把请求的 Bearer 换成某个账号 `crsr_` API Key 兑出来的票据。协议、路由、client-type
@@ -14,10 +14,12 @@
 import { useCallback, useEffect, useState } from "react";
 import { crsr, sand } from "../ipc/api";
 import type { CrsrStatus, SandStatus } from "../ipc/types";
+import { CursorHubTabs } from "../shell/CursorHubTabs";
 import { go, type PanelMode, type Route } from "../shell/nav";
 import { Banner, ErrorNote, Icon, Opt } from "../ui/primitives";
 import { CrsrPage } from "./CrsrPage";
 import { SandPage } from "./SandPage";
+import "./cursor.css";
 
 export const MODES: Array<{ id: PanelMode; label: string; desc: string; icon: string }> = [
   {
@@ -91,33 +93,30 @@ export function CursorPanelPage({ route, onGo }: { route: Route; onGo: (r: Route
   const mode: PanelMode | null = route.mode ?? installed;
 
   return (
-    <div>
+    <div className="cx">
+      <CursorHubTabs active="patch" onGo={onGo} />
+
       <div className="page-head">
         <div className="page-title-line">
-          <h1>Cursor 面板</h1>
-          <span className="page-title-meta">Agent 面板由谁付账</span>
+          <h1>计费补丁</h1>
+          <span className="page-title-meta">Cursor 的 Agent 面板由谁付账</span>
         </div>
-        <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} title="刷新" aria-label="刷新">
+        <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} aria-label="刷新">
           <Icon name="refresh" size={13} />
         </button>
       </div>
 
-      <div style={{ marginBottom: 16 }}>
-        <Banner
-          tone="info"
-          title="Cursor 接入已移到「客户端接入」"
-          hint="在那里选原生直通，或让 Cursor 用其他通道的模型。下面的 CRSR / Sand 补丁仍可查看和卸载。"
-          action={
-            <button
-              type="button"
-              className="btn btn-sm btn-primary"
-              onClick={() => onGo(go("connect", { client: "cursor" }))}
-            >
-              去接入 ›
-            </button>
-          }
-        />
-      </div>
+      {/* 换模型不归这一页管：一句话指路，不画成横幅。 */}
+      <p className="cx-lead">
+        <span>想让 Cursor 用其他通道的模型，到「接入 · Cursor IDE」</span>
+        <button
+          type="button"
+          className="btn btn-sm btn-quiet"
+          onClick={() => onGo(go("connect", { client: "cursor" }))}
+        >
+          去接入
+        </button>
+      </p>
 
       <ErrorNote error={error} onRetry={() => void reload()} />
 
@@ -125,29 +124,44 @@ export function CursorPanelPage({ route, onGo }: { route: Route; onGo: (r: Route
         <div className="skeleton" style={{ height: 160 }} />
       ) : (
         <>
-          <div className="opts">
+          <div className="opts cx-modes">
             {MODES.map((m) => {
               const active = mode === m.id;
               const onDisk = installed === m.id;
               return (
-                <Opt key={m.id} icon={m.icon} title={m.label} desc={m.desc} tone={active ? "on" : undefined}>
-                  <div className="row" style={{ gap: 8, alignItems: "center" }}>
-                    {onDisk ? <span className="disk-active-pill">● 当前磁盘已生效</span> : null}
-                    <button
-                      type="button"
-                      className={active ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                      aria-pressed={active}
-                      onClick={() => onGo(go("panel", { mode: m.id }))}
-                    >
-                      {active ? "查看中" : "查看"}
-                    </button>
-                  </div>
+                <Opt
+                  key={m.id}
+                  icon={m.icon}
+                  title={
+                    <>
+                      {m.label}
+                      {onDisk ? (
+                        <span className="cx-ondisk">
+                          <i aria-hidden />
+                          当前生效
+                        </span>
+                      ) : null}
+                    </>
+                  }
+                  desc={m.desc}
+                  tone={active ? "on" : undefined}
+                >
+                  {/* 正在看的那一档不再给一枚墨色主键：主键留给这一页真正要做的事（安装）。 */}
+                  <button
+                    type="button"
+                    className={active ? "btn btn-sm btn-quiet" : "btn btn-sm"}
+                    aria-pressed={active}
+                    disabled={active}
+                    onClick={() => onGo(go("panel", { mode: m.id }))}
+                  >
+                    {active ? "查看中" : "查看"}
+                  </button>
                 </Opt>
               );
             })}
           </div>
 
-          <div style={{ marginTop: 20 }}>
+          <div style={{ marginTop: 24 }}>
             {mode === "native" ? (
               <NativeView installed={installed} onGo={onGo} />
             ) : mode === "crsr" ? (

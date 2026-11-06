@@ -10,6 +10,8 @@ import {
   legacyEndpoint,
   pinnedTarget,
   probeVerdict,
+  remoteOutcomeText,
+  remoteWarning,
   ROUTE_LABEL,
   ROUTES,
   SERVER_MARKER_NEED,
@@ -18,7 +20,7 @@ import {
   tunnelLabel,
   unwrapStatus,
 } from "./RemoteHosts";
-import type { MarkerCounts, ProbeReport, RemoteHostView, RemoteStatus, TunnelStatus } from "../../ipc/types";
+import type { MarkerCounts, ProbeReport, RemoteHostView, RemoteOutcome, RemoteStatus, TunnelStatus } from "../../ipc/types";
 
 const ZERO: MarkerCounts = {
   clientType: 0,
@@ -228,5 +230,29 @@ describe("ROUTES", () => {
   it("defaults new hosts to a high remote port that avoids common proxy ports", () => {
     expect(DEFAULT_REMOTE_PORT).toBeGreaterThan(10000);
     expect([7890, 7897, 8080, 1080, 8788]).not.toContain(DEFAULT_REMOTE_PORT);
+  });
+});
+
+describe("remote run copy", () => {
+  const outcome = (over: Partial<RemoteOutcome> = {}): RemoteOutcome =>
+    ({
+      host: "box",
+      operation: "install",
+      wrote: true,
+      filesWritten: 7,
+      serverRestarted: true,
+      ...over,
+    }) as RemoteOutcome;
+
+  it("warns that the remote cursor-server restarts before install and uninstall", () => {
+    expect(remoteWarning("install")).toContain("cursor-server");
+    expect(remoteWarning("install")).toContain("自动备份");
+    expect(remoteWarning("uninstall")).toContain("cursor-server");
+  });
+
+  it("tells the user how to pick the patch up on the remote", () => {
+    expect(remoteOutcomeText(outcome())).toContain("7 个文件");
+    expect(remoteOutcomeText(outcome())).toContain("Reload Window");
+    expect(remoteOutcomeText(outcome({ wrote: false }))).toContain("没有被改动");
   });
 });

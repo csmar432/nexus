@@ -10,18 +10,45 @@ export interface SwitchPoolEntry {
 }
 
 /**
- * 池子的排序。目前只有一档：**切号时间倒序** —— 最近切过的在最前，从没切过的垫底。
- * 正在用的那个号永远置顶：它就是最近一次切过去的，与倒序同向，不算破例。
- * 工具条上那个下拉此刻是在「说」顺序而不是「选」顺序；加第二档时让
- * `buildSwitchPool` 吃下这个参数，控件就成真了。
+ * 一次切号会怎么走，和后端的判据一一对应：
+ * - `hot`：Cursor 在跑、不重置机器码 → 热切，不退出 Cursor，十秒内换成新号；
+ * - `reset`：勾了「切号时重置机器码」→ 退出 Cursor、换机器码、再启动；
+ * - `launch`：Cursor 没在跑 → 写好登录态后把它启动起来。
+ *
+ * 界面上的键名、确认框正文都从这里取，三处说法不会各说各的。
  */
-export type SwitchSort = "switched";
+export type SwitchKind = "hot" | "reset" | "launch";
 
-export const SWITCH_SORT_LABEL: Record<SwitchSort, string> = {
-  switched: "切号时间",
+export function switchKind(cursorRunning: boolean, resetMachine: boolean): SwitchKind {
+  if (resetMachine) return "reset";
+  return cursorRunning ? "hot" : "launch";
+}
+
+export const SWITCH_ACTION_LABEL: Record<SwitchKind, string> = {
+  hot: "热切上号",
+  reset: "重启并换号",
+  launch: "切换并启动",
 };
 
-export const DEFAULT_SWITCH_SORT: SwitchSort = "switched";
+/**
+ * 热切的二次确认窗口：第一下把键变成「确认热切？」，这么久没再点就复原。
+ * 热切不弹框（弹框会把「十秒换号」拖成一次对话），但也不能一碰就换掉 IDE 里正在用的号。
+ */
+export const HOT_SWITCH_ARM_MS = 3000;
+
+/** 确认框正文：一句话说清这次切号对 Cursor 做什么。 */
+export function switchConsequence(kind: SwitchKind, cursorRunning: boolean): string {
+  switch (kind) {
+    case "hot":
+      return "Cursor 不会重启，十秒内换成这个号。";
+    case "reset":
+      return cursorRunning
+        ? "会退出 Cursor、重置机器码，再重新启动。未保存的改动请先保存。"
+        : "会重置机器码，然后启动 Cursor。";
+    default:
+      return "Cursor 没在运行，写好登录态后会自动启动它。";
+  }
+}
 
 /**
  * 能不能加进切号池 / 一键切进 Cursor：有 refresh，**或**手上的 access JWT 还活着。
@@ -103,7 +130,7 @@ export function listAvailableSwitchAccounts(
 }
 
 /**
- * 「切号时间倒序」那一档（目前唯一的一档，见 `SwitchSort`）：
+ * 切号时间倒序（池子只有这一种顺序，所以页面上不摆「排序」下拉）：
  * 当前登录置顶，可切的号按最近切换倒序，从没切过的按邮箱兜住，顺序不乱跳。
  */
 function compareSwitchPoolEntries(

@@ -1,0 +1,373 @@
+/* ============================================================
+   Cursor 专属：切号（#switcher）与计费补丁（#panel：原生 / CRSR / Sand + 远程主机）
+   ------------------------------------------------------------
+   全局 styles.css 把身份看板、状态卡、锚点表、选项列表、远程主机都画成「卡」：外框、底色、
+   卡里再套小卡。这里挂到 .cx 下改画成发丝线：分区只靠一道 var(--line-soft)，颜色只留给
+   状态点和进度条。页面 CSS 比全局先加载，所以每条都带 .cx 前缀，特异度高一档。
+   弹窗挂在 body 上、不在 .cx 里，用自己的 cx- 类名。
+   ============================================================ */
+
+/* 结束后的一句结论（写了几个文件、要不要手动重启），和步骤之间隔一道发丝线。 */
+.cx-run-sum {
+  margin: 12px 0 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--color-muted);
+}
+
+/* ── 备份清单（弹窗里）：一行一份，发丝线分隔，不再套一张卡 ─────────────── */
+.cx-bk {
+  display: flex;
+  flex-direction: column;
+}
+.cx-bk-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+}
+.cx-bk-row + .cx-bk-row {
+  border-top: 1px solid var(--line-soft);
+}
+.cx-bk-main {
+  flex: 1;
+  min-width: 0;
+}
+.cx-bk-title {
+  overflow: hidden;
+  font-size: 13px;
+  color: var(--color-ink);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cx-bk-meta {
+  margin-top: 1px;
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+/* ── 切号页：当前身份 ──────────────────────────────────────────────────────
+   原来是一张带边框的灰底卡，左边一个空方框（图标集里没有 cursor 这枚图标）、用量是一枚胶囊。
+   现在是一行身份 + 一行事实，和下面的账号列表左对齐，中间一道发丝线。 */
+.cx .cx-id {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 0 16px;
+  margin-bottom: 16px;
+  border-bottom: 1px solid var(--line-soft);
+}
+.cx .cx-id-main {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.cx .cx-id-cap {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--color-muted);
+}
+.cx .cx-id-line {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  min-width: 0;
+}
+.cx .cx-id-email {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.cx .cx-id-email.is-none {
+  font-family: inherit;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+.cx .cx-id-kv {
+  font-size: 11.5px;
+  color: var(--color-faint);
+  white-space: nowrap;
+}
+.cx .cx-id-kv > .mono {
+  color: var(--color-ink-2);
+}
+.cx .cx-id-side {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 16px;
+}
+
+/* 运行状态：一颗点 + 一个词，只有点带颜色。 */
+.cx .cx-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-muted);
+}
+.cx .cx-live > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--dot-off);
+}
+.cx .cx-live.is-on > i {
+  background: var(--ok);
+}
+
+/* 设置一行：标题 + 副行在左，开关在右。 */
+.cx .cx-set {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.cx .cx-set-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.cx .cx-set-title {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--color-ink);
+}
+.cx .cx-set-sub {
+  font-size: 11px;
+  color: var(--color-faint);
+}
+
+/* 按不动的切号键：气泡挂在外面这层上（全局规则在 :disabled 上藏掉气泡），好说清「为什么」。 */
+.cx .cx-tipwrap {
+  display: inline-flex;
+}
+
+/* ── 计费补丁页 ──────────────────────────────────────────────────────────── */
+/* 页头下面那一句指路：不是状态，所以不画成横幅。 */
+.cx .cx-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -8px 0 16px;
+  font-size: 12.5px;
+  color: var(--color-muted);
+}
+
+.cx .cx-ondisk {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--color-muted);
+}
+.cx .cx-ondisk > i {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+.cx .cx-modes .opt-title {
+  font-weight: 500;
+}
+.cx .cx-modes .opt.is-on .opt-title {
+  font-weight: 600;
+}
+
+/* ── 选项列表：去外框，只留行间发丝线；图标不再坐进小方框 ─────────────────── */
+.cx .opts:not(.is-flush) {
+  overflow: visible;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cx .opts .opt {
+  grid-template-columns: 18px minmax(0, 1fr) auto;
+  min-height: 48px;
+  padding: 10px 0;
+}
+.cx .opts .opt + .opt {
+  border-top-color: var(--line-soft);
+}
+.cx .opts .opt:hover {
+  background: transparent;
+}
+.cx .opt .opt-ico,
+.cx .opt.is-on .opt-ico,
+.cx .opt.is-warn .opt-ico,
+.cx .opt.is-bad .opt-ico {
+  width: 18px;
+  height: 18px;
+  background: transparent;
+  box-shadow: none;
+}
+
+/* 关键提示：一行淡色字，不只藏在悬停气泡里。 */
+.cx .cx-note {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--color-faint);
+}
+.cx .cx-note.is-warn {
+  color: var(--warn);
+}
+
+/* ── 状态卡（CRSR / Sand）：不套框，下面一道发丝线 ─────────────────────────── */
+.cx .sandcard {
+  gap: 10px;
+  padding: 0 0 16px;
+  border: 0;
+  border-bottom: 1px solid var(--line-soft);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cx .sandcard.is-live {
+  border-color: var(--line-soft);
+  background: transparent;
+}
+.cx .sandcard .sand-dot {
+  width: 6px;
+  height: 6px;
+  box-shadow: none;
+}
+.cx .cx-blurb {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--color-faint);
+}
+
+/* 一行键值：「当前号」那一格原来是卡里套一张圆角清单。 */
+.cx .cx-kv-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 44px;
+  border-bottom: 1px solid var(--line-soft);
+  font-size: 12.5px;
+}
+.cx .cx-kv-k {
+  flex: none;
+  width: 56px;
+  color: var(--color-muted);
+}
+.cx .cx-kv-v {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-ink-2);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cx .cx-kv-v.is-off {
+  color: var(--color-faint);
+}
+
+/* 底部动作条：左边是「完成后重启」这类开关，右边是键。 */
+.cx .cx-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+}
+.cx .cx-inline-set {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: auto;
+  font-size: 12px;
+  color: var(--color-muted);
+}
+
+/* ── 锚点表：去外框与竖线，只留极淡横线，悬停一层雾 ───────────────────────── */
+.cx .patches {
+  overflow: visible;
+  margin: 0 -8px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.cx .patch {
+  padding: 8px;
+}
+.cx .patch + .patch {
+  border-top-color: var(--line-soft);
+}
+.cx .patch:hover {
+  background: var(--ti-wash);
+}
+/* 齐没齐：只给图标本身上色，不再每行一枚带底的小圆章。 */
+.cx .patch-s.is-ok,
+.cx .patch-s.is-will,
+.cx .patch-s.is-bad {
+  background: transparent;
+  box-shadow: none;
+}
+
+/* ── 远程主机：一台一行，发丝线分隔，不再卡里套卡 ───────────────────────── */
+.cx .cx-hosts {
+  border-top: 1px solid var(--line-soft);
+}
+.cx .cx-host {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--line-soft);
+}
+.cx .cx-host-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.cx .cx-host-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--color-ink);
+}
+.cx .cx-facts {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--color-muted);
+  white-space: nowrap;
+}
+.cx .cx-facts > span + span::before {
+  content: "·";
+  margin-right: 8px;
+  color: var(--line-strong);
+}
+.cx .cx-fact > i {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 6px;
+  border-radius: 999px;
+  background: var(--dot-off);
+  vertical-align: 1px;
+}
+.cx .cx-fact.is-ok > i {
+  background: var(--ok);
+}
+.cx .cx-fact.is-warn > i {
+  background: var(--warn);
+}
+.cx .cx-fact.is-bad > i {
+  background: var(--bad);
+}
+.cx .cx-host .sandcard-meta {
+  margin-top: 8px;
+}

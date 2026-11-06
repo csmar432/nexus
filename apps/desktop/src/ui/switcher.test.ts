@@ -5,7 +5,11 @@ import {
   buildUnifiedSwitchList,
   canAddToSwitchPool,
   canMintApiKey,
+  HOT_SWITCH_ARM_MS,
   listAvailableSwitchAccounts,
+  SWITCH_ACTION_LABEL,
+  switchConsequence,
+  switchKind,
   switchNeedsWebConversion,
 } from "./switcher";
 
@@ -219,3 +223,38 @@ describe("buildUnifiedSwitchList", () => {
   });
 });
 
+describe("switchKind", () => {
+  it("hot-switches only when Cursor is running and machine ids stay", () => {
+    expect(switchKind(true, false)).toBe("hot");
+    // 勾了重置机器码，不管 Cursor 在不在跑都要走冷切。
+    expect(switchKind(true, true)).toBe("reset");
+    expect(switchKind(false, true)).toBe("reset");
+    // Cursor 没在跑就谈不上热切：写盘后把它启动起来。
+    expect(switchKind(false, false)).toBe("launch");
+  });
+
+  it("names the button after what will actually happen", () => {
+    expect(SWITCH_ACTION_LABEL.hot).toBe("热切上号");
+    expect(SWITCH_ACTION_LABEL.reset).toContain("重启");
+    expect(SWITCH_ACTION_LABEL.launch).toContain("启动");
+  });
+});
+
+describe("switchConsequence", () => {
+  it("tells whether Cursor restarts, in one sentence", () => {
+    expect(switchConsequence("hot", true)).toContain("不会重启");
+    expect(switchConsequence("reset", true)).toContain("退出 Cursor");
+    expect(switchConsequence("reset", false)).not.toContain("退出");
+    expect(switchConsequence("launch", false)).toContain("启动");
+    for (const text of [switchConsequence("hot", true), switchConsequence("reset", true), switchConsequence("launch", false)]) {
+      // 文案规范：不用半角括号夹注释。
+      expect(text).not.toMatch(/[()]/);
+    }
+  });
+});
+
+describe("HOT_SWITCH_ARM_MS", () => {
+  it("keeps the hot-switch confirm window at 3 seconds", () => {
+    expect(HOT_SWITCH_ARM_MS).toBe(3000);
+  });
+});

@@ -22,8 +22,10 @@ import type {
   SandProgress,
   TunnelStatus,
 } from "../../ipc/types";
-import { Banner, Empty, ErrorNote, Icon, Modal, Opt, Spinner, Tag } from "../../ui/primitives";
-import { STEP_LABEL } from "../SandPage";
+import { Banner, Empty, ErrorNote, Icon, Modal, Opt, Spinner } from "../../ui/primitives";
+import { confirm } from "../../ui/confirm";
+import { toast } from "../../ui/toast";
+import { PATCH_OP_VERB, PatchProgressModal, patchRunTitle, type PatchOp, type PatchRun } from "../SandPage";
 
 /** 新主机默认的远程端口；与 Rust `DEFAULT_REMOTE_PORT` 一致。 */
 export const DEFAULT_REMOTE_PORT = 41777;
@@ -163,6 +165,25 @@ export function probeVerdict(r: ProbeReport): { tone: "ok" | "bad"; title: strin
   }
 }
 
+/** 远程装 / 卸成功后留在进度框里的结论。`wrote` 决定能不能说「远程没有被改动」。 */
+export function remoteOutcomeText(o: RemoteOutcome): string {
+  const verb = o.operation === "install" ? "安装" : "卸载";
+  if (!o.wrote) return `无需${verb}，已经是目标状态，远程没有被改动。`;
+  return (
+    `改动了 ${o.filesWritten} 个文件。` +
+    (o.serverRestarted ? "远程 cursor-server 已重启。" : "没能重启远程 server，可能本来就没在跑。") +
+    "回到 Cursor 对这台远程执行 Reload Window 即生效。" +
+    (o.operation === "install" ? "原始文件已在远程备份。" : "")
+  );
+}
+
+/** 远程动手前那句确认正文：会重启那边的 cursor-server。 */
+export function remoteWarning(op: "install" | "uninstall"): string {
+  return op === "install"
+    ? "会重启远程的 cursor-server，改动前自动备份。那边未保存的工作请先保存。"
+    : "会重启远程的 cursor-server，按备份写回原版文件。那边未保存的工作请先保存。";
+}
+
 /** 隧道那一格怎么写。`farEndUp` = 本机那头（代理）有人听。 */
 export function tunnelLabel(
   tunnel: TunnelStatus,
@@ -184,11 +205,12 @@ export function tunnelLabel(
 
 export function RemoteHosts() {
   const [overview, setOverview] = useState<RemoteOverview | null>(null);
+  /** 读不到列表这种区块级错误；操作的结果走 toast 和进度框。 */
   const [error, setError] = useState<unknown>(null);
   const [loading, setLoading] = useState(false);
   const [busyHost, setBusyHost] = useState<string | null>(null);
   const [progress, setProgress] = useState<SandProgress[]>([]);
-  const [outcome, setOutcome] = useState<RemoteOutcome | null>(null);
+  const [task, setTask] = useState<(PatchRun & { host: string }) | null>(null);
   const [adding, setAdding] = useState(false);
   /** 每台主机最近一次探针结果。探一次要几秒，所以留在界面上直到下一次。 */
   const [probes, setProbes] = useState<Record<string, ProbeReport>>({});
@@ -236,24 +258,40 @@ export function RemoteHosts() {
     return () => window.clearInterval(id);
   }, [overview?.hosts.length]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function run(host: string, action: () => Promise<RemoteOutcome>) {
+  /** 跑一次远程装 / 卸。进度框开着直到用户关；结论留在框里，结束时再补一条 toast。 */
+  async function run(host: string, op: PatchOp, action: () => Promise<RemoteOutcome>) {
     setBusyHost(host);
-    setError(null);
-    setOutcome(null);
     setProgress([]);
+    setTask({ host, op, phase: "running" });
     try {
       const o = await action();
-      setOutcome(o);
+      setTask({ host, op, phase: "ok", summary: remoteOutcomeText(o) });
+      toast.ok(o.wrote ? `${host}：${PATCH_OP_VERB[op]}完成` : `${host}：已是目标状态，没有改动`);
       await reload();
     } catch (e) {
-      setError(e);
+      setTask({ host, op, phase: "failed", error: e });
+      toast.error(`${host}：${PATCH_OP_VERB[op]}失败`, { detail: e });
     } finally {
       setBusyHost(null);
     }
   }
 
+  /** 会重启远程 cursor-server 的动作先确认一次（危险操作：焦点默认落在「取消」）。 */
+  async function guarded(view: RemoteHostView, op: "install" | "reinstall" | "uninstall") {
+    const name = view.host.label || view.host.host;
+    const ok = await confirm(remoteWarning(op === "uninstall" ? "uninstall" : "install"), {
+      title: op === "uninstall" ? `卸载 ${name} 上的补丁？` : `${PATCH_OP_VERB[op]}到 ${name}？`,
+      okLabel: PATCH_OP_VERB[op],
+      danger: true,
+    });
+    if (!ok) return;
+    const host = view.host.host;
+    await run(host, op, () =>
+      op === "uninstall" ? sandRemote.uninstall(host) : sandRemote.install(host, view.host.route),
+    );
+  }
+
   async function toggleTunnel(host: string, on: boolean) {
-    setError(null);
     try {
       const t = on ? await sandRemote.tunnelStart(host) : await sandRemote.tunnelStop(host);
       setOverview((prev) =>
@@ -261,30 +299,36 @@ export function RemoteHosts() {
           ? { ...prev, hosts: prev.hosts.map((h) => (h.host.host === host ? { ...h, tunnel: t } : h)) }
           : prev,
       );
+      toast.ok(on ? "隧道已开启" : "隧道已关闭");
     } catch (e) {
-      setError(e);
+      toast.error(on ? "开启隧道失败" : "关闭隧道失败", { detail: e });
     }
   }
 
-  async function remove(host: string) {
-    setError(null);
+  async function remove(view: RemoteHostView) {
+    const name = view.host.label || view.host.host;
+    const ok = await confirm(
+      "会关闭这台主机的隧道，并撤掉写进远程 Cursor 设置里的代理；远程上已装的补丁不会卸载。",
+      { title: `移除 ${name}？`, okLabel: "移除主机", danger: true },
+    );
+    if (!ok) return;
     try {
-      await sandRemote.removeHost(host);
+      await sandRemote.removeHost(view.host.host);
+      toast.ok(`已移除 ${name}`);
       await reload();
     } catch (e) {
-      setError(e);
+      toast.error(`移除 ${name} 失败`, { detail: e });
     }
   }
 
   /** 从远程实地验一次。失败也是结果，留在卡片上给人读。 */
   async function probe(host: string) {
     setProbing(host);
-    setError(null);
     try {
       const r = await sandRemote.probe(host);
       setProbes((prev) => ({ ...prev, [host]: r }));
     } catch (e) {
-      setError(e);
+      toast.error("没能验证这条链路", { detail: e });
     } finally {
       setProbing(null);
     }
@@ -295,13 +339,13 @@ export function RemoteHosts() {
    * 「代理没开」「有个全局代理」而失败——那时候列表保持原样，错误照实报。
    */
   async function saveHost(host: RemoteHost) {
-    setError(null);
     try {
       await sandRemote.updateHost(host);
       await reload();
+      toast.ok("已保存");
       return true;
     } catch (e) {
-      setError(e);
+      toast.error("没能保存这台主机的设置", { detail: e });
       return false;
     }
   }
@@ -311,10 +355,11 @@ export function RemoteHosts() {
       <div className="section-head">
         <h2>远程主机</h2>
         <div className="row">
-          <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} disabled={loading} title="刷新" aria-label="刷新">
+          <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} disabled={loading} aria-label="刷新">
             {loading ? <Spinner /> : <Icon name="refresh" size={13} />}
           </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => setAdding(true)}>
+          {/* 这一页的主键留给本机的「安装」；这里是次级动作。 */}
+          <button type="button" className="btn btn-sm" onClick={() => setAdding(true)}>
             <Icon name="plus" size={13} />
             添加主机
           </button>
@@ -323,14 +368,12 @@ export function RemoteHosts() {
 
       <ErrorNote error={error} onRetry={() => void reload()} />
 
-      {outcome ? <RemoteOutcomeBanner outcome={outcome} /> : null}
-
       {!overview ? (
         <div className="skeleton" style={{ height: 72 }} />
       ) : overview.hosts.length === 0 ? (
-        <Empty title="还没有远程主机">填 ssh 认的名字（config 里的别名或 user@host）。</Empty>
+        <Empty title="还没有远程主机">填 ssh 认的名字：config 里的别名，或 user@host。</Empty>
       ) : (
-        <div className="list">
+        <div className="cx-hosts">
           {overview.hosts.map((view) => (
             <HostCard
               key={view.host.host}
@@ -341,35 +384,29 @@ export function RemoteHosts() {
               probe={probes[view.host.host]}
               probing={probing === view.host.host}
               onProbe={() => void probe(view.host.host)}
-              onInstall={() =>
-                void run(view.host.host, () => sandRemote.install(view.host.host, view.host.route))
-              }
-              onUninstall={() => void run(view.host.host, () => sandRemote.uninstall(view.host.host))}
+              onInstall={(again) => void guarded(view, again ? "reinstall" : "install")}
+              onUninstall={() => void guarded(view, "uninstall")}
               onTunnel={(on) => void toggleTunnel(view.host.host, on)}
-              onRemove={() => void remove(view.host.host)}
+              onRemove={() => void remove(view)}
               onSave={saveHost}
             />
           ))}
         </div>
       )}
 
-      {busyHost || (progress.length > 0 && !outcome && error) ? (
-        <Modal
-          title={busyHost ? `正在处理 ${busyHost}` : "已中止"}
-          subtitle={busyHost ? "会重启远程的 cursor-server；那边未保存的工作请先保存。" : undefined}
-          onClose={busyHost ? () => {} : () => setProgress([])}
-          compact
-        >
-          <div className="steps">
-            {progress.map((s, i) => (
-              <div key={`${s.step}-${i}`} className="step">
-                <span className="step-dot">{i === progress.length - 1 && busyHost ? <Spinner /> : "✓"}</span>
-                <span>{STEP_LABEL[s.step]}</span>
-                <span className="faint tiny">{s.detail}</span>
-              </div>
-            ))}
-          </div>
-        </Modal>
+      {task ? (
+        <PatchProgressModal
+          title={`${task.host}：${patchRunTitle(task.op, task.phase)}`}
+          subtitle="会重启远程的 cursor-server；那边未保存的工作请先保存。"
+          steps={progress}
+          phase={task.phase}
+          error={task.error}
+          summary={task.summary}
+          onClose={() => {
+            setTask(null);
+            setProgress([]);
+          }}
+        />
       ) : null}
 
       {adding ? (
@@ -406,7 +443,8 @@ function HostCard({
   probe?: ProbeReport;
   probing: boolean;
   onProbe: () => void;
-  onInstall: () => void;
+  /** `again`：已经打过补丁，这次是重新安装。 */
+  onInstall: (again: boolean) => void;
   onUninstall: () => void;
   onTunnel: (on: boolean) => void;
   onRemove: () => void;
@@ -430,31 +468,38 @@ function HostCard({
   const drift = legacyEndpoint(s);
   const tunnelChip = tunnelLabel(view.tunnel, farEndUp);
 
+  // 一台主机一行：状态点 + 名字 + 一串中性小字。颜色只给行首那颗点和隧道那颗点，
+  // 原来每一格都是一枚彩色标签，一行四种颜色。
   return (
-    <div className="card" style={{ marginBottom: 10 }}>
-      <div className="row" style={{ gap: 10, alignItems: "center" }}>
+    <div className="cx-host">
+      <div className="cx-host-head">
         <span className={`sand-dot ${live ? "is-ok" : patched ? "is-warn" : "is-off"}`} />
-        <strong>{label}</strong>
+        <strong className="cx-host-name">{label}</strong>
         {view.host.label ? <span className="mono faint tiny">{view.host.host}</span> : null}
         <span className="grow" />
-        {st.err ? (
-          <Tag tone="bad">连不上</Tag>
-        ) : s ? (
-          <>
-            {s.selected ? (
-              <Tag tone={s.commitMatchesLocal ? "ok" : "warn"}>
-                {s.commitMatchesLocal ? "与本机同版本" : `server ${s.selected.version}`}
-              </Tag>
-            ) : (
-              <Tag tone="warn">没找到 server</Tag>
-            )}
-            <Tag tone={patched ? "ok" : s.markers.clientType + s.markers.inferenceStream > 0 ? "warn" : "default"}>
-              {patched ? "已打补丁" : tally && tally.have > 0 ? "补丁不完整" : "原版"}
-            </Tag>
-            {needsTunnel ? <Tag tone={blocker ? "bad" : tunnelChip.tone}>{tunnelChip.text}</Tag> : null}
-          </>
-        ) : null}
-        <button type="button" className="btn btn-sm btn-quiet" onClick={() => setOpen((v) => !v)}>
+        <span className="cx-facts">
+          {st.err ? (
+            <span className="cx-fact is-bad">
+              <i aria-hidden />
+              连不上
+            </span>
+          ) : s ? (
+            <>
+              <span className={`cx-fact${s.selected && s.commitMatchesLocal ? "" : " is-warn"}`}>
+                {s.selected && s.commitMatchesLocal ? null : <i aria-hidden />}
+                {s.selected ? (s.commitMatchesLocal ? "与本机同版本" : `server ${s.selected.version}`) : "没找到 server"}
+              </span>
+              <span>{patched ? "已打补丁" : tally && tally.have > 0 ? "补丁不完整" : "原版"}</span>
+              {needsTunnel ? (
+                <span className={`cx-fact is-${blocker ? "bad" : tunnelChip.tone}`}>
+                  <i aria-hidden />
+                  {tunnelChip.text}
+                </span>
+              ) : null}
+            </>
+          ) : null}
+        </span>
+        <button type="button" className="btn btn-sm btn-quiet" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
           {open ? "收起" : "详情"}
         </button>
       </div>
@@ -488,7 +533,7 @@ function HostCard({
             tone="bad"
             title={drift}
             action={
-              <button type="button" className="btn btn-sm" disabled={anyBusy || !s?.versionSupported} onClick={onInstall}>
+              <button type="button" className="btn btn-sm" disabled={anyBusy || !s?.versionSupported} onClick={() => onInstall(true)}>
                 重新安装
               </button>
             }
@@ -594,7 +639,7 @@ function HostCard({
           <RoutePicker host={view.host} overview={overview} disabled={anyBusy} onSave={onSave} />
 
           <div className="row" style={{ marginTop: 12, justifyContent: "space-between" }}>
-            <button type="button" className="btn btn-sm btn-quiet" disabled={anyBusy} onClick={onRemove}>
+            <button type="button" className="btn btn-sm btn-quiet btn-danger" disabled={anyBusy} onClick={onRemove}>
               移除主机
             </button>
             <div className="row">
@@ -605,10 +650,10 @@ function HostCard({
               ) : null}
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="btn btn-sm"
                 disabled={anyBusy || !s || !s.selected || !s.versionSupported}
                 title="会重启远程的 cursor-server，改动前自动备份"
-                onClick={onInstall}
+                onClick={() => onInstall(patched)}
               >
                 {busy ? <Spinner /> : <Icon name="sand" size={14} />}
                 {patched ? "重新安装（应用当前选项）" : "安装到远程"}
@@ -670,10 +715,12 @@ function RoutePicker({
       <div className="opts is-flush">
         {ROUTES.map((r) => (
           <Opt key={r.id} icon={r.icon} title={r.label} desc={r.desc} tone={host.route === r.id ? "on" : undefined}>
+            {/* 正在用的那条只是个状态，不再给一枚墨色主键。 */}
             <button
               type="button"
-              className={host.route === r.id ? "btn btn-sm btn-primary" : "btn btn-sm"}
-              disabled={disabled || saving}
+              className={host.route === r.id ? "btn btn-sm btn-quiet" : "btn btn-sm"}
+              aria-pressed={host.route === r.id}
+              disabled={disabled || saving || host.route === r.id}
               onClick={() => void pick(r.id)}
             >
               {saving && host.route !== r.id ? <Spinner /> : host.route === r.id ? "使用中" : "改用这条"}
@@ -734,30 +781,6 @@ function ProbeBanner({ report }: { report: ProbeReport }) {
   return <Banner tone={v.tone} title={v.title} hint={v.hint} />;
 }
 
-function RemoteOutcomeBanner({ outcome }: { outcome: RemoteOutcome }) {
-  const verb = outcome.operation === "install" ? "安装" : "卸载";
-  if (!outcome.wrote) {
-    return (
-      <div style={{ marginBottom: 12 }}>
-        <Banner tone="default" title={`${outcome.host}：无需${verb}，已经是目标状态，远程没有被改动。`} />
-      </div>
-    );
-  }
-  return (
-    <div style={{ marginBottom: 12 }}>
-      <Banner
-        tone="ok"
-        title={`${outcome.host}：${verb}完成，改动了 ${outcome.filesWritten} 个文件。`}
-        hint={
-          (outcome.serverRestarted ? "远程 cursor-server 已重启。" : "没能重启远程 server（可能本来就没在跑）。") +
-          " 回到 Cursor 对这台远程执行 Reload Window 即生效。" +
-          (outcome.operation === "install" ? " 原始文件已在远程备份。" : "")
-        }
-      />
-    </div>
-  );
-}
-
 function AddHostModal({ onClose, onAdded }: { onClose: () => void; onAdded: () => Promise<void> }) {
   const [host, setHost] = useState("");
   const [label, setLabel] = useState("");
@@ -788,7 +811,7 @@ function AddHostModal({ onClose, onAdded }: { onClose: () => void; onAdded: () =
   }
 
   return (
-    <Modal title="添加远程主机" onClose={probing ? () => {} : onClose} compact>
+    <Modal title="添加远程主机" onClose={onClose} closable={!probing} compact>
       <div className="form">
         <label className="field">
           <span>主机</span>
@@ -814,8 +837,9 @@ function AddHostModal({ onClose, onAdded }: { onClose: () => void; onAdded: () =
             <Opt key={r.id} icon={r.icon} title={r.label} desc={r.desc} tone={route === r.id ? "on" : undefined}>
               <button
                 type="button"
-                className={route === r.id ? "btn btn-sm btn-primary" : "btn btn-sm"}
-                disabled={probing}
+                className={route === r.id ? "btn btn-sm btn-quiet" : "btn btn-sm"}
+                aria-pressed={route === r.id}
+                disabled={probing || route === r.id}
                 onClick={() => setRoute(r.id)}
               >
                 {route === r.id ? "已选" : "选它"}

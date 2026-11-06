@@ -8,7 +8,7 @@
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useCallback, useEffect, useState } from "react";
-import { onSandProgress, sand } from "../ipc/api";
+import { errorText, isAppError, onSandProgress, sand } from "../ipc/api";
 import type {
   CursorDownload,
   CursorRelease,
@@ -23,6 +23,8 @@ import type {
 import { go, type Route } from "../shell/nav";
 import { Banner, Empty, ErrorNote, Icon, Modal, Opt, Spinner, Switch, Tag } from "../ui/primitives";
 import { confirm } from "../ui/confirm";
+import { Select } from "../ui/Select";
+import { toast } from "../ui/toast";
 import { timeAgo } from "../ui/format";
 import { RemoteHosts } from "./sand/RemoteHosts";
 
@@ -48,6 +50,64 @@ export const STEP_LABEL: Record<SandProgress["step"], string> = {
   launch: "启动 Cursor",
   done: "完成",
 };
+
+/**
+ * 补丁的几种动作（CRSR、Sand、远程主机共用）。进度框标题、确认框、结束时的 toast 都按它取词，
+ * 三处说法一致：成功就是「安装完成」，不会因为进度框只认 busy 而写成「已中止」。
+ */
+export type PatchOp = "install" | "reinstall" | "rebuild" | "uninstall" | "restore";
+
+export const PATCH_OP_VERB: Record<PatchOp, string> = {
+  install: "安装",
+  reinstall: "重新安装",
+  rebuild: "卸载并重装",
+  uninstall: "卸载",
+  restore: "还原",
+};
+
+export type PatchPhase = "running" | "ok" | "failed";
+
+/** 一次动作的全过程：进行中 → 成功 / 失败。`summary` 是成功后留在进度框里的那句结论。 */
+export interface PatchRun {
+  op: PatchOp;
+  phase: PatchPhase;
+  error?: unknown;
+  summary?: string;
+}
+
+export function patchRunTitle(op: PatchOp, phase: PatchPhase): string {
+  const verb = PATCH_OP_VERB[op];
+  if (phase === "running") return `正在${verb}…`;
+  return phase === "ok" ? `${verb}完成` : `${verb}失败`;
+}
+
+/** 本机补丁动手前那句确认正文（CRSR / Sand 共用）：会对 Cursor 做什么、有没有退路。 */
+export function localPatchWarning(relaunch: boolean): string {
+  return relaunch
+    ? "会退出并重启 Cursor，改动前自动备份。"
+    : "会退出 Cursor，改动前自动备份；完成后不自动重启。";
+}
+
+/** 结束时那条 toast 的标题。`scope` 是「CRSR 补丁」「Sand 补丁」「devbox 」这种前缀。 */
+export function patchToastTitle(scope: string, op: PatchOp, wrote: boolean): string {
+  if (op === "restore") return wrote ? "已写回这份备份" : "文件已经是备份里的样子";
+  return wrote ? `${scope}${PATCH_OP_VERB[op]}完成` : `${scope}已是目标状态，没有改动`;
+}
+
+/** Sand 成功后的结论。`wrote` 决定能不能说「Cursor 没有被改动」。 */
+export function sandOutcomeText(o: SandOutcome): string {
+  if (!o.wrote) {
+    if (o.operation !== "install") return "文件已经是目标状态，Cursor 没有被改动。";
+    return o.cursorRelaunched
+      ? "文件已经是目标状态；已重启 Cursor，让它重新加载补丁。"
+      : "文件已经是目标状态。请完全退出 Cursor 再打开，否则它还在用内存里的旧补丁。";
+  }
+  return (
+    `改动了 ${o.filesWritten} 个文件。` +
+    (o.cursorRelaunched ? "Cursor 已重新启动。" : "请手动打开 Cursor。") +
+    (o.backupId ? "改动前的文件已备份。" : "")
+  );
+}
 
 /**
  * marker 行：显示名 + 一句人话 + 期望值。与 Rust `RuleId::name()/expected()` 对齐；
@@ -130,7 +190,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<SandProgress[]>([]);
-  const [outcome, setOutcome] = useState<SandOutcome | null>(null);
+  const [task, setTask] = useState<PatchRun | null>(null);
   const [showBackups, setShowBackups] = useState(false);
 
   // 默认值和 Rust `InstallOptions::default()` 一致。故意不跟着盘上状态初始化：老安装是
@@ -171,21 +231,34 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
     };
   }, []);
 
-  async function run(action: () => Promise<SandOutcome>) {
+  /** 跑一次装 / 卸 / 还原。进度框开着直到用户关；结论留在框里，结束时再补一条 toast。 */
+  async function run(op: PatchOp, action: () => Promise<SandOutcome>) {
     setBusy(true);
     setError(null);
-    setOutcome(null);
     setProgress([]);
+    setTask({ op, phase: "running" });
     try {
       const o = await action();
-      setOutcome(o);
       setStatus(o.status);
-      setBackups(await sand.backups());
+      setTask({ op, phase: "ok", summary: sandOutcomeText(o) });
+      toast.ok(patchToastTitle("Sand 补丁", op, o.wrote));
+      sand.backups().then(setBackups, setError);
     } catch (e) {
-      setError(e);
+      setTask({ op, phase: "failed", error: e });
+      toast.error(`Sand 补丁${PATCH_OP_VERB[op]}失败`, { detail: e });
     } finally {
       setBusy(false);
     }
+  }
+
+  /** 会退出 Cursor 的动作先确认一次（危险操作：焦点默认落在「取消」）。 */
+  async function guarded(op: PatchOp, action: () => Promise<SandOutcome>) {
+    const ok = await confirm(localPatchWarning(relaunch), {
+      title: `${PATCH_OP_VERB[op]} Sand 补丁？`,
+      okLabel: PATCH_OP_VERB[op],
+      danger: true,
+    });
+    if (ok) await run(op, action);
   }
 
   const canInstall = !!status && status.versionSupported && status.foreignMarkers === 0 && !busy;
@@ -212,6 +285,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
   const grokbotAuth: Exclude<GrokBotAuthMode, "off"> =
     grokbotChoice ?? (installedGrokbot === "off" ? "box_relay" : installedGrokbot);
   const grokbotDiffers = !!status && status.installed && grokbotAuth !== installedGrokbot;
+  const optionsDiffer = selfSummaryDiffers || grok45ViaCuaDiffers || grokbotDiffers;
   const grokbotPrereqMissing =
     (grokbotAuth === "box_relay" && !status?.grokbotRelayConfigured) ||
     (grokbotAuth === "direct" && !status?.grokbotDirectConfigured);
@@ -226,7 +300,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
 
   return (
     <div>
-      <div className={embedded ? "section-head" : "page-head"}>
+      <div className={embedded ? "section-head" : "page-head"} style={embedded ? { marginTop: 0 } : undefined}>
         {embedded ? <h2>Sand 通道</h2> : <h1>Sand 通道</h1>}
         <div className="row" style={{ flexWrap: "wrap", justifyContent: "flex-end" }}>
           {release?.downloads.map((download) => (
@@ -247,7 +321,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
               备份 {backups.length}
             </button>
           ) : null}
-          <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} disabled={busy} title="刷新" aria-label="刷新">
+          <button type="button" className="btn btn-sm btn-icon btn-soft" onClick={() => void reload()} disabled={busy} aria-label="刷新">
             <Icon name="refresh" size={13} />
           </button>
         </div>
@@ -255,10 +329,14 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
 
       <ErrorNote error={error} onRetry={() => void reload()} />
 
-      <div style={{ marginBottom: 12 }}>
+      <div style={{ marginBottom: 16 }}>
         <Banner
           tone="warn"
-          title="Sand 对 Cursor 0.65 的适配仍是实验性功能。"
+          title={
+            status
+              ? `Sand 对 Cursor ${status.supportedVersion} 的适配仍是实验性功能。`
+              : "Sand 的适配仍是实验性功能。"
+          }
           hint="锚点、写盘校验和回滚已覆盖，但当前 Agent 面板的完整端到端流程尚未复验；主力环境先不要启用，试用前保留页面显示的自动备份。"
         />
       </div>
@@ -313,8 +391,6 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
             </div>
           ) : null}
 
-          {outcome ? <OutcomeBanner outcome={outcome} /> : null}
-
           <div className="section-head">
             <h2>{status.complete ? "已安装的补丁" : "安装预演"}</h2>
             <span className="faint tiny">{MARKER_ROWS.length} 个锚点</span>
@@ -347,9 +423,8 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   desc="接近上限时后台压缩历史，长会话不卡死"
                   tone={selfSummaryDiffers ? "warn" : selfSummary ? "on" : undefined}
                 >
-                  {status.selfSummary !== null ? (
-                    <Tag tone={selfSummaryDiffers ? "warn" : status.selfSummary ? "ok" : "default"}>盘上：{status.selfSummary ? "开" : "关"}</Tag>
-                  ) : null}
+                  {/* 「盘上」是中性小字：差异由整行的琥珀图标和下面那句提示说，标签不再各自上色。 */}
+                  {status.selfSummary !== null ? <Tag>盘上：{status.selfSummary ? "开" : "关"}</Tag> : null}
                   <Switch checked={selfSummary} disabled={busy} onChange={setSelfSummary} label="上下文自动摘要" />
                 </Opt>
                 <Opt
@@ -357,20 +432,15 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   title="模式放行"
                   desc="哪些模式走这条通道；没放行的模式会直接报错"
                 >
-                  <select
-                    className="input"
-                    style={{ width: "auto" }}
-                    aria-label="模式放行"
+                  <Select<ModeGate>
+                    label="模式放行"
+                    size="sm"
+                    align="end"
                     value={modeGate}
                     disabled={busy}
-                    onChange={(e) => setModeGate(e.target.value as ModeGate)}
-                  >
-                    {(Object.keys(MODE_LABEL) as ModeGate[]).map((k) => (
-                      <option key={k} value={k}>
-                        {MODE_LABEL[k]}
-                      </option>
-                    ))}
-                  </select>
+                    options={(Object.keys(MODE_LABEL) as ModeGate[]).map((k) => ({ value: k, label: MODE_LABEL[k] }))}
+                    onChange={setModeGate}
+                  />
                 </Opt>
                 <Opt
                   icon="shield"
@@ -384,24 +454,17 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   tone={grokbotDiffers ? "warn" : "on"}
                 >
                   {status.installed ? (
-                    <Tag tone={grokbotDiffers ? "warn" : installedGrokbot !== "off" ? "ok" : "bad"}>
-                      盘上：{installedGrokbot === "off" ? "关（已废弃）" : GROKBOT_MODE_LABEL[installedGrokbot]}
-                    </Tag>
+                    <Tag>盘上：{installedGrokbot === "off" ? "关，已废弃" : GROKBOT_MODE_LABEL[installedGrokbot]}</Tag>
                   ) : null}
-                  <select
-                    className="input"
-                    style={{ width: "auto" }}
-                    aria-label="Grok Bot 鉴权"
+                  <Select<Exclude<GrokBotAuthMode, "off">>
+                    label="Grok Bot 鉴权"
+                    size="sm"
+                    align="end"
                     value={grokbotAuth}
                     disabled={busy}
-                    onChange={(e) => setGrokbotChoice(e.target.value as Exclude<GrokBotAuthMode, "off">)}
-                  >
-                    {GROKBOT_MODE_CHOICES.map((k) => (
-                      <option key={k} value={k}>
-                        {GROKBOT_MODE_LABEL[k]}
-                      </option>
-                    ))}
-                  </select>
+                    options={GROKBOT_MODE_CHOICES.map((k) => ({ value: k, label: GROKBOT_MODE_LABEL[k] }))}
+                    onChange={setGrokbotChoice}
+                  />
                 </Opt>
                 <Opt
                   icon="shield"
@@ -414,11 +477,7 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   }
                   tone={grok45ViaCuaDiffers ? "warn" : grok45ViaCua ? "on" : undefined}
                 >
-                  {status.grok45ViaCua !== null ? (
-                    <Tag tone={grok45ViaCuaDiffers ? "warn" : status.grok45ViaCua ? "ok" : "default"}>
-                      盘上：{status.grok45ViaCua ? "开" : "关"}
-                    </Tag>
-                  ) : null}
+                  {status.grok45ViaCua !== null ? <Tag>盘上：{status.grok45ViaCua ? "开" : "关"}</Tag> : null}
                   <Switch
                     checked={grok45ViaCua}
                     disabled={busy}
@@ -430,6 +489,14 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                   <Switch checked={relaunch} disabled={busy} onChange={setRelaunch} label="完成后重新启动 Cursor" />
                 </Opt>
               </div>
+              {/* 最容易踩的坑：开关拨了不等于写进去了。原来只藏在悬停气泡里。 */}
+              <p className={`cx-note${optionsDiffer ? " is-warn" : ""}`}>
+                {!status.installed
+                  ? "这些选项在安装时一起写进 Cursor。"
+                  : optionsDiffer
+                    ? "有选项和「盘上」不一致：要再点一次「重新安装」才会写进 Cursor。"
+                    : "「盘上」是 Cursor 里此刻生效的值；开关改了还要再安装一次才生效。"}
+              </p>
 
               {grokbotPrereqMissing ? (
                 <div style={{ marginTop: 12 }}>
@@ -446,53 +513,72 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
                 </div>
               ) : null}
 
-              <div className="row" style={{ marginTop: 16, justifyContent: "flex-end" }}>
-                {status.installed ? (
-                  <button
-                    type="button"
-                    className="btn btn-danger"
-                    disabled={busy}
-                    onClick={() => void run(() => sand.uninstall(relaunch))}
-                  >
-                    卸载，恢复原版
-                  </button>
-                ) : null}
-                {status.installed ? (
-                  <button
-                    type="button"
-                    className="btn btn-soft"
-                    disabled={!canInstall || dryRunBlocks}
-                    title="先卸再装，逼 Cursor 丢掉内存里的旧补丁。开关保持现在这样。"
-                    onClick={() =>
-                      void run(async () => {
-                        await sand.uninstall(false);
-                        return sand.install(optionsForInstall);
-                      })
-                    }
-                  >
-                    卸载并重装
-                  </button>
-                ) : null}
+            </>
+          ) : null}
+
+          {/* 版本不适配时选项和安装都收起来，但已经装着的补丁必须还能卸掉。 */}
+          {status.versionSupported || status.installed ? (
+            <div className="cx-acts">
+              {status.installed ? (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  disabled={busy}
+                  onClick={() => void guarded("uninstall", () => sand.uninstall(relaunch))}
+                >
+                  卸载，恢复原版
+                </button>
+              ) : null}
+              {status.versionSupported && status.installed ? (
+                <button
+                  type="button"
+                  className="btn"
+                  disabled={!canInstall || dryRunBlocks}
+                  title="先卸再装，逼 Cursor 丢掉内存里的旧补丁。开关保持现在这样。"
+                  onClick={() =>
+                    void guarded("rebuild", async () => {
+                      await sand.uninstall(false);
+                      return sand.install(optionsForInstall);
+                    })
+                  }
+                >
+                  卸载并重装
+                </button>
+              ) : null}
+              {status.versionSupported ? (
                 <button
                   type="button"
                   className="btn btn-primary"
                   disabled={!canInstall || dryRunBlocks}
                   title={dryRunBlocks ? "锚点不齐，装不上" : "会退出 Cursor，改动前自动备份"}
-                  onClick={() => void run(() => sand.install(optionsForInstall))}
+                  onClick={() =>
+                    void guarded(status.complete ? "reinstall" : "install", () => sand.install(optionsForInstall))
+                  }
                 >
                   {busy ? <Spinner /> : <Icon name="sand" size={14} />}
                   {status.complete ? "重新安装（应用当前选项）" : "安装 Sand 补丁"}
                 </button>
-              </div>
-            </>
+              ) : null}
+            </div>
           ) : null}
         </>
       )}
 
       <RemoteHosts />
 
-      {busy || (progress.length > 0 && !outcome && error) ? (
-        <ProgressModal steps={progress} busy={busy} onClose={() => setProgress([])} />
+      {task ? (
+        <PatchProgressModal
+          title={patchRunTitle(task.op, task.phase)}
+          subtitle="会退出 Cursor；未保存的工作请先保存。"
+          steps={progress}
+          phase={task.phase}
+          error={task.error}
+          summary={task.summary}
+          onClose={() => {
+            setTask(null);
+            setProgress([]);
+          }}
+        />
       ) : null}
 
       {showBackups ? (
@@ -503,24 +589,112 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
           onRestore={(id) =>
             void (async () => {
               const b = backups.find((x) => x.id === id);
-              const ok = await confirm(`把 ${b ? `「${b.operation}」` : "这次改动"}之前的原始文件写回。${relaunch ? "\n\n完成后会退出并重启 Cursor。" : ""}`, {
-                title: "还原原始文件？",
-                okLabel: relaunch ? "还原并重启" : "还原",
-                danger: true,
-              });
+              const ok = await confirm(
+                `把${b ? `「${b.operation}」` : "这次改动"}之前的原始文件写回。${localPatchWarning(relaunch)}`,
+                {
+                  title: "还原原始文件？",
+                  okLabel: relaunch ? "还原并重启" : "还原",
+                  danger: true,
+                },
+              );
               if (!ok) return;
               setShowBackups(false);
-              await run(() => sand.restoreBackup(id, relaunch));
+              await run("restore", () => sand.restoreBackup(id, relaunch));
             })()
           }
           onRemove={async (id) => {
-            if (!(await confirm("删除这份备份？", { okLabel: "删除", danger: true }))) return;
-            await sand.removeBackup(id);
-            setBackups(await sand.backups());
+            const ok = await confirm("删掉后就不能再用它还原。", {
+              title: "删除这份备份？",
+              okLabel: "删除",
+              danger: true,
+            });
+            if (!ok) return;
+            try {
+              await sand.removeBackup(id);
+              toast.ok("已删除备份");
+            } catch (e) {
+              toast.error("删除备份失败", { detail: e });
+            }
+            sand.backups().then(setBackups, setError);
           }}
         />
       ) : null}
     </div>
+  );
+}
+
+/**
+ * 装 / 卸 / 还原的进度框（CRSR、Sand、远程主机共用）。
+ *
+ * - 进行中关不掉：× 藏起来，Esc 和点遮罩不理会——关掉了后面的进度事件就没处显示，
+ *   用户会以为卡住了再点一次。
+ * - 失败时最后一步画 ✕：步骤是开始做时发出来的，最后一条正是断掉的那一步。
+ * - 结束后标题跟着结果走（「安装完成」/「安装失败」），结论留在框里，等用户自己关。
+ */
+export function PatchProgressModal({
+  title,
+  subtitle,
+  steps,
+  phase,
+  error,
+  summary,
+  onClose,
+}: {
+  title: string;
+  subtitle?: string;
+  steps: SandProgress[];
+  phase: PatchPhase;
+  error?: unknown;
+  summary?: string;
+  onClose: () => void;
+}) {
+  const running = phase === "running";
+  const failed = phase === "failed";
+  return (
+    <Modal
+      title={title}
+      subtitle={running ? subtitle : undefined}
+      onClose={onClose}
+      closable={!running}
+      compact
+      footer={
+        <button type="button" className="btn" disabled={running} onClick={onClose}>
+          {running ? "进行中…" : "关闭"}
+        </button>
+      }
+    >
+      <div className="steps">
+        {steps.map((s, i) => {
+          const last = i === steps.length - 1;
+          const broke = last && failed;
+          return (
+            <div key={`${s.step}-${i}`} className={`step${broke ? " is-failed" : ""}`}>
+              <span className="step-dot">{last && running ? <Spinner /> : broke ? "✕" : "✓"}</span>
+              <span>{STEP_LABEL[s.step]}</span>
+              {s.detail ? <span className="faint tiny">{s.detail}</span> : null}
+            </div>
+          );
+        })}
+        {running && steps.length === 0 ? (
+          <div className="step is-pending">
+            <span className="step-dot">
+              <Spinner />
+            </span>
+            <span>准备中…</span>
+          </div>
+        ) : null}
+      </div>
+      {failed && error != null ? (
+        <div style={{ marginTop: 14 }}>
+          <Banner
+            tone="bad"
+            title={isAppError(error) ? error.message : errorText(error)}
+            hint={isAppError(error) ? error.hint : undefined}
+          />
+        </div>
+      ) : null}
+      {phase === "ok" && summary ? <p className="cx-run-sum">{summary}</p> : null}
+    </Modal>
   );
 }
 
@@ -549,15 +723,14 @@ function tally(markers: MarkerCounts, wouldHit: MarkerCounts | null) {
 function StatusCard({ status }: { status: SandStatus }) {
   const t = tally(status.markers, status.dryRun?.wouldHit ?? null);
   const state = status.complete ? "Sand 通道已启用" : status.installed ? "安装不完整" : "Cursor 原版";
-  const tone = status.complete ? "ok" : status.installed ? "warn" : "default";
   const dot = status.complete ? "is-ok" : status.installed ? "is-warn" : "is-off";
 
+  // 状态只靠那颗点和进度条着色；原来标题旁还跟一枚同义的彩色标签，删掉。
   return (
-    <div className={`card sandcard ${status.complete ? "is-live" : ""}`}>
+    <div className={`sandcard${status.complete ? " is-live" : ""}`}>
       <div className="sandcard-head">
         <span className={`sand-dot ${dot}`} />
         <strong className="sandcard-state">{state}</strong>
-        <Tag tone={tone}>{status.complete ? "已启用" : status.installed ? "不完整" : "未安装"}</Tag>
         <span className="grow" />
         <span className="sandcard-n">
           <b>{t.have}</b>
@@ -572,11 +745,7 @@ function StatusCard({ status }: { status: SandStatus }) {
 
       <div className="sandcard-meta">
         <span className="mono">Cursor {status.cursorVersion ?? "未知"}</span>
-        {status.versionSupported ? (
-          <Tag tone="ok">已适配</Tag>
-        ) : (
-          <Tag tone="warn">适配 {status.supportedVersion}</Tag>
-        )}
+        <span>{status.versionSupported ? "已适配" : `补丁适配 ${status.supportedVersion}`}</span>
         {status.patchedFiles.length > 0 ? <span>已改 {status.patchedFiles.length} 个文件</span> : null}
         {status.dryRun && status.dryRun.filesToChange > 0 ? (
           <span>将改动 {status.dryRun.filesToChange} 个文件</span>
@@ -636,70 +805,6 @@ function MarkerTable({
         );
       })}
     </div>
-  );
-}
-
-/** 结果横幅。`wrote` 决定能不能说「Cursor 没有被改动」。 */
-function OutcomeBanner({ outcome }: { outcome: SandOutcome }) {
-  const verb =
-    outcome.operation === "install" ? "安装" : outcome.operation === "uninstall" ? "卸载" : "还原";
-  if (!outcome.wrote) {
-    return (
-      <div style={{ marginTop: 12 }}>
-        <Banner
-          tone="default"
-          title={`无需${verb}：文件已经是目标状态。`}
-          hint={
-            outcome.operation === "install"
-              ? outcome.cursorRelaunched
-                ? "已重启 Cursor，让它重新加载补丁。Agent 日志里的 modelId 仍会写 grok-4.5；成功时会出现 [nexus-sand] remap / resolved。"
-                : "请完全退出 Cursor（活动监视器里确认没了）再打开，否则它还在用内存里的旧 4884.js。"
-              : "Cursor 没有被改动。"
-          }
-        />
-      </div>
-    );
-  }
-  return (
-    <div style={{ marginTop: 12 }}>
-      <Banner
-        tone="ok"
-        title={`${verb}完成，改动了 ${outcome.filesWritten} 个文件。`}
-        hint={
-          (outcome.cursorRelaunched ? "Cursor 已重新启动。" : "请手动打开 Cursor。") +
-          (outcome.backupId ? ` 改动前的文件已备份（${outcome.backupId}）。` : "")
-        }
-      />
-    </div>
-  );
-}
-
-function ProgressModal({
-  steps,
-  busy,
-  onClose,
-}: {
-  steps: SandProgress[];
-  busy: boolean;
-  onClose: () => void;
-}) {
-  return (
-    <Modal
-      title={busy ? "正在处理" : "已中止"}
-      subtitle={busy ? "会退出 Cursor；未保存的工作请先保存。" : undefined}
-      onClose={busy ? () => {} : onClose}
-      compact
-    >
-      <div className="steps">
-        {steps.map((s, i) => (
-          <div key={`${s.step}-${i}`} className="step">
-            <span className="step-dot">{i === steps.length - 1 && busy ? <Spinner /> : "✓"}</span>
-            <span>{STEP_LABEL[s.step]}</span>
-            <span className="faint tiny">{s.detail}</span>
-          </div>
-        ))}
-      </div>
-    </Modal>
   );
 }
 

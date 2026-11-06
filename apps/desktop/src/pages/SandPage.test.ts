@@ -4,8 +4,20 @@
  * （docs/SAND.md §8：marker 与期望计数各处必须一致）。
  */
 import { describe, expect, it } from "vitest";
-import { cursorDownloadLabel, GROKBOT_MODE_CHOICES, GROKBOT_MODE_LABEL, MARKER_ROWS, STEP_LABEL } from "./SandPage";
-import type { CursorDownload, CursorRelease, MarkerCounts, SandStep } from "../ipc/types";
+import {
+  cursorDownloadLabel,
+  GROKBOT_MODE_CHOICES,
+  GROKBOT_MODE_LABEL,
+  localPatchWarning,
+  MARKER_ROWS,
+  PATCH_OP_VERB,
+  patchRunTitle,
+  patchToastTitle,
+  sandOutcomeText,
+  STEP_LABEL,
+  type PatchOp,
+} from "./SandPage";
+import type { CursorDownload, CursorRelease, MarkerCounts, SandOutcome, SandStatus, SandStep } from "../ipc/types";
 
 /** 显式列全 19 个字段：`MarkerCounts` 增删字段时这里编译不过，测试就跟着更新。 */
 const SAMPLE_COUNTS: MarkerCounts = {
@@ -156,5 +168,59 @@ describe("cursorDownloadLabel", () => {
     expect(cursorDownloadLabel(release, arm64Download)).toBe(
       "下载 Cursor 3.18.25 · ARM64",
     );
+  });
+});
+
+/**
+ * 进度框标题、确认框、toast 都从这几张表取词。护住两件事：结束后的标题跟着结果走
+ * （成功不能写成「已中止」），以及动手前那句确认说清会退出 Cursor、有备份。
+ */
+describe("patch run copy", () => {
+  const OPS = Object.keys(PATCH_OP_VERB) as PatchOp[];
+
+  it("titles every op by phase, and success never reads as aborted", () => {
+    for (const op of OPS) {
+      const verb = PATCH_OP_VERB[op];
+      expect(patchRunTitle(op, "running")).toBe(`正在${verb}…`);
+      expect(patchRunTitle(op, "ok")).toBe(`${verb}完成`);
+      expect(patchRunTitle(op, "failed")).toBe(`${verb}失败`);
+      expect(patchRunTitle(op, "ok")).not.toContain("中止");
+    }
+  });
+
+  it("warns that Cursor quits and a backup is taken, and says whether it comes back", () => {
+    expect(localPatchWarning(true)).toBe("会退出并重启 Cursor，改动前自动备份。");
+    expect(localPatchWarning(false)).toContain("不自动重启");
+    expect(localPatchWarning(false)).toContain("自动备份");
+  });
+
+  it("toasts a no-op run differently from a real write", () => {
+    expect(patchToastTitle("Sand 补丁", "install", true)).toBe("Sand 补丁安装完成");
+    expect(patchToastTitle("Sand 补丁", "install", false)).toContain("没有改动");
+    expect(patchToastTitle("Sand 补丁", "restore", true)).toContain("备份");
+  });
+});
+
+describe("sandOutcomeText", () => {
+  const outcome = (over: Partial<SandOutcome> = {}): SandOutcome => ({
+    operation: "install",
+    wrote: true,
+    filesWritten: 3,
+    backupId: "b1",
+    cursorRelaunched: true,
+    status: {} as SandStatus,
+    ...over,
+  });
+
+  it("counts the files and says whether Cursor came back", () => {
+    expect(sandOutcomeText(outcome())).toContain("3 个文件");
+    expect(sandOutcomeText(outcome())).toContain("已重新启动");
+    expect(sandOutcomeText(outcome({ cursorRelaunched: false }))).toContain("手动打开");
+  });
+
+  it("tells the user to fully quit Cursor when a no-op install did not relaunch it", () => {
+    // 文件没变、Cursor 也没重启：它内存里还是旧补丁，这句话不能省。
+    expect(sandOutcomeText(outcome({ wrote: false, cursorRelaunched: false }))).toContain("完全退出 Cursor");
+    expect(sandOutcomeText(outcome({ wrote: false, operation: "uninstall" }))).toContain("没有被改动");
   });
 });
