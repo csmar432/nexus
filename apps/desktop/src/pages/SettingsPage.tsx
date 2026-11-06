@@ -7,25 +7,35 @@
  * 五个页签按「常改 → 少改 → 只看」排：通用（外观、切号）、权限、高级（路径、备份）、
  * 日志、关于。页签在地址里（`#settings/advanced`），别的页能直达。
  *
- * 版式只有一种：左边一个坐在小方框里的图标、中间一个名字、右边控件（`.opt`）。
- * 图标替掉解释 —— 一行设置该靠名字和图标说清楚自己是什么，说不清是名字没起好，
- * 不是少了一段小字。留下的说明只有两类：动作的后果（「会重启 Cursor」），出错后的下一步。
+ * 版式只有一种：左边一枚图标、中间一个名字、右边控件（`.opt`），一节里的行只用发丝线隔开，
+ * 不再每节套一张卡（样式在 `settings/settings.css`）。图标替掉解释 —— 一行设置该靠名字和图标
+ * 说清楚自己是什么。留下的说明只有两类：动作的后果（「会重启 Cursor」），出错后的下一步。
+ *
+ * 每次改动的结果都走 toast：成功一句「已保存」，失败带原因。页顶的 ErrorNote 只留给「状态读不出来」
+ * 这种整页级的错 —— 一次保存失败不该在页顶挂一条常驻横幅。
  */
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { relaunch } from "@tauri-apps/plugin-process";
 import { check as checkUpdate, type Update } from "@tauri-apps/plugin-updater";
-import { useCallback, useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { app, switcher } from "../ipc/api";
 import type { ActivityEntry, AppStatus } from "../ipc/types";
 import { go, SETTINGS_TABS, type Route, type SettingsTab } from "../shell/nav";
+import { confirm } from "../ui/confirm";
 import { timeAgo } from "../ui/format";
 import { Mark } from "../ui/Mark";
-import { Banner, Empty, ErrorNote, Health, Icon, Modal, Opt, Spinner, Switch, Tag } from "../ui/primitives";
+import { Banner, Empty, ErrorNote, Health, Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
+import { shownEmail, useEmailMask } from "../ui/privacy";
+import { Segmented } from "../ui/Segmented";
+import { toast } from "../ui/toast";
 import { Appearance } from "./settings/Appearance";
 import { LocalBackups } from "./settings/LocalBackups";
-import { PermissionList, pendingItems, usePermissions } from "./settings/Permissions";
+import { leadDenied, PermissionList, pendingItems, usePermissions } from "./settings/Permissions";
+import "./settings/settings.css";
 
 type SettingsPatch = Parameters<typeof app.updateSettings>[0];
+/** 存一项设置；`ok` / `okDetail` 是成功那条 toast 的话，缺省「已保存」。 */
+type SaveFn = (patch: SettingsPatch, ok?: string, okDetail?: string) => Promise<boolean>;
 
 export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const tab: SettingsTab = route.tab ?? "general";
@@ -49,19 +59,19 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
     void reload();
   }, [reload]);
 
-  async function save(patch: SettingsPatch): Promise<boolean> {
+  const save: SaveFn = async (patch, ok = "已保存", okDetail) => {
     setBusy(true);
-    setError(null);
     try {
       setStatus(await app.updateSettings(patch));
+      toast.ok(ok, okDetail ? { detail: okDetail } : undefined);
       return true;
     } catch (err) {
-      setError(err);
+      toast.error("保存失败", { detail: err });
       return false;
     } finally {
       setBusy(false);
     }
-  }
+  };
 
   const goTab = (t: SettingsTab) => onGo(go("settings", { tab: t }));
 
@@ -88,7 +98,7 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
 
       {/* 只在真出事时说话，说的是后果和下一步，不是原因。 */}
       {!writable ? (
-        <div style={{ marginBottom: 12 }}>
+        <div className="set-banner">
           <Banner
             tone="warn"
             title={status.cursor.dbPresent ? "Cursor 的登录态格式与预期不符，切号已降级为只读" : "没找到 Cursor，切号已降级为只读"}
@@ -120,9 +130,9 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         ))}
       </div>
 
-      {tab === "general" ? <GeneralTab status={status} busy={busy} onSave={save} onError={setError} onReload={reload} /> : null}
+      {tab === "general" ? <GeneralTab status={status} busy={busy} onSave={save} onReload={reload} /> : null}
       {tab === "permissions" ? <PermissionsTab perms={perms} pendingCount={pending.length} /> : null}
-      {tab === "advanced" ? <AdvancedTab status={status} busy={busy} onSave={save} onError={setError} /> : null}
+      {tab === "advanced" ? <AdvancedTab status={status} busy={busy} onSave={save} /> : null}
       {tab === "log" ? <LogTab /> : null}
       {tab === "about" ? <AboutTab status={status} writable={writable} /> : null}
     </div>
@@ -147,28 +157,52 @@ function Sect({ icon, title, actions, sub, children }: { icon: string; title: st
 
 /* ── 通用 ───────────────────────────────────────────────────────────────── */
 
+/** 登录态备份保留份数的上下限，和输入框的 min / max 一致。 */
+export const KEEP_MIN = 1;
+export const KEEP_MAX = 200;
+
+/**
+ * 把输入框里的字收成一个合法份数。空的、不是数的回 null（当没改，退回原值）；小数四舍五入；
+ * 超出 1–200 夹回边界并标上 `clamped`，好让调用方说一句「按 200 份存的」—— 数字悄悄变了却不说，
+ * 用户会以为自己没输进去。
+ */
+export function clampKeep(raw: string): { value: number; clamped: boolean } | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const n = Number(text);
+  if (!Number.isFinite(n)) return null;
+  const rounded = Math.round(n);
+  const value = Math.min(KEEP_MAX, Math.max(KEEP_MIN, rounded));
+  return { value, clamped: value !== rounded };
+}
+
 function GeneralTab({
   status,
   busy,
   onSave,
-  onError,
   onReload,
 }: {
   status: AppStatus;
   busy: boolean;
-  onSave: (p: SettingsPatch) => Promise<boolean>;
-  onError: (e: unknown) => void;
+  onSave: SaveFn;
   onReload: () => Promise<void>;
 }) {
   const [restoring, setRestoring] = useState(false);
 
   async function restoreMachine() {
+    const ok = await confirm("会把 Cursor 的机器码写回第一次切号前的那份，也就是这台电脑原本的机器码。", {
+      title: "还原本机原始机器码？",
+      okLabel: "还原",
+      danger: true,
+    });
+    if (!ok) return;
     setRestoring(true);
     try {
-      await switcher.restoreMachine(false);
+      const ids = await switcher.restoreMachine(false);
+      toast.ok("已还原本机原始机器码", ids ? { detail: <span className="mono">{ids}</span> } : undefined);
       await onReload();
     } catch (err) {
-      onError(err);
+      toast.error("还原机器码失败", { detail: err });
     } finally {
       setRestoring(false);
     }
@@ -186,28 +220,16 @@ function GeneralTab({
 
       <Sect icon="switcher" title="切号">
         <div className="opts">
-          <Opt icon="cpu" title="切号时同步机器码" desc="会退出并重启 Cursor" tone={status.switchMachineIds ? "on" : undefined}>
+          <Opt icon="cpu" title="切号时重置机器码" desc="切号时会退出并重启 Cursor">
             <Switch
-              label="切号时同步机器码"
+              label="切号时重置机器码"
               checked={status.switchMachineIds}
               disabled={busy}
               onChange={(next) => void onSave({ switchMachineIds: next })}
             />
           </Opt>
-          <Opt icon="layers" title="登录态备份保留" desc="切号前自动留的份数">
-            <input
-              className="input num opt-num"
-              type="number"
-              min={1}
-              max={200}
-              aria-label="登录态备份保留份数"
-              defaultValue={status.backupKeep}
-              disabled={busy}
-              onBlur={(e) => {
-                const n = Number(e.target.value);
-                if (Number.isFinite(n) && n >= 1 && n !== status.backupKeep) void onSave({ backupKeep: n });
-              }}
-            />
+          <Opt icon="layers" title="登录态备份保留" desc={`切号前自动留的份数，${KEEP_MIN}–${KEEP_MAX}`}>
+            <KeepInput saved={status.backupKeep} busy={busy} onSave={onSave} />
           </Opt>
           <Opt icon="undo" title="本机原始机器码" desc="还原到第一次切号前的那份">
             <button type="button" className="btn btn-sm" disabled={busy || restoring} onClick={() => void restoreMachine()}>
@@ -220,9 +242,60 @@ function GeneralTab({
   );
 }
 
+/** 保留份数：失焦或回车才存，Esc 退回原值。 */
+function KeepInput({ saved, busy, onSave }: { saved: number; busy: boolean; onSave: SaveFn }) {
+  const [text, setText] = useState(String(saved));
+  useEffect(() => {
+    setText(String(saved));
+  }, [saved]);
+
+  async function commit() {
+    const next = clampKeep(text);
+    if (!next) {
+      setText(String(saved));
+      return;
+    }
+    setText(String(next.value));
+    const range = `份数限定 ${KEEP_MIN}–${KEEP_MAX}`;
+    if (next.value === saved) {
+      // 夹回来正好是原值：没东西可存，但数字变了得说一声为什么。
+      if (next.clamped) toast.info(`${range}，已改回 ${next.value} 份`);
+      return;
+    }
+    const ok = next.clamped
+      ? await onSave({ backupKeep: next.value }, `已保存为 ${next.value} 份`, range)
+      : await onSave({ backupKeep: next.value });
+    if (!ok) setText(String(saved));
+  }
+
+  return (
+    <input
+      className="input num opt-num mono"
+      type="number"
+      min={KEEP_MIN}
+      max={KEEP_MAX}
+      step={1}
+      aria-label="登录态备份保留份数"
+      value={text}
+      disabled={busy}
+      onChange={(e) => setText(e.target.value)}
+      onBlur={() => void commit()}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") e.currentTarget.blur();
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setText(String(saved));
+        }
+      }}
+    />
+  );
+}
+
 /* ── 权限 ───────────────────────────────────────────────────────────────── */
 
 function PermissionsTab({ perms, pendingCount }: { perms: ReturnType<typeof usePermissions>; pendingCount: number }) {
+  // 一屏只亮一枚主键：有被拒的项时，主键是那一行的「打开系统设置」，「一次申请」退成普通键。
+  const lead = leadDenied(perms.report);
   return (
     <Sect
       icon="shield"
@@ -231,16 +304,22 @@ function PermissionsTab({ perms, pendingCount }: { perms: ReturnType<typeof useP
         <>
           <button
             type="button"
-            className="btn btn-sm btn-icon btn-soft"
+            className="btn btn-sm btn-icon btn-soft tip-end"
+            data-tip="重新检测"
             aria-label="重新检测"
             disabled={perms.busy != null}
-            onClick={() => void perms.check()}
+            onClick={() => void perms.check(true)}
           >
             <Icon name="refresh" size={13} />
           </button>
           {/* 只剩一项时行内那个键就够了，标题栏不再重复一个。 */}
           {pendingCount > 1 ? (
-            <button type="button" className="btn btn-sm btn-primary" disabled={perms.busy != null} onClick={() => void perms.request()}>
+            <button
+              type="button"
+              className={lead ? "btn btn-sm" : "btn btn-sm btn-primary"}
+              disabled={perms.busy != null}
+              onClick={() => void perms.request()}
+            >
               {perms.busy === "all" ? "申请中…" : `一次申请 ${pendingCount} 项`}
             </button>
           ) : null}
@@ -251,6 +330,7 @@ function PermissionsTab({ perms, pendingCount }: { perms: ReturnType<typeof useP
         report={perms.report}
         busy={perms.busy}
         error={perms.error}
+        lead={lead}
         onRequest={(id) => void perms.request(id)}
         onOpenSettings={(id) => void perms.openSettings(id)}
       />
@@ -260,17 +340,7 @@ function PermissionsTab({ perms, pendingCount }: { perms: ReturnType<typeof useP
 
 /* ── 高级 ───────────────────────────────────────────────────────────────── */
 
-function AdvancedTab({
-  status,
-  busy,
-  onSave,
-  onError,
-}: {
-  status: AppStatus;
-  busy: boolean;
-  onSave: (p: SettingsPatch) => Promise<boolean>;
-  onError: (err: unknown) => void;
-}) {
+function AdvancedTab({ status, busy, onSave }: { status: AppStatus; busy: boolean; onSave: SaveFn }) {
   return (
     <>
       <Sect icon="folder" title="路径">
@@ -289,8 +359,7 @@ function AdvancedTab({
                 <Health tone="warn">{status.cursor.blockedReason ?? "未找到"}</Health>
               )
             }
-            onSave={(v) => onSave({ cursorUserDir: v })}
-            onError={onError}
+            onSave={(v, ok) => onSave({ cursorUserDir: v }, ok)}
           />
           {/* 安装目录和数据目录是两件事：前者放程序本体（启动 Cursor、Sand 补丁要它），
               后者放登录态（切号读写它）。Windows 上 Cursor 可以装在任意盘符，探测更容易
@@ -315,8 +384,7 @@ function AdvancedTab({
                 <Health tone="warn">未检测到</Health>
               )
             }
-            onSave={(v) => onSave({ cursorAppDir: v })}
-            onError={onError}
+            onSave={(v, ok) => onSave({ cursorAppDir: v }, ok)}
           />
         </div>
       </Sect>
@@ -328,7 +396,8 @@ function AdvancedTab({
 
 /**
  * 一条路径设置：标题一行，输入框铺在下面一整行。
- * 文件夹那两格带浏览 / 重新探测；保存立刻生效，不用重启客户端。
+ * 文件夹那两格带浏览 / 重新探测；保存立刻生效，不用重启客户端。保存的结果走 toast，
+ * 生效与否看右上角的状态点（已找到 / 未检测到），不再另挂一枚「已生效」标签。
  */
 function PathOpt({
   icon,
@@ -340,7 +409,6 @@ function PathOpt({
   folder,
   state,
   onSave,
-  onError,
 }: {
   icon: string;
   title: string;
@@ -350,23 +418,17 @@ function PathOpt({
   busy: boolean;
   folder?: boolean;
   state?: ReactNode;
-  onSave: (value: string) => Promise<boolean>;
-  onError?: (err: unknown) => void;
+  onSave: (value: string, ok?: string) => Promise<boolean>;
 }) {
   const [value, setValue] = useState(saved);
-  const [applied, setApplied] = useState(false);
   useEffect(() => {
     setValue(saved);
   }, [saved]);
   const dirty = value !== saved;
 
-  async function commit(next = value.trim()) {
+  async function commit(next = value.trim(), ok?: string) {
     if (busy) return false;
-    if (await onSave(next)) {
-      setApplied(true);
-      return true;
-    }
-    return false;
+    return onSave(next, ok);
   }
 
   async function browse() {
@@ -377,13 +439,16 @@ function PathOpt({
       setValue(dir);
       await commit(dir);
     } catch (err) {
-      onError?.(err);
+      toast.error("选择目录失败", { detail: err });
     }
   }
 
   function onKey(e: KeyboardEvent<HTMLInputElement>) {
     if (e.key === "Enter") void commit();
-    if (e.key === "Escape") setValue(saved);
+    if (e.key === "Escape") {
+      e.preventDefault();
+      setValue(saved);
+    }
   }
 
   return (
@@ -399,23 +464,28 @@ function PathOpt({
             value={value}
             placeholder={placeholder}
             spellCheck={false}
-            onChange={(e) => {
-              setValue(e.target.value);
-              setApplied(false);
-            }}
+            onChange={(e) => setValue(e.target.value)}
             onKeyDown={onKey}
           />
           {folder ? (
             <span className="opt-acts">
-              <button type="button" className="btn btn-sm btn-icon btn-soft" aria-label="浏览" disabled={busy} onClick={() => void browse()}>
+              <button
+                type="button"
+                className="btn btn-sm btn-icon btn-soft tip-end"
+                data-tip="浏览"
+                aria-label="浏览"
+                disabled={busy}
+                onClick={() => void browse()}
+              >
                 <Icon name="folder" size={13} />
               </button>
               <button
                 type="button"
-                className="btn btn-sm btn-icon btn-soft"
+                className="btn btn-sm btn-icon btn-soft tip-end"
+                data-tip="重新探测"
                 aria-label="重新探测"
                 disabled={busy}
-                onClick={() => void commit("")}
+                onClick={() => void commit("", "已改回自动探测")}
               >
                 <Icon name="refresh" size={13} />
               </button>
@@ -434,16 +504,64 @@ function PathOpt({
       }
     >
       {state}
-      {applied && !dirty ? <Tag tone="ok">已生效</Tag> : null}
     </Opt>
   );
 }
 
 /* ── 日志 ───────────────────────────────────────────────────────────────── */
 
+/** 日志的「范围」是后端的模块名，界面上换成人话；没登记的原样给，至少不吞信息。 */
+const SCOPE_LABEL: Record<string, string> = {
+  gateway: "网关",
+  switcher: "切号",
+  accounts: "账号",
+  sand: "Sand",
+  crsr: "CRSR",
+};
+
+export function scopeLabel(scope: string): string {
+  return SCOPE_LABEL[scope] ?? scope;
+}
+
+export type LogFilter = "all" | "warn";
+
+/** 「警告」这一档把出错的也算进去：比警告更该看的，没理由被筛掉。 */
+export function isAlert(e: ActivityEntry): boolean {
+  return e.level === "warn" || e.level === "error";
+}
+
+/**
+ * 按级别和搜索词筛。搜的是**界面上显示的那几列**（内容、范围的中文名和原名、账号）：
+ * 邮箱打着码时只搜打码后的样子，免得用搜索框试出藏起来的邮箱。
+ */
+export function filterLog(list: ActivityEntry[], filter: LogFilter, query: string, masked = false): ActivityEntry[] {
+  const q = query.trim().toLowerCase();
+  return list.filter((e) => {
+    if (filter === "warn" && !isAlert(e)) return false;
+    if (!q) return true;
+    return [e.message, e.scope, scopeLabel(e.scope), shownEmail(e.email, masked)].some((s) => s.toLowerCase().includes(q));
+  });
+}
+
+/** 相对时间。一分钟内写「刚刚」，不写「0 秒前」。 */
+export function relTime(iso: string, now = Date.now()): string {
+  const t = Date.parse(iso);
+  if (Number.isFinite(t) && now - t < 60_000) return "刚刚";
+  return timeAgo(iso, now);
+}
+
+/** 完整时刻，悬停看：「2026/11/3 14:05:09」。 */
+function fullTime(iso: string): string {
+  const t = Date.parse(iso);
+  return Number.isFinite(t) ? new Date(t).toLocaleString("zh-CN", { hour12: false }) : iso;
+}
+
 function LogTab() {
   const [log, setLog] = useState<ActivityEntry[] | null>(null);
   const [error, setError] = useState<unknown>(null);
+  const [filter, setFilter] = useState<LogFilter>("all");
+  const [query, setQuery] = useState("");
+  const [masked] = useEmailMask();
 
   const reload = useCallback(async () => {
     try {
@@ -458,14 +576,58 @@ function LogTab() {
     void reload();
   }, [reload]);
 
+  const rows = useMemo(() => (log ? filterLog(log, filter, query, masked) : []), [log, filter, query, masked]);
+  const alerts = useMemo(() => (log ? log.filter(isAlert).length : 0), [log]);
+
   return (
     <Sect
       icon="list"
       title="活动日志"
       actions={
         <>
-          {log && log.length > 0 ? <span className="faint tiny mono">{log.length} 条</span> : null}
-          <button type="button" className="btn btn-sm btn-icon btn-soft" aria-label="刷新" onClick={() => void reload()}>
+          {/* 一条都没有时，筛选和搜索都无从谈起：头上只留刷新。 */}
+          {log && log.length > 0 ? (
+            <>
+              <Segmented<LogFilter>
+                size="sm"
+                label="按级别筛选"
+                value={filter}
+                onChange={setFilter}
+                items={[
+                  { value: "all", label: "全部", count: log.length },
+                  { value: "warn", label: "警告", count: alerts },
+                ]}
+              />
+              <label className="ti-search set-log-search">
+                <Icon name="search" size={13} />
+                <input
+                  value={query}
+                  placeholder="搜索内容、范围或账号"
+                  aria-label="搜索日志"
+                  spellCheck={false}
+                  onChange={(e) => setQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && query) {
+                      e.preventDefault();
+                      setQuery("");
+                    }
+                  }}
+                />
+                {query ? (
+                  <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setQuery("")}>
+                    <Icon name="close" size={10} />
+                  </button>
+                ) : null}
+              </label>
+            </>
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-sm btn-icon btn-soft tip-end"
+            data-tip="刷新"
+            aria-label="刷新"
+            onClick={() => void reload()}
+          >
             <Icon name="refresh" size={13} />
           </button>
         </>
@@ -473,22 +635,50 @@ function LogTab() {
     >
       <ErrorNote error={error} onRetry={() => void reload()} />
       {log === null ? (
-        !error ? <div className="skeleton" style={{ height: 140, borderRadius: 12 }} /> : null
+        !error ? <div className="skeleton set-log-skel" /> : null
       ) : log.length === 0 ? (
         <Empty>还没有记录</Empty>
+      ) : rows.length === 0 ? (
+        <p className="set-log-none">没有匹配的记录</p>
       ) : (
-        <div className="opts">
-          <div className="log is-tall">
-            {log.map((e) => (
-              <div className={`log-row is-${e.level}`} key={e.id}>
-                <span className="log-time mono">{timeAgo(e.at)}</span>
-                <span className="log-scope mono">{e.scope}</span>
-                <span className="grow selectable truncate">{e.message}</span>
-                {e.email ? <span className="faint truncate log-who">{e.email}</span> : null}
-              </div>
-            ))}
-          </div>
-        </div>
+        // 整张表可选中：排查时要的就是把那一行原文拷出来贴给别人。
+        <table className="set-log selectable">
+          <colgroup>
+            <col className="c-time" />
+            <col className="c-scope" />
+            <col />
+            <col className="c-who" />
+          </colgroup>
+          <thead>
+            <tr>
+              <th scope="col">时间</th>
+              <th scope="col">范围</th>
+              <th scope="col">内容</th>
+              <th scope="col">账号</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((e) => {
+              const who = shownEmail(e.email, masked);
+              return (
+                <tr key={e.id} className={`is-${e.level}`}>
+                  <td className="set-log-time" title={fullTime(e.at)}>
+                    <i className="set-log-dot" aria-hidden />
+                    {relTime(e.at)}
+                  </td>
+                  <td className="set-log-scope" title={e.scope}>
+                    {scopeLabel(e.scope)}
+                  </td>
+                  <td className="set-log-msg">{e.message}</td>
+                  {/* title 也用打码后的：指上去不能把藏起来的邮箱露出来。 */}
+                  <td className="set-log-who mono truncate" title={who || undefined}>
+                    {who || "—"}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
       )}
     </Sect>
   );
@@ -502,15 +692,19 @@ type UpdateState =
   | { kind: "latest" }
   | { kind: "found"; version: string }
   | { kind: "installing" }
-  | { kind: "failed"; message: string };
+  | { kind: "failed"; during: "check" | "install"; message: string };
 
 /** 项目主页：源码、Issue、Release 都在这。 */
 const REPO_URL = "https://github.com/roviix/nexus";
+const WECHAT_ID = "ouyzam";
+
+function messageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }) {
   const [upd, setUpd] = useState<UpdateState>({ kind: "idle" });
   const [qrOpen, setQrOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
   const found = useRef<Update | null>(null);
 
   async function lookForUpdate() {
@@ -518,26 +712,52 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
     try {
       const u = await checkUpdate({ timeout: 15_000 });
       found.current = u;
-      setUpd(u ? { kind: "found", version: u.version } : { kind: "latest" });
+      if (u) {
+        setUpd({ kind: "found", version: u.version });
+        toast.info(`有新版本 v${u.version}`);
+      } else {
+        setUpd({ kind: "latest" });
+        toast.ok("已是最新版本");
+      }
     } catch (err) {
-      setUpd({ kind: "failed", message: err instanceof Error ? err.message : String(err) });
+      const message = messageOf(err);
+      setUpd({ kind: "failed", during: "check", message });
+      toast.error("检查更新失败", { detail: message, action: { label: "重试", onClick: () => void lookForUpdate() } });
     }
   }
 
   async function install() {
     const u = found.current;
     if (!u) return;
+    // 会中断服务：本地网关跟着 Nexus 一起停，先说清楚再动手。
+    const ok = await confirm(`会下载并安装 v${u.version}，装好后 Nexus 自动重启，本地网关会中断片刻。`, {
+      title: "立即更新？",
+      okLabel: "下载并重启",
+      danger: true,
+    });
+    if (!ok) return;
     setUpd({ kind: "installing" });
     try {
       await u.downloadAndInstall();
       await relaunch();
     } catch (err) {
-      setUpd({ kind: "failed", message: err instanceof Error ? err.message : String(err) });
+      const message = messageOf(err);
+      setUpd({ kind: "failed", during: "install", message });
+      toast.error("更新失败", { detail: message });
     }
   }
 
-  // 版本状态跟在版本号后面，不各自占一枚徽章。「检查失败」那句连原因一起给 ——
-  // 之前它藏在 title 里，用户看到两个字却问不出为什么。
+  async function copyWechat() {
+    try {
+      await navigator.clipboard.writeText(WECHAT_ID);
+      toast.ok("已复制微信号");
+    } catch (err) {
+      toast.error("复制失败", { detail: err });
+    }
+  }
+
+  // 版本后面跟一句状态，不各自占一枚徽章。失败只说「检查失败 / 更新失败」，原因在 toast 里、
+  // 悬停这一行也能看到 —— 同一条错误不在 desc 和 hint 里各写一遍。
   const note =
     upd.kind === "checking"
       ? "正在检查更新"
@@ -545,13 +765,17 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
         ? "已是最新"
         : upd.kind === "found"
           ? `有新版本 v${upd.version}`
-          : upd.kind === "failed"
-            ? `检查失败：${upd.message}`
-            : null;
+          : upd.kind === "installing"
+            ? "正在下载更新"
+            : upd.kind === "failed"
+              ? upd.during === "check"
+                ? "检查失败"
+                : "更新失败"
+              : null;
 
   return (
     <>
-      {/* 关于这一行和别的设置行长一个样：品牌标坐进 `.opt` 那个 30px 的图标框里。 */}
+      {/* 关于这一行和别的设置行长一个样：品牌标坐进 `.opt` 的图标位里。 */}
       <Sect icon="box" title="关于">
         <div className="opts">
           <Opt
@@ -559,7 +783,6 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
             title="Nexus"
             desc={note ? `v${status.version} · ${note}` : `v${status.version}`}
             hint={upd.kind === "failed" ? upd.message : undefined}
-            tone={upd.kind === "failed" ? "warn" : undefined}
           >
             {upd.kind === "found" || upd.kind === "installing" ? (
               <button type="button" className="btn btn-sm btn-primary" disabled={upd.kind === "installing"} onClick={() => void install()}>
@@ -589,19 +812,14 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
             </button>
           </Opt>
 
+          {/* 图标表里没有「对话」这一枚（之前写的 `chat` 画出来是空的），先用「人」代表一群人。 */}
           <Opt
-            icon={<Icon name="chat" size={16} />}
+            icon="chat"
             title="AI 探索与技术交流群"
             desc="围绕 AI 前沿应用、Claude Code、Cursor 实战与模型工程心得，交流分享探索经验"
           >
-            <button
-              type="button"
-              className="btn btn-sm btn-soft"
-              onClick={() => setQrOpen(true)}
-              style={{ gap: 6 }}
-            >
-              <Icon name="chat" size={13} />
-              扫码加群 / 交流
+            <button type="button" className="btn btn-sm btn-soft" onClick={() => setQrOpen(true)}>
+              扫码加群
             </button>
           </Opt>
         </div>
@@ -609,69 +827,52 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
 
       <Sect icon="info" title="环境">
         <div className="opts">
-          <Opt icon="window" title="Cursor" desc={status.cursorAppDir ?? status.cursorUserDir} tone={writable ? undefined : "bad"}>
+          <Opt icon="window" title="Cursor" desc={<span className="mono">{status.cursorAppDir ?? status.cursorUserDir}</span>}>
             {status.cursorVersion ? <span className="faint mono tiny">v{status.cursorVersion}</span> : null}
             <Health tone={writable ? "ok" : "bad"}>{writable ? "可切号" : "只读"}</Health>
           </Opt>
         </div>
       </Sect>
 
-      {/* 交流群与作者二维码弹窗 */}
+      {/* 交流群二维码弹窗 */}
       {qrOpen ? (
         <Modal
           title="扫码加入 AI 探索与技术交流群"
           onClose={() => setQrOpen(false)}
           compact
           footer={
-            <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", width: "100%" }}>
-              <button
-                type="button"
-                className="btn btn-sm btn-soft"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText("ouyzam");
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 2000);
-                  } catch {}
-                }}
-              >
-                {copied ? "已复制微信号 ✓" : "复制微信号 (ouyzam)"}
+            <>
+              <button type="button" className="btn btn-sm" onClick={() => void copyWechat()}>
+                <Icon name="copy" size={13} />
+                复制微信号
               </button>
               <button type="button" className="btn btn-sm btn-primary" onClick={() => setQrOpen(false)}>
                 知道了
               </button>
-            </div>
+            </>
           }
         >
-          <div style={{ display: "flex", flexDirection: "column", alignItems: "center", textAlign: "center", padding: "10px 4px 6px" }}>
-            <div
-              style={{
-                background: "#ffffff",
-                padding: "12px",
-                borderRadius: "14px",
-                boxShadow: "0 4px 20px rgba(0, 0, 0, 0.25)",
-                marginBottom: 14,
-                display: "inline-flex",
-              }}
-            >
+          <div className="set-qr">
+            <div className="set-qr-card">
               <img
                 src="/wechat_qr.jpg"
-                alt="WeChat QR Code"
-                style={{ width: 220, height: 260, objectFit: "contain", display: "block" }}
+                alt="微信二维码"
                 onError={(e) => {
-                  // 兜底路径
-                  (e.currentTarget as HTMLImageElement).src = "./wechat_qr.jpg";
+                  // 兜底路径：打包后资源相对 index.html。只换一次，兜底也失败就别来回重试。
+                  const img = e.currentTarget;
+                  if (img.dataset.fallback) return;
+                  img.dataset.fallback = "1";
+                  img.src = "./wechat_qr.jpg";
                 }}
               />
             </div>
-            <div style={{ fontSize: 13.5, fontWeight: 650, color: "var(--color-ink)", marginBottom: 4 }}>
-              微信扫码 · 添加好友进入交流群
+            <div className="set-qr-title">微信扫码 · 添加好友进入交流群</div>
+            <div className="set-qr-id">
+              微信号：<strong className="mono selectable">{WECHAT_ID}</strong>
             </div>
-            <div style={{ fontSize: 12, color: "var(--color-ink-2)", marginBottom: 6 }}>
-              微信号：<strong style={{ fontFamily: "var(--font-mono)", color: "var(--color-ink)" }}>ouyzam</strong>
-            </div>
-            <div style={{ fontSize: 12, color: "var(--color-muted)", lineHeight: 1.6, maxWidth: 300 }}>
-              备注 <strong style={{ color: "var(--accent)", fontWeight: 600 }}>AI 交流</strong> 或 <strong style={{ color: "var(--accent)", fontWeight: 600 }}>Nexus</strong> 邀请进群<br />
+            <div className="set-qr-note">
+              备注 <strong>AI 交流</strong> 或 <strong>Nexus</strong> 邀请进群
+              <br />
               分享大模型实操、Cursor / Claude Code 高阶玩法与技术落地心得
             </div>
           </div>
