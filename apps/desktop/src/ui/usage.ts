@@ -96,19 +96,36 @@ export function pctText(v?: number | null): string {
   return `${Math.round(v)}%`;
 }
 
+/** 用量到这里开始提醒：条、数字、卡片左上那颗点一起变琥珀。 */
+export const USAGE_WARN_AT = 80;
+/** 用尽：一起变红。 */
+export const USAGE_FULL_AT = 100;
+
+export type UsageTone = "ok" | "warn" | "bad";
+
 /**
- * 消耗型指标的配色：**只有需要注意的那两档才有颜色**。
+ * 消耗型指标的档：**常态单色、异常着色**。不到 80% 是常态；80% 起琥珀；用尽才红。
  *
- * 阈值与 shop 运营面板一致（>90 红、>=70 琥珀）。70% 以下给中性槽色，不给薄荷 ——
- * 一屏几十个号、每个号三条，健康的占绝大多数，全染成品牌色之后「有颜色 = 要看的」
- * 这条规矩就废了，红的还得在一片绿里抢注意力。同 §14.11 那句「一列绿键等于没挂」，
- * 只是那时候只把它用在了设置页，没用到额度条上。
+ * 一张卡上两三条用量（Auto / API / Bot、5 小时 / 7 天）常态下是同一种颜色，不按窗口分色 ——
+ * 一屏几十张卡，每条各染一种颜色就成了一排彩色条形码，真正要看的那条反而找不到。
+ * 条、右边的百分比、卡片左上那颗点、「额度」筛子都按这一个函数分档，几处永远说同一件事。
  */
+export function usageTone(percent: number): UsageTone {
+  const p = Number.isFinite(percent) ? percent : 0;
+  if (p >= USAGE_FULL_AT) return "bad";
+  if (p >= USAGE_WARN_AT) return "warn";
+  return "ok";
+}
+
+const METER_COLOR: Record<UsageTone, string> = {
+  ok: "var(--ok)",
+  warn: "var(--warn)",
+  bad: "var(--bad)",
+};
+
+/** 额度条的颜色，见 `usageTone`。 */
 export function meterColor(percent: number): string {
-  const p = Math.max(0, Math.min(100, percent));
-  if (p > 90) return "var(--bad)";
-  if (p >= 70) return "var(--warn)";
-  return "var(--ok)";
+  return METER_COLOR[usageTone(percent)];
 }
 
 /** 条子宽度。用了一点点也要看得见。 */
@@ -391,10 +408,13 @@ export function daysText(days: number): string {
   return `${Math.round(days)} 天`;
 }
 
-/** 按需计费：`null` + enabled 是「不封顶」，不是「没有数据」，两者得分清楚。 */
+/**
+ * 按需计费：`null` 上限 + enabled 是「不封顶」，不是「没有数据」，两者得分清楚。
+ * 已用金额同理：上游没给这个数就写「—」，不拿 `$0.00` 充数 —— 那会被读成「一分没扣」。
+ */
 export function onDemandText(usage?: AccountUsage | null): { value: string; sub: string } {
-  if (!usage?.onDemandEnabled) return { value: money(usage?.onDemandUsedCents ?? 0), sub: "未开启" };
-  const used = money(usage.onDemandUsedCents ?? 0);
+  if (!usage?.onDemandEnabled) return { value: money(usage?.onDemandUsedCents), sub: "未开启" };
+  const used = money(usage.onDemandUsedCents);
   if (usage.onDemandLimitCents == null) return { value: used, sub: "不封顶" };
   return { value: used, sub: `上限 ${money(usage.onDemandLimitCents)}` };
 }
@@ -410,7 +430,8 @@ export function onDemandText(usage?: AccountUsage | null): { value: string; sub:
  */
 export function onDemandParts(usage?: AccountUsage | null): { k: string; v?: string; sub?: string } {
   if (!usage?.onDemandEnabled) return { k: "按需未开启" };
-  const used = money(usage.onDemandUsedCents ?? 0);
+  // 开着却没给已用金额：写「—」，不写 $0.00（同 `onDemandText`）。
+  const used = money(usage.onDemandUsedCents);
   if (usage.onDemandLimitCents == null) return { k: "按需", v: used, sub: "不封顶" };
   return { k: "按需", v: `${used} / ${money(usage.onDemandLimitCents, 0)}` };
 }
@@ -480,9 +501,7 @@ export function railTone(
   if (problem) return problem.tone;
   const pct = overallPercent(usage);
   if (pct == null) return "none";
-  if (pct > 90) return "bad";
-  if (pct >= 70) return "warn";
-  return "ok";
+  return usageTone(pct);
 }
 
 /** 一个额度桶。四个桶的重置周期不一样，所以重置时刻要跟着桶走。 */

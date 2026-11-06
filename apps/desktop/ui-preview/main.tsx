@@ -1,3 +1,5 @@
+// 第一个求值：`?now=` 要在假数据模块读时钟之前把它钉住（见 freeze.ts）。
+import "./freeze";
 import React from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "../src/App";
@@ -5,6 +7,7 @@ import { PLATFORM } from "../src/ui/platform";
 import { initTheme, isThemePref } from "../src/ui/theme";
 import "../src/styles.css";
 import "../src/framework.css";
+import "../src/components.css";
 
 // 和 src/main.tsx 一样按 UA 标平台：红绿灯让位、顶部那条拖拽带都挂在这个属性上，
 // 预览里不标就会照着一个不存在的系统排版。

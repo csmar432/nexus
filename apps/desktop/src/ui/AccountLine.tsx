@@ -36,6 +36,7 @@ import {
   pctText,
   resetInShort,
   shortDateTime,
+  usageTone,
 } from "./usage";
 
 export type RailTone = "ok" | "warn" | "bad" | "none";
@@ -59,6 +60,7 @@ export function AccountLine({
   alert,
   channelPill,
   recentActivity,
+  chips,
   onOpen,
   openLabel,
 }: {
@@ -83,6 +85,12 @@ export function AccountLine({
   channelPill?: ReactNode;
   /** Nexus 2.0 实时调用印记 */
   recentActivity?: ReactNode;
+  /**
+   * 末行左边：这个号会被谁用到（`ChannelChips` 的通道小标 / 虚线「+ 放进通道」，Cursor 是
+   * `PoolChips`）。给了它，动作键就挪到这一行的右边，和「它在哪、能对它做什么」排在一起；
+   * 上一行只剩按需计费和取数时刻。
+   */
+  chips?: ReactNode;
   onOpen?: () => void;
   openLabel?: string;
 }) {
@@ -110,7 +118,15 @@ export function AccountLine({
       }
     : {};
 
-  const hasFoot = Boolean(note || resets || spend || stamp || actions);
+  const hasFoot = Boolean(note || resets || spend || stamp || actions || chips);
+  // 卡片整体可点，所以末行里的键要把点击拦下来，否则按「刷新」会顺带把抽屉也打开。
+  const actionKeys = actions ? (
+    <span className="acct-actions" onClick={(e: MouseEvent) => e.stopPropagation()} role="presentation">
+      {actions}
+    </span>
+  ) : null;
+  // 有通道小标时动作挪到最后一行；那样上一行可能只剩空格子，空着就不画（否则平白多一道行距）。
+  const stampRow = Boolean(spend || stamp || (actions && !chips));
 
   return (
     <article className={classes.join(" ")} aria-current={current ? "true" : undefined} {...open}>
@@ -153,20 +169,23 @@ export function AccountLine({
           ) : null}
           {/* 这两格永远成对出现，缺内容也留着 —— 少一个，网格自动落位就会把右边那格
               顶到左列去，动作键于是跑到卡片中间。 */}
-          <span className="qf-l truncate">{spend}</span>
-          <span className="qf-r">
-            {stamp ? <span className="qf-stamp">{stamp}</span> : null}
-            {actions ? (
-              // 卡片整体可点，所以按钮要把点击拦下来，否则按「刷新」会顺带把抽屉也打开。
-              <span
-                className="acct-actions"
-                onClick={(e: MouseEvent) => e.stopPropagation()}
-                role="presentation"
-              >
-                {actions}
+          {stampRow ? (
+            <>
+              <span className="qf-l truncate">{spend}</span>
+              <span className="qf-r">
+                {stamp ? <span className="qf-stamp">{stamp}</span> : null}
+                {chips ? null : actionKeys}
               </span>
-            ) : null}
-          </span>
+            </>
+          ) : null}
+          {chips ? (
+            <>
+              <span className="qf-chips" onClick={(e: MouseEvent) => e.stopPropagation()} role="presentation">
+                {chips}
+              </span>
+              <span className="qf-r">{actionKeys}</span>
+            </>
+          ) : null}
         </div>
       ) : null}
     </article>
@@ -292,7 +311,8 @@ function QuotaCell({
 }) {
   const p = bucket.percent;
   const known = p != null && Number.isFinite(p);
-  const tone = !known ? " is-idle" : p! > 90 ? " is-bad" : p! >= 70 ? " is-warn" : p! <= 0 ? " is-idle" : " is-ok";
+  // 数字和条同一套档（`usageTone`）：常态不染色，80% 起琥珀，用尽才红。一点没用的压暗。
+  const tone = !known || p! <= 0 ? " is-idle" : ` is-${usageTone(p!)}`;
   const reset = hideReset
     ? null
     : (bucket.resetText ?? (bucket.resetAt && Number.isFinite(bucket.resetAt) ? resetInShort(bucket.resetAt) : null));

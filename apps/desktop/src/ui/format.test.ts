@@ -30,6 +30,12 @@ describe("timeAgo", () => {
     expect(timeAgo("2026-09-02T12:00:05Z", NOW)).toBe("刚刚");
   });
 
+  it("says 刚刚 instead of 0 / 1 秒前 right after a refresh", () => {
+    expect(timeAgo("2026-09-02T12:00:00Z", NOW)).toBe("刚刚");
+    expect(timeAgo("2026-09-02T11:59:51Z", NOW)).toBe("刚刚");
+    expect(timeAgo("2026-09-02T11:59:50Z", NOW)).toBe("10 秒前");
+  });
+
   it("degrades to a dash instead of NaN", () => {
     expect(timeAgo(null, NOW)).toBe("—");
     expect(timeAgo(undefined, NOW)).toBe("—");

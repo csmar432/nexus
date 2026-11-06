@@ -337,8 +337,8 @@ button {
 }
 
 /* 主区内容铺满，不设列宽上限。曾经限到 1160px 居中，理由是「一行字读到头要转脖子」——
-   可这里的页面都是卡片网格和表格，不是文章：卡片有自己的最大宽度（`.accts > .acct` 420px），
-   网格按 auto-fill 多摆一列就是了；限宽之后 1600px 的窗口两边各空 200 多像素，看着像没排完。 */
+   可这里的页面都是卡片网格和表格，不是文章：卡片网格每列至少 320px（见 `.accts`），窗口宽了
+   auto-fill 多摆一列就是了；限宽之后 1600px 的窗口两边各空 200 多像素，看着像没排完。 */
 
 /* 环境光：顶部一大团薄荷辉光。只此一处，且尺度要大——小而浓的光斑就是
    「玻璃拟态」的味道，大而淡的才读作品牌光。fixed 让它不随内容滚动。 */
@@ -515,15 +515,17 @@ h2 {
 
 /* ── 卡片 ───────────────────────────────────────────────────────────────── */
 
+/* 卡片：一圈发丝线，不投影。暗色里顶边多一道极淡的内高光 —— 唯一的「材质」。 */
 .card {
   border-radius: 12px;
   border: 1px solid var(--color-line);
   background: var(--color-surface);
   padding: 16px;
-  /* 顶边一道极淡的内高光 = 唯一的「材质」。 */
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    var(--lift-1);
+  box-shadow: none;
+}
+
+:root:not([data-theme="light"]) .card {
+  box-shadow: inset 0 1px 0 var(--hi);
 }
 
 .card + .card {
@@ -535,22 +537,9 @@ h2 {
   overflow: hidden;
 }
 
-/* 强调态：描边换成品牌色 + 一点同色辉光。 */
+/* 强调态：只把描边换成品牌色，不加辉光。 */
 .card-hot {
   border-color: var(--accent-line);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    0 20px 56px -32px color-mix(in srgb, var(--accent) 40%, transparent);
-}
-
-/* 真渐变描边：内层实色铺 padding-box 当卡片底，外层渐变铺 border-box 露出那 1px。
-   比「外面套一个渐变 div」干净，圆角处也不会漏色。 */
-.card-glow {
-  border-color: transparent;
-  background-image: linear-gradient(var(--color-surface), var(--color-surface)), var(--accent-grad);
-  background-origin: border-box;
-  background-clip: padding-box, border-box;
-  box-shadow: var(--glow);
 }
 
 .stack {
@@ -595,6 +584,12 @@ h2 {
 
 .mono {
   font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* 数据一律等宽数字：地址、id、价格、tokens、耗时。 */
+code,
+kbd {
   font-variant-numeric: tabular-nums;
 }
 
@@ -677,13 +672,12 @@ h2 {
 /* ── 按钮 ───────────────────────────────────────────────────────────────── */
 
 /**
- * 按钮。
+ * 按钮：四级。
  *
- * 深色界面里按钮之所以显得「平」，是因为只有一个填充色。三样东西合起来才有实体感，
- * 缺一不可：
- *   1. 顶边一道内高光 —— 光从上面来，凸起的东西顶边会亮；
- *   2. 一道贴着底边的暗投影 —— 把它从背景上抬起来；
- *   3. 按下时下沉 + 收掉投影 —— 有反馈才像个真东西。
+ * Primary（`.btn-primary`，墨色，每页最多一枚）/ Secondary（默认，钛白键帽，和 `.ti-key` 同一副长相）/
+ * Ghost（`.btn-quiet`，无底无边）/ Danger（`.btn-danger`，红字浅红边）。
+ * 颜色只留给状态：层级靠字重和键帽那一圈 1px 的边，不用品牌色铺底、不打品牌色投影。
+ * 顺序有讲究：后写的赢，组合类（btn-soft btn-danger）以最后一级为准。
  */
 .btn {
   display: inline-flex;
@@ -694,15 +688,15 @@ h2 {
      一条工具条上就再也对不齐。 */
   min-height: var(--h-control);
   padding: 0 12px;
-  border: 1px solid var(--btn-line);
-  border-radius: var(--radius-control);
-  background: var(--btn-bg);
-  color: var(--color-ink);
+  border: 0;
+  border-radius: 8px;
+  background: var(--ti-face);
+  color: var(--color-ink-2);
   font-size: 12.5px;
   font-weight: 500;
   line-height: 1.2;
   white-space: nowrap;
-  box-shadow: var(--btn-shadow);
+  box-shadow: var(--ti-raise);
   transition:
     border-color 0.12s ease,
     background 0.12s ease,
@@ -712,134 +706,61 @@ h2 {
 }
 
 .btn:hover:not(:disabled) {
-  border-color: var(--btn-line-hover);
-  background: var(--btn-bg-hover);
+  border-color: transparent;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise-hover);
+  color: var(--color-ink);
 }
 
+/* 按下时下沉 1px、投影收回常态那一层：有反馈才像个真东西。 */
 .btn:active:not(:disabled) {
   transform: translateY(1px);
-  box-shadow: var(--btn-shadow-active);
+  box-shadow: var(--ti-raise);
 }
 
 /* 禁用态：压暗但**保留形状**。整块退成灰泥会读成「这个按钮坏了」，
    而不是「现在还不能按」。 */
 .btn:disabled {
   cursor: not-allowed;
-  color: var(--btn-off-ink);
-  background: var(--btn-off-bg);
-  border-color: var(--btn-off-line);
-  box-shadow: none;
-  filter: none;
-}
-
-/* 主 CTA。整个界面同一时刻只该有一个。
-   投影带品牌色 —— 纯黑投影配亮薄荷底会在交界处发脏。 */
-.btn-primary {
-  background: var(--accent-grad);
+  opacity: 0.45;
   border-color: transparent;
-  color: var(--accent-ink);
-  font-weight: 600;
-  box-shadow: var(--cta-shadow);
-}
-
-.btn-primary:hover:not(:disabled) {
-  filter: brightness(1.06);
-  border-color: transparent;
-  background: var(--accent-grad);
-  box-shadow: var(--cta-shadow-hover);
-}
-
-.btn-primary:active:not(:disabled) {
-  transform: translateY(1px);
-  filter: brightness(0.97);
-  box-shadow: var(--cta-shadow-active);
-}
-
-/* 大号：弹窗里的那一个主按钮。 */
-.btn-lg {
-  width: 100%;
-  min-height: var(--h-lg);
-  padding: 0 16px;
-  border-radius: var(--radius);
-  font-size: 13.5px;
-}
-
-/**
- * 次要动作：扁的。
- *
- * `.btn` 那身渐变 + 内高光是给「独立的一个键」用的；一排三四个挤在标题区里时，
- * 每个都带高光就显得吵，还会跟旁边的主 CTA 抢。这一版去掉渐变和投影，只留一层
- * 面色和描边，安静但仍看得出是个键。
- */
-.btn-soft {
-  background: var(--btn-soft-bg);
-  border-color: var(--btn-soft-line);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-ink-2);
-  box-shadow: none;
 }
 
-.btn-soft:hover:not(:disabled) {
-  background: var(--btn-soft-bg-hover);
-  border-color: var(--btn-soft-line-hover);
-  color: var(--color-ink);
-}
-
-.btn-soft:active:not(:disabled) {
-  transform: translateY(1px);
-  box-shadow: var(--btn-shadow-active);
-}
-
-/* 次级 CTA：品牌色描边 + 品牌色字，比实心轻一档但不失存在感。 */
-.btn-outline {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: transparent;
-}
-
-.btn-outline:hover:not(:disabled) {
-  background: var(--accent-soft);
-  border-color: var(--accent);
-}
-
-.btn-danger:hover:not(:disabled) {
-  border-color: color-mix(in srgb, var(--bad) 50%, transparent);
-  background: var(--bad-soft);
-  color: var(--bad);
-}
-
-/* 二次确认里的那一个：已经「上膛」，常态就是红的。 */
-.btn-danger.is-armed {
-  border-color: color-mix(in srgb, var(--bad) 50%, transparent);
-  background: var(--bad-soft);
-  color: var(--bad);
-}
-
-.btn-danger.is-armed:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--bad) 22%, transparent);
-}
-
-.btn-sm {
+/* 尺寸档写成两个类：页面里 `.xxx .btn` 一类的局部规则同样是两个类、又先加载，压不过尺寸档，各处的小键才一样高。 */
+.btn.btn-sm {
   min-height: var(--h-sm);
-  padding: 0 9px;
-  font-size: 12px;
+  padding: 0 10px;
   border-radius: 7px;
+  font-size: 12px;
 }
 
 /* 卡片角落、行内的小键：比 .btn-sm 再矮一档，和旁边的芯片同高。 */
-.btn-xs {
+.btn.btn-xs {
   min-height: 24px;
   padding: 0 8px;
   gap: 4px;
-  font-size: 11.5px;
   border-radius: 6px;
+  font-size: 11.5px;
+}
+
+/* 弹窗里的那一个主按钮：撑满一行，高度和字号跟普通键一样。 */
+.btn-lg {
+  width: 100%;
 }
 
 /* 纯图标按钮：正方形，边长等于同档的高度，跟旁边带字的键齐平。 */
 .btn-icon {
-  padding: 0;
   width: var(--h-control);
   height: var(--h-control);
   flex: none;
+}
+
+/* 内边距清零也写成两个类、排在尺寸档后面，不然 `.btn.btn-sm` 的左右内边距会把图标挤偏。 */
+.btn.btn-icon {
+  padding: 0;
 }
 
 .btn-icon.btn-sm {
@@ -849,24 +770,109 @@ h2 {
 
 .btn-block {
   width: 100%;
-  min-height: 36px;
 }
 
-.btn-quiet {
+/* 工具栏里「开着」的图标键（打码、多选）。 */
+.btn.is-active,
+.btn[aria-pressed="true"] {
+  background: var(--ti-wash);
+  box-shadow: inset 0 0 0 1px var(--ti-line);
+  color: var(--color-ink);
+}
+
+/* 次要动作：就是默认那副钛白键帽。一排三四个挤在标题区里也不吵，不跟主 CTA 抢。 */
+.btn-soft {
+  border: 0;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink-2);
+}
+
+.btn-soft:hover:not(:disabled) {
   border-color: transparent;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise-hover);
+}
+
+/* 次级 CTA：钛白键帽 + 品牌色字。 */
+.btn-outline {
+  border: 0;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--accent);
+}
+
+.btn-outline:hover:not(:disabled) {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise-hover);
+  color: var(--accent);
+}
+
+/* Ghost：只有字，悬停才垫一层浅洗。 */
+.btn.btn-quiet {
   background: transparent;
+  box-shadow: none;
   color: var(--color-muted);
 }
 
 .btn-quiet:hover:not(:disabled) {
-  background: var(--wash-2);
-  border-color: transparent;
+  background: var(--ti-wash);
+  box-shadow: none;
   color: var(--color-ink);
 }
 
-/* 图标复制键刚复制完的那一秒。 */
-.btn-quiet.is-done {
-  color: var(--accent);
+.btn-quiet:disabled {
+  background: transparent;
+  box-shadow: none;
+}
+
+/* 主 CTA：墨色底、纸色字（亮色里是黑底白字，暗色里是白底黑字）。整个界面同一时刻只该有一个。 */
+.btn.btn-primary {
+  background: var(--color-ink);
+  box-shadow: var(--lift-1);
+  color: var(--color-paper);
+  font-weight: 600;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--color-ink-2);
+  box-shadow: var(--lift-1);
+  color: var(--color-paper);
+}
+
+.btn-primary:active:not(:disabled) {
+  transform: translateY(1px);
+  box-shadow: none;
+}
+
+.btn-primary:disabled {
+  background: var(--color-ink);
+  box-shadow: none;
+  color: var(--color-paper);
+}
+
+/* 会断东西的动作：红字 + 一圈浅红发丝边（和 Ghost 组合时只留红字），悬停垫浅红底。 */
+.btn.btn-danger {
+  color: var(--bad);
+}
+
+.btn.btn-danger:not(.btn-quiet) {
+  background: transparent;
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 26%, transparent);
+}
+
+.btn.btn-danger:hover:not(:disabled) {
+  background: var(--bad-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 40%, transparent);
+  color: var(--bad);
+}
+
+/* 二次确认里的那一个：已经「上膛」，常态就是红的。 */
+.btn.btn-danger.is-armed {
+  background: var(--bad-soft);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 45%, transparent);
+  color: var(--bad);
+  font-weight: 600;
 }
 
 /* ── 表单 ───────────────────────────────────────────────────────────────── */
@@ -933,6 +939,14 @@ h2 {
   line-height: 1.65;
 }
 
+/* 输入框自带 `font: inherit`，会把写在同一个元素上的 `.mono`（等宽字体、等宽数字）一起盖掉：
+   地址、Key、模型 id 输入框要等宽，所以两个类再写一遍。 */
+.input.mono,
+.textarea.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
 .input:focus,
 .select:focus,
 .textarea:focus {
@@ -986,36 +1000,31 @@ h2 {
   gap: 10px;
 }
 
-/* 分段控件：纯净白底胶囊容器 (与 status-pills 保持完全一致的质感)，彻底去除任何偏灰/偏红/偏紫杂色 */
+/* 页签：页面级（设置页那一排）是一排透明胶囊，和 .ti-tabs 同一副长相，选中的那一格浮成钛白键帽。
+   抽屉 / 弹窗里撑满一行的下划线页签见下面的 .tabs-block。 */
 .tabs {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  height: 32px;
-  padding: 3px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-control, 8px);
-  background: var(--color-surface);
-  box-shadow: var(--card-highlight), var(--lift-1);
+  gap: 2px;
 }
 
 :root[data-theme="dark"] .tabs,
 :root:not([data-theme="light"]) .tabs {
   background: var(--color-surface);
-  border-color: var(--color-line);
 }
 
 .tab {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  height: 26px;
+  gap: 6px;
+  height: 30px;
   padding: 0 12px;
-  border: 1px solid transparent;
-  border-radius: calc(var(--radius-control, 8px) - 2px);
+  border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--color-muted);
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 500;
   line-height: 1;
   white-space: nowrap;
@@ -1024,37 +1033,18 @@ h2 {
   user-select: none;
 }
 
-.tab:hover:not([aria-selected="true"]):not(.is-active) {
+/* 悬停、选中只认 .tabs 的直接子级：下划线页签（.tabs-block）有自己的一套。 */
+.tabs:not(.tabs-block) > .tab:hover:not([aria-selected="true"]):not([aria-checked="true"]):not(.is-active) {
+  background: var(--ti-wash);
   color: var(--color-ink);
-  background: var(--wash-2);
 }
 
-:root[data-theme="dark"] .tab:hover:not([aria-selected="true"]):not(.is-active),
-:root:not([data-theme="light"]) .tab:hover:not([aria-selected="true"]):not(.is-active) {
-  background: var(--wash-2);
-}
-
-/* 激活态：清晰高亮滑块 */
-.tab[aria-selected="true"],
-.tab[aria-checked="true"],
-.tab.is-active {
+.tabs:not(.tabs-block) > .tab[aria-selected="true"],
+.tabs:not(.tabs-block) > .tab[aria-checked="true"],
+.tabs:not(.tabs-block) > .tab.is-active {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-ink);
-  background: var(--wash-3, #f1f2f4);
-  font-weight: 600;
-  border-color: var(--line-strong);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
-}
-
-:root[data-theme="dark"] .tab[aria-selected="true"],
-:root[data-theme="dark"] .tab[aria-checked="true"],
-:root[data-theme="dark"] .tab.is-active,
-:root:not([data-theme="light"]) .tab[aria-selected="true"],
-:root:not([data-theme="light"]) .tab[aria-checked="true"],
-:root:not([data-theme="light"]) .tab.is-active {
-  color: #ffffff;
-  background: var(--wash-3);
-  border-color: var(--line-strong);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.35);
 }
 
 /**
@@ -1062,7 +1052,7 @@ h2 {
  *
  * 不再是一条撑满整宽的分段控件 —— 那是 500px 宽、32px 高的一块灰槽，抽屉里最大的一块灰。
  * 分段控件的灰只在它很小的时候是质感。这里换成下划线页签：字、底下一道发丝线、
- * 选中的那一格一道 2px 品牌色。不占底色，页签和内容之间靠这一道线分。
+ * 选中的那一格一道 2px 品牌色（抽屉里是墨色，见下）。不占底色，页签和内容之间靠这一道线分。
  */
 .tabs-block {
   display: flex;
@@ -1103,6 +1093,12 @@ h2 {
   color: var(--color-ink);
   font-weight: 600;
   box-shadow: inset 0 -2px 0 var(--accent);
+}
+
+/* 抽屉里选中那一道用墨色：抽屉里的品牌色只留给「正在用」的号。弹窗里还是品牌色。 */
+.drawer .tabs-block .tab[aria-selected="true"],
+.drawer .tabs-block .tab[aria-checked="true"] {
+  box-shadow: inset 0 -2px 0 var(--color-ink);
 }
 
 /* 页签后面的计数。弱色，选中时亮一档；「待处理」有数时用琥珀提醒。 */
@@ -1179,6 +1175,7 @@ h2 {
 
 /* ── 标签 ───────────────────────────────────────────────────────────────── */
 
+/* 透明底，颜色只在字和发丝边上。 */
 .tag {
   display: inline-flex;
   align-items: center;
@@ -1187,7 +1184,7 @@ h2 {
   padding: 0 7px;
   border: 1px solid var(--color-line);
   border-radius: 6px;
-  background: var(--color-canvas);
+  background: transparent;
   color: var(--color-muted);
   font-size: 11px;
   font-weight: 500;
@@ -1196,26 +1193,22 @@ h2 {
 }
 
 .tag-ok {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  color: var(--ok);
 }
 
 .tag-warn {
-  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
-  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
   color: var(--warn);
 }
 
 .tag-bad {
-  border-color: color-mix(in srgb, var(--bad) 32%, transparent);
-  background: var(--bad-soft);
+  border-color: color-mix(in srgb, var(--bad) 30%, transparent);
   color: var(--bad);
 }
 
 .tag-info {
-  border-color: color-mix(in srgb, var(--info) 32%, transparent);
-  background: color-mix(in srgb, var(--info) 12%, transparent);
+  border-color: color-mix(in srgb, var(--info) 30%, transparent);
   color: var(--info-text);
 }
 
@@ -1256,101 +1249,68 @@ h2 {
   color: var(--bad);
 }
 
-/* 订阅档徽章。档位之间要一眼分得开——Ultra 和 Free 摆在一起不能只差一个字。 */
+/* 订阅档徽章：中性描边、不垫底。付费档用正文色、免费档压一档灰，靠字区分，不靠颜色 ——
+   颜色留给卡上那颗状态点和用量条。所以 `.plan-pro`、`.plan-ultra` 这些档位类都不单独上色，
+   只有 `.plan-free` 有一条。 */
 .plan {
   display: inline-flex;
   align-items: center;
   padding: 2px 8px;
   border-radius: 6px;
-  border: 1px solid transparent;
+  border: 1px solid var(--color-line);
+  color: var(--color-ink-2);
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.01em;
   white-space: nowrap;
 }
 
-.plan-ultra {
-  color: var(--accent-ink);
-  background: var(--accent-grad);
-}
-
-.plan-super {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
-  background: color-mix(in srgb, var(--warn) 14%, transparent);
-}
-
-/* 套餐色往墨色里调一点：亮色下变深、暗色下变浅，两边都读得清。 */
-.plan-premium {
-  color: color-mix(in oklab, #a855f7 72%, var(--color-ink));
-  border-color: color-mix(in srgb, #a855f7 40%, transparent);
-  background: color-mix(in srgb, #a855f7 14%, transparent);
-}
-
-.plan-proplus {
-  color: var(--info-text);
-  border-color: color-mix(in srgb, var(--info) 40%, transparent);
-  background: color-mix(in srgb, var(--info) 14%, transparent);
-}
-
-.plan-pro {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
-.plan-plus {
-  color: color-mix(in oklab, #0ea5e9 72%, var(--color-ink));
-  border-color: color-mix(in srgb, #0ea5e9 40%, transparent);
-  background: color-mix(in srgb, #0ea5e9 14%, transparent);
-}
-
-.plan-team {
-  color: var(--team-text);
-  border-color: color-mix(in srgb, var(--team) 40%, transparent);
-  background: color-mix(in srgb, var(--team) 13%, transparent);
-}
-
 .plan-free {
   color: var(--color-muted);
-  border-color: var(--color-line);
-  background: var(--color-canvas);
 }
 
 /* ── 提示条 ─────────────────────────────────────────────────────────────── */
 
+/* 内联状态条（Callout）：透明底 + 一道带色的发丝边 + 6px 状态点 + 一句话 + 右侧一枚轻键。
+   颜色只在边和点上，不整块铺彩色底。 */
 .banner {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 8px 10px 8px 12px;
   border: 1px solid var(--color-line);
-  border-radius: 9px;
-  background: var(--color-canvas);
+  border-radius: 10px;
+  background: transparent;
+  color: var(--color-ink);
   font-size: 12.5px;
   line-height: 1.5;
 }
 
+.banner > .grow > div:first-child {
+  font-weight: 500;
+}
+
+.banner > :last-child:not(.grow) {
+  align-self: center;
+}
+
 .banner-warn {
-  border-color: color-mix(in srgb, var(--warn) 30%, transparent);
-  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
 }
 
 .banner-bad {
-  border-color: color-mix(in srgb, var(--bad) 30%, transparent);
-  background: var(--bad-soft);
+  border-color: color-mix(in srgb, var(--bad) 28%, transparent);
 }
 
 .banner-ok {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--ok) 26%, transparent);
 }
 
 .banner-info {
-  border-color: color-mix(in srgb, var(--info) 28%, transparent);
-  background: color-mix(in srgb, var(--info) 8%, transparent);
+  border-color: color-mix(in srgb, var(--info) 26%, transparent);
 }
 
+/* 状态点：默认是一颗灰点，带色的横幅里换成状态色。 */
 .banner-dot {
   flex: none;
   width: 6px;
@@ -1358,7 +1318,23 @@ h2 {
   margin-top: 7px;
   border-radius: 999px;
   background: currentColor;
-  opacity: 0.75;
+  color: var(--color-faint);
+}
+
+.banner-ok .banner-dot {
+  color: var(--ok);
+}
+
+.banner-warn .banner-dot {
+  color: var(--warn);
+}
+
+.banner-bad .banner-dot {
+  color: var(--bad);
+}
+
+.banner-info .banner-dot {
+  color: var(--info);
 }
 
 .banner-hint {
@@ -1369,18 +1345,37 @@ h2 {
   line-height: 1.5;
 }
 
+/* 横幅里的动作是一枚轻键：比普通键矮一档；主键也降成钛白键帽，不在一句提示旁边立一块墨色砖。 */
+.banner .btn {
+  min-height: 26px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.banner .btn-primary,
+.banner .btn-primary:hover:not(:disabled) {
+  background: var(--ti-face) !important;
+  border-color: transparent !important;
+  box-shadow: var(--ti-raise) !important;
+  color: var(--color-ink) !important;
+}
+
 /* ── 列表 ───────────────────────────────────────────────────────────────── */
 
+/* 列表和卡片同一副长相：发丝线、不投影，暗色里顶边一道内高光。 */
 .list {
   display: flex;
   flex-direction: column;
   border: 1px solid var(--color-line);
   border-radius: 12px;
   background: var(--color-surface);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    var(--lift-1);
+  box-shadow: none;
   overflow: hidden;
+}
+
+:root:not([data-theme="light"]) .list {
+  box-shadow: inset 0 1px 0 var(--hi);
 }
 
 .list-row {
@@ -2485,19 +2480,14 @@ h2 {
 /**
  * 一个 Cursor 号在列表里的样子。四处共用同一副骨架，见 `ui/AccountLine.tsx`。
  *
- * 只负责「扫」。**多列自适应**：卡片宽度落在 320–420px 之间，能排几列排几列，
- * 窗口越宽列越多。上限那一半和下限一样要紧 —— 没有它，号少、或者窗口窄到只剩一列时，
- * 一张卡会摊到整个内容区那么宽，条子又被拉回八百多像素，「像格子」那个毛病原样回来。
- * 那正是上一版整宽四列的病因（`.main` 从来没有 max-width，1440px 下每列 264px）。
+ * 只负责「扫」。**多列自适应**：每列至少 320px，能排几列排几列，窗口越宽列越多。
+ * 卡片撑满自己那一列，卡之间的缝处处一样（卡比列窄的话，右边会多出一截空）。
+ * 列宽不设上限：写成 minmax(320px, 420px) 时 auto-fill 会按 420 算列数，940 宽的窗口只剩一列。
  */
 .accts {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
   gap: 8px;
-}
-
-.accts > .acct {
-  max-width: 420px;
 }
 
 /* 「添加号到网关」弹窗里的一行：整行可点，勾在最左。 */
@@ -2554,6 +2544,10 @@ h2 {
  * 对齐、竖着扫就能比」的论证没错，错在内容区没有宽度上限，条子被拉成了 264×2 的发丝线。
  *
  * **整张卡就是「详情」那个按钮** —— 没有文字键、没有箭头，靠指针和 hover 提亮一档说话。
+ *
+ * 状态只由两样东西说：左上那颗点、用量条的颜色。边框、徽章、小标都是中性灰；整片卡上唯一的
+ * 品牌色是「正在用」那张的 1px 描边。卡面不垫渐变、不投影，悬停也不抬起：一屏几十张卡，
+ * 每张都会浮起来，就没有哪一张是浮的。
  */
 .acct {
   position: relative;
@@ -2563,10 +2557,7 @@ h2 {
   padding: 12px 14px;
   border: 1px solid var(--color-line);
   border-radius: 12px;
-  background: linear-gradient(180deg, rgba(255, 255, 255, 0.02) 0%, rgba(255, 255, 255, 0) 100%), var(--color-surface);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    var(--lift-1);
+  background: var(--color-surface);
   outline: none;
   transition:
     border-color 0.16s ease,
@@ -2575,14 +2566,9 @@ h2 {
     box-shadow 0.16s ease;
 }
 
-.acct::before {
-  content: "";
-  position: absolute;
-  inset: 0 0 auto 0;
-  height: 1px;
-  border-radius: 12px 12px 0 0;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.12), transparent);
-  pointer-events: none;
+/* 深色里和 `.card` 一样留一道顶边内高光，卡才从底上分得出来。 */
+:root:not([data-theme="light"]) .acct {
+  box-shadow: inset 0 1px 0 var(--hi);
 }
 
 .acct.is-clickable {
@@ -2593,25 +2579,28 @@ h2 {
   border-color: var(--line-strong);
 }
 
-/* 可点的那些多洗一层底并微抬升，增加质感与光影 */
+/* 可点的那些指上去：边深一档、浅洗一层底，不抬起、不投影。 */
 .acct.is-clickable:hover {
-  background: color-mix(in srgb, var(--wash-1), var(--color-surface));
-  transform: translateY(-1.5px);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    0 8px 24px -12px rgba(0, 0, 0, 0.6);
+  border-color: var(--line-strong);
+  background: linear-gradient(var(--ti-wash), var(--ti-wash)), var(--color-surface);
+  box-shadow: none;
 }
 
-.acct.tone-bad {
-  border-color: rgba(240, 72, 90, 0.32);
+/* 这一条和下面的额度色调、「抽屉开着」「正在用」特异度一样，要写在它们前面：
+   那几种卡拿到键盘焦点时，边色照它们自己的，正在用的那张也不画这圈环。 */
+.acct:focus-visible {
+  border-color: var(--accent-line);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* 额度紧张、坏掉了由那颗点和条子说，边框不跟着变色。 */
+.acct.tone-bad,
+.acct.tone-warn {
+  border-color: var(--color-line);
 }
 
 .acct.tone-bad:hover {
-  border-color: rgba(240, 72, 90, 0.48);
-}
-
-.acct.tone-warn {
-  border-color: rgba(245, 165, 36, 0.28);
+  border-color: var(--line-strong);
 }
 
 .acct.is-compact {
@@ -2623,40 +2612,24 @@ h2 {
   min-height: 0;
 }
 
-.acct:focus-visible {
-  border-color: var(--accent-line);
-  box-shadow: 0 0 0 2px var(--accent-soft);
-}
-
-/* 抽屉正开着的那一张：关掉之后眼睛要能立刻找回来。 */
+/* 抽屉正开着的那一张：关掉之后眼睛要能立刻找回来。中性的深一档边 + 一层浅洗，
+   不用品牌色 —— 那是留给「正在用」的。 */
 .acct.is-open {
-  border-color: var(--accent-line);
-  background: color-mix(in srgb, var(--accent) 3%, var(--color-surface));
+  border-color: var(--line-strong);
+  background: linear-gradient(var(--ti-wash), var(--ti-wash)), var(--color-surface);
 }
 
-/* Cursor 正在用的号：左缘一条品牌色、淡洗一层底。和「打开抽屉」不是一回事，
+/* Cursor 正在用的号：1px 品牌色描边，不加左缘色条和渐变底。和「打开抽屉」不是一回事，
    关掉抽屉这条还在；一屏几十张卡，扫一眼就能落到正在登的那张。 */
 .acct.is-in-use {
   border-color: var(--accent-line);
-  background:
-    linear-gradient(100deg, color-mix(in srgb, var(--accent) 8%, transparent), transparent 58%),
-    var(--color-surface);
-  box-shadow:
-    inset 3px 0 0 var(--accent),
-    inset 0 1px 0 var(--hi),
-    var(--lift-1);
+  box-shadow: none;
 }
 
-.acct.is-in-use.is-clickable:hover {
-  background:
-    linear-gradient(100deg, color-mix(in srgb, var(--accent) 11%, transparent), transparent 58%),
-    color-mix(in srgb, var(--wash-1), var(--color-surface));
-}
-
+.acct.is-in-use.is-clickable:hover,
 .acct.is-in-use.is-open {
-  background:
-    linear-gradient(100deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 58%),
-    color-mix(in srgb, var(--accent) 3%, var(--color-surface));
+  border-color: var(--accent);
+  background: linear-gradient(var(--ti-wash), var(--ti-wash)), var(--color-surface);
 }
 
 /* 失效的号压暗内容但**不隐藏**，按钮保持可读 —— 用户得看见它、还得能删它。 */
@@ -2704,9 +2677,9 @@ h2 {
   box-shadow: inset 0 0 0 1.5px var(--dot-off);
 }
 
+/* 健康的点不套光晕：光晕只给下面要注意的两档。 */
 .tone-ok .acct-dot {
   background: var(--ok);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 18%, transparent);
 }
 
 .tone-warn .acct-dot {
@@ -3074,93 +3047,7 @@ h2 {
   margin-right: 2px;
 }
 
-/* 徽章扩展 */
-.pill {
-  display: inline-flex;
-  align-items: center;
-  padding: 1px 7px;
-  border-radius: 6px;
-  border: 1px solid var(--color-line);
-  background: var(--color-canvas);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--color-muted);
-  white-space: nowrap;
-}
-
-/* 最轻的一档：只有一圈发丝线，给地区、密钥尾号这种「顺带一提」的信息。 */
-.pill-quiet {
-  background: transparent;
-  color: var(--color-faint);
-}
-
-.pill-session {
-  color: var(--info);
-  border-color: rgba(99, 102, 241, 0.25);
-  background: rgba(99, 102, 241, 0.08);
-}
-
-.pill-key {
-  color: var(--info);
-  border-color: rgba(99, 102, 241, 0.25);
-  background: rgba(99, 102, 241, 0.08);
-}
-
-.pill-warn {
-  color: var(--warn);
-  border-color: rgba(245, 158, 11, 0.28);
-  background: rgba(245, 158, 11, 0.08);
-}
-
-.pill-bad {
-  color: var(--bad);
-  border-color: rgba(239, 68, 68, 0.28);
-  background: rgba(239, 68, 68, 0.08);
-}
-
-.pill-tag {
-  color: var(--color-ink-2);
-  border-color: rgba(255, 255, 255, 0.1);
-  background: var(--wash-2);
-}
-
-.pill-grant {
-  color: var(--warn);
-  border-color: rgba(245, 158, 11, 0.28);
-  background: rgba(245, 158, 11, 0.08);
-}
-
-.pill-current {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
-.pill-argon {
-  color: #7c3aed;
-  border-color: rgba(139, 92, 246, 0.35);
-  background: linear-gradient(135deg, rgba(139, 92, 246, 0.12) 0%, rgba(99, 102, 241, 0.14) 100%);
-  font-weight: 650;
-  letter-spacing: 0.02em;
-  box-shadow: 0 1px 2px rgba(139, 92, 246, 0.08);
-}
-
-[data-theme="dark"] .pill-argon {
-  color: #c4b5fd;
-  border-color: rgba(167, 139, 250, 0.4);
-  background: linear-gradient(135deg, rgba(167, 139, 250, 0.2) 0%, rgba(129, 140, 248, 0.22) 100%);
-  box-shadow: 0 1px 4px rgba(139, 92, 246, 0.16);
-}
-
-.pill-client-active {
-  color: var(--ok);
-  border-color: rgba(16, 185, 129, 0.3);
-  background: rgba(16, 185, 129, 0.1);
-  font-weight: 600;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-}
+/* 徽章 `.pill` 和账号卡上那几种小标签（`.pill-session` `.pill-current` …）在 framework.css。 */
 
 .ibtn-switch-client {
   color: var(--color-ink-2);
@@ -3345,12 +3232,6 @@ h2 {
   position: relative;
 }
 
-.qc-track > i::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.2));
-}
 
 /* 窗口小标签 (5h, 7d, Weekly 等) */
 .qc-win {
@@ -3530,38 +3411,36 @@ h2 {
 
 /* ── 状态系统：行内告警条 (需重新授权 / 异常告警) ───────────────────────── */
 
+/* 卡里的告警条不是一块带底色的小卡（那就成了卡里套卡）：只有一句带色的话和右边一枚轻键，
+   不垫底、不描边、不留内边距。字色走语义 token，失效是红，还能救回来的是琥珀。 */
 .acct-alert {
   display: flex;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
   border-radius: 6px;
-  font-size: 11px;
+  font-size: 11.5px;
   line-height: 1.35;
   margin-top: 4px;
 }
 
-/* 颜色全走语义 token：以前写死的 #ff8a96 / #ffc76b 是给暗底调的，亮色下浅粉、浅黄压在白卡上读不出来。 */
 .acct-alert.danger {
-  background: var(--bad-soft);
   color: var(--bad);
-  border: 1px solid color-mix(in srgb, var(--bad) 22%, transparent);
 }
 
 .acct-alert.warn {
-  background: var(--warn-soft);
   color: var(--warn);
-  border: 1px solid color-mix(in srgb, var(--warn) 22%, transparent);
 }
 
+/* 那枚轻键是一枚更矮的钛白键帽（和 `.ti-key` 同一套面色和影子），指上去影子深一档。 */
 .acct-alert .act {
   margin-left: auto;
   font-weight: 500;
   color: var(--color-ink);
-  background: var(--wash-3);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   height: 22px;
-  padding: 0 8px;
-  border-radius: 4px;
+  padding: 0 9px;
+  border-radius: 6px;
   border: 0;
   cursor: pointer;
   font-size: 11px;
@@ -3569,7 +3448,7 @@ h2 {
 }
 
 .acct-alert .act:hover {
-  background: color-mix(in srgb, var(--color-ink) 12%, transparent);
+  box-shadow: var(--ti-raise-hover);
 }
 
 /* ── 统一账号控制栏（高内聚紧凑控制台） ────────────────────────────────── */
@@ -3666,24 +3545,21 @@ h2 {
   white-space: nowrap;
 }
 
+/* 状态胶囊（账号页的「全部 / 可用 / 已归档」）：和 .ti-tabs.is-sm 同一副长相，选中的那一格浮成钛白键帽。 */
 .status-pills {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  box-shadow: var(--card-highlight), var(--lift-1);
-  border-radius: var(--radius-control, 8px);
-  padding: 3px;
+  gap: 2px;
 }
 
 .status-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 10px;
-  border: 1px solid transparent;
-  border-radius: calc(var(--radius-control, 8px) - 2px);
+  height: 28px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 999px;
   background: transparent;
   color: var(--color-muted);
   font-size: 12px;
@@ -3694,30 +3570,27 @@ h2 {
 }
 
 .status-pill:hover {
+  background: var(--ti-wash);
   color: var(--color-ink);
-  background: var(--wash-2);
 }
 
 .status-pill.is-active {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-ink);
-  background: var(--color-canvas);
-  border-color: var(--line-strong);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
+/* 胶囊里的计数：不垫底，比字再淡一档；选中时跟着亮一档。 */
 .status-pill .pill-n {
+  min-width: 0;
+  color: var(--color-faint);
   font-size: 11px;
-  font-weight: 600;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
-  padding: 0 5px;
-  border-radius: 999px;
-  background: var(--wash-2);
-  color: var(--color-ink-2);
 }
 
 .status-pill.is-active .pill-n {
-  background: var(--wash-3);
-  color: var(--color-ink);
+  color: var(--color-muted);
 }
 
 .status-pill-sep {
@@ -3866,16 +3739,12 @@ h2 {
   color: var(--info);
 }
 
-/* 抽屉卡片容器 */
+/* 抽屉里的一个分区。抽屉本身就是一张面板，分区不再各自套一张带阴影的卡：
+   分区之间一道发丝线（写在 `.dr-panel` 后面），小标题领头。 */
 .drawer-card {
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 14px 16px;
-  border: 1px solid var(--color-line);
-  border-radius: var(--radius-lg, 12px);
-  background: var(--color-surface);
-  box-shadow: var(--card-highlight), var(--lift-1);
 }
 
 .dc-head {
@@ -3974,12 +3843,6 @@ h2 {
   justify-content: space-between;
   font-size: 11px;
   color: var(--color-muted);
-}
-
-/* 赠送积分卡片 */
-.drawer-card.is-grant {
-  border-color: rgba(245, 158, 11, 0.22);
-  background: color-mix(in srgb, rgba(245, 158, 11, 0.03), var(--color-surface));
 }
 
 .grant-summary-row {
@@ -4514,6 +4377,19 @@ h2 {
   animation: fade 0.14s ease-out;
 }
 
+/* 伴随检视的抽屉（`<Drawer modeless>`，概览的请求详情）：遮罩透明、不接点击，
+   身后的列表照常能滚、能点另一行换内容；只有抽屉本身接指针。 */
+.scrim.is-modeless {
+  background: transparent;
+  backdrop-filter: none;
+  pointer-events: none;
+}
+
+.scrim.is-modeless > .drawer {
+  pointer-events: auto;
+}
+
+/* 抽屉统一 520 宽（弹窗是 440 / 600 / 760 三档）。 */
 .drawer {
   position: absolute;
   top: 0;
@@ -4521,11 +4397,16 @@ h2 {
   bottom: 0;
   display: flex;
   flex-direction: column;
-  width: min(580px, 100%);
+  width: min(520px, 100%);
   background: var(--color-surface);
   border-left: 1px solid var(--pop-line);
   box-shadow: var(--lift-3);
   animation: slide-in 0.18s ease-out;
+}
+
+/* 抽屉、弹窗本身拿焦点只是为了把键盘焦点收进来（里面没有可聚焦的控件时落在它身上），不画焦点框。 */
+.drawer:focus {
+  outline: none;
 }
 
 @keyframes slide-in {
@@ -4677,6 +4558,24 @@ h2 {
   background: var(--color-surface);
 }
 
+/* 抽屉本身就是一张面板，里面的 `.dr-panel` 不再各自套一张卡。它在页面里也用（Gemini 网页账号的
+   粘贴区），那里还是一张卡，所以去框只挂在 `.drawer` 下。 */
+.drawer .dr-panel {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* 抽屉里分区之间一道发丝线，小标题领头。 */
+.drawer .drawer-card + .drawer-card,
+.drawer .dr-panel + .dr-panel,
+.drawer .drawer-card + .dr-panel,
+.drawer .dr-panel + .drawer-card {
+  padding-top: 16px;
+  border-top: 1px solid var(--line-soft);
+}
+
 .dr-row {
   display: flex;
   justify-content: space-between;
@@ -4809,26 +4708,23 @@ h2 {
 
 /* ── 所在池：切号池一行、网关一行 ─────────────────────────────────────────── */
 
-/* 三行一块。底和纸同色（亮色是白），靠发丝线和一层近影立起来 —— 不铺灰。 */
+/* 抽屉里的一块：上下两道发丝线夹住几行，不再是一张浮起来的灰卡。 */
 .usedin {
   display: flex;
   flex-direction: column;
-  border: 1px solid var(--color-line);
-  border-radius: 10px;
-  background: var(--color-raised);
-  box-shadow:
-    inset 0 1px 0 var(--hi),
-    var(--lift-1);
+  border-top: 1px solid var(--line-soft);
+  border-bottom: 1px solid var(--line-soft);
   overflow: hidden;
 }
 
+/* 块没有左右边框了，行首也不缩进，和抽屉里别的分区对齐。 */
 .usedin-row {
   display: grid;
   grid-template-columns: 22px 64px minmax(0, 1fr) auto;
   align-items: center;
   gap: 10px;
   min-height: 40px;
-  padding: 4px 8px 4px 12px;
+  padding: 4px 0;
   font-size: 12.5px;
 }
 
@@ -4886,7 +4782,9 @@ h2 {
   color: var(--warn);
 }
 
-/* 账号卡上的「所在池」小标：一枚图标 + 两个字，比 .tag 更矮，跟档位徽章排一行不打架。 */
+/* 账号卡上的「所在池 / 所在通道」小标：一枚图标 + 两个字，比 .tag 更矮，跟档位徽章排一行不打架。
+   中性、不垫底：正在接力的那枚靠一颗绿点（`.use-chip-dot`，在 pages/accounts/accounts.css）说，
+   不整枚染绿。 */
 .use-chip {
   display: inline-flex;
   align-items: center;
@@ -4894,23 +4792,17 @@ h2 {
   padding: 1px 6px 1px 5px;
   border-radius: 5px;
   border: 1px solid var(--color-line);
-  background: var(--color-canvas);
+  background: transparent;
   color: var(--color-muted);
   font-size: 10.5px;
   font-weight: 500;
   white-space: nowrap;
 }
 
-.use-chip.is-live {
-  color: var(--accent);
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-}
-
+/* 接力时会被跳过的那枚：只有边带一点琥珀，字还是正文色。 */
 .use-chip.is-warn {
-  color: var(--warn);
-  border-color: color-mix(in srgb, var(--warn) 32%, transparent);
-  background: var(--warn-soft);
+  border-color: color-mix(in srgb, var(--warn) 34%, transparent);
+  color: var(--color-ink-2);
 }
 
 /* ── 账单 ─────────────────────────────────────────────────────────────────── */
@@ -5389,17 +5281,18 @@ h2 {
   margin-left: 1px;
 }
 
-/* Auto 紫、API 薄荷：跟账单表里的芯片、用量页里的桶同一套颜色。 */
+/* Auto / API / 其它是三类花费，不是三种状态：用同一支墨色的深浅分开，不再一紫一绿。
+   颜色只留给「要注意」的那几档（额度条的琥珀、红）。 */
 .bill-split-bar > i.is-auto,
 .bill-legend i.is-auto,
 .bill-bar > i.is-auto {
-  background: var(--info);
+  background: color-mix(in srgb, var(--color-ink) 72%, transparent);
 }
 
 .bill-split-bar > i.is-api,
 .bill-legend i.is-api,
 .bill-bar > i.is-api {
-  background: var(--accent);
+  background: color-mix(in srgb, var(--color-ink) 42%, transparent);
 }
 
 .bill-split-bar > i.is-other,
@@ -6141,10 +6034,17 @@ h2 {
   animation: fade 0.14s ease-out;
 }
 
+/* `<Modal placement="top">`：会往下长的弹窗贴着上方摆，往下长，不被居中推着往上跑。 */
+.overlay.is-top {
+  place-items: start center;
+  padding-top: max(28px, 10vh);
+}
+
+/* 弹窗三档宽：默认 600，`.modal-wide` 760，`.modal-compact` 440。 */
 .modal {
   display: flex;
   flex-direction: column;
-  width: min(560px, 100%);
+  width: min(600px, 100%);
   max-height: 84vh;
   overflow: hidden;
   background: var(--color-surface);
@@ -6154,6 +6054,10 @@ h2 {
   animation: rise 0.16s ease-out;
 }
 
+.modal:focus {
+  outline: none;
+}
+
 .modal-wide {
   width: min(760px, 100%);
 }
@@ -6161,7 +6065,7 @@ h2 {
 /* 只有几个字段时收窄。默认宽度摊着两个输入框会显得空，输入框本身也长得没必要。
    窄了就更要给内边距，不然内容会贴着边。 */
 .modal-compact {
-  width: min(408px, 100%);
+  width: min(440px, 100%);
 }
 
 .modal-compact .modal-head {
@@ -6935,11 +6839,6 @@ h2 {
 .set-tabs {
   align-self: flex-start;
   margin-bottom: 22px;
-}
-
-.set-tabs .tab {
-  gap: 6px;
-  padding: 0 12px;
 }
 
 .tab-ico {
@@ -8588,20 +8487,6 @@ h2 {
   font-weight: 500;
 }
 
-/* 横幅里的主键反相：亮色里是墨色底白字，暗色里是近白底黑字。以前写死 #18181b，
-   暗色下是一块黑砖压在深底上。 */
-.banner .btn-primary {
-  background: var(--color-ink) !important;
-  color: var(--color-paper) !important;
-  border-color: var(--color-ink) !important;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12) !important;
-}
-
-.banner .btn-primary:hover:not(:disabled) {
-  background: var(--color-ink-2) !important;
-  border-color: var(--color-ink-2) !important;
-}
-
 /* ============================================================
    Nexus 2.0: 通道编排抽屉悬浮内嵌设计 (Floating Composer Drawer)
    ============================================================ */
@@ -8840,513 +8725,6 @@ h2 {
   align-items: center;
   justify-content: space-between;
   width: 100%;
-}
-
-/* ============================================================
-   Nexus 2.0: 实时请求明细账本 (RequestStreamTable)
-   ============================================================ */
-.ov-stream-section {
-  margin-top: 16px;
-  width: 100%;
-}
-
-.rst-card {
-  display: flex;
-  flex-direction: column;
-  border-radius: 12px;
-  border: 1px solid var(--color-line);
-  background: var(--color-surface);
-  overflow: hidden;
-}
-
-.rst-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 14px 18px;
-  border-bottom: 1px solid var(--color-line);
-  flex-wrap: wrap;
-}
-
-.rst-title-group {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  min-width: 0;
-}
-
-.rst-icon-box {
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  background: color-mix(in srgb, var(--accent) 12%, var(--color-canvas));
-  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-}
-
-.rst-bolt {
-  font-size: 15px;
-}
-
-.rst-title-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.rst-title {
-  margin: 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-ink);
-  letter-spacing: -0.01em;
-}
-
-.rst-live-tag {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-weight: 500;
-}
-
-.rst-count-pill {
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
-.rst-desc {
-  margin: 2px 0 0;
-  font-size: 11.5px;
-  color: var(--color-muted);
-}
-
-.rst-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.rst-search {
-  width: 190px;
-  height: 28px;
-}
-
-.rst-syslog-btn {
-  font-size: 11.5px;
-  color: var(--color-muted);
-  background: transparent;
-  border: 1px solid var(--color-line);
-  border-radius: 6px;
-  padding: 4px 9px;
-  cursor: pointer;
-  transition: all 0.14s ease;
-  white-space: nowrap;
-}
-
-.rst-syslog-btn:hover {
-  color: var(--color-ink);
-  border-color: var(--line-strong);
-  background: var(--color-canvas);
-}
-
-/* 表格布局 */
-.rst-table-wrap {
-  width: 100%;
-  overflow-x: auto;
-}
-
-.rst-table {
-  width: 100%;
-  min-width: 760px;
-  display: flex;
-  flex-direction: column;
-}
-
-.rst-thead {
-  display: grid;
-  grid-template-columns: 90px 84px 1fr 140px 105px 170px 32px;
-  gap: 10px;
-  align-items: center;
-  padding: 8px 16px;
-  background: var(--color-canvas);
-  border-bottom: 1px solid var(--color-line);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--color-muted);
-}
-
-.rst-tbody {
-  display: flex;
-  flex-direction: column;
-}
-
-.rst-row-group {
-  border-bottom: 1px solid var(--color-line);
-}
-
-.rst-row-group:last-child {
-  border-bottom: none;
-}
-
-.rst-tr {
-  display: grid;
-  grid-template-columns: 90px 84px 1fr 140px 105px 170px 32px;
-  gap: 10px;
-  align-items: center;
-  padding: 9px 16px;
-  background: transparent;
-  cursor: pointer;
-  transition: background 0.12s ease;
-  user-select: none;
-}
-
-.rst-tr:hover {
-  background: var(--color-canvas);
-}
-
-.rst-tr.is-expanded {
-  background: var(--color-canvas);
-}
-
-.rst-td {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-}
-
-.rst-time-text {
-  font-size: 11.5px;
-  color: var(--color-muted);
-  white-space: nowrap;
-}
-
-.rst-status-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 2px 7px;
-  border-radius: 4px;
-  font-size: 11px;
-  font-weight: 600;
-  white-space: nowrap;
-}
-
-.rst-status-badge.is-ok {
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
-}
-
-.rst-status-badge.is-warn {
-  background: var(--warn-soft);
-  color: var(--warn);
-  border: 1px solid color-mix(in srgb, var(--warn) 28%, transparent);
-}
-
-.rst-status-badge.is-err {
-  background: var(--bad-soft);
-  color: var(--bad);
-  border: 1px solid color-mix(in srgb, var(--bad) 28%, transparent);
-}
-
-.rst-status-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  flex-shrink: 0;
-}
-
-.rst-status-dot.is-ok {
-  background: var(--accent);
-}
-
-.rst-status-dot.is-warn {
-  background: var(--warn);
-}
-
-.rst-status-dot.is-err {
-  background: var(--bad);
-}
-
-.rst-model-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.rst-model-name {
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--color-ink);
-}
-
-.rst-channel-pill {
-  font-size: 10.5px;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--color-surface);
-  color: var(--color-muted);
-  border: 1px solid var(--color-line);
-  flex-shrink: 0;
-}
-
-.rst-kind-tag {
-  font-size: 10px;
-  padding: 0 4px;
-  border-radius: 3px;
-  background: var(--color-canvas);
-  color: var(--color-faint);
-  flex-shrink: 0;
-}
-
-.rst-token-row {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.rst-token-total {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--color-ink);
-}
-
-.rst-token-detail {
-  font-size: 10px;
-}
-
-.rst-latency-row {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.rst-dur-text {
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--color-ink);
-}
-
-.rst-ttft-text {
-  font-size: 10px;
-}
-
-.rst-acc-name {
-  font-size: 11px;
-}
-
-.rst-expand-arrow {
-  font-size: 14px;
-  color: var(--color-faint);
-  display: inline-block;
-  transition: transform 0.15s ease;
-  line-height: 1;
-}
-
-.rst-expand-arrow.is-open {
-  transform: rotate(90deg);
-  color: var(--color-ink);
-}
-
-/* 诊断详情抽屉 */
-.rst-drawer-panel {
-  padding: 12px 18px 14px;
-  background: var(--color-canvas);
-  border-top: 1px dashed var(--color-line);
-}
-
-.rst-diag-grid {
-  display: grid;
-  grid-template-columns: repeat(4, 1fr);
-  gap: 12px;
-}
-
-@media (max-width: 900px) {
-  .rst-diag-grid {
-    grid-template-columns: repeat(2, 1fr);
-  }
-}
-
-.rst-diag-item {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.rst-diag-item.diag-full {
-  grid-column: 1 / -1;
-}
-
-.diag-k {
-  font-size: 10.5px;
-  color: var(--color-muted);
-  font-weight: 500;
-}
-
-.diag-v {
-  font-size: 12px;
-  color: var(--color-ink);
-  word-break: break-all;
-}
-
-/* 空状态 */
-.rst-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  padding: 48px 24px;
-  text-align: center;
-}
-
-.rst-empty-icon {
-  width: 44px;
-  height: 44px;
-  border-radius: 12px;
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--color-faint);
-  margin-bottom: 12px;
-}
-
-.rst-empty-title {
-  margin: 0 0 6px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--color-ink);
-}
-
-.rst-empty-sub {
-  margin: 0;
-  font-size: 12px;
-  color: var(--color-muted);
-  max-width: 460px;
-  line-height: 1.5;
-}
-
-.rst-row-inspect-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 22px;
-  height: 22px;
-  border-radius: 4px;
-  color: var(--color-faint);
-  transition: all 0.12s ease;
-}
-
-.rst-tr:hover .rst-row-inspect-btn {
-  color: var(--color-ink);
-  background: var(--color-canvas);
-}
-
-.rst-modal-content {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  min-width: 440px;
-}
-
-.rst-modal-status-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: 8px;
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-}
-
-.rst-modal-model-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--color-ink);
-  flex: 1;
-}
-
-.rst-modal-time {
-  font-size: 11px;
-}
-
-.rst-modal-grid {
-  display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 12px;
-}
-
-.rst-modal-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 8px 12px;
-  border-radius: 6px;
-  background: var(--color-canvas);
-  border: 1px solid var(--color-line);
-}
-
-.rst-modal-field.full-row {
-  grid-column: 1 / -1;
-}
-
-.rst-modal-footer {
-  display: flex;
-  justify-content: flex-end;
-  margin-top: 4px;
-}
-
-.ov-kpi-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 2px;
-}
-
-.ov-gw-settings-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2.5px 8px;
-  border-radius: 6px;
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--color-muted);
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
-  cursor: pointer;
-  transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
-  line-height: 1.2;
-  user-select: none;
-  flex-shrink: 0;
-}
-
-.ov-gw-settings-btn:hover {
-  color: var(--color-ink);
-  background: var(--color-canvas);
-  border-color: var(--line-strong);
-  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.08);
-  transform: translateY(-0.5px);
-}
-
-.ov-gw-settings-btn:active {
-  transform: translateY(0);
 }
 
 /* ============================================================

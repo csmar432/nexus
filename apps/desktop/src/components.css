@@ -1,0 +1,806 @@
+/*
+ * 2026-11 打磨时新写的组件：Toast、Select、分段控制器、Kbd 按键徽标、侧栏网关底座、实时请求流抽屉、
+ * 快速导航（⌘K）、Cursor 专属页的两枚页签、账号卡末行的通道小标容器。
+ *
+ * 这些类名在 styles.css / framework.css 里都没有。老类（按钮、横幅、卡片、页签、账号卡、抽屉分区）
+ * 的样子写在它们自己的定义处，不在这里改。
+ *
+ * 排在 styles.css、framework.css 后面加载：有的组件元素同时挂着老类（Select 的搜索框也是
+ * `.ti-search`），同特异度时要让组件自己的尺寸赢。
+ *
+ * 原则：做减法、压对比。颜色只留给状态和数据；层级靠字重和 1px 发丝线，不垫灰底、不套框。
+ */
+
+/* ── Toast ─────────────────────────────────────────────────────────────── */
+
+.toasts {
+  position: fixed;
+  right: 18px;
+  bottom: 18px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 240px;
+  max-width: 380px;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid var(--pop-line);
+  border-radius: 11px;
+  background: var(--color-surface);
+  box-shadow: var(--lift-3);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  line-height: 1.45;
+  pointer-events: auto;
+  animation: toast-in 0.18s ease-out;
+}
+
+.toast-mark {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 14px;
+  height: 18px;
+}
+
+.toast-mark > i {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--color-faint);
+}
+
+.toast.is-ok .toast-mark > i {
+  background: var(--ok);
+}
+
+.toast.is-bad .toast-mark > i {
+  background: var(--bad);
+}
+
+.toast.is-info .toast-mark > i {
+  background: var(--info);
+}
+
+.toast-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.toast-title {
+  font-weight: 500;
+}
+
+.toast-detail {
+  margin-top: 2px;
+  color: var(--color-muted);
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.toast-act {
+  margin: -4px 0;
+}
+
+.toast-x {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  margin: -1px -2px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-faint);
+  cursor: pointer;
+}
+
+.toast-x:hover {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ── Select ────────────────────────────────────────────────────────────── */
+
+.sel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 30px;
+  padding: 0 9px 0 11px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+  transition: box-shadow 0.12s ease;
+}
+
+.sel-btn:hover:not(:disabled),
+.sel-btn.is-open {
+  box-shadow: var(--ti-raise-hover);
+}
+
+.sel-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.sel-btn.is-sm {
+  height: 26px;
+  padding: 0 8px 0 10px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+
+.sel-btn.is-block {
+  width: 100%;
+}
+
+.sel-btn > svg:first-child {
+  flex: none;
+  color: var(--color-muted);
+}
+
+.sel-v {
+  flex: 1;
+  min-width: 0;
+}
+
+.sel-v.is-placeholder {
+  color: var(--placeholder);
+  font-weight: 400;
+}
+
+.sel-chev {
+  flex: none;
+  color: var(--color-dim);
+  transform: rotate(90deg);
+  transition: transform 0.14s ease;
+}
+
+.sel-btn.is-open .sel-chev {
+  transform: rotate(-90deg);
+}
+
+.sel-pop {
+  position: fixed;
+  z-index: 70;
+  display: flex;
+  flex-direction: column;
+  min-width: 180px;
+  padding: 4px;
+  overflow: hidden;
+  border: 1px solid var(--pop-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+  box-shadow: var(--lift-3);
+  animation: rise 0.13s ease-out;
+}
+
+.sel-search {
+  flex: none;
+  height: 28px;
+  margin: 2px 2px 4px;
+}
+
+.sel-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  outline: none;
+}
+
+.sel-group {
+  padding: 8px 8px 4px;
+  color: var(--color-faint);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.sel-row + .sel-row .sel-group {
+  margin-top: 4px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.sel-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-ink-2);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.sel-opt > .truncate {
+  flex: 1;
+  min-width: 0;
+}
+
+.sel-opt.is-active {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.sel-opt.is-on {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+.sel-opt:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.sel-meta {
+  flex: none;
+  color: var(--color-faint);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.sel-check {
+  flex: none;
+  color: var(--accent);
+}
+
+.sel-empty {
+  padding: 14px 8px;
+  color: var(--color-faint);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* ── 分段控制器（局部筛选、属性切换）：一道浅槽，选中的那格浮起来 ───────────── */
+
+.seg {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--ti-wash);
+  box-shadow: inset 0 0 0 1px var(--ti-line);
+}
+
+.seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    box-shadow 0.12s ease,
+    color 0.12s ease;
+}
+
+.seg-btn:hover:not(.is-on):not(:disabled) {
+  color: var(--color-ink);
+}
+
+.seg-btn.is-on {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+.seg-btn:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.seg-n {
+  color: var(--color-faint);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.seg-btn.is-on .seg-n {
+  color: var(--color-muted);
+}
+
+.seg.is-sm .seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+
+/* ── 键盘按键徽标 ──────────────────────────────────────────────────────── */
+
+.kbd-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.kbd {
+  display: inline-grid;
+  place-items: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 5px;
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-muted);
+  font: 500 10.5px/1 var(--font-sans);
+}
+
+/* ── 侧栏网关底座 ──────────────────────────────────────────────────────── */
+
+.gpod {
+  overflow: hidden;
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+}
+
+.gpod-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 9px 5px 5px;
+}
+
+/* 名字 + 地址这一块就是「网关设置」的入口：平时和卡片同底，指上去浅一档、名字后面浮出「›」。 */
+.gpod-id {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+}
+
+.gpod-id:hover:not(:disabled),
+.gpod-id:focus-visible {
+  background: var(--ti-wash);
+}
+
+.gpod-id:disabled {
+  cursor: default;
+}
+
+.gpod-more {
+  flex: none;
+  margin-left: -2px;
+  color: var(--color-faint);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.gpod-id:hover:not(:disabled) .gpod-more,
+.gpod-id:focus-visible .gpod-more {
+  opacity: 1;
+}
+
+.gpod-name {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  font-weight: 600;
+}
+
+.gpod-addr {
+  color: var(--color-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+
+.gpod-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--color-dim);
+}
+
+.gpod-dot.is-live {
+  background: var(--ok);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 16%, transparent);
+}
+
+.gpod-stream {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  width: 100%;
+  padding: 7px 10px 7px 11px;
+  white-space: nowrap;
+  border: 0;
+  border-top: 1px solid var(--line-soft);
+  background: transparent;
+  color: var(--color-muted);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    background 0.12s ease,
+    color 0.12s ease;
+}
+
+.gpod-stream:hover {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.gpod-stream > svg {
+  flex: none;
+}
+
+.gpod-metric {
+  margin-left: auto;
+  color: var(--color-faint);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.gpod-pulse {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  background: var(--ok);
+  animation: pulse-breathing 2s ease-in-out infinite;
+}
+
+/* ── 实时请求流抽屉 ────────────────────────────────────────────────────── */
+
+.act-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.act-sub {
+  margin-top: 4px;
+  color: var(--color-muted);
+  font-size: 12px;
+}
+
+.act-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.act-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.act-item + .act-item {
+  border-top: 1px solid var(--line-soft);
+}
+
+.act-row {
+  display: grid;
+  grid-template-columns: 54px 52px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.act-row:hover,
+.act-item.is-open .act-row {
+  background: var(--ti-wash);
+}
+
+.act-time {
+  color: var(--color-faint);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.act-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.act-status > i {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+
+.act-status.is-ok {
+  color: var(--color-faint);
+}
+
+.act-status.is-warn {
+  color: var(--warn);
+}
+
+.act-status.is-warn > i {
+  background: var(--warn);
+}
+
+.act-status.is-bad {
+  color: var(--bad);
+}
+
+.act-status.is-bad > i {
+  background: var(--bad);
+}
+
+.act-model {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.act-model > b {
+  overflow: hidden;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.act-model > span {
+  overflow: hidden;
+  color: var(--color-muted);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.act-num {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  color: var(--color-ink-2);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+}
+
+.act-num > span {
+  color: var(--color-faint);
+  font-size: 11px;
+}
+
+.act-detail {
+  display: grid;
+  grid-template-columns: 72px minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 0;
+  padding: 4px 6px 12px 72px;
+  font-size: 12px;
+}
+
+.act-detail dt {
+  color: var(--color-muted);
+}
+
+.act-detail dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.act-empty {
+  padding: 40px 12px;
+  color: var(--color-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.act-empty > b {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+/* ── 快速导航（⌘K） ─────────────────────────────────────────────────────── */
+
+.cmdk .modal-head {
+  display: none;
+}
+
+.cmdk .modal-body {
+  padding: 0;
+}
+
+.cmdk-input-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 52px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--color-line);
+  color: var(--color-faint);
+}
+
+.cmdk-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--color-ink);
+  font: inherit;
+  font-size: 14.5px;
+  outline: none;
+}
+
+.cmdk-input::placeholder {
+  color: var(--placeholder);
+}
+
+.cmdk-list {
+  max-height: min(56vh, 460px);
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.cmdk-group {
+  padding: 10px 10px 4px;
+  color: var(--color-faint);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.cmdk-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 36px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-ink-2);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cmdk-item > svg {
+  flex: none;
+  color: var(--color-muted);
+}
+
+.cmdk-item.is-active {
+  background: var(--ti-wash);
+  color: var(--color-ink);
+}
+
+.cmdk-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cmdk-item-meta {
+  flex: none;
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.cmdk-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  margin: 0 4px 0 3px;
+  border-radius: 999px;
+  background: var(--color-dim);
+}
+
+.cmdk-dot.is-live {
+  background: var(--ok);
+}
+
+.cmdk-more,
+.cmdk-empty {
+  padding: 10px 12px;
+  color: var(--color-faint);
+  font-size: 12px;
+}
+
+.cmdk-empty {
+  padding: 28px 12px;
+  text-align: center;
+}
+
+.cmdk-foot {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 9px 14px;
+  border-top: 1px solid var(--color-line);
+  color: var(--color-faint);
+  font-size: 11.5px;
+}
+
+.cmdk-foot > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* ── Cursor 专属：页头的两枚页签 ─────────────────────────────────────────── */
+
+.hub-tabs {
+  margin: -2px 0 18px;
+}
+
+/* ── 账号卡末行的通道小标 ──────────────────────────────────────────────── */
+
+/* 卡片末行左边那一串通道 / 号池小标的容器（`AccountLine` 的 `chips` 槽）。小标本身是 `.use-chip`。 */
+.qf-chips {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}

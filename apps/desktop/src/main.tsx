@@ -5,6 +5,7 @@ import { PLATFORM } from "./ui/platform";
 import { initTheme } from "./ui/theme";
 import "./styles.css";
 import "./framework.css";
+import "./components.css";
 
 // 全局异常兜底：避免任何首屏 Promise、模块执行或网络异常导致静默白屏
 function renderFatalScreen(title: string, error: unknown) {

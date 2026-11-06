@@ -6,7 +6,8 @@ export function timeAgo(iso?: string | null, now = Date.now()): string {
   const t = Date.parse(iso);
   if (!Number.isFinite(t)) return "—";
   const diff = Math.round((now - t) / 1000);
-  if (diff < 0) return "刚刚";
+  // 十秒以内说「刚刚」：刚刷完用量就写「0 秒前更新」「1 秒前更新」，读着像出了错。
+  if (diff < 10) return "刚刚";
   if (diff < 60) return `${diff} 秒前`;
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;

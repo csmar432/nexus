@@ -7,6 +7,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { gateway as gatewayApi } from "../ipc/api";
 import { models, type LocalModel } from "../ipc/models";
 import type { GatewayStatus } from "../ipc/types";
+import { onGatewayChanged } from "./gatewayBus";
 
 export interface RelayState {
   gateway: GatewayStatus | null;
@@ -54,6 +55,9 @@ export function useRelay(opts: UseRelayOptions = {}): RelayState {
   useEffect(() => {
     void reload();
   }, [reload]);
+
+  // 别处开关了网关（侧栏底座、试一下、接入页），这里立刻重读，不等下一轮轮询。
+  useEffect(() => onGatewayChanged(() => void reloadLocal()), [reloadLocal]);
 
   useEffect(() => {
     if (!pollMs || !gateway?.running) return;

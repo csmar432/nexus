@@ -10,6 +10,7 @@ import {
   isFresh,
   railTone,
   meterColor,
+  usageTone,
   meterWidth,
   money,
   moneyShort,
@@ -198,15 +199,22 @@ describe("pctText", () => {
 });
 
 describe("meter", () => {
-  it("colours by severity at the same thresholds as the ops panel", () => {
-    expect(meterColor(70)).toBe("var(--warn)");
-    expect(meterColor(90)).toBe("var(--warn)");
-    expect(meterColor(91)).toBe("var(--bad)");
+  it("is one colour while healthy, amber from 80%, red only when used up", () => {
+    expect(usageTone(0)).toBe("ok");
+    expect(usageTone(79.9)).toBe("ok");
+    expect(usageTone(80)).toBe("warn");
+    expect(usageTone(97)).toBe("warn");
+    expect(usageTone(100)).toBe("bad");
+    expect(usageTone(140)).toBe("bad");
+    expect(usageTone(Number.NaN)).toBe("ok");
   });
 
-  it("gives the healthy range emerald tone", () => {
+  it("paints bars from the same tone", () => {
     expect(meterColor(10)).toBe("var(--ok)");
-    expect(meterColor(69)).toBe("var(--ok)");
+    expect(meterColor(79)).toBe("var(--ok)");
+    expect(meterColor(80)).toBe("var(--warn)");
+    expect(meterColor(99)).toBe("var(--warn)");
+    expect(meterColor(100)).toBe("var(--bad)");
   });
 
   it("keeps a sliver visible for tiny usage", () => {
@@ -284,7 +292,14 @@ describe("money and on-demand", () => {
     expect(
       onDemandText(usage({ onDemandEnabled: true, onDemandUsedCents: 315, onDemandLimitCents: 5000 })),
     ).toEqual({ value: "$3.15", sub: "上限 $50.00" });
-    expect(onDemandText(usage())).toEqual({ value: "$0.00", sub: "未开启" });
+    // 没给已用金额就是「—」：$0.00 会被读成「一分没扣」。
+    expect(onDemandText(usage())).toEqual({ value: "—", sub: "未开启" });
+    expect(onDemandText(usage({ onDemandEnabled: true }))).toEqual({ value: "—", sub: "不封顶" });
+    // 真扣了 0 就照写 0。
+    expect(onDemandText(usage({ onDemandEnabled: true, onDemandUsedCents: 0, onDemandLimitCents: 5000 }))).toEqual({
+      value: "$0.00",
+      sub: "上限 $50.00",
+    });
   });
 
   it("packs the same three cases into one line for the card", () => {
@@ -298,6 +313,8 @@ describe("money and on-demand", () => {
       onDemandParts(usage({ onDemandEnabled: true, onDemandUsedCents: 315, onDemandLimitCents: 5000 })),
     ).toEqual({ k: "按需", v: "$3.15 / $50" });
     expect(onDemandParts(usage())).toEqual({ k: "按需未开启" });
+    // 开着却没给已用金额：不拿 $0.00 充数。
+    expect(onDemandParts(usage({ onDemandEnabled: true, onDemandLimitCents: 5000 }))).toEqual({ k: "按需", v: "— / $50" });
   });
 });
 
@@ -349,12 +366,13 @@ describe("railTone", () => {
   it("follows the overall quota, not a single exhausted bucket", () => {
     // API 常年 100% 是这批号的常态：Auto 那条路还通着，号还能用，不该判红。
     expect(railTone(active, usage({ totalPercentUsed: 15, apiPercentUsed: 100 }))).toBe("ok");
-    expect(railTone(active, usage({ totalPercentUsed: 75, apiPercentUsed: 100 }))).toBe("warn");
+    expect(railTone(active, usage({ totalPercentUsed: 85, apiPercentUsed: 100 }))).toBe("warn");
     expect(railTone(active, usage({ totalPercentUsed: 100 }))).toBe("bad");
   });
 
   it("falls back to the tightest bucket when the total is missing", () => {
-    expect(railTone(active, usage({ apiPercentUsed: 96 }))).toBe("bad");
+    expect(railTone(active, usage({ apiPercentUsed: 96 }))).toBe("warn");
+    expect(railTone(active, usage({ apiPercentUsed: 100 }))).toBe("bad");
     expect(overallPercent(usage({ apiPercentUsed: 96 }))).toBe(96);
     expect(overallPercent(usage({ totalPercentUsed: 15, apiPercentUsed: 96 }))).toBe(15);
   });

@@ -279,6 +279,66 @@
   opacity: 0.3;
 }
 
+/* ── 账号卡上的小标签（桌面独有，挂在上面的 `.pill` 上）──────────────────────
+   一律中性，只是不垫底；要注意的两种（`.pill-warn` `.pill-bad`）在字前面多一颗 6px 的点，颜色只在点上。
+   这几条和 `.pill` 特异度一样，得写在它后面才压得住它的底色，所以不放在 styles.css。 */
+
+/* 最轻的一档：只有一圈发丝线，给地区、「已暂停」这种「顺带一提」的信息。 */
+.pill-quiet {
+  background: transparent;
+  color: var(--color-faint);
+}
+
+/* `.pill-key` 也挂在 `.plan` 上（Claude / Grok 的「API Key」档位），所以字色、字重、字距要写全。 */
+.pill-session,
+.pill-key,
+.pill-tag,
+.pill-grant,
+.pill-current,
+.pill-argon,
+.pill-client-active {
+  background: transparent;
+  color: var(--color-muted);
+  font-weight: 500;
+  letter-spacing: 0;
+}
+
+/* 「当前登录」和卡上的品牌色描边说的是同一件事，字用正文色就够了。 */
+.pill-current {
+  color: var(--color-ink-2);
+}
+
+.pill-warn,
+.pill-bad {
+  gap: 5px;
+  background: transparent;
+  color: var(--color-ink-2);
+}
+
+.pill-warn::before,
+.pill-bad::before {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--warn);
+}
+
+.pill-bad::before {
+  background: var(--bad);
+}
+
+.pill-client-active {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pill-client-active > svg {
+  color: var(--ok);
+}
+
 /* ── 钛白基元 ─────────────────────────────────────────────────────────────
    页签、搜索框、键帽、下拉。不垫灰底：能按的、选中的是一枚浮起来的键帽（--ti-face + --ti-raise），
    悬停只给一层 --ti-wash 的雾；搜索框是一道凹进去的细边，聚焦时边深一档，不描品牌色。
@@ -509,7 +569,11 @@
   color: var(--color-ink);
 }
 
-/* 会断东西的动作：常态和别的键一样安静，指上去才变红。 */
+/* 会断东西的动作：常态就写红字，一眼认得出来；指上去再垫一层浅红底。 */
+.ti-key.is-danger {
+  color: var(--bad);
+}
+
 .ti-key.is-danger:hover:not(:disabled) {
   background: var(--bad-soft);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--bad) 28%, transparent);
@@ -586,8 +650,7 @@
    这条要按同等特异度压回去，否则每行第二张卡都低 12px。 */
 .fw-grid-2 > .card,
 .tools > .card,
-.stats > .card,
-.ov-kpis-grid > .card {
+.stats > .card {
   margin: 0;
 }
 
@@ -707,582 +770,8 @@
 
 /* ── 概览 ───────────────────────────────────────────────────────────────── */
 
-/* 本地用量：一整块。头 / 四格 / 图 / 两列排行 / 脚，各段靠发丝线分。 */
-.usage {
-  display: flex;
-  flex-direction: column;
-}
-
-.usage-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px 12px;
-}
-
-.usage-head-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-/* ── 精致模型下拉选择器 ── */
-.ov-model-picker {
-  position: relative;
-  display: inline-flex;
-}
-
-.ov-model-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--color-line);
-  background: var(--wash-1);
-  color: var(--color-ink-2);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  outline: none;
-  transition: all 0.15s ease;
-  max-width: 190px;
-}
-
-.ov-model-trigger:hover,
-.ov-model-trigger.is-open {
-  border-color: var(--line-strong);
-  background: var(--surface-hover);
-  color: var(--color-ink);
-}
-
-.ov-model-trigger.is-selected {
-  border-color: var(--accent-line);
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.ov-picker-icon {
-  flex: none;
-  opacity: 0.7;
-}
-
-.ov-picker-label {
-  flex: 1;
-  min-width: 0;
-}
-
-.ov-picker-clear {
-  display: inline-grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  border-radius: 50%;
-  font-size: 11px;
-  line-height: 1;
-  color: var(--accent);
-  margin-left: 2px;
-  opacity: 0.8;
-  cursor: pointer;
-}
-
-.ov-picker-clear:hover {
-  opacity: 1;
-  background: color-mix(in srgb, var(--accent) 20%, transparent);
-}
-
-.ov-picker-arrow,
-.ov-picker-chevron {
-  flex: none;
-  color: var(--color-faint);
-  transition: transform 0.15s ease;
-}
-
-.ov-picker-arrow.is-up,
-.ov-picker-chevron.is-up {
-  transform: rotate(180deg);
-}
-
-/* 下拉浮层 */
-.ov-model-menu {
-  position: absolute;
-  top: calc(100% + 5px);
-  right: 0;
-  z-index: 100;
-  width: 270px;
-  max-height: 320px;
-  padding: 6px;
-  border-radius: 10px;
-  border: 1px solid var(--line-strong);
-  background: var(--color-surface);
-  box-shadow: 0 10px 30px -5px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.06);
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.ov-menu-search {
-  padding: 2px 2px 4px;
-}
-
-.ov-menu-search input {
-  width: 100%;
-  height: 26px;
-  font-size: 11px;
-  padding: 0 8px;
-}
-
-.ov-menu-list {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  overflow-y: auto;
-  max-height: 250px;
-}
-
-.ov-menu-item {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
-  border-radius: 6px;
-  border: none;
-  background: transparent;
-  color: var(--color-ink-2);
-  font-size: 11.5px;
-  cursor: pointer;
-  text-align: left;
-  transition: background 0.1s ease;
-}
-
-.ov-menu-item:hover {
-  background: var(--wash-1);
-  color: var(--color-ink);
-}
-
-.ov-menu-item.is-active {
-  background: var(--accent-soft);
-  color: var(--accent);
-  font-weight: 600;
-}
-
-.ov-menu-main {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-  min-width: 0;
-}
-
-.ov-menu-name {
-  font-weight: 500;
-}
-
-.ov-menu-slug {
-  font-size: 10px;
-  color: var(--color-faint);
-}
-
-.ov-menu-stats {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 1px;
-  flex: none;
-  font-size: 10.5px;
-}
-
-.ov-menu-calls {
-  font-weight: 600;
-}
-
-.ov-menu-tok {
-  font-size: 10px;
-}
-
-.usage-title-main {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.usage-title-main h3 {
-  margin: 0;
-  font-size: 14.5px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-}
-
-.usage-sub-note {
-  font-size: 11px;
-  color: var(--color-faint);
-}
-
-/* 活动流微筛 */
-.ov-act-filters {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  padding: 8px 12px 6px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.ov-act-filter-pill {
-  border: none;
-  background: transparent;
-  padding: 2px 7px;
-  border-radius: 5px;
-  font-size: 11px;
-  color: var(--color-muted);
-  cursor: pointer;
-  transition: all 0.12s ease;
-}
-
-.ov-act-filter-pill:hover {
-  color: var(--color-ink);
-  background: var(--wash-1);
-}
-
-.ov-act-filter-pill.is-active {
-  background: var(--wash-2);
-  color: var(--color-ink);
-  font-weight: 600;
-}
-
-/* ── Usage Token 构成左右分栏 ── */
-.usage-split-box {
-  display: grid;
-  grid-template-columns: 310px minmax(0, 1fr);
-  border-top: 1px solid var(--color-line);
-  align-items: stretch;
-}
-
-@media (max-width: 960px) {
-  .usage-split-box {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.usage-breakdown {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  padding: 16px 18px;
-  border-right: 1px solid var(--color-line);
-  background: color-mix(in srgb, var(--wash-1) 50%, transparent);
-}
-
-@media (max-width: 960px) {
-  .usage-breakdown {
-    border-right: none;
-    border-bottom: 1px solid var(--color-line);
-  }
-}
-
-.ub-total-wrap {
-  margin-bottom: 16px;
-}
-
-.ub-total-label {
-  font-size: 11.5px;
-  color: var(--color-muted);
-}
-
-.ub-total-val {
-  font-size: 26px;
-  font-weight: 700;
-  letter-spacing: -0.03em;
-  color: var(--color-ink);
-  line-height: 1.15;
-  margin: 3px 0 2px;
-}
-
-.ub-total-sub {
-  font-size: 11.5px;
-  color: var(--color-faint);
-}
-
-.ub-bars {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  margin-bottom: 16px;
-}
-
-.ub-bar-row {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.ub-bar-head {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-}
-
-.ub-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  flex: none;
-}
-
-.ub-dot.is-input,
-.ub-bar-track > i.is-input {
-  background: #3b82f6;
-}
-
-.ub-dot.is-cache,
-.ub-bar-track > i.is-cache {
-  background: #10b981;
-}
-
-.ub-dot.is-output,
-.ub-bar-track > i.is-output {
-  background: #8b5cf6;
-}
-
-.ub-bar-name {
-  color: var(--color-ink-2);
-}
-
-.ub-bar-num {
-  margin-left: auto;
-  font-weight: 600;
-  color: var(--color-ink);
-  font-variant-numeric: tabular-nums;
-}
-
-.ub-bar-track {
-  height: 5px;
-  border-radius: 999px;
-  background: var(--track);
-  overflow: hidden;
-}
-
-.ub-bar-track > i {
-  display: block;
-  height: 100%;
-  border-radius: 999px;
-  transition: width 0.4s ease-out;
-}
-
-.ub-badge-card {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 10px 12px;
-  border-radius: 8px;
-  background: var(--color-surface);
-  border: 1px solid var(--color-line);
-}
-
-.ub-badge-left {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ub-badge-k {
-  font-size: 10.5px;
-  color: var(--color-muted);
-}
-
-.ub-badge-v {
-  font-size: 18px;
-  font-weight: 700;
-  letter-spacing: -0.02em;
-  color: var(--ok);
-}
-
-.ub-badge-right {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  align-items: flex-end;
-}
-
-.ub-mini-stat {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  font-size: 11px;
-}
-
-.usage-chart-wrap {
-  display: flex;
-  flex-direction: column;
-  padding: 14px 18px 8px;
-  min-width: 0;
-}
-
-/* 图跟左栏一样高：绘图区不再钉死 128px，剩下的高度都给它，x 轴下面不再空出一大截。
-   y 轴和绘图区在同一行里一起拉伸，刻度仍然落在 0 / 50% / 100% 那三条线上。 */
-.usage-chart-wrap .ov-chart {
-  flex: 1;
-  grid-template-rows: minmax(128px, 1fr) auto;
-}
-
-.usage-chart-wrap .ov-chart .chart-y,
-.usage-chart-wrap .ov-chart .chart-plot {
-  height: auto;
-}
-
-.chart-legend {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 14px;
-  margin-bottom: 6px;
-  font-size: 11px;
-  color: var(--color-muted);
-}
-
-.cleg-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.cleg-item > i {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  display: inline-block;
-}
-
-.cleg-item > i.is-chart-call {
-  background: var(--ok);
-}
-
-.cleg-item > i.is-chart-err {
-  background: var(--bad);
-}
-
-.cleg-item > i.is-input {
-  background: #3b82f6;
-}
-
-.cleg-item > i.is-cache {
-  background: #10b981;
-}
-
-.cleg-item > i.is-output {
-  background: #8b5cf6;
-}
-
-.usage-title {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.usage-title .eyebrow {
-  margin: 0;
-}
-
-.usage-title h3 {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 600;
-  letter-spacing: -0.015em;
-}
-
-.usage-loading {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 0 18px 18px;
-}
-
-.usage-blank {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 6px;
-  padding: 26px 24px 30px;
-  text-align: center;
-  color: var(--color-muted);
-  font-size: 12.5px;
-  line-height: 1.6;
-}
-
-.usage-blank > p {
-  margin: 0;
-  max-width: 40ch;
-}
-
-.usage-blank-title {
-  color: var(--color-ink);
-  font-size: 13.5px;
-  font-weight: 600;
-}
-
-.usage-blank-mark {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  margin-bottom: 6px;
-  border-radius: 11px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  box-shadow: inset 0 0 0 1px var(--accent-line);
-}
-
-/* 四格数字：标签 / 大数 / 一行脚注。四格靠竖发丝线分，不各自套卡 —— 它们是同一件事的四面。 */
-.kpis {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  border-top: 1px solid var(--color-line);
-  border-bottom: 1px solid var(--color-line);
-}
-
-.kpi {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding: 12px 18px 13px;
-}
-
-.kpi + .kpi {
-  border-left: 1px solid var(--color-line);
-}
-
-.kpi-k {
-  font-size: 11.5px;
-  color: var(--color-muted);
-}
-
-.kpi-v {
-  font-size: 21px;
-  font-weight: 600;
-  line-height: 1.1;
-  letter-spacing: -0.025em;
-  color: var(--color-ink);
-}
-
-.kpi-v.is-warn {
-  color: var(--warn);
-}
-
-.kpi-v.is-bad {
-  color: var(--bad);
-}
-
-.kpi-sub {
-  font-size: 11px;
-  color: var(--color-faint);
-}
-
 /* 折线图：左边三格刻度，右边画布。和线上控制台的用量曲线同一副：一条线、一层淡面积、
-   五条网格线，悬停一条竖线加圆点，浮层自己画。 */
+   五条网格线，悬停一条竖线加圆点，浮层自己画。概览页在 overview.css 里按 `.ovw-usage-chart` 收尺寸。 */
 .chart {
   display: grid;
   grid-template-columns: 34px minmax(0, 1fr);
@@ -1522,13 +1011,6 @@
   font-weight: 500;
 }
 
-/* 两列排行：名字 / 条子 / 次数。条子按第一名算比例。 */
-.usage-split {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  border-top: 1px solid var(--color-line);
-}
-
 .rank {
   display: flex;
   flex-direction: column;
@@ -1615,162 +1097,9 @@
   background: var(--bad);
 }
 
-.usage-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 9px 18px;
-  border-top: 1px solid var(--color-line);
-  font-size: 11.5px;
-  color: var(--color-muted);
-}
-
-.usage-foot .is-bad {
-  color: var(--bad);
-}
-
 /* ── 状态带 ─────────────────────────────────────────────────────────────────
    左边一张当前账号卡，右边三条状态行。左列钉在 400px 是因为那张卡本来就有宽度上限
    （额度条摊长了就成发丝线）；右列吃掉剩下的宽度，顺带把三件状态提进首屏。 */
-.overview-container {
-  padding-bottom: 32px;
-}
-
-.ov-head {
-  margin-bottom: 14px;
-}
-
-.ov-tag-badge {
-  font-size: 11px;
-  font-weight: 600;
-  padding: 1px 6px;
-  border-radius: 4px;
-  background: var(--accent-soft);
-  color: var(--accent);
-  border: 1px solid var(--accent-line);
-}
-
-.ov-sub {
-  margin: 3px 0 0;
-  font-size: 12px;
-  color: var(--color-muted);
-}
-
-.ov-kpis-grid {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
-  margin-bottom: 14px;
-}
-
-@media (max-width: 1200px) {
-  .ov-kpis-grid {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 768px) {
-  .ov-kpis-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-.ov-kpi-card {
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  min-height: 96px;
-  padding: 12px 14px;
-  border-radius: 12px;
-  border: 1px solid var(--color-line);
-  background: var(--color-surface);
-  transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
-}
-
-.ov-kpi-card.is-interactive {
-  cursor: pointer;
-}
-
-.ov-kpi-card.is-interactive:hover {
-  border-color: var(--line-strong);
-  background: var(--surface-hover);
-}
-
-.ov-kpi-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-}
-
-.ov-kpi-k {
-  font-size: 11.5px;
-  font-weight: 500;
-  color: var(--color-muted);
-}
-
-.ov-kpi-ctl {
-  display: inline-flex;
-  align-items: center;
-}
-
-.ov-kpi-icon {
-  color: var(--color-faint);
-}
-
-.ov-kpi-v-row {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-  margin: 6px 0 3px;
-}
-
-.ov-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  flex: none;
-  background: var(--color-faint);
-  align-self: center;
-}
-
-.ov-status-dot.is-live {
-  background: var(--ok);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--ok) 25%, transparent);
-}
-
-.ov-status-dot.is-off {
-  background: var(--color-faint);
-}
-
-.ov-kpi-v {
-  font-size: 20px;
-  font-weight: 600;
-  line-height: 1.1;
-  letter-spacing: -0.02em;
-  color: var(--color-ink);
-}
-
-.ov-kpi-unit {
-  font-size: 11px;
-  font-weight: 400;
-  color: var(--color-faint);
-}
-
-.ov-kpi-sub {
-  font-size: 11px;
-  color: var(--color-faint);
-}
-
-/* 兼容保留 */
-.ov-band {
-  display: grid;
-  grid-template-columns: minmax(0, 400px) minmax(0, 1fr);
-  gap: 12px;
-  align-items: stretch;
-  margin-bottom: 12px;
-}
 
 .srow {
   position: relative;
@@ -1919,296 +1248,6 @@
 
 .srow:has(.srow-ctl) .srow-arrow {
   display: none;
-}
-
-/* 最近几条：不套卡，一列细行。 */
-.ov-recent {
-  margin-top: 4px;
-}
-
-.ov-log {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.ov-log-row {
-  display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 4px 6px;
-  border-radius: 6px;
-  font-size: 12px;
-  color: var(--color-ink-2);
-}
-
-.ov-log-row:hover {
-  background: var(--wash-1);
-}
-
-.ov-log-time {
-  flex: none;
-  width: 60px;
-  font-size: 10.5px;
-  color: var(--color-faint);
-}
-
-/* 谁干的，紧跟在那句话后面。
-   曾经是 `margin-left: auto` 顶到行尾 —— 那在窄窗里像一张表，可内容区宽到 1200 时
-   中间空出的那半行比两头的字还长，三条记录读起来像三堆碎片。 */
-.ov-log-who {
-  flex: 0 1 auto;
-  min-width: 0;
-  font-size: 10.5px;
-  color: var(--color-faint);
-}
-
-.ov-log-who::before {
-  content: "·";
-  margin-right: 8px;
-  color: var(--color-dim);
-}
-
-.ov-log-row.is-warn .ov-log-time {
-  color: var(--warn);
-}
-
-.ov-log-row.is-error {
-  color: var(--bad);
-}
-
-/* ── 概览下部双栏 (活动流 + 通道就绪矩阵) ─────────────────────────────────── */
-
-.ov-bottom-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-  margin-top: 14px;
-}
-
-@media (max-width: 960px) {
-  .ov-bottom-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
-
-.ov-panel {
-  display: flex;
-  flex-direction: column;
-  border-radius: 12px;
-  border: 1px solid var(--color-line);
-  background: var(--color-surface);
-  min-height: 280px;
-}
-
-.ov-panel-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--color-line);
-}
-
-.ov-panel-title {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  color: var(--color-ink);
-}
-
-.ov-panel-title h4 {
-  margin: 0;
-  font-size: 13.5px;
-  font-weight: 600;
-  letter-spacing: -0.01em;
-}
-
-.ov-panel-badge {
-  font-size: 10.5px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--wash-2);
-  color: var(--color-muted);
-}
-
-.ov-panel-link {
-  font-size: 11.5px;
-  color: var(--accent);
-  background: none;
-  border: none;
-  cursor: pointer;
-}
-
-.ov-panel-link:hover {
-  text-decoration: underline;
-}
-
-.ov-activity-list,
-.ov-matrix-list {
-  display: flex;
-  flex-direction: column;
-  padding: 6px 8px;
-  flex: 1;
-}
-
-.ov-act-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 10px;
-  border-radius: 6px;
-  font-size: 12px;
-  transition: background 0.12s ease;
-}
-
-.ov-act-row:hover {
-  background: var(--wash-1);
-}
-
-.ov-act-time {
-  flex: none;
-  width: 58px;
-  font-size: 10.5px;
-  color: var(--color-faint);
-}
-
-.ov-act-tag {
-  flex: none;
-  font-size: 10px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 4px;
-}
-
-.ov-act-tag.is-ok {
-  background: color-mix(in srgb, var(--ok) 15%, transparent);
-  color: var(--ok);
-}
-
-.ov-act-tag.is-err {
-  background: color-mix(in srgb, var(--bad) 15%, transparent);
-  color: var(--bad);
-}
-
-.ov-act-tag.is-sys {
-  background: var(--wash-2);
-  color: var(--color-muted);
-}
-
-.ov-act-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.ov-act-model {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--color-ink-2);
-}
-
-.ov-act-meta {
-  font-size: 11px;
-}
-
-.ov-act-tokens {
-  flex: none;
-  font-size: 11px;
-  text-align: right;
-}
-
-.ov-empty-hint {
-  padding: 40px;
-  text-align: center;
-  font-size: 12px;
-  color: var(--color-muted);
-}
-
-.ov-matrix-row {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 8px;
-  cursor: pointer;
-  outline: none;
-  transition: background 0.12s ease, transform 0.12s ease;
-}
-
-.ov-matrix-row:hover {
-  background: var(--wash-1);
-}
-
-.ov-matrix-logo {
-  display: grid;
-  place-items: center;
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  background: var(--wash-1);
-  border: 1px solid var(--color-line);
-  flex: none;
-}
-
-.ov-matrix-content {
-  flex: 1;
-  min-width: 0;
-}
-
-.ov-matrix-name {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--color-ink);
-}
-
-.ov-matrix-sub {
-  font-size: 11px;
-  color: var(--color-faint);
-}
-
-.ov-matrix-models {
-  font-size: 11px;
-  margin-right: 4px;
-  color: var(--color-faint);
-}
-
-.ov-matrix-tag {
-  font-size: 10.5px;
-  font-weight: 500;
-  padding: 1px 7px;
-  border-radius: 4px;
-  flex: none;
-}
-
-.ov-matrix-tag.is-active {
-  background: color-mix(in srgb, var(--ok) 18%, transparent);
-  color: var(--ok);
-  font-weight: 600;
-}
-
-.ov-matrix-tag.is-ready {
-  background: var(--wash-2);
-  color: var(--color-ink-2);
-}
-
-.ov-matrix-tag.is-off {
-  background: transparent;
-  color: var(--color-faint);
-  border: 1px dashed var(--color-line);
-}
-
-.ov-matrix-arrow {
-  color: var(--color-faint);
-  opacity: 0;
-  transition: opacity 0.12s ease, transform 0.12s ease;
-}
-
-.ov-matrix-row:hover .ov-matrix-arrow {
-  opacity: 1;
-  transform: translateX(2px);
 }
 
 /* ── 通道面板（模型广场 / 接入 共用）───────────────────────────────────── */
@@ -3591,8 +2630,6 @@
 .codeblock-copy {
   flex: none;
   gap: 5px;
-  padding: 2px 8px;
-  font-size: 11.5px;
 }
 
 .codeblock-pre {

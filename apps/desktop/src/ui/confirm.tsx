@@ -69,6 +69,8 @@ export function ConfirmHost() {
   };
 
   const { title, okLabel, cancelLabel, danger } = current.options;
+  // 焦点安全：危险操作的确认框打开时焦点落在「取消」上 —— 习惯性按一下回车不该把东西删了。
+  // 普通确认（不破坏东西）焦点在确认键上，回车即走。
   return (
     <Modal
       compact
@@ -76,16 +78,23 @@ export function ConfirmHost() {
       onClose={() => settle(false)}
       footer={
         <>
-          <button type="button" className="btn" onClick={() => settle(false)}>
+          <button type="button" className="btn" autoFocus={danger} data-autofocus={danger ? "" : undefined} onClick={() => settle(false)}>
             {cancelLabel ?? "取消"}
           </button>
-          <button type="button" className={`btn ${danger ? "btn-danger is-armed" : "btn-primary"}`} autoFocus onClick={() => settle(true)}>
+          <button
+            type="button"
+            className={`btn ${danger ? "btn-danger is-armed" : "btn-primary"}`}
+            autoFocus={!danger}
+            data-autofocus={danger ? undefined : ""}
+            onClick={() => settle(true)}
+          >
             {okLabel ?? "确认"}
           </button>
         </>
       }
     >
-      <p className="confirm-message">{current.message}</p>
+      {/* div 而不是 p：调用方会传列表（删除通道的后果清单），<ul> 不能放进 <p>。 */}
+      <div className="confirm-message">{current.message}</div>
     </Modal>
   );
 }

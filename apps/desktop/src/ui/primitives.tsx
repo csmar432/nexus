@@ -35,16 +35,30 @@ interface Layer {
 
 const layers: Layer[] = [];
 
-export function useEscapeToClose(onClose: () => void) {
+/** 这个浮层此刻是不是最上面那一层（只有它响应 Esc、圈住 Tab）。 */
+function isTopLayer(t: Layer): boolean {
+  return layers[layers.length - 1] === t;
+}
+
+/**
+ * 进 Esc 栈。弹窗、抽屉常开着时用 `useEscapeToClose`；下拉、浮层这种开开关关的用这一个，
+ * 只在 `active` 时登记 —— 下拉开着时按 Esc 只关下拉，抽屉留在原地。
+ *
+ * 输入框自己消费 Esc（比如清空搜索）时调 `e.preventDefault()`，这一层就不再关。
+ */
+export function useEscapeLayer(active: boolean, onClose: () => void) {
   // 登记的是一个每实例固定的令牌，不是 onClose 本身：onClose 多半是内联箭头函数，
   // 每次渲染都换；若拿它当身份，底下那层一重渲染就会把自己顶到栈顶。
   const token = useRef<Layer>({ close: onClose });
   token.current.close = onClose;
   useEffect(() => {
+    if (!active) return;
     const t = token.current;
     layers.push(t);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && layers[layers.length - 1] === t) t.close();
+      if (e.key !== "Escape" || e.defaultPrevented || !isTopLayer(t)) return;
+      e.preventDefault();
+      t.close();
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -52,7 +66,63 @@ export function useEscapeToClose(onClose: () => void) {
       if (i >= 0) layers.splice(i, 1);
       window.removeEventListener("keydown", onKey);
     };
-  }, []);
+  }, [active]);
+  return token.current;
+}
+
+export function useEscapeToClose(onClose: () => void) {
+  return useEscapeLayer(true, onClose);
+}
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function focusables(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => el.offsetParent !== null || el === document.activeElement);
+}
+
+/**
+ * 弹窗 / 抽屉的焦点：打开时把焦点放进来（已经有人 autoFocus 就不动；否则第一个输入框；
+ * 都没有就停在容器本身，不去点亮某个按钮），Tab 只在里面转，关掉后还给打开前的那个元素。
+ * 只有栈顶那一层圈 Tab：抽屉上叠了确认框时，焦点归确认框。`trap = false`（伴随检视的抽屉）不圈：
+ * 焦点照样先进来、关掉照样还回去，但 Tab 可以走回身后的列表。
+ */
+function useDialogFocus(ref: { current: HTMLElement | null }, layer: Layer, trap = true) {
+  useEffect(() => {
+    const box = ref.current;
+    if (!box) return;
+    const before = document.activeElement as HTMLElement | null;
+    const raf = window.requestAnimationFrame(() => {
+      if (box.contains(document.activeElement)) return;
+      const field = box.querySelector<HTMLElement>("[data-autofocus], input:not([disabled]):not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea:not([disabled])");
+      (field ?? box).focus({ preventScroll: true });
+    });
+    const onKey = (e: KeyboardEvent) => {
+      if (!trap || e.key !== "Tab" || !isTopLayer(layer)) return;
+      const list = focusables(box);
+      if (list.length === 0) {
+        e.preventDefault();
+        box.focus();
+        return;
+      }
+      const first = list[0]!;
+      const last = list[list.length - 1]!;
+      const active = document.activeElement;
+      if (e.shiftKey && (active === first || !box.contains(active))) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && (active === last || !box.contains(active))) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener("keydown", onKey);
+      if (before && document.contains(before) && typeof before.focus === "function") before.focus({ preventScroll: true });
+    };
+  }, [ref, layer, trap]);
 }
 
 export type Tone = "default" | "ok" | "warn" | "bad" | "info";
@@ -166,6 +236,8 @@ export function Modal({
   wide,
   compact,
   className,
+  closable = true,
+  placement = "center",
 }: {
   title: ReactNode;
   subtitle?: ReactNode;
@@ -177,20 +249,37 @@ export function Modal({
   /** 只有几个字段时。默认宽度摊着三个输入框会显得空。 */
   compact?: boolean;
   className?: string;
+  /**
+   * `false`：进行中不许关（切号进度、批量配置）。不画 ×，Esc 和点遮罩都不理 —— 关掉会丢后面的
+   * 进度事件。它照样占着 Esc 栈顶，所以 Esc 也不会漏下去关掉底下的抽屉。
+   */
+  closable?: boolean;
+  /**
+   * `top`：会往下长的弹窗（选了平台才展开表单、列表晚一步到）贴着上方摆、往下长，
+   * 刚点的那一格不会被居中的弹窗推着往上跑。
+   */
+  placement?: "center" | "top";
 }) {
-  // Esc 关闭：桌面应用里这是肌肉记忆，没有会让人觉得卡住了。
-  useEscapeToClose(onClose);
+  // Esc 关闭：桌面应用里这是肌肉记忆，没有会让人觉得卡住了。不许关的时候这一层照样在栈顶，只是不理。
+  const close = () => {
+    if (closable) onClose();
+  };
+  const layer = useEscapeToClose(close);
+  const box = useRef<HTMLDivElement | null>(null);
+  useDialogFocus(box, layer);
 
   return (
     <Portal>
       <div
-        className="overlay"
+        className={`overlay${placement === "top" ? " is-top" : ""}`}
         role="presentation"
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) onClose();
+          if (e.target === e.currentTarget) close();
         }}
       >
         <div
+          ref={box}
+          tabIndex={-1}
           className={`modal${wide ? " modal-wide" : ""}${compact ? " modal-compact" : ""}${className ? ` ${className}` : ""}`}
           role="dialog"
           aria-modal="true"
@@ -201,14 +290,11 @@ export function Modal({
               <h3 className="modal-title">{title}</h3>
               {subtitle ? <p className="subtitle">{subtitle}</p> : null}
             </div>
-            <button
-              type="button"
-              className="btn btn-icon btn-quiet"
-              onClick={onClose}
-              aria-label="关闭"
-            >
-              <Icon name="close" />
-            </button>
+            {closable ? (
+              <button type="button" className="btn btn-icon btn-quiet" onClick={onClose} aria-label="关闭">
+                <Icon name="close" />
+              </button>
+            ) : null}
           </div>
           <div className="modal-body">{children}</div>
           {footer ? <div className="modal-foot">{footer}</div> : null}
@@ -230,6 +316,8 @@ export function Drawer({
   head,
   children,
   footer,
+  className,
+  modeless = false,
 }: {
   /** 给读屏器的名字。 */
   label: string;
@@ -237,19 +325,35 @@ export function Drawer({
   head: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
+  /** 挂在抽屉本身（`aside.drawer`）上。抽屉在 body 下，页面样式够不着它时用这个类收样式。 */
+  className?: string;
+  /**
+   * 伴随检视（概览里点一行看请求详情）：遮罩透明、不挡点击，身后的列表照常能滚、能点另一行换内容；
+   * Tab 不圈在抽屉里。Esc 照样关它。「点外面收起」由调用方自己听 —— 它知道哪儿算外面。
+   */
+  modeless?: boolean;
 }) {
-  useEscapeToClose(onClose);
+  const layer = useEscapeToClose(onClose);
+  const box = useRef<HTMLElement | null>(null);
+  useDialogFocus(box, layer, !modeless);
 
   return (
     <Portal>
       <div
-        className="scrim"
+        className={`scrim${modeless ? " is-modeless" : ""}`}
         role="presentation"
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) onClose();
+          if (!modeless && e.target === e.currentTarget) onClose();
         }}
       >
-        <aside className="drawer" role="dialog" aria-modal="true" aria-label={label}>
+        <aside
+          ref={box}
+          tabIndex={-1}
+          className={`drawer${className ? ` ${className}` : ""}`}
+          role="dialog"
+          aria-modal={modeless ? undefined : "true"}
+          aria-label={label}
+        >
           {/* 关闭键绝对定位在角上，而不是占掉标题区的一栏 —— 否则标题区里那个主 CTA
               会被它顶得离右边缘差一截，跟下面的内容对不齐。 */}
           <div className="drawer-head">
@@ -411,22 +515,19 @@ export function Picker<T extends string>({
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement | null>(null);
   const current = options.find((o) => o.id === value);
+  // 进 Esc 栈：抽屉里的排序下拉按 Esc 只收下拉。
+  useEscapeLayer(open, () => setOpen(false));
 
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
     // 捕获阶段：Tauri 的拖拽脚本在 document 上先挂了 mousedown，点到拖拽区时会
     // stopImmediatePropagation，冒泡阶段的这一个就收不到，弹层会一直开着。
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey);
     return () => {
       document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey);
     };
   }, [open]);
 
@@ -879,6 +980,29 @@ const PATHS: Record<string, ReactNode> = {
       <circle cx="6" cy="12" r="3" />
       <circle cx="18" cy="19" r="3" />
       <path d="M8.6 13.5l6.8 4M15.4 6.5L8.6 10.5" opacity="0.65" />
+    </>
+  ),
+  // 一个圆角对话气泡、左下一截尾巴，里面两道字行：聊天、交流群。
+  chat: (
+    <>
+      <path d="M5 5.5h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8l-4.5 3.5v-3.5H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2Z" />
+      <path d="M8 10h8M8 13.5h5" opacity="0.65" />
+    </>
+  ),
+  // 横排三个点：「更多」菜单。点用填色画，描边画出来的小圆在 13px 下会糊成一团。
+  more: (
+    <>
+      <circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+      <circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none" />
+    </>
+  ),
+  // 三道由长到短的横线：筛选与排序。比漏斗轻，和「排序」那对箭头放在一起也分得开。
+  filter: (
+    <>
+      <path d="M4 7h16" />
+      <path d="M7 12h10" opacity="0.8" />
+      <path d="M10 17h4" opacity="0.65" />
     </>
   ),
 };
