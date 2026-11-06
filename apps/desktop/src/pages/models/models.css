@@ -1,9 +1,13 @@
 /* ============================================================
-   模型页。类名一律 `mdl-` 前缀；页签、搜索、键帽、下拉用 framework.css 的 `.ti-*` 基元。
+   模型页。类名一律 `mdl-` 前缀；页签、搜索、键帽用 framework.css 的 `.ti-*` 基元，
+   类型筛选是 `ui/Segmented`，厂商和「试一下」里的模型是 `ui/Select`。
 
-   和体验页同一套说法：大面是白的（暗色里是曜石），卡片只有一道发丝线，悬停才给一层近影；
-   能按的、选中的是钛白键帽；价格、计数这类数字一律等宽数字、压在最弱的那一档字色上。
-   两行筛选之间、筛选和卡片之间都不画线，靠间距分。
+   和体验页同一套说法：大面是白的（暗色里是曜石），卡片只有一道发丝线，悬停才给一层近影。
+   卡里不再套小框：厂商标不垫章、档位不描边、价格四格之间只有一道极淡的竖线。
+   价格、计数这类数字一律等宽数字、压在最弱的那一档字色上。
+   两行筛选之间、筛选和卡片之间都不画线，靠间距分；两行一样高（30px），左右边缘对齐。
+
+   抽屉挂在 body 上、不在 `.mdl` 里面：抽屉里的覆盖一律挂在 `.mdl-try` 下。
    ============================================================ */
 
 .mdl {
@@ -17,6 +21,7 @@
   align-items: center;
   gap: 8px;
   min-width: 0;
+  min-height: 30px;
 }
 
 /* 来源页签一行放不下就横着滑（.scroll-x）。滚动容器会把选中那枚键帽的影子裁掉，
@@ -29,6 +34,15 @@
 
 .mdl-source-name {
   max-width: 200px;
+}
+
+/* 不可用的来源（排在分隔线后面）：字退一档，原因写在 title 里。 */
+.mdl .ti-tab.is-down:not(.is-active) {
+  color: var(--color-faint);
+}
+
+.mdl .ti-tab.is-down:hover:not(.is-active) {
+  color: var(--color-muted);
 }
 
 .mdl-search {
@@ -44,21 +58,28 @@
 }
 
 .mdl-skel {
-  height: 152px;
+  height: 148px;
   border-radius: 12px;
 }
 
 .mdl-empty {
   display: grid;
   place-items: center;
-  gap: 12px;
+  gap: 10px;
   padding: 72px 24px;
   color: var(--color-muted);
   font-size: 13px;
+  text-align: center;
 }
 
 .mdl-empty p {
   margin: 0;
+}
+
+.mdl-empty .mdl-empty-hint {
+  margin-top: -4px;
+  color: var(--color-faint);
+  font-size: 12px;
 }
 
 /* ── 卡片 ───────────────────────────────────────────────────────────────── */
@@ -66,7 +87,7 @@
 .mdl-card {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   min-width: 0;
   padding: 14px 14px 12px 16px;
   border: 1px solid var(--color-line);
@@ -89,16 +110,14 @@
   min-width: 0;
 }
 
-/* 厂商标坐在一枚钛白小章里，不是一块灰底。 */
+/* 厂商标直接摆，不再垫一枚浮起来的小章——卡里不套小卡。 */
 .mdl-logo {
   display: grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 9px;
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
+  width: 20px;
+  height: 20px;
+  color: var(--color-ink);
 }
 
 .mdl-names {
@@ -123,7 +142,7 @@
   color: var(--color-faint);
 }
 
-/* 出图 / 视频：来源后面一枚很淡的类型字，不另起一枚彩色药丸。 */
+/* 出图 / 视频、固定尺寸：来源后面一枚很淡的字，不另起一枚彩色药丸。 */
 .mdl-kind::before {
   content: "·";
   margin: 0 5px;
@@ -162,15 +181,15 @@
   color: var(--accent);
 }
 
-/* 价格：四格并排，左对齐、不垫底色。数字是主角，名目和单位都退到最淡一档。 */
+/* 价格：四格并排，左对齐、不垫底色，格与格之间一道极淡的竖线。数字是主角，名目和单位退到最淡一档。
+   四格按内容分宽、余下的平分：等分四格时，估算价多出的一枚「≈」会把「≈$10.00/M」挤成「≈$10.00…」。 */
 .mdl-price {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 8px;
+  grid-template-columns: repeat(4, auto);
   margin: 0;
 }
 
-.mdl-price.is-image {
+.mdl-price.is-unit {
   grid-template-columns: minmax(0, 1fr);
 }
 
@@ -179,6 +198,13 @@
   flex-direction: column;
   gap: 3px;
   min-width: 0;
+  padding-left: 8px;
+  border-left: 1px solid var(--line-soft);
+}
+
+.mdl-price-cell:first-child {
+  padding-left: 0;
+  border-left: 0;
 }
 
 .mdl-price dt {
@@ -191,7 +217,7 @@
   margin: 0;
   overflow: hidden;
   font-family: var(--font-mono);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   font-variant-numeric: tabular-nums;
   line-height: 1.35;
@@ -207,14 +233,41 @@
   color: var(--color-faint);
 }
 
+/* 估算价：数字退一档，前面一枚「≈」；为什么是估的写在 title 里。 */
+.mdl-price.is-estimated dd {
+  color: var(--color-muted);
+}
+
+.mdl-approx {
+  margin-right: 1px;
+  font-weight: 400;
+  color: var(--color-faint);
+}
+
+/* 目录备注：单行淡琥珀色的提示（琥珀掺进最淡的字色里压低饱和，暗色主题跟着 token 走）。
+   它和下面的动作行一起压到卡片底部，同一行卡片的「试一下」才对得齐。 */
+.mdl-note {
+  margin: auto 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: color-mix(in srgb, var(--warn) 60%, var(--color-faint));
+}
+
 .mdl-card-foot {
   display: flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
+  min-height: 26px;
+  margin-top: auto;
 }
 
-/* 档位（只有不止一档时才出现）：点一下复制它的 id。一道细边就够说明能点。 */
+.mdl-note + .mdl-card-foot {
+  margin-top: -4px;
+}
+
+/* 档位：一枚枚可复制的 id，长得像行内代码那样的 token（等宽字、一层极淡的底、不描边），
+   不是能切换的页签——没有选中态。复制标常态收成 0 宽，悬停才展开，点了变成勾。 */
 .mdl-variants {
   display: flex;
   flex: 1;
@@ -224,30 +277,52 @@
 }
 
 .mdl-variant {
-  flex: none;
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  min-width: 0;
   height: 22px;
-  padding: 0 8px;
+  padding: 0 7px;
   border: 0;
   border-radius: 6px;
-  background: transparent;
-  box-shadow: inset 0 0 0 1px var(--ti-line);
-  color: var(--color-muted);
+  background: var(--ti-wash);
+  color: var(--color-ink-2);
   font-size: 11px;
   cursor: pointer;
   transition:
     background 0.12s ease,
-    color 0.12s ease,
-    box-shadow 0.12s ease;
+    color 0.12s ease;
 }
 
 .mdl-variant:hover {
-  background: var(--ti-wash);
+  background: color-mix(in srgb, var(--color-ink) 7%, transparent);
   color: var(--color-ink);
 }
 
-.mdl-variant.is-on {
-  box-shadow: inset 0 0 0 1px var(--accent-line);
+/* 0 宽 + 透明收起，悬停时展开：常态的 token 不留一截空白尾巴。 */
+.mdl-variant-ic {
+  flex: none;
+  width: 0;
+  margin-left: 0;
+  color: var(--color-faint);
+  opacity: 0;
+  transition:
+    opacity 0.12s ease,
+    width 0.12s ease,
+    margin-left 0.12s ease;
+}
+
+.mdl-variant:hover .mdl-variant-ic,
+.mdl-variant:focus-visible .mdl-variant-ic,
+.mdl-variant.is-copied .mdl-variant-ic {
+  width: 11px;
+  margin-left: 4px;
+  opacity: 1;
+}
+
+.mdl-variant.is-copied .mdl-variant-ic {
   color: var(--accent);
+  opacity: 1;
 }
 
 .mdl-card-try {
@@ -259,8 +334,12 @@
 .mdl-try-head {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   padding-right: 40px;
+}
+
+.mdl-try-head .mdl-logo {
+  color: var(--color-muted);
 }
 
 .mdl-try-title {
@@ -314,6 +393,25 @@
   color: var(--color-ink);
 }
 
+/* 模型下拉（ui/Select）：表单里的主字段，比工具条上的下拉高一档；名字在前、通道淡字在后。 */
+.mdl-try .sel-btn.mdl-try-model {
+  height: 36px;
+  padding: 0 10px 0 12px;
+  border-radius: 9px;
+  font-size: 12.5px;
+}
+
+.mdl-try-model-name {
+  font-weight: 600;
+}
+
+.mdl-try-model-ch {
+  margin-left: 8px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--color-faint);
+}
+
 /* 提示词：一道凹进去的细边，聚焦时边深一档，不描品牌色的圈。快捷键压在右下角。 */
 .mdl-try-box {
   position: relative;
@@ -339,7 +437,7 @@
 .mdl-try-input {
   width: 100%;
   min-height: 88px;
-  padding: 10px 12px 28px;
+  padding: 10px 12px 30px;
   border: 0;
   background: transparent;
   color: var(--color-ink);
@@ -356,142 +454,29 @@
   bottom: 8px;
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 6px;
   font-size: 11px;
   color: var(--color-faint);
   pointer-events: none;
 }
 
-.mdl-try-kbd kbd {
-  display: inline-grid;
-  place-items: center;
-  min-width: 18px;
-  height: 18px;
-  padding: 0 4px;
-  border-radius: 5px;
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
+/* 回字面板底下那行指标：名目是弱字，数字等宽、深一档；和正文之间一道极淡的线。 */
+.mdl-try .tryout-foot {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
   color: var(--color-muted);
-  font-family: var(--font-sans);
-  font-size: 10.5px;
+  font-size: 11.5px;
 }
 
-.mdl-try-kbd kbd:last-of-type {
-  margin-right: 3px;
+.mdl-try .tryout-n {
+  color: var(--color-ink-2);
 }
 
-/* 模型下拉：钛白的一枚键，名字在前、通道淡字在后；弹层里自带搜索。 */
-.mdl-pick {
-  position: relative;
-}
-
-.mdl-pick-btn {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  height: 36px;
-  padding: 0 10px 0 12px;
-  border: 0;
-  border-radius: 9px;
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
-  color: var(--color-ink);
-  text-align: left;
-  cursor: pointer;
-  transition: box-shadow 0.12s ease;
-}
-
-.mdl-pick-btn:hover:not(:disabled),
-.mdl-pick-btn.is-open {
-  box-shadow: var(--ti-raise-hover);
-}
-
-.mdl-pick-btn:disabled {
-  cursor: not-allowed;
-  opacity: 0.6;
-}
-
-.mdl-pick-name {
-  min-width: 0;
-  font-size: 12.5px;
-  font-weight: 600;
-}
-
-.mdl-pick-ch {
-  flex: none;
-  font-size: 11px;
-  color: var(--color-faint);
-}
-
-.mdl-pick-chev {
-  flex: none;
-  margin-left: auto;
-  color: var(--color-faint);
-  transform: rotate(90deg);
-  transition: transform 0.16s ease;
-}
-
-.mdl-pick-btn.is-open .mdl-pick-chev {
-  transform: rotate(270deg);
-}
-
-.mdl-pick-pop {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 0;
-  right: 0;
-  z-index: 20;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  border: 1px solid var(--pop-line);
-  border-radius: 12px;
-  background: var(--color-surface);
-  box-shadow: var(--lift-2);
-  animation: rise 0.13s ease-out;
-}
-
-.mdl-pick-list {
-  display: flex;
-  flex-direction: column;
-  max-height: 260px;
-  overflow-y: auto;
-}
-
-.mdl-pick-opt {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-height: 32px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--color-ink);
-  font-size: 12.5px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.mdl-pick-opt:hover {
-  background: var(--ti-wash);
-}
-
-.mdl-pick-opt.is-on {
-  font-weight: 600;
-}
-
-.mdl-pick-check {
-  flex: none;
-  margin-left: auto;
-  color: var(--accent);
-}
-
-.mdl-pick-none {
-  padding: 14px 10px;
-  color: var(--color-faint);
-  font-size: 12px;
-  text-align: center;
+.mdl-try .tryout-sep {
+  color: var(--color-dim);
 }

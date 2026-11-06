@@ -7,7 +7,7 @@
  * 会把候选筛得只剩它自己。
  */
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Icon } from "../ui/primitives";
+import { Icon, useEscapeLayer } from "../ui/primitives";
 
 export interface PickerOption {
   id: string;
@@ -34,22 +34,21 @@ export function ModelPicker({
   const [typing, setTyping] = useState(false);
   const box = useRef<HTMLDivElement>(null);
 
+  // Esc 进 Esc 栈：候选开着时只关候选，外面的抽屉 / 弹窗留在原地。
+  useEscapeLayer(open, () => {
+    setOpen(false);
+    setTyping(false);
+  });
+
   useEffect(() => {
     if (!open) return;
     const onDown = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) setOpen(false);
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
-    };
     // 捕获阶段：Tauri 的拖拽脚本在 document 上先挂了 mousedown，点到拖拽区时会
     // stopImmediatePropagation，冒泡阶段的这一个就收不到，弹层会一直开着。
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onDown, true);
   }, [open]);
 
   const kw = typing ? value.trim().toLowerCase() : "";
@@ -65,6 +64,9 @@ export function ModelPicker({
         disabled={disabled}
         placeholder={placeholder}
         spellCheck={false}
+        role="combobox"
+        aria-expanded={open}
+        aria-autocomplete="list"
         onChange={(e) => {
           onChange(e.target.value);
           setTyping(true);

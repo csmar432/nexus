@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { formatPrice, resolveModelPrice, stripChannelPrefix } from "./pricing";
+import { FALLBACK_IMAGE_PRICE, FALLBACK_PRICE, formatPrice, resolveModelPrice, stripChannelPrefix } from "./pricing";
 
 describe("pricing resolver", () => {
   it("strips channel prefix correctly", () => {
@@ -61,6 +61,39 @@ describe("pricing resolver", () => {
     const meshDs = resolveModelPrice("test01/deepseek-r1");
     expect(meshDs.inputUsdPerMtok).toBe(0.55);
     expect(meshDs.outputUsdPerMtok).toBe(2.19);
+  });
+
+  it("flags fallback prices as estimates instead of passing them off as official", () => {
+    const unknown = resolveModelPrice("kiro/some-unlisted-model");
+    expect(unknown).toBe(FALLBACK_PRICE);
+    expect(unknown.estimated).toBe(true);
+
+    expect(resolveModelPrice("cursor/claude-sonnet-5").estimated).toBeFalsy();
+    expect(resolveModelPrice("provider/kimi-k3").estimated).toBeFalsy();
+    // auto 按请求调度，没有自己的单价：那一行就是兜底费率。
+    expect(resolveModelPrice("cursor/auto").estimated).toBe(true);
+  });
+
+  it("matches the billing mode of the card's modality", () => {
+    // 查不到的出图模型按张估，而不是拿 token 兜底价去标它。
+    const img = resolveModelPrice("grok/grok-imagine-image", "image");
+    expect(img).toBe(FALLBACK_IMAGE_PRICE);
+    expect(img.mode).toBe("image");
+    expect(img.estimated).toBe(true);
+
+    const known = resolveModelPrice("chatgpt/gpt-image-2", "image");
+    expect(known.usdPerImage?.default).toBe(0.04);
+    expect(known.estimated).toBeFalsy();
+
+    // 视频没有可信的默认费率：不编数字，也不算估算。
+    const video = resolveModelPrice("grok/grok-imagine-video-1.5", "video");
+    expect(video.mode).toBe("video");
+    expect(video.usdPerSecond).toBeUndefined();
+    expect(video.estimated).toBeFalsy();
+
+    expect(resolveModelPrice("chatgpt/gpt-5.4", "chat").inputUsdPerMtok).toBe(1.25);
+    expect(resolveModelPrice("chatgpt/gpt-5.4", "chat").estimated).toBeFalsy();
+    expect(resolveModelPrice("nano-banana-2", "chat")).toBe(FALLBACK_PRICE);
   });
 
   it("formats prices cleanly", () => {

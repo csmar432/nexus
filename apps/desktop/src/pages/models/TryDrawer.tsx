@@ -1,147 +1,63 @@
 /**
  * 「试一下」抽屉：选一个模型、说一句话，经网关流式回字。
  *
- * 它验证的是客户端会走的那条路——地址、钥匙、模型映射、接力——所以要求网关正在运行；
- * 没开就在顶上说一句、给一枚「开启」键，发送键也会顺手先把网关开起来。
+ * 它验证的是客户端会走的那条路——地址、口令、模型映射、接力——所以要求网关正在运行；
+ * 没开就在顶上说一句、给一枚「立即开启网关」，发送键也会先把网关开起来再发。
+ * 网关开没开以页面的 useRelay 为准（`lane.ready`），这里不自己记一份：以前点了「开启」只改了
+ * 传进来的对象，页面一重渲染（Mesh 每 5 秒轮询一次）横幅就又冒了出来。
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { go, type Route } from "../../shell/nav";
 import { ShellIcon } from "../../shell/ShellIcon";
 import { TryResult } from "../../relay/TryResult";
 import { useTryRun } from "../../relay/useTryRun";
-import { Banner, Drawer, Icon } from "../../ui/primitives";
-import { gateway as gatewayApi } from "../../ipc/api";
+import { Kbd } from "../../ui/kbd";
+import { Banner, Drawer, Icon, Spinner } from "../../ui/primitives";
+import { Select, type SelectOption } from "../../ui/Select";
+import { toast } from "../../ui/toast";
 
 const DEFAULT_PROMPT = "用一句话介绍你自己，并说出你是哪个模型。";
 
+/** 体验页从这一格接手：模型、提示词，以及这一句已经试通了的回复。 */
+const HANDOFF_KEY = "nexus.playground.handoff";
+
 /** 「通道/模型」拆开：通道退成一枚淡字，模型名是主角。 */
 function splitId(id: string): { channel: string; name: string } {
-  const parts = id.split("/");
-  return parts.length > 1 ? { channel: parts[0] ?? "", name: parts.slice(1).join("/") } : { channel: "", name: id };
+  const slash = id.indexOf("/");
+  return slash > 0 ? { channel: id.slice(0, slash), name: id.slice(slash + 1) } : { channel: "", name: id };
 }
 
-function ModelDropdown({
-  value,
-  options,
-  disabled,
-  onChange,
-}: {
-  value: string;
-  options: string[];
-  disabled?: boolean;
-  onChange: (val: string) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState("");
-  const containerRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const handleOutside = (e: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
-  }, [open]);
-
-  useEffect(() => {
-    if (open) {
-      setQuery("");
-      setTimeout(() => searchInputRef.current?.focus(), 50);
-    }
-  }, [open]);
-
-  const onKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === "Escape") {
-      setOpen(false);
-    }
-  };
-
-  const allOpts = useMemo(() => {
-    if (!options.includes(value)) return [value, ...options];
-    return options;
-  }, [options, value]);
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return allOpts;
-    return allOpts.filter((id) => id.toLowerCase().includes(q));
-  }, [allOpts, query]);
-
-  const cur = splitId(value);
-
-  return (
-    <div className="mdl-pick" ref={containerRef} onKeyDown={onKeyDown}>
-      <button
-        type="button"
-        className={`mdl-pick-btn${open ? " is-open" : ""}`}
-        onClick={() => !disabled && setOpen((v) => !v)}
-        disabled={disabled}
-        aria-haspopup="listbox"
-        aria-expanded={open}
-      >
-        <span className="mdl-pick-name mono truncate">{cur.name}</span>
-        {cur.channel ? <span className="mdl-pick-ch">{cur.channel}</span> : null}
-        <Icon name="chevron" size={12} className="mdl-pick-chev" />
-      </button>
-
-      {open && (
-        <div className="mdl-pick-pop" role="listbox">
-          <label className="ti-search mdl-pick-search">
-            <Icon name="search" size={13} />
-            <input ref={searchInputRef} type="text" placeholder="搜索模型" spellCheck={false} value={query} onChange={(e) => setQuery(e.target.value)} />
-            {query ? (
-              <button type="button" className="ti-search-x" aria-label="清空" onClick={() => setQuery("")}>
-                <Icon name="close" size={10} />
-              </button>
-            ) : null}
-          </label>
-
-          <div className="mdl-pick-list">
-            {filtered.length === 0 ? (
-              <div className="mdl-pick-none">没有匹配的模型</div>
-            ) : (
-              filtered.map((id) => {
-                const o = splitId(id);
-                const on = id === value;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    role="option"
-                    aria-selected={on}
-                    className={`mdl-pick-opt${on ? " is-on" : ""}`}
-                    onClick={() => {
-                      onChange(id);
-                      setOpen(false);
-                    }}
-                  >
-                    <span className="mono truncate">{o.name}</span>
-                    {o.channel ? <span className="mdl-pick-ch">{o.channel}</span> : null}
-                    {on ? <Icon name="check" size={13} className="mdl-pick-check" /> : null}
-                  </button>
-                );
-              })
-            )}
-          </div>
-        </div>
-      )}
-    </div>
-  );
+/**
+ * 下拉里的模型：同一来源排在一起；不止一个来源时按来源分组。组名用来源的显示名（`groupLabel`）——
+ * 前缀是给网关认的，Mesh 设备的前缀是小写过的设备名，直接当组名就成了「家中台式机 (mac studio)」。
+ */
+function modelOptions(ids: string[], current: string, groupLabel?: (prefix: string) => string | undefined): SelectOption[] {
+  const all = !current || ids.includes(current) ? ids : [current, ...ids];
+  const order = [...new Set(all.map((id) => splitId(id).channel))];
+  const grouped = order.length > 1;
+  return [...all]
+    .sort((a, b) => order.indexOf(splitId(a).channel) - order.indexOf(splitId(b).channel))
+    .map((id) => {
+      const { channel, name } = splitId(id);
+      return {
+        value: id,
+        label: <span className="mono">{name}</span>,
+        text: id,
+        hint: id,
+        group: grouped ? (channel ? (groupLabel?.(channel) ?? channel) : "其他") : undefined,
+      };
+    });
 }
 
 export interface TryLane {
-  /** 现在能不能试。 */
+  /** 网关此刻在不在跑。取自页面的 useRelay：别处开关了网关，这里跟着变。 */
   ready: boolean;
-  /** 不能试时说为什么、去哪修。 */
-  blocker?: { text: string; hint: string; fix: () => void; fixLabel: string };
-  /** 网关认的模型 id。 */
+  /** 就地开启网关。成功后 `ready` 随页面状态翻成 true；失败抛出。 */
+  start: () => Promise<void>;
+  /** 能试的对话模型 id。 */
   modelIds: string[];
-  /** 脚注：地址 / 当前号 / 通道。 */
-  foot: string;
+  /** 模型 id 前缀 → 来源的显示名（通道名、Mesh 设备原名）。下拉分组时当组名；认不出就用前缀。 */
+  groupLabel?: (prefix: string) => string | undefined;
 }
 
 export function TryDrawer({
@@ -157,20 +73,44 @@ export function TryDrawer({
 }) {
   const [model, setModel] = useState(initialModel);
   const [prompt, setPrompt] = useState(DEFAULT_PROMPT);
-  const [startingGateway, setStartingGateway] = useState(false);
+  const [starting, setStarting] = useState(false);
   const { run, busy, start, stats } = useTryRun();
+  const { groupLabel } = lane;
+  const options = useMemo(() => modelOptions(lane.modelIds, model, groupLabel), [lane.modelIds, model, groupLabel]);
 
-  async function handleStartGateway() {
-    setStartingGateway(true);
+  /** 开网关：转圈到页面状态也落定为止（横幅和发送键同一帧翻过来），失败用 toast 说原因。 */
+  async function openGateway(): Promise<boolean> {
+    setStarting(true);
     try {
-      await gatewayApi.start();
-      lane.ready = true;
-    } catch {} finally {
-      setStartingGateway(false);
+      await lane.start();
+      return true;
+    } catch (e) {
+      toast.error("开启网关失败", { detail: e });
+      return false;
+    } finally {
+      setStarting(false);
     }
   }
 
-  const canStart = (lane.ready || startingGateway) && !busy && prompt.trim() !== "" && model.trim() !== "";
+  const canSend = !busy && !starting && prompt.trim() !== "" && model.trim() !== "";
+
+  async function send() {
+    if (!canSend) return;
+    if (!lane.ready && !(await openGateway())) return;
+    void start(model, prompt);
+  }
+
+  function continueInPlayground() {
+    // 回复只在「这一句、这个模型」已经试通时才带：改过提示词或换了模型，旧回复就对不上了。
+    const reply =
+      run && run.endedAt && !run.error && !run.failed && run.model === model && run.prompt === prompt && run.text ? run.text : undefined;
+    try {
+      sessionStorage.setItem(HANDOFF_KEY, JSON.stringify({ model, prompt, reply }));
+    } catch (e) {
+      toast.error("提示词没能带到体验页", { detail: e });
+    }
+    onGo(go("playground", { view: "chat", model }));
+  }
 
   const head = (
     <div className="mdl-try-head">
@@ -183,22 +123,12 @@ export function TryDrawer({
 
   const footer = (
     <>
-      <button type="button" className="ti-key is-quiet" onClick={() => onGo(go("playground", { view: "chat", model }))}>
+      <button type="button" className="ti-key is-quiet" title="回完的这一轮会接成一个对话，接着问不用重跑" onClick={continueInPlayground}>
         在体验页继续
         <Icon name="chevron" size={11} />
       </button>
-      <button
-        type="button"
-        className="ti-key is-ink"
-        disabled={!canStart}
-        onClick={async () => {
-          if (!lane.ready) {
-            await handleStartGateway();
-          }
-          void start(model, prompt);
-        }}
-      >
-        {busy ? "发送中…" : !lane.ready ? "开启网关并发送" : "发送"}
+      <button type="button" className="ti-key is-ink" disabled={!canSend} onClick={() => void send()}>
+        {starting ? "正在开启网关…" : busy ? "发送中…" : lane.ready ? "发送" : "开启网关并发送"}
       </button>
     </>
   );
@@ -211,8 +141,15 @@ export function TryDrawer({
             tone="warn"
             title="本地网关未开启"
             action={
-              <button type="button" className="ti-key is-sm" disabled={startingGateway} onClick={handleStartGateway}>
-                {startingGateway ? "启动中…" : "开启"}
+              <button type="button" className="ti-key is-sm" disabled={starting} onClick={() => void openGateway()}>
+                {starting ? (
+                  <>
+                    <Spinner />
+                    正在开启…
+                  </>
+                ) : (
+                  "立即开启网关"
+                )}
               </button>
             }
           />
@@ -220,7 +157,26 @@ export function TryDrawer({
 
         <div className="mdl-try-field">
           <span className="mdl-try-k">模型</span>
-          <ModelDropdown value={model} options={lane.modelIds} disabled={busy} onChange={setModel} />
+          <Select
+            value={model}
+            options={options}
+            onChange={setModel}
+            label="模型"
+            searchable
+            searchPlaceholder="搜索模型"
+            emptyText="没有匹配的模型"
+            disabled={busy}
+            className="is-block mdl-try-model"
+            renderValue={(_, v) => {
+              const cur = splitId(v ?? "");
+              return (
+                <>
+                  <span className="mono mdl-try-model-name">{cur.name}</span>
+                  {cur.channel ? <span className="mdl-try-model-ch">{cur.channel}</span> : null}
+                </>
+              );
+            }}
+          />
         </div>
 
         <div className="mdl-try-field">
@@ -239,17 +195,26 @@ export function TryDrawer({
               value={prompt}
               disabled={busy}
               placeholder="输入一句话"
+              aria-label="提示词"
               onChange={(e) => setPrompt(e.target.value)}
               onKeyDown={(e) => {
-                if ((e.metaKey || e.ctrlKey) && e.key === "Enter" && canStart) {
-                  if (!lane.ready) void handleStartGateway();
-                  void start(model, prompt);
+                // 输入法还在选字时的回车 / Esc 是给输入法的。
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === "Escape") {
+                  // 抽屉的 Esc 是关。在输入框里按 Esc 多半只是想离开输入框：先让出焦点，再按一次才关，
+                  // 免得写好的提示词跟着抽屉一起没了。
+                  e.preventDefault();
+                  e.currentTarget.blur();
+                  return;
+                }
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void send();
                 }
               }}
             />
-            <span className="mdl-try-kbd">
-              <kbd>⌘</kbd>
-              <kbd>↵</kbd>
+            <span className="mdl-try-kbd" aria-hidden>
+              <Kbd keys={["mod", "enter"]} />
               发送
             </span>
           </div>

@@ -6,8 +6,12 @@
  * 品牌色只在深色底上还认得出来时才用（Claude 珊瑚、OpenAI 绿、Gemini 紫、Z.ai 蓝）；
  * 官方标准色是黑的那几家（xAI、Moonshot）跟随文字色。没有可信官方标的厂商用中性方块 ——
  * 猜一个形状或挂到某个大厂名下都不诚实。
+ *
+ * Mesh 不是厂商，是「别的设备借过来的」：画和来源页签同一枚网状线标。以前是一条按填充画的
+ * 描边路径，16px 下糊成一团绿块。
  */
 import type { ModelVendor } from "../ipc/models";
+import { Icon } from "../ui/primitives";
 
 const NEUTRAL = "M4 4h7v7H4Zm9 0h7v7h-7ZM4 13h7v7H4Zm9 0h7v7h-7Z";
 
@@ -29,9 +33,9 @@ const PATHS: Record<string, string> = {
   aws: "M6 4h3.5v6.2L14.8 4H19l-6.2 6.8L19.2 20h-4.2l-5.5-6.8V20H6V4z",
   // Qoder 标
   qoder: "M12 3a9 9 0 0 0-9 9c0 4.2 2.9 7.7 6.9 8.7l-.4 1.8 2.2-.6.7-1.9c.5.1 1.1.1 1.6.1 5 0 9-4 9-9s-4-9-9-9zm0 15c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6z",
-  mesh: "M12 2a3 3 0 0 0-2.83 2H5a3 3 0 0 0-3 3v2.17a3 3 0 0 0 0 5.66V17a3 3 0 0 0 3 3h4.17a3 3 0 0 0 5.66 0H19a3 3 0 0 0 3-3v-2.17a3 3 0 0 0 0-5.66V7a3 3 0 0 0-3-3h-4.17A3 3 0 0 0 12 2zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm-8 5a1 1 0 1 1 2 0 1 1 0 0 1-2 0zm16 0a1 1 0 1 1 2 0 1 1 0 0 1-2 0zm-8 11a1 1 0 1 1 0 2 1 1 0 0 1 0-2z",
-  "nexus-mesh": "M12 2a3 3 0 0 0-2.83 2H5a3 3 0 0 0-3 3v2.17a3 3 0 0 0 0 5.66V17a3 3 0 0 0 3 3h4.17a3 3 0 0 0 5.66 0H19a3 3 0 0 0 3-3v-2.17a3 3 0 0 0 0-5.66V7a3 3 0 0 0-3-3h-4.17A3 3 0 0 0 12 2zm0 2a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm-8 5a1 1 0 1 1 2 0 1 1 0 0 1-2 0zm16 0a1 1 0 1 1 2 0 1 1 0 0 1-2 0zm-8 11a1 1 0 1 1 0 2 1 1 0 0 1 0-2z",
 };
+
+const MESH = new Set<string>(["mesh", "nexus-mesh"]);
 
 const BRAND: Record<string, string> = {
   anthropic: "#D97757",
@@ -41,13 +45,12 @@ const BRAND: Record<string, string> = {
   kiro: "#FF9900",
   aws: "#FF9900",
   qoder: "#E11D48",
-  mesh: "var(--accent)",
-  "nexus-mesh": "var(--accent)",
   // 我们自己的：跟主题的品牌色走（亮色里薄荷在白底上看不见，得是翠绿）。
   cursor: "var(--accent)",
 };
 
 export function VendorLogo({ vendor, size = 14, mono, className }: { vendor: ModelVendor; size?: number; mono?: boolean; className?: string }) {
+  if (MESH.has(vendor)) return <Icon name="mesh" size={size} className={className} style={{ flex: "none" }} />;
   const brand = mono ? undefined : BRAND[vendor];
   return (
     <svg viewBox="0 0 24 24" width={size} height={size} className={className} fill="currentColor" aria-hidden style={{ flex: "none", fill: brand }}>

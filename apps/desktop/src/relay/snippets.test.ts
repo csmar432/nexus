@@ -13,6 +13,7 @@ import {
   endpointOf,
   envLines,
   grokToml,
+  KEY_PLACEHOLDER,
   opencodeJson,
   protocolBase,
   sdkSnippet,
@@ -185,5 +186,17 @@ describe("OpenCode / Grok CLI", () => {
     expect(toml).toContain('base_url = "http://127.0.0.1:8787/v1"');
     expect(toml).toContain('api_key = "nx-local-1"');
     expect(toml).toContain('api_backend = "responses"');
+  });
+});
+
+describe("口令占位", () => {
+  it("只说点哪个键：不指方向，也不叫钥匙", () => {
+    expect(KEY_PLACEHOLDER).toContain("显示口令");
+    expect(KEY_PLACEHOLDER).not.toMatch(/钥匙|上面|下面|左边|右边/);
+  });
+
+  it("占位原样落进配置，一眼看出还没填真口令", () => {
+    expect(codexToml(LOCAL, KEY_PLACEHOLDER, "m")).toContain(`experimental_bearer_token = "${KEY_PLACEHOLDER}"`);
+    expect(clineFields(LOCAL, KEY_PLACEHOLDER, "m")[2]!.value).toBe(KEY_PLACEHOLDER);
   });
 });

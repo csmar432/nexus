@@ -3,9 +3,9 @@
  *
  * 不引高亮库：这里只有五种形状的文本（JSON / TOML / shell / Python / JS），而且都是我们自己
  * 生成的，一个正则就能把「字串 / 键 / 数字 / 关键字 / 网址 / 命令行开关」分出来。着色的目的
- * 只有一个 —— 让人一眼找到自己要改的那几个值（地址、钥匙、模型），所以字串最亮，其余都退后。
+ * 只有一个 —— 让人一眼找到自己要改的那几个值（地址、口令、模型），所以字串最亮，其余都退后。
  *
- * 钥匙的占位符单独一种颜色：它长得像钥匙，但**不是**，得让人看出「这里还没填」。
+ * 口令的占位符单独一种颜色：它占着口令的位置，但**不是**口令，得让人看出「这里还没填」。
  */
 import type { ReactNode } from "react";
 import { KEY_PLACEHOLDER } from "./snippets";
@@ -15,7 +15,7 @@ const TOKEN =
 
 const CLASS = ["hl-str", "hl-url", "hl-flag", "hl-key", "hl-num", "hl-kw"] as const;
 
-/** 一段文本里的钥匙占位符换成带样式的 span；其余原样。 */
+/** 一段文本里的口令占位符换成带样式的 span；其余原样。 */
 function withPlaceholder(text: string, key: string): ReactNode {
   if (!text.includes(KEY_PLACEHOLDER)) return text;
   const parts = text.split(KEY_PLACEHOLDER);

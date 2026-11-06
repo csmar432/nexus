@@ -1,7 +1,7 @@
 /**
- * 接入配置的生成器。纯函数：给地址、钥匙、模型，吐出能直接抄进客户端的配置。
+ * 接入配置的生成器。纯函数：给地址、访问口令、模型，吐出能直接抄进客户端的配置。
  *
- * 对客户端来说网关只是一个地址和一把钥匙，配置文件的写法与接任何 OpenAI / Anthropic
+ * 对客户端来说网关只是一个地址和一个访问口令，配置文件的写法与接任何 OpenAI / Anthropic
  * 兼容服务一模一样。
  */
 import { splitModelId } from "../gateway/channels";
@@ -216,7 +216,7 @@ export function claudeSettings(ep: Endpoint, key: string, route: ClientRoute): s
 }
 
 /**
- * 密钥内联进 config.toml：这是 Codex 三条取钥匙的路里唯一不依赖终端环境、也不会误发
+ * 口令内联进 config.toml：这是 Codex 三条取口令的路里唯一不依赖终端环境、也不会误发
  * ChatGPT 登录态的一条（`requires_openai_auth = false` 就是为了后者）。0.46 及更早只认
  * `auth.json`，所以那份另给一段当兜底。
  */
@@ -245,7 +245,7 @@ export function codexAuth(key: string): string {
 }
 
 /**
- * 只改内置 `openai` provider 的地址和钥匙，模型写成 `openai/{id}`。
+ * 只改内置 `openai` provider 的地址和口令，模型写成 `openai/{id}`。
  * 不发明自定义 provider——否则丢掉 OpenCode 自带的模型元数据。
  */
 export function opencodeJson(ep: Endpoint, key: string, model: string): string {
@@ -284,7 +284,7 @@ export function grokToml(ep: Endpoint, key: string, model: string): string {
   ].join("\n");
 }
 
-/** Pi 把 `$NAME` 当环境变量、开头的 `!` 当命令：钥匙按字面量写要转义。与 Rust `pi::literal` 一致。 */
+/** Pi 把 `$NAME` 当环境变量、开头的 `!` 当命令：口令按字面量写要转义。与 Rust `pi::literal` 一致。 */
 function piLiteral(key: string): string {
   const escaped = key.replace(/\$/g, "$$$$");
   return escaped.startsWith("!") ? `$${escaped}` : escaped;
@@ -328,7 +328,7 @@ function yamlStr(s: string): string {
 
 /**
  * DeepSeek Harness 的 profile 补丁层（`~/.dsh/profiles/web/cordis.patch.yml`）：`llm-pi-ai` 里加一个
- * OpenAI Chat 协议的自定义供应商，默认模型指过去。钥匙不在这份文件里，`apiKeyEnv` 只是引用，值在
+ * OpenAI Chat 协议的自定义供应商，默认模型指过去。口令不在这份文件里，`apiKeyEnv` 只是引用，值在
  * 凭证文件（`dshCredentialsYaml`）。与 Rust `nexus_connect::dsh::merge_patch` 同一份键表。
  */
 export function dshPatchYaml(ep: Endpoint, model: string): string {
@@ -541,5 +541,8 @@ export function shellLabel(platform: Platform = PLATFORM): string {
   return platform === "windows" ? "powershell" : "shell";
 }
 
-/** 钥匙还没显示出来时配置里摆的占位。刻意长得像钥匙、又一眼看出不是。 */
-export const KEY_PLACEHOLDER = "<在上面点「显示」取钥匙>";
+/**
+ * 访问口令还没显示出来时配置里摆的占位：占着口令的位置，又一眼看出不是口令。
+ * 只说点哪个键，不说「上面」「右边」——同一份配置在宽窗、窄窗里摆的位置不一样。
+ */
+export const KEY_PLACEHOLDER = "<点「显示口令」查看>";

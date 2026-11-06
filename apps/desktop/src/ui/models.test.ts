@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
 import type { LocalModel } from "../ipc/models";
-import { filterCards, formatModelName, groupLocal, modalityRail, vendorRail } from "./models";
+import {
+  ALL_SOURCES,
+  filterCards,
+  formatModelName,
+  groupLocal,
+  modalityRail,
+  sourceModels,
+  sourceRail,
+  vendorRail,
+  type SourceInput,
+} from "./models";
 
 const local = (over: Partial<LocalModel> & { id: string }): LocalModel => ({
   vendor: "anthropic",
@@ -31,6 +41,15 @@ describe("groupLocal", () => {
     expect(opus.title).toBe("claude-opus-5");
     const sonnet = groups.find((g) => g.series === "claude-sonnet-5")!;
     expect(sonnet.title).toBe("claude-sonnet-5");
+  });
+
+  it("carries a fixed image size onto the card, and nothing when the catalog does not say", () => {
+    const groups = groupLocal([
+      local({ id: "cursor/nano-banana-2", vendor: "google", modality: "image", fixedSize: "1536x1024" }),
+      local({ id: "chatgpt/gpt-image-2", vendor: "openai", modality: "image", fixedSize: null }),
+    ]);
+    expect(groups.find((g) => g.title === "cursor/nano-banana-2")?.fixedSize).toBe("1536x1024");
+    expect(groups.find((g) => g.title === "chatgpt/gpt-image-2")?.fixedSize).toBeUndefined();
   });
 
   it("orders vendors, puts chat before image, and cursor's auto last", () => {
@@ -66,6 +85,56 @@ describe("filterCards", () => {
       { id: "chat", n: 4 },
       { id: "image", n: 1 },
     ]);
+  });
+});
+
+describe("sourceRail", () => {
+  const BY_SOURCE = new Map<string, LocalModel[]>([
+    [
+      "cursor",
+      [
+        local({ id: "cursor/claude-opus-5", series: "cursor/claude-opus-5" }),
+        local({ id: "cursor/claude-opus-5-thinking-max-fast", series: "cursor/claude-opus-5", variant: "thinking-max-fast" }),
+        local({ id: "cursor/nano-banana-2", vendor: "google", modality: "image" }),
+      ],
+    ],
+    ["chatgpt", [local({ id: "chatgpt/gpt-5.4", vendor: "openai" }), local({ id: "chatgpt/gpt-5.5", vendor: "openai" })]],
+    ["studio", [local({ id: "studio/claude-sonnet-5", vendor: "nexus-mesh" })]],
+  ]);
+  const CURSOR: SourceInput = { id: "cursor", label: "Cursor" };
+  const CHATGPT: SourceInput = { id: "chatgpt", label: "ChatGPT" };
+  const KIRO: SourceInput = { id: "kiro", label: "Kiro" };
+  const STUDIO: SourceInput = { id: "studio", label: "Studio", mesh: true };
+
+  it("counts merged cards, the same unit as the grid, and drops sources without any", () => {
+    const rail = sourceRail([CURSOR, CHATGPT, KIRO, STUDIO], BY_SOURCE);
+    // Cursor：opus 两档并成一张 + 出图一张 = 2，不是 3。
+    expect(rail.tabs.map((t) => [t.id, t.n])).toEqual([
+      ["cursor", 2],
+      ["chatgpt", 2],
+      ["studio", 1],
+    ]);
+    // Kiro 报了模型、目录里却没有：不出页签，不会再「写着 1、点进去是空的」。
+    expect(rail.tabs.some((t) => t.id === "kiro")).toBe(false);
+    expect(rail.all).toBe(5);
+    expect(sourceModels([CURSOR, CHATGPT, KIRO, STUDIO], BY_SOURCE, ALL_SOURCES)).toHaveLength(6);
+  });
+
+  it("keeps an unavailable source out of 「全部」 and moves its tab after the others", () => {
+    const down = { ...CURSOR, unavailable: "Cursor 标准对话中转当前不可用" };
+    const sources = [down, CHATGPT, STUDIO];
+    const rail = sourceRail(sources, BY_SOURCE);
+    expect(rail.tabs.map((t) => t.id)).toEqual(["chatgpt", "studio", "cursor"]);
+    expect(rail.tabs.at(-1)?.unavailable).toBe("Cursor 标准对话中转当前不可用");
+    expect(rail.all).toBe(3);
+    expect(sourceModels(sources, BY_SOURCE, ALL_SOURCES).some((m) => m.id.startsWith("cursor/"))).toBe(false);
+    // 点进它自己的页签照样能看。
+    expect(sourceModels(sources, BY_SOURCE, "cursor")).toHaveLength(3);
+  });
+
+  it("gives nothing for a source that is not listed (not ready)", () => {
+    expect(sourceModels([CHATGPT], BY_SOURCE, "cursor")).toEqual([]);
+    expect(sourceModels([CHATGPT], BY_SOURCE, "kiro")).toEqual([]);
   });
 });
 

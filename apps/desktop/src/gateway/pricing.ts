@@ -3,7 +3,11 @@
  *
  * 维护主流及前沿模型的最新官方定价（$/1M tokens，含 Input、Output、Cache Read、Cache Write；生图模型按张计费）。
  * 用于模型广场展示及后续 Mesh 算力出借共享时收益与成本的精细核算。
+ *
+ * 查不到的模型按兜底费率估算，并在结果上标 `estimated`：以前静默用兜底价，卡片上的
+ * 「$1.25 / $10」看着和官方单价一模一样，用户没法知道那是估的。
  */
+import type { Modality } from "../ipc/models";
 import catalogData from "./pricing-catalog.json";
 
 export type BillingMode = "token" | "per_request" | "image" | "video";
@@ -18,6 +22,11 @@ export interface PriceCard {
   usdPerImage?: Record<string, number>;
   usdPerSecond?: Record<string, number>;
   usdPerRequest?: number;
+  /**
+   * 不是查到的官方单价，是按默认费率填的估算（目录没收这个模型，或 `auto` 这种按请求调度、
+   * 本来就没有单价的名字）。界面上要标「≈」，不能冒充官方价。
+   */
+  estimated?: boolean;
 }
 
 export const FALLBACK_PRICE: PriceCard = {
@@ -27,7 +36,19 @@ export const FALLBACK_PRICE: PriceCard = {
   outputUsdPerMtok: 10,
   cacheReadUsdPerMtok: 0.3,
   cacheWriteUsdPerMtok: 1.25,
+  estimated: true,
 };
+
+/** 出图模型查不到单价时的估算（按张）。拿 token 兜底价去标一个出图模型，四格全是答非所问。 */
+export const FALLBACK_IMAGE_PRICE: PriceCard = {
+  id: "*",
+  mode: "image",
+  usdPerImage: { default: 0.04 },
+  estimated: true,
+};
+
+/** 视频模型查不到单价：没有可信的默认费率，不编一个，界面写「—」。 */
+const UNPRICED_VIDEO: PriceCard = { id: "*", mode: "video" };
 
 /**
  * 官方基准模型核心定价（$/1M tokens）。
@@ -159,7 +180,9 @@ export const CURATED_PRICES: PriceCard[] = [
   { id: "dall-e-2", mode: "image", usdPerImage: { default: 0.02, "1024x1024": 0.02 } },
 
   // ── Routing Fallbacks ──
-  { id: "auto", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 1.25 },
+  // `auto` 由上游按请求挑模型，自己没有单价：这一行只是不让它掉进 LiteLLM 里某个同前缀的名字，
+  // 价格就是兜底费率，所以同样标成估算。
+  { id: "auto", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 1.25, estimated: true },
 ];
 
 /** 剥除通道前缀与路由命名空间（如 `cursor/`, `chatgpt/`, `test01/`, `mesh/`）。 */
@@ -207,7 +230,7 @@ for (const [key, card] of Object.entries(rawCards)) {
 }
 
 /**
- * 解析任意模型 ID 的官方定价。
+ * 在两张表里找这个模型的单价；找不到返回 null。
  *
  * 搜索层次：
  * 1. 规范化纯模型名（移除通道前缀）
@@ -215,12 +238,11 @@ for (const [key, card] of Object.entries(rawCards)) {
  * 3. 前缀匹配精选表（按最长前缀优先）
  * 4. 剥除档位后缀再匹配精选表
  * 5. 匹配 LiteLLM 全量官方模型库（bare name 或 exact key）
- * 6. 兜底价 FALLBACK_PRICE
  */
-export function resolveModelPrice(modelId: string): PriceCard {
-  if (!modelId) return FALLBACK_PRICE;
+function lookupPrice(modelId: string): PriceCard | null {
+  if (!modelId) return null;
   const raw = stripChannelPrefix(modelId).toLowerCase().trim();
-  if (!raw) return FALLBACK_PRICE;
+  if (!raw) return null;
 
   // 1. 精选表精确匹配
   for (const c of CURATED_PRICES) {
@@ -259,7 +281,22 @@ export function resolveModelPrice(modelId: string): PriceCard {
     }
   }
 
-  return FALLBACK_PRICE;
+  return null;
+}
+
+/**
+ * 解析任意模型 ID 的官方定价；查不到就给兜底估算（`estimated: true`）。
+ *
+ * 传了 `modality` 时只认同一种计费的结果：出图模型要按张的价、视频要按秒的价。
+ * 出图模型查不到就按张估；视频没有可信的默认费率，返回一张没有数字的卡。
+ * 不传 `modality` 是老行为：按 token 兜底。
+ */
+export function resolveModelPrice(modelId: string, modality?: Modality): PriceCard {
+  const hit = lookupPrice(modelId);
+  if (modality === "image") return hit?.mode === "image" ? hit : FALLBACK_IMAGE_PRICE;
+  if (modality === "video") return hit?.mode === "video" ? hit : UNPRICED_VIDEO;
+  if (modality === "chat") return hit && (hit.mode === "token" || hit.mode === "per_request") ? hit : FALLBACK_PRICE;
+  return hit ?? FALLBACK_PRICE;
 }
 
 /** 格式化美元价格数字，确保精致工整。 */

@@ -203,6 +203,8 @@ export interface ModelCardGroup {
   vendorLabel: string;
   modality: Modality;
   note?: string;
+  /** 出图模型固定出多大（`1536x1024`）。目录没写（或不固定）就没有——不猜。 */
+  fixedSize?: string;
   variants: CardVariant[];
 }
 
@@ -220,7 +222,17 @@ export function groupLocal(models: LocalModel[]): ModelCardGroup[] {
     const v: CardVariant = { id: m.id, variant: m.variant || "standard", aliases: [...m.aliases], note: m.note ?? undefined };
     const g = map.get(key);
     if (!g) {
-      map.set(key, { key, series: m.series, title: m.id, vendor: m.vendor, vendorLabel: vendorLabel(m.vendor, m.vendorLabel), modality, note: m.note ?? undefined, variants: [v] });
+      map.set(key, {
+        key,
+        series: m.series,
+        title: m.id,
+        vendor: m.vendor,
+        vendorLabel: vendorLabel(m.vendor, m.vendorLabel),
+        modality,
+        note: m.note ?? undefined,
+        fixedSize: m.fixedSize || undefined,
+        variants: [v],
+      });
       continue;
     }
     g.variants.push(v);
@@ -350,4 +362,45 @@ export function vendorRail(groups: ModelCardGroup[], f: CardFilter): Array<{ ven
 export function modalityRail(groups: ModelCardGroup[], f: CardFilter): Array<{ id: Modality; n: number }> {
   const hit = groups.filter((g) => cardMatches(g, f.query));
   return MODALITY_ORDER.filter((k) => hit.some((g) => g.modality === k)).map((k) => ({ id: k, n: hit.filter((g) => g.modality === k).length }));
+}
+
+// ── 来源（第一行页签）────────────────────────────────────────────────────────
+
+/** 「全部」那一枚的 id。 */
+export const ALL_SOURCES = "all";
+
+/** 一个来源：一条通道，或一台 Mesh 设备。`id` 一律小写，和 `bySource` 的键对得上。 */
+export interface SourceInput {
+  id: string;
+  label: string;
+  mesh?: boolean;
+  /** 非空 = 这条通道此刻不可用（Cursor 的标准对话中转被上游关了）：不进「全部」，页签排到分隔线后面。 */
+  unavailable?: string | null;
+}
+
+export interface SourceTab extends SourceInput {
+  /** 合并档位之后的卡片数——和下面的网格、类型页签是同一个单位。 */
+  n: number;
+}
+
+/**
+ * 来源页签与「全部」的计数，都按合并后的卡片数算。
+ *
+ * 以前按通道自己声明的模型 id 计数：同一个模型的三个档位算三个，通道报了、目录里却没有的也算
+ * （Kiro 写着 1，点进去是空的）。现在数的就是点进去能看到的那几张卡；一张都没有的来源不出页签。
+ * 不可用的来源照样列出（号还在，目录也还在），但排到最后、不计入「全部」。
+ */
+export function sourceRail(sources: SourceInput[], bySource: ReadonlyMap<string, LocalModel[]>): { all: number; tabs: SourceTab[] } {
+  const tabs = sources.map((s) => ({ ...s, n: groupLocal(bySource.get(s.id) ?? []).length })).filter((t) => t.n > 0);
+  const live = tabs.filter((t) => !t.unavailable);
+  return {
+    all: groupLocal(live.flatMap((t) => bySource.get(t.id) ?? [])).length,
+    tabs: [...live, ...tabs.filter((t) => t.unavailable)],
+  };
+}
+
+/** 选中的来源下的目录条目。「全部」只含可用的来源；没列出来的来源（没就绪）什么都不给。 */
+export function sourceModels(sources: SourceInput[], bySource: ReadonlyMap<string, LocalModel[]>, selected: string): LocalModel[] {
+  if (selected === ALL_SOURCES) return sources.filter((s) => !s.unavailable).flatMap((s) => bySource.get(s.id) ?? []);
+  return sources.some((s) => s.id === selected) ? (bySource.get(selected) ?? []) : [];
 }
