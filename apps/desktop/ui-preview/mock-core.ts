@@ -843,6 +843,8 @@ function channelStore(): MockChannel[] {
         // Qoder 那个掉了登录的号（q3）没放进来：在编辑框里看得到它、能勾上。
         { id: "qoder", platform: "qoder", label: "Qoder", members: all("qoder").slice(0, 2) },
         { id: "claude-work", platform: "claude", label: "工作", members: all("claude") },
+        // 有号、也能出图：预览里要看得到 Google 那条出图链路。
+        { id: "antigravity", platform: "antigravity", label: "Antigravity", members: all("antigravity") },
         { id: "provider", platform: "provider", label: "供应商", members: all("provider") },
       ];
   return CHANNEL_STORE;
@@ -1210,6 +1212,11 @@ const CRSR: CrsrStatus = {
 
 // ── 模型目录 ────────────────────────────────────────────────────────────────
 
+/**
+ * `fixedSize: null` 要**带上**：现在的网关这一列一律序列化（null 也发），前端靠「键在不在」
+ * 区分「新目录说不固定」和「老网关没这个字段」。假数据漏了它，预览里每个出图模型都会
+ * 显示成「固定 1024×1024」——那是在照一个不存在的网关做设计。
+ */
 const local = (id: string, series: string, variant: string, vendor: string, vendorLabel: string, aliases: string[] = [], note: string | null = null): LocalModel => ({
   id,
   vendor,
@@ -1218,6 +1225,7 @@ const local = (id: string, series: string, variant: string, vendor: string, vend
   variant,
   aliases,
   note,
+  fixedSize: null,
 });
 
 const LOCAL_MODELS: LocalModel[] = [
