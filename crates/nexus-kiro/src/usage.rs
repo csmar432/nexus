@@ -207,6 +207,39 @@ fn non_blank(s: Option<String>) -> Option<String> {
     s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// 选号要不要跳过这个号。
+///
+/// 三件同时成立才跳：用量到顶（用完不少于上限）、重置日还在后面、没开超额。
+/// 重置日过了快照仍写着满，不跳——额度按重置日回来，快照要等下次刷新才改。
+/// 没有重置日也不跳，避免一份旧快照把号一直晾着。上限是 0 不算到顶。
+pub fn routing_exhausted(usage: &KiroUsage, now: OffsetDateTime) -> bool {
+    if usage.overage_enabled == Some(true) {
+        return false;
+    }
+    if !(usage.limit > 0.0 && usage.used >= usage.limit) {
+        return false;
+    }
+    let Some(reset) = usage
+        .reset_at
+        .as_deref()
+        .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok())
+    else {
+        return false;
+    };
+    reset > now
+}
+
+/// 给接力队的额度线索：`(已用百分比, 现在要不要跳过)`。没拉过用量就不跳。
+pub fn quota_hint(usage: Option<&KiroUsage>) -> (Option<f64>, bool) {
+    let Some(usage) = usage else {
+        return (None, false);
+    };
+    (
+        Some(usage.percent),
+        routing_exhausted(usage, OffsetDateTime::now_utc()),
+    )
+}
+
 fn unix_rfc3339(ts: f64) -> Option<String> {
     let secs = ts.round() as i64;
     OffsetDateTime::from_unix_timestamp(secs)
@@ -252,5 +285,59 @@ mod tests {
         assert_eq!(usage.overage_enabled, Some(false));
         assert_eq!(usage.trial_limit, Some(500.0));
         assert_eq!(usage.bonus_used, Some(3.0));
+    }
+
+    fn usage_at(used: f64, limit: f64, reset_at: Option<&str>, overage: Option<bool>) -> KiroUsage {
+        KiroUsage {
+            subscription_title: Some("KIRO FREE".into()),
+            email: None,
+            user_id: None,
+            base_used: used,
+            base_limit: limit,
+            used,
+            limit,
+            percent: if limit > 0.0 {
+                (used / limit * 100.0).clamp(0.0, 999.0)
+            } else {
+                0.0
+            },
+            reset_at: reset_at.map(str::to_string),
+            trial_used: None,
+            trial_limit: None,
+            trial_expires_at: None,
+            bonus_used: None,
+            bonus_limit: None,
+            overage_enabled: overage,
+            checked_at: "2026-11-02T08:27:42Z".into(),
+        }
+    }
+
+    fn at(rfc3339: &str) -> OffsetDateTime {
+        OffsetDateTime::parse(rfc3339, &Rfc3339).unwrap()
+    }
+
+    #[test]
+    fn full_free_quota_is_skipped_until_the_reset_date() {
+        let now = at("2026-11-02T09:00:00Z");
+        let full = usage_at(50.0, 50.0, Some("2026-12-01T00:00:00Z"), Some(false));
+        assert!(routing_exhausted(&full, now));
+        let over = usage_at(509.0, 50.0, Some("2026-12-01T00:00:00Z"), None);
+        assert!(routing_exhausted(&over, now));
+    }
+
+    #[test]
+    fn reset_date_passed_overage_or_missing_reset_are_not_skipped() {
+        let now = at("2026-11-02T09:00:00Z");
+        let reset_passed = usage_at(50.0, 50.0, Some("2026-11-01T00:00:00Z"), Some(false));
+        assert!(!routing_exhausted(&reset_passed, now));
+        let overage = usage_at(50.0, 50.0, Some("2026-12-01T00:00:00Z"), Some(true));
+        assert!(!routing_exhausted(&overage, now));
+        let no_reset = usage_at(50.0, 50.0, None, Some(false));
+        assert!(!routing_exhausted(&no_reset, now));
+        let fresh = usage_at(0.0, 50.0, Some("2026-12-01T00:00:00Z"), Some(false));
+        assert!(!routing_exhausted(&fresh, now));
+        let no_limit = usage_at(0.0, 0.0, Some("2026-12-01T00:00:00Z"), Some(false));
+        assert!(!routing_exhausted(&no_limit, now));
+        assert_eq!(quota_hint(None), (None, false));
     }
 }

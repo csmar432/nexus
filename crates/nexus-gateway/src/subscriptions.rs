@@ -334,10 +334,17 @@ impl SubscriptionAccounts for KiroService {
         };
         list.into_iter()
             .filter(|a| a.enabled && a.status == nexus_kiro::KiroStatus::Active && a.has_refresh)
-            .map(|a| SubscriptionCandidate {
-                label: a.label(),
-                quota: QuotaHint::default(),
-                id: a.id.as_str().to_string(),
+            .map(|a| {
+                // 快照已经到顶、重置日未到、没开超额的号不派。请求中途才打满的，仍靠上游 402 接力。
+                let (percent_used, exhausted) = nexus_kiro::usage::quota_hint(a.usage.as_ref());
+                SubscriptionCandidate {
+                    label: a.label(),
+                    quota: QuotaHint {
+                        percent_used,
+                        exhausted,
+                    },
+                    id: a.id.as_str().to_string(),
+                }
             })
             .collect()
     }
