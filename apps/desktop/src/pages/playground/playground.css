@@ -53,9 +53,15 @@
 }
 
 /* 工作台曾是独立页面，自己给 macOS 的拖拽带留过 34px；如今头上有页签条，这里归零。 */
-.playground-content-area .pg,
-.playground-content-area .pg-light {
+.playground-content-area .pg {
   --pg-top: 0px !important;
+}
+
+/* 看大图盖住整块内容区，连页签条一起 —— 层级低于页签条（50）时，右栏头上的「提示词」和
+   关闭键被页签条压在底下，看不见也点不着。它的顶距照平台走（不跟着上面那条归零）：
+   macOS 顶上 34px 是窗口的拖拽带，内容从它下面开始。 */
+.playground-content-area .pg-light {
+  z-index: 60;
 }
 
 /* 页签用全局的 .ti-tabs（framework.css）。这里只补一条：点击要落在按钮本身上 ——
@@ -105,7 +111,8 @@
   overflow: hidden;
 }
 
-/* 预览区打开时多一根柱子：对话留在原地，宽度让出来，不盖在消息上。 */
+/* 预览区打开时多一根柱子：对话留在原地，宽度让出来，不盖在消息上。
+   预览栏的宽度由工作台算好写在它自己身上（layout.ts），这一列跟着它走。 */
 .pg.has-art {
   grid-template-columns: 256px minmax(0, 1fr) auto;
 }
@@ -116,23 +123,26 @@
     grid-template-columns: 216px minmax(0, 1fr);
     --pg-pad: 16px;
   }
-
-  .pg.has-art {
-    grid-template-columns: 216px minmax(0, 1fr) auto;
-  }
 }
 
-/* 预览区打开、窗口又不够宽时，会话列表让位：三根柱子并排，1280 宽的窗口里对话只剩不到 200px，
-   一行成绩单折成四行、发送键被挤到第二排。关掉预览，列表就回来。
-   写在 1100 那条之后：两条都命中时这一条赢。 */
-@media (max-width: 1680px) {
-  .pg.has-art {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
+/* 预览区打开、窗口又不到 1400：会话栏整列收起、不占宽度（也不留图标轨），只剩对话与预览两根柱子。
+   会话栏那个元素还在，只是脱离网格藏了起来（见下面「收起」一节）。宽度怎么分由工作台按 layout.ts 算：
+   先把对话压到 320，再不够预览栏才低于 380。是否收起也由工作台判断、挂 is-compact，
+   和对话顶栏摆不摆「显示会话」是同一个判断，两边不会对不上。 */
+.pg.has-art.is-compact {
+  position: relative;
+  grid-template-columns: minmax(0, 1fr) auto;
+}
 
-  .pg.has-art > .pg-rail {
-    display: none;
-  }
+/* 拖预览栏宽度的途中：整块不选字、光标钉成 col-resize，预览的 iframe 不吃指针
+   （指针一进 iframe，事件就送进了另一个文档，拖到一半会卡住）。 */
+.pg.is-art-resizing {
+  cursor: col-resize;
+  user-select: none;
+}
+
+.pg.is-art-resizing .pg-art-frame {
+  pointer-events: none;
 }
 
 /* ── 左栏 ───────────────────────────────────────────────────────────────── */
@@ -264,10 +274,6 @@
   padding-right: 34px;
 }
 
-.pg-row.is-armed .pg-row-main {
-  padding-right: 6px;
-}
-
 .pg-row-cover {
   flex: none;
   display: grid;
@@ -344,12 +350,95 @@
   color: var(--bad);
 }
 
-.pg-row-confirm {
+/* ── 收起：窄窗口里预览栏开着时，会话栏让出整列 ─────────────────────────────
+   元素不卸载（搜索词留着），脱离网格、藏起来。对话顶栏最左边那枚「显示会话」叫它时，
+   同一副列表以浮层盖在对话左侧 —— 从那枚键下面开始，键一直露着，再点一下就收。
+   浮层不占位置：对话和预览一个像素都不动。
+   左缘和「显示会话」的左缘对齐；上沿留 8px 落在键的下面（键占顶栏 54px 的中间 26px）。
+   藏用 display: none 而不用 visibility：减弱动态效果时全局给每个属性都挂了 0.01ms 的过渡，
+   visibility 要晚一两帧才真变成 visible，叫出来那一刻焦点进不了搜索框。 */
+
+.pg-rail.is-collapsed {
+  position: absolute;
+  z-index: 30;
+  top: calc(var(--pg-top) + 48px);
+  bottom: 8px;
+  left: calc(var(--pg-pad) - 6px);
+  display: none;
+  width: 256px;
+  border: 1px solid var(--pop-line);
+  border-radius: 14px;
+  background: var(--color-raised);
+  box-shadow: var(--lift-3);
+  overflow: hidden;
+}
+
+.pg-rail.is-collapsed.is-peek {
   display: flex;
-  flex: none;
-  gap: 2px;
-  padding-right: 4px;
-  animation: fade 0.14s ease-out;
+  animation: pg-peek-in 0.16s ease-out;
+}
+
+/* 段头吸顶时垫的是栏的底色：浮层换了底，它也跟着换，不然滚动时露出一道色带。 */
+.pg-rail.is-collapsed .pg-rail-sect-head {
+  background: var(--color-raised);
+}
+
+@keyframes pg-peek-in {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+}
+
+/* 「显示会话」：对话顶栏最左边一枚轻键。负外边距让图标和下面消息的左缘对齐（标题键也是这么做的）。 */
+.pg-head .pg-rail-toggle {
+  position: relative;
+  margin-left: -6px;
+}
+
+/* 浮层开着时，它是「按下」的样子。 */
+.pg-head .pg-rail-toggle.is-on {
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
+  color: var(--color-ink);
+}
+
+/* 列表收着、有一路还在生成：键角一颗呼吸的点，和行尾那颗是同一个。 */
+.pg-rail-toggle-live {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 2px var(--color-surface);
+  animation: breathe 1.6s ease-in-out infinite;
+}
+
+/* 键贴着对话列的左缘，气泡居中往下开会被工作台的 overflow 裁掉半截：改成和键左对齐。
+   特异度要压过全局的 `[data-tip]:hover::after`（styles.css 在这一份之后加载，同特异度时它赢）。 */
+.pg-head .pg-rail-toggle[data-tip]::after {
+  left: 0;
+  transform: translate(0, -3px);
+}
+
+.pg-head .pg-rail-toggle[data-tip]:hover::after,
+.pg-head .pg-rail-toggle[data-tip]:focus-visible::after {
+  transform: translate(0, 0);
+}
+
+/* 浮层开着时不出气泡：它压在浮层底下，只会从浮层顶边和圆角那儿露出一道黑边。 */
+.pg-head .pg-rail-toggle.is-on[data-tip]::after {
+  display: none;
+}
+
+/* 减弱动态效果时：浮层直接出现，预览栏直接就位。 */
+@media (prefers-reduced-motion: reduce) {
+  .pg-rail.is-collapsed.is-peek,
+  .pg .pg-art {
+    animation: none;
+  }
 }
 
 /* ── 右栏：头、工具条 ──────────────────────────────────────────────────── */
@@ -898,16 +987,17 @@ button.pg-user-img:hover {
   animation: fade 0.2s ease-out;
 }
 
-/* 报错卡：白面上只带一丝红，红只留给标题那一行。一整块粉底比报错本身还吵。 */
+/* 报错卡：透明底 + 一道带红意的发丝边 + 6px 红点，和全局的状态条（.banner）同一副长相。
+   红只留给那颗点：标题回到正文色 —— 一整块粉底、一行红字比报错本身还吵。 */
 .pg-error-card {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
   margin: 4px 0;
-  padding: 10px 12px;
+  padding: 9px 10px 9px 12px;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--bad) 3%, var(--color-surface));
-  border: 1px solid color-mix(in srgb, var(--bad) 16%, var(--color-line));
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--bad) 26%, var(--color-line));
   color: var(--color-ink);
   font-size: 13px;
   line-height: 1.5;
@@ -918,49 +1008,40 @@ button.pg-user-img:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-}
-
-.pg-error-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
-  font-size: 12.5px;
-  color: var(--bad);
-}
-
-.pg-error-tag {
-  display: inline-flex;
-  align-items: center;
-  padding: 0 6px;
-  font-size: 10.5px;
-  font-family: var(--font-mono, monospace);
-  line-height: 18px;
-  color: var(--color-muted);
-  background: var(--ti-wash);
-  border-radius: 5px;
-}
-
-/* 重试：一枚中性的钛白小键。它是出口，不该再跟着整卡一起发红。
-   前面带 `.pg-error-card`：它同时挂着 `.btn`，全局样式表后加载，同特异度时会把这里盖掉。 */
-.pg-error-card .pg-error-retry {
-  margin-left: auto;
-  gap: 4px;
   min-height: 24px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 7px;
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise);
-  color: var(--color-ink-2);
 }
 
-.pg-error-card .pg-error-retry:hover:not(:disabled) {
-  border: 0;
-  background: var(--ti-face);
-  box-shadow: var(--ti-raise-hover);
+.pg-error-card .pg-error-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bad);
+  transform: none;
+}
+
+.pg-error-title {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
   color: var(--color-ink);
+  overflow-wrap: anywhere;
+}
+
+/* 重试：一枚中性的钛白小键。它是出口，不该跟着整卡一起发红。
+   多挂一个 .ti-key 提高特异度：全局样式表后加载，同特异度时 `.ti-key.is-sm` 会把这里盖掉。 */
+.pg-error-card .pg-error-retry.ti-key {
+  flex: none;
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+}
+
+/* 正文与原始码都对齐到标题的字（让出红点那一格）。 */
+.pg-error-msg,
+.pg-error-code {
+  padding-left: 14px;
 }
 
 .pg-error-msg {
@@ -968,6 +1049,31 @@ button.pg-user-img:hover {
   font-size: 12.5px;
   word-break: break-word;
   line-height: 1.55;
+}
+
+/* 原始码：排障时对得上就行，压到最弱一档。 */
+.pg-error-code {
+  color: var(--color-faint);
+  font-size: 10.5px;
+  line-height: 1.6;
+  word-break: break-all;
+}
+
+/* 用户自己按的停止：一行中性小字，和成绩单同一档，不是错误。后面跟着成绩单时用同一种「·」隔开。 */
+.pg-stopped {
+  flex: none;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--color-muted);
+}
+
+.pg-stopped + .pg-stats {
+  margin-left: -4px;
+}
+
+.pg-stopped + .pg-stats::before {
+  content: "·";
+  color: var(--line-strong);
 }
 
 .pg-error {
@@ -1042,10 +1148,12 @@ button.pg-user-img:hover {
   transition: opacity 0.12s ease;
 }
 
-/* 失败那条的动作常亮：「重新生成」正是用户看到红字后的下一步，不该藏在 hover 里。 */
+/* 失败那条的动作常亮：「重新生成」正是用户看到红字后的下一步，不该藏在 hover 里。
+   自己停掉、还能重新生成的那条（keep-acts）同理。 */
 .pg-msg:hover .pg-msg-acts,
 .pg-msg:focus-within .pg-msg-acts,
-.pg-msg.has-error .pg-msg-acts {
+.pg-msg.has-error .pg-msg-acts,
+.pg-msg.keep-acts .pg-msg-acts {
   opacity: 1;
 }
 
@@ -1416,21 +1524,107 @@ video.pg-img {
   padding-top: 14px;
 }
 
+/* 键盘怎么用的一行脚注：键帽 + 一个词，压到最弱一档。 */
+.pg-light-keys {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin: 4px 0 0;
+  color: var(--color-faint);
+  font-size: 11px;
+}
+
+.pg-light-keys .pg-kbd-sep {
+  margin: 0 3px;
+  color: var(--line-strong);
+}
+
 /* ── artifact 预览区 ────────────────────────────────────────────────────────
    对话里点开一张 artifact 卡片，右边并排出这根柱子 —— 不是弹层：对话留在原地，
    点另一张卡片这里换一块，关掉之后眼睛还落在刚才那条消息上。
    与会话列表共用同一条发丝线的规矩（一条 border-left），头部第一行与工作台的
    标题行落在同一条水平线上。 */
 
+/* 宽度平时由工作台写在 style 上（layout.ts：默认 clamp(380px, 38vw, 680px)，至少 380，
+   对话至少留 320）；这里的 clamp 只是没写时的兜底。 */
 .pg-art {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  width: clamp(420px, 44vw, 780px);
+  width: clamp(380px, 38vw, 680px);
   border-left: 1px solid var(--color-line);
   background: var(--color-surface);
   animation: slide-in 0.18s ease-out;
+}
+
+/* 左边缘的拖柄：任何宽度下都在。抓取区 8px 跨在那条发丝线上，看得见的只有中间一枚短竖条。
+   平时不画（常驻一根小杠会让人以为边上多了个零件），指到边上 / 拖动 / 键盘聚焦时才露面，
+   拖动时连那条发丝线一起提亮，说清「正在拖的是这条边」。 */
+.pg-art-grip {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  width: 9px;
+  cursor: col-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.pg-art-grip::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 1px;
+  background: transparent;
+  transition: background 0.12s ease;
+}
+
+.pg-art-grip > i {
+  position: relative;
+  display: block;
+  width: 4px;
+  height: 36px;
+  border-radius: 999px;
+  background: transparent;
+  transition:
+    background 0.12s ease,
+    height 0.12s ease;
+}
+
+.pg-art-grip:hover > i,
+.pg-art-grip:focus-visible > i {
+  background: var(--line-strong);
+}
+
+.pg-art-grip:focus-visible > i {
+  box-shadow: 0 0 0 3px var(--ti-wash);
+}
+
+.pg-art.is-dragging .pg-art-grip::before {
+  background: var(--accent-line);
+}
+
+.pg-art.is-dragging .pg-art-grip > i {
+  height: 44px;
+  background: var(--accent);
+}
+
+/* 窄到 380 以下（窗口窄到对话已经压到 320 时才会）：第几块的计数先让位，标题多留几个字。 */
+.pg-art.is-narrow .pg-art-n {
+  display: none;
+}
+
+.pg-art.is-narrow .pg-art-top {
+  gap: 8px;
 }
 
 .pg-art-head {

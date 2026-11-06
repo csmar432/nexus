@@ -1,17 +1,18 @@
 /**
- * 资产：所有生成过的图，一张不漏地摊在一面墙上。
+ * 作品库：所有生成过的图和视频，一张不漏地摊在一面墙上。
  *
  * 会话是「按时间线看」，这里是「按结果看」——想找上周那张海报、想清掉一批没用的、想知道
- * 图片一共占了多少磁盘，都不该去一个个会话里翻。方格是等大的正方形、图按 cover 裁：一面墙
+ * 作品一共占了多少磁盘，都不该去一个个会话里翻。方格是等大的正方形、图按 cover 裁：一面墙
  * 要整齐才扫得快，完整画幅留给点开之后的大图。
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { imageSrc, isVideoRef, playground, type Asset } from "../../ipc/playground";
 import { Icon, ErrorNote } from "../../ui/primitives";
+import { Segmented } from "../../ui/Segmented";
 import { Lightbox } from "./Lightbox";
 import { PgIcon } from "./PgIcon";
 import { PillMenu } from "./PillMenu";
-import { fmtBytes } from "./target";
+import { fmtBytes, threadTitle } from "./target";
 
 export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (threadId: string, kind: "image" | "video") => void; onGoImages: () => void }) {
   const [assets, setAssets] = useState<Asset[] | null>(null);
@@ -73,33 +74,24 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
 
   return (
     <div className="pg pg-assets">
-      {/* 标题一行到底：标题 + 等宽计数在左，筛选与搜索在右。图标和第二行副标题都撤掉了——
-          侧栏已经标着「资产」，这一行只需要回答「一共多少、怎么筛」。 */}
+      {/* 标题一行到底：等宽计数在左，筛选与搜索在右。图标和第二行副标题都撤掉了——
+          顶上的页签已经标着「作品库」，这一行只需要回答「一共多少、怎么筛」。 */}
       <header className="pg-assets-head">
         <div className="pg-assets-meta-badge">{assets?.length ? `${assetCountLabel(counts)} · ${fmtBytes(totalBytes)}` : null}</div>
         <span className="grow" />
+        {/* 图和视频都有时才摆类型筛选。它是局部筛选，不是页面导航：用分段控件，不用页签。 */}
         {counts.image > 0 && counts.video > 0 ? (
-          <div className="ti-tabs is-sm" role="tablist" aria-label="类型">
-            {(
-              [
-                ["all", "全部", counts.image + counts.video],
-                ["image", "图片", counts.image],
-                ["video", "视频", counts.video],
-              ] as Array<[AssetKind, string, number]>
-            ).map(([id, label, n]) => (
-              <button
-                key={id}
-                type="button"
-                role="tab"
-                className={`ti-tab${kind === id ? " is-active" : ""}`}
-                aria-selected={kind === id}
-                onClick={() => setKind(id)}
-              >
-                <span>{label}</span>
-                <span className="ti-tab-n">{n}</span>
-              </button>
-            ))}
-          </div>
+          <Segmented<AssetKind>
+            size="sm"
+            label="类型"
+            value={kind}
+            onChange={setKind}
+            items={[
+              { value: "all", label: "全部", count: counts.image + counts.video },
+              { value: "image", label: "图片", count: counts.image },
+              { value: "video", label: "视频", count: counts.video },
+            ]}
+          />
         ) : null}
         {models.length > 1 ? (
           <PillMenu
@@ -165,7 +157,7 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
 
       {open != null && shown[open] ? (
         <Lightbox
-          items={shown.map((a) => ({ id: a.id, mime: a.mime, prompt: a.prompt, model: a.model, width: a.width, height: a.height, size: a.size, bytes: a.bytes, createdAt: a.createdAt, threadId: a.threadId, threadTitle: a.threadTitle || (a.prompt ? a.prompt.slice(0, 40) : isVideoRef(a) ? "新视频" : "新图片") }))}
+          items={shown.map((a) => ({ id: a.id, mime: a.mime, prompt: a.prompt, model: a.model, width: a.width, height: a.height, size: a.size, bytes: a.bytes, createdAt: a.createdAt, threadId: a.threadId, threadTitle: a.threadTitle || (a.prompt ? a.prompt.slice(0, 40) : threadTitle("", isVideoRef(a) ? "video" : "image")) }))}
           index={open}
           onIndex={setOpen}
           onClose={() => setOpen(null)}
@@ -173,7 +165,7 @@ export function AssetsView({ onOpenThread, onGoImages }: { onOpenThread: (thread
             const hit = shown.find((a) => a.threadId === tid);
             onOpenThread(tid, hit && isVideoRef(hit) ? "video" : "image");
           }}
-          onReveal={(id) => void playground.revealImage(id).catch(setError)}
+          onReveal={(id) => playground.revealImage(id)}
           onDelete={async (id) => {
             await remove(id);
             const left = shown.length - 1;
@@ -202,7 +194,7 @@ function Tile({ a, onOpen }: { a: Asset; onOpen: () => void }) {
     <button type="button" className="pg-tile" onClick={onOpen} title={a.prompt ?? undefined} aria-label={a.prompt ?? a.threadTitle}>
       {gone ? (
         <span className="pg-fig-gone">
-          <PgIcon name="image" size={18} />
+          <PgIcon name={isVideoRef(a) ? "video" : "image"} size={18} />
           <span>文件已不在本机</span>
         </span>
       ) : isVideoRef(a) ? (

@@ -13,12 +13,18 @@
  *
  * 滚动只在本来就贴着底的时候跟随：流式每帧都在改内容，无条件滚底等于把正在上翻重读的
  * 用户按回去。
+ *
+ * 用户自己按的停止不是错误：回复底部一行中性的「已停止」小字，「重新生成」照旧在；
+ * 真出错才是错误卡，而且只有**刚发生**的那张带 role=alert —— 打开旧会话时读屏软件
+ * 不该把历史里的每一张错误卡都念一遍。
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { imageSrc, isVideoRef, type Kind, type Message } from "../../ipc/playground";
 import { Mark } from "../../ui/Mark";
 import { Icon, Spinner } from "../../ui/primitives";
+import { toast } from "../../ui/toast";
 import { LIVE_ARTIFACT, type ArtifactRef } from "./artifacts";
+import { formatErrorMessage, isStoppedError } from "./errors";
 import { Lightbox, type LightboxItem } from "./Lightbox";
 import { Markdown } from "./Markdown";
 import { PgIcon } from "./PgIcon";
@@ -51,10 +57,13 @@ export function Feed({
   /** 对话会话才有：可预览的代码块画成卡片，点开进右侧预览区。 */
   artifact?: ArtifactChannel;
   onRegenerate: () => void;
-  /** 图片会话：用同一句提示词再出一批。 */
+  /** 绘图会话：用同一句提示词再出一批。 */
   onRetryImage?: (prompt: string) => void;
-  onReveal: (imageId: string) => void;
+  /** 在文件夹中显示。失败时抛出，看大图那边用 toast 说出来。 */
+  onReveal: (imageId: string) => Promise<void>;
+  /** 删一条回复 / 一批图 / 一段视频（工作台先藏、5 秒后才真删）。 */
   onDeleteMessage: (id: string) => void;
+  /** 删看大图里的这一张（连文件）。失败时抛出。 */
   onDeleteImage: (id: string) => Promise<void>;
 }) {
   const box = useRef<HTMLDivElement | null>(null);
@@ -102,6 +111,7 @@ export function Feed({
             <ImageReply
               key={m.id}
               m={m}
+              video={kind === "video"}
               onOpen={(id) => openImage(m, id)}
               onDelete={() => onDeleteMessage(m.id)}
               onRetry={
@@ -296,32 +306,46 @@ function Reply({ m, artifact, regenerate, onDelete }: { m: Message; artifact?: A
   }, [m.content, m.error]);
 
   function copy() {
-    void navigator.clipboard.writeText(cleanContent).catch(() => {});
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1400);
+    // 真写进去了才说「已复制」；写不进去要说出来，不能照样亮一个对勾。
+    copyText(cleanContent).then(
+      () => {
+        setCopied(true);
+        window.setTimeout(() => setCopied(false), 1400);
+      },
+      (e) => toast.error("复制失败", { detail: e }),
+    );
   }
 
-  const isInterrupted = Boolean(cleanContent && m.error);
+  // 用户自己按的停止：不是错误，不画错误卡。
+  const stopped = isStoppedError(m.error);
+  const error = m.error && !stopped ? m.error : null;
+  const isInterrupted = Boolean(cleanContent && error);
 
   return (
-    <div className={`pg-msg is-reply${m.error ? " has-error" : ""}`}>
+    <div className={`pg-msg is-reply${error ? " has-error" : ""}${stopped && regenerate ? " keep-acts" : ""}`}>
       <Avatar />
       <div className="pg-reply">
         <ModelLine m={m} />
         {m.thinking ? <Thinking text={m.thinking} /> : null}
         {cleanContent ? <Markdown text={cleanContent} artifactLink={link} /> : null}
-        {m.error ? <ErrorCard raw={m.error} isInterrupted={isInterrupted} onRetry={regenerate} /> : null}
+        {error ? <ErrorCard raw={error} isInterrupted={isInterrupted} onRetry={regenerate} /> : null}
         <div className="pg-foot">
+          {stopped ? <span className="pg-stopped">已停止</span> : null}
           <Stats m={m} />
           <div className="pg-msg-acts">
             {cleanContent ? <ActButton icon={copied ? "check" : "copy"} label={copied ? "已复制" : "复制"} on={copied} onClick={copy} /> : null}
-            {regenerate && !m.error ? <ActButton icon="refresh" label="重新生成" onClick={regenerate} /> : null}
+            {regenerate && !error ? <ActButton icon="refresh" label="重新生成" onClick={regenerate} /> : null}
             <ActButton icon="trash" label="删除这条回复" danger onClick={onDelete} />
           </div>
         </div>
       </div>
     </div>
   );
+}
+
+/** 写剪贴板。`navigator.clipboard` 不在（权限、非安全上下文）时也走 reject，由调用方说出来。 */
+function copyText(text: string): Promise<void> {
+  return Promise.resolve().then(() => navigator.clipboard.writeText(text));
 }
 
 /** 从某一刻起过了多少整秒，每半秒刷一次。等待态的秒表与「等太久了」的提示都靠它。 */
@@ -393,118 +417,44 @@ function StreamingReply({ run, model, artifact }: { run: Run; model?: string; ar
             <span className="pg-caret">▍</span>
           </div>
         ) : null}
-        {run.error ? (
-          <ErrorCard raw={run.error} isInterrupted={Boolean(run.text.length > 0)} />
-        ) : null}
+        {run.error && !isStoppedError(run.error) ? <ErrorCard raw={run.error} isInterrupted={run.text.length > 0} live /> : null}
       </div>
     </div>
   );
 }
 
-export interface FormattedError {
-  title: string;
-  message: string;
-  code?: string;
-}
-
-export function formatErrorMessage(raw: string, isInterrupted = false): FormattedError {
-  let text = (raw || "").trim();
-  text = text.replace(/^\[网关错误\]\s*/, "");
-
-  // 匹配前缀与可能内嵌的 JSON，如：Kiro 额度用尽：{"message":"...","reason":"..."}
-  const colonIdx = text.search(/[:：]\s*\{/);
-  let prefix = "";
-  let jsonPart = "";
-  if (colonIdx !== -1) {
-    prefix = text.slice(0, colonIdx).trim();
-    jsonPart = text.slice(colonIdx + 1).trim();
-  } else if (text.startsWith("{") && text.endsWith("}")) {
-    jsonPart = text;
-  }
-
-  if (jsonPart) {
-    try {
-      const parsed = JSON.parse(jsonPart);
-      const innerMsg =
-        typeof parsed.message === "string"
-          ? parsed.message
-          : typeof parsed.error?.message === "string"
-            ? parsed.error.message
-            : typeof parsed.error === "string"
-              ? parsed.error
-              : null;
-      const code =
-        typeof parsed.reason === "string"
-          ? parsed.reason
-          : typeof parsed.code === "string"
-            ? String(parsed.code)
-            : typeof parsed.error?.type === "string"
-              ? parsed.error.type
-              : typeof parsed.error?.code === "string"
-                ? String(parsed.error.code)
-                : undefined;
-
-      if (innerMsg) {
-        return {
-          title: prefix || (isInterrupted ? "回复中断" : "请求失败"),
-          message: innerMsg,
-          code,
-        };
-      }
-    } catch {
-      // 非合法 JSON 则进入下方兜底
-    }
-  }
-
-  // 普通前缀匹配：前缀：具体说明
-  const plainColon = text.search(/[:：]/);
-  if (plainColon !== -1 && plainColon < 32) {
-    prefix = text.slice(0, plainColon).trim();
-    const rest = text.slice(plainColon + 1).trim();
-    if (rest) {
-      return {
-        title: prefix,
-        message: rest,
-      };
-    }
-  }
-
-  return {
-    title: isInterrupted ? "回复中断" : "请求失败",
-    message: text || "发生未知错误",
-  };
-}
-
-/** 结构化、克制的错误信息展示卡片。 */
+/**
+ * 错误卡：一颗红点 + 一句人话标题，下面是上游原话，再下面一行灰色小字的原始码。
+ * 红只留给那颗点 —— 一整块粉底比报错本身还吵。`live` 只给正在发生的那一张：
+ * 它才需要 role=alert 让读屏软件立刻念出来。
+ */
 function ErrorCard({
   raw,
   isInterrupted = false,
   onRetry,
+  live = false,
 }: {
   raw: string;
   isInterrupted?: boolean;
   onRetry?: () => void;
+  live?: boolean;
 }) {
   const err = useMemo(() => formatErrorMessage(raw, isInterrupted), [raw, isInterrupted]);
 
   return (
-    <div className="pg-error-card" role="alert">
+    <div className="pg-error-card" role={live ? "alert" : undefined}>
       <div className="pg-error-head">
-        <span className="pg-error-badge">
-          <Icon name="alert" size={13} />
-          <span>{err.title}</span>
-        </span>
-        {err.code ? <span className="pg-error-tag">{err.code}</span> : null}
+        <span className="pg-error-dot" aria-hidden />
+        <span className="pg-error-title">{err.title}</span>
         {onRetry ? (
-          <button type="button" className="btn btn-xs pg-error-retry" onClick={onRetry}>
+          <button type="button" className="ti-key is-sm pg-error-retry" onClick={onRetry}>
             <Icon name="refresh" size={11} />
             重试
           </button>
         ) : null}
       </div>
-      {err.message && err.message !== err.title ? (
-        <div className="pg-error-msg">{err.message}</div>
-      ) : null}
+      {err.message && err.message !== err.title ? <div className="pg-error-msg selectable">{err.message}</div> : null}
+      {err.code ? <div className="pg-error-code mono selectable">{err.code}</div> : null}
     </div>
   );
 }
@@ -517,10 +467,17 @@ function sizeMismatch(img: { size: string | null; width: number | null; height: 
   return `实际出图 ${img.width} × ${img.height}，此通道规格固定`;
 }
 
-function ImageReply({ m, onOpen, onDelete, onRetry }: { m: Message; onOpen: (imageId: string) => void; onDelete: () => void; onRetry?: () => void }) {
+/**
+ * 绘图 / 视频会话里的一条回复：一格或几格成品。视频会话不沿用图片的说法 ——
+ * 「删除这一批图」在那边写「删除这段视频」，放大键写「放大播放」。
+ */
+function ImageReply({ m, video, onOpen, onDelete, onRetry }: { m: Message; video: boolean; onOpen: (imageId: string) => void; onDelete: () => void; onRetry?: () => void }) {
   const mismatch = m.images.map(sizeMismatch).find(Boolean) ?? null;
+  const isVideo = video || m.images.some(isVideoRef);
+  const stopped = isStoppedError(m.error);
+  const error = m.error && !stopped ? m.error : null;
   return (
-    <div className={`pg-msg is-reply${m.error ? " has-error" : ""}`}>
+    <div className={`pg-msg is-reply${error ? " has-error" : ""}${stopped && onRetry ? " keep-acts" : ""}`}>
       <Avatar />
       <div className="pg-reply">
         <ModelLine m={{ model: m.model, routed: null }} />
@@ -542,7 +499,7 @@ function ImageReply({ m, onOpen, onDelete, onRetry }: { m: Message; onOpen: (ima
                     {fmtBytes(img.bytes)}
                   </span>
                   <span className="grow" />
-                  <button type="button" className="ibtn" aria-label="看大图" onClick={() => onOpen(img.id)}>
+                  <button type="button" className="ibtn" aria-label={isVideoRef(img) ? "放大播放" : "看大图"} onClick={() => onOpen(img.id)}>
                     <PgIcon name="expand" size={13} />
                   </button>
                 </figcaption>
@@ -551,15 +508,16 @@ function ImageReply({ m, onOpen, onDelete, onRetry }: { m: Message; onOpen: (ima
           </div>
         ) : null}
         {m.content ? (
-          <p className="pg-revised selectable">{m.images.some(isVideoRef) || m.content.startsWith("任务 ") ? m.content : `上游改写后的提示词：${m.content}`}</p>
+          <p className="pg-revised selectable">{isVideo || m.content.startsWith("任务 ") ? m.content : `上游改写后的提示词：${m.content}`}</p>
         ) : null}
         {mismatch ? <p className="pg-revised">{mismatch}</p> : null}
-        {m.error ? <ErrorCard raw={m.error} onRetry={onRetry} /> : null}
+        {error ? <ErrorCard raw={error} onRetry={onRetry} /> : null}
         <div className="pg-foot">
+          {stopped ? <span className="pg-stopped">已停止</span> : null}
           <Stats m={{ ttftMs: null, durationMs: m.durationMs, usage: null }} />
           <div className="pg-msg-acts">
-            {onRetry && !m.error ? <ActButton icon="refresh" label="用同一句提示词再出一批" onClick={onRetry} /> : null}
-            <ActButton icon="trash" label="删除这一批图" danger onClick={onDelete} />
+            {onRetry && !error ? <ActButton icon="refresh" label="用同一句提示词再出一批" onClick={onRetry} /> : null}
+            <ActButton icon="trash" label={isVideo ? "删除这段视频" : "删除这一批图"} danger onClick={onDelete} />
           </div>
         </div>
       </div>
@@ -602,9 +560,7 @@ function GeneratingCard({ run }: { run: Run }) {
             </div>
           ))}
         </div>
-        {run.error ? (
-          <ErrorCard raw={run.error} />
-        ) : null}
+        {run.error && !isStoppedError(run.error) ? <ErrorCard raw={run.error} live /> : null}
       </div>
     </div>
   );
@@ -625,7 +581,7 @@ function Picture({ id, alt, mime }: { id: string; alt: string; mime?: string }) 
   if (gone) {
     return (
       <div className="pg-fig-gone">
-        <PgIcon name="image" size={18} />
+        <PgIcon name={mime?.startsWith("video/") ? "video" : "image"} size={18} />
         <span>文件已不在本机</span>
       </div>
     );

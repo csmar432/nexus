@@ -10,9 +10,10 @@
  * `isComposing` 不挡的话会把半截拼音发出去。停止键在生成时**原位替换**发送键——手指
  * 不用换地方。
  */
-import { useEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from "react";
 import type { Kind } from "../../ipc/playground";
-import { Banner, Icon } from "../../ui/primitives";
+import { Kbd, shortcutText } from "../../ui/kbd";
+import { Banner, Icon, Spinner, useEscapeLayer } from "../../ui/primitives";
 import {
   classify,
   IMAGE_ACCEPT,
@@ -34,13 +35,17 @@ export interface ImageOptions {
   n: number;
 }
 
-/** 条件不齐：说清是什么、给一个去处。横幅就摆在输入框上面。 */
+/**
+ * 条件不齐：说清是什么、给一个出口。横幅就摆在输入框上面。
+ * 能就地化解的（网关没开）出口就是那个动作本身：`fix` 返回 Promise 时按钮转圈，
+ * 做完条件齐了横幅自己消失；化解不了的才给一个去处（去通道、去模型）。
+ */
 export interface Blocker {
   text: string;
   /** 只在「去哪儿补」不显然时才写。 */
   hint?: string;
   fixLabel: string;
-  fix: () => void;
+  fix: () => void | Promise<void>;
 }
 
 /** 生视频的参数。首帧图走附件（最多一张）。 */
@@ -81,6 +86,8 @@ export function Composer({
   disabled,
   busy,
   empty,
+  initialText,
+  roomy = true,
   onSend,
   onStop,
 }: {
@@ -96,10 +103,14 @@ export function Composer({
   busy: boolean;
   /** 会话里还没有内容：给几条示例提示词。 */
   empty: boolean;
+  /** 挂上来时先填进输入框的话（模型页「试一下」带过来的提示词）。只填，不发。 */
+  initialText?: string;
+  /** 这一列够宽，底栏摆得下快捷键提示。窄列（预览栏开着、最小窗口）里那一排药丸已经快挤不下了。 */
+  roomy?: boolean;
   onSend: (payload: SendPayload) => void;
   onStop: () => void;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useState(initialText ?? "");
   const [size, setSize] = useState(DEFAULT_IMAGE_SIZE);
   const [n, setN] = useState(1);
   const [duration, setDuration] = useState(6);
@@ -126,6 +137,15 @@ export function Composer({
     const first = sizes[0];
     if (first && !sizes.includes(size)) setSize(first);
   }, [sizes, size]);
+
+  // 带着一段话挂上来：先按内容撑开高度、光标放到末尾，接着改就行。画之前做，免得先闪一行再撑开。
+  useLayoutEffect(() => {
+    const el = ta.current;
+    if (!el || !initialText) return;
+    autosize();
+    el.setSelectionRange(el.value.length, el.value.length);
+    // 只在挂上来那一次：之后的 initialText 变化不该冲掉用户正在写的东西。
+  }, []);
 
   useEffect(() => {
     ta.current?.focus();
@@ -199,6 +219,8 @@ export function Composer({
   const canSend = !disabled && !busy && (text.trim() !== "" || (kind === "video" && attachments.length > 0));
   /** 出图规格固定的链路：规格药丸换成一枚说明，也不把 size 发上去——发了只会被忽略。 */
   const fixedSize = fixedSizeOf(kind, target, cat);
+  /** 发送键叫什么：对话是「发送」，出图 / 视频是「生成」。 */
+  const verb = kind === "chat" ? "发送" : "生成";
 
   async function addFiles(files: File[]) {
     if (!canAttach || !files.length) return;
@@ -284,16 +306,8 @@ export function Composer({
       ) : null}
 
       {blocker ? (
-        <Banner
-          tone="warn"
-          title={blocker.text}
-          hint={blocker.hint}
-          action={
-            <button type="button" className="btn btn-sm" onClick={blocker.fix}>
-              {blocker.fixLabel}
-            </button>
-          }
-        />
+        // key 按那句话：从「网关未开启」换到「号池里没有可用账号」时，按钮的转圈状态不该带过去。
+        <Banner key={blocker.text} tone="warn" title={blocker.text} hint={blocker.hint} action={<BlockerAction blocker={blocker} />} />
       ) : null}
       {notice ? (
         <Banner
@@ -423,18 +437,56 @@ export function Composer({
 
           <span className="grow" />
 
+          {/* 快捷键提示：有字可发时才露面（那会儿手正在键盘上），失焦时淡掉，窄列里不摆。
+              键名交给 ui/kbd：mac 画 ↵ ⇧，Windows 画 Enter Shift。 */}
+          {roomy && !busy && text.trim() ? (
+            <span className="pg-kbd-hint" aria-hidden>
+              <Kbd keys={["enter"]} />
+              <span>{verb}</span>
+              <span className="pg-kbd-sep">·</span>
+              <Kbd keys={["shift", "enter"]} />
+              <span>换行</span>
+            </span>
+          ) : null}
+
           {busy ? (
             <button type="button" className="pg-send is-stop" onClick={onStop} title="停止" aria-label="停止">
               <PgIcon name="stop" size={15} />
             </button>
           ) : (
-            <button type="button" className="pg-send" disabled={!canSend} onClick={send} title={blocker ? blocker.text : kind === "chat" ? "发送（Enter）" : "生成（Enter）"} aria-label={kind === "chat" ? "发送" : "生成"}>
+            <button type="button" className="pg-send" disabled={!canSend} onClick={send} title={blocker ? blocker.text : `${verb} · ${shortcutText(["enter"])}`} aria-label={verb}>
               <PgIcon name={kind === "chat" ? "up" : "spark"} size={16} />
             </button>
           )}
         </div>
       </div>
     </div>
+  );
+}
+
+/**
+ * 横幅上的那枚出口键。`fix` 返回 Promise（就地开网关）时转圈、不让连点；
+ * 成败由 `fix` 自己说（失败 toast），做成了条件齐、横幅连同这枚键一起消失。
+ */
+function BlockerAction({ blocker }: { blocker: Blocker }) {
+  const [busy, setBusy] = useState(false);
+  return (
+    <button
+      type="button"
+      className="btn btn-sm"
+      disabled={busy}
+      aria-busy={busy || undefined}
+      onClick={() => {
+        const r = blocker.fix();
+        if (r && typeof r.then === "function") {
+          setBusy(true);
+          void r.finally(() => setBusy(false));
+        }
+      }}
+    >
+      {busy ? <Spinner /> : null}
+      {blocker.fixLabel}
+    </button>
   );
 }
 
@@ -496,7 +548,13 @@ function ModelMenu({ kind, target, cat, disabled, onChange }: { kind: Kind; targ
   const [open, setOpen] = useState(false);
   const [kw, setKw] = useState("");
   const box = useRef<HTMLDivElement>(null);
+  const btn = useRef<HTMLButtonElement>(null);
   useDismiss(open, box, () => setOpen(false));
+  // Esc 进全局的浮层栈：只收这个菜单，旁边开着的预览栏不跟着关。收起后焦点回到药丸。
+  useEscapeLayer(open, () => {
+    setOpen(false);
+    btn.current?.focus();
+  });
 
   const ids = modelIds(cat, kind);
   const typed = kw.trim();
@@ -512,6 +570,7 @@ function ModelMenu({ kind, target, cat, disabled, onChange }: { kind: Kind; targ
   return (
     <div ref={box} className={`pg-pill pg-mmenu${open ? " is-open" : ""}`}>
       <button
+        ref={btn}
         type="button"
         className="pg-pill-btn"
         disabled={disabled}
@@ -574,7 +633,7 @@ function Option({ id, on, meta, onClick }: { id: string; on: boolean; meta: Reac
   );
 }
 
-/** 点外面或按 Esc 就收起来。 */
+/** 点外面就收起来。Esc 不在这里管 —— 交给 `useEscapeLayer`，它知道上面还有没有别的浮层。 */
 function useDismiss(open: boolean, box: RefObject<HTMLElement | null>, close: () => void) {
   // 关的动作多半是内联箭头函数，每次渲染都换；拿它当依赖会让监听器每帧重挂一遍。
   const fn = useRef(close);
@@ -584,18 +643,11 @@ function useDismiss(open: boolean, box: RefObject<HTMLElement | null>, close: ()
     const onDown = (e: MouseEvent) => {
       if (!box.current?.contains(e.target as Node)) fn.current();
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") fn.current();
-    };
     // 捕获阶段，不是冒泡：Tauri 的拖拽脚本在 document 上先挂了一个 mousedown，落在
     // `data-tauri-drag-region` 上时它会 stopImmediatePropagation。挂在冒泡阶段的话，
     // 「开着弹层去拖窗口」这一下收不到事件，窗口移完弹层还开着。
     document.addEventListener("mousedown", onDown, true);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown, true);
-      document.removeEventListener("keydown", onKey);
-    };
+    return () => document.removeEventListener("mousedown", onDown, true);
   }, [open, box]);
 }
 

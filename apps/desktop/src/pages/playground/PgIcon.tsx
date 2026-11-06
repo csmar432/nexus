@@ -1,6 +1,6 @@
 /**
- * 游乐场自己用的几个图标（发送、停止、生成、文件夹、放大），其余都走 `ShellIcon` →
- * `ui/primitives` 的 `Icon`（对话 / 图片 / 资产三个子项的图标在 `ShellIcon` 里，侧栏也用）。
+ * 体验页自己用的几个图标（发送、停止、生成、文件夹、放大、会话栏），其余都走 `ShellIcon` →
+ * `ui/primitives` 的 `Icon`（对话 / 绘图 / 作品库三个子项的图标在 `ShellIcon` 里，侧栏也用）。
  * 同一套笔触：24 网格、round 端点。
  */
 import { ShellIcon } from "../../shell/ShellIcon";
@@ -90,6 +90,16 @@ export function PgIcon({ name, size = 16, className }: { name: string; size?: nu
     return (
       <svg {...common}>
         <path d="M14 4.5h5.5V10M10 19.5H4.5V14M19.5 4.5 14 10M4.5 19.5 10 14" />
+      </svg>
+    );
+  }
+  // 一个窗框、左边隔出一栏：「显示会话」。会话栏整列收起时，它在对话顶栏最左边。
+  if (name === "sidebar") {
+    return (
+      <svg {...common}>
+        <rect x="3.5" y="4.5" width="17" height="15" rx="2.5" />
+        <path d="M9.5 4.5v15" />
+        <path d="M5.9 8.5h1.4M5.9 11.2h1.4" opacity="0.55" />
       </svg>
     );
   }

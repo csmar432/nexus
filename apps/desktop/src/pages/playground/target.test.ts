@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { LocalModel } from "../../ipc/models";
 import type { ThreadSummary } from "../../ipc/playground";
-import { aspectOf, DEFAULT_IMAGE_SIZES, defaultTarget, fixedSizeOf, fmtBytes, fmtLatency, fmtSize, kindOfModel, modelIds, plainPreview, retarget, sizeChip, sizeOptionsOf, threadTitle, tokensPerSecond } from "./target";
+import { aspectOf, DEFAULT_IMAGE_SIZES, defaultTarget, fixedSizeOf, fmtBytes, fmtLatency, fmtSize, kindNoun, kindOfModel, modelIds, plainPreview, retarget, sizeChip, sizeOptionsOf, threadTitle, tokensPerSecond } from "./target";
 
 const local: LocalModel[] = [
   { id: "auto", vendor: "cursor", vendorLabel: "Cursor", series: "auto", variant: "standard", aliases: [], note: null },
@@ -119,10 +119,12 @@ describe("sizes and formatting", () => {
     expect(tokensPerSecond(10, 420, 400)).toBeNull();
   });
 
-  it("gives untitled threads a placeholder by kind", () => {
+  it("gives untitled threads a placeholder by kind（和顶上页签同名：对话 / 绘图 / 视频）", () => {
     expect(threadTitle("  ", "chat")).toBe("新对话");
-    expect(threadTitle("", "image")).toBe("新图片");
+    expect(threadTitle("", "image")).toBe("新绘图");
+    expect(threadTitle("", "video")).toBe("新视频");
     expect(threadTitle("画只猫", "image")).toBe("画只猫");
+    expect(kindNoun("image")).toBe("绘图");
   });
 
   it("strips markdown noise out of list previews", () => {

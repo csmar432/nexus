@@ -1,32 +1,36 @@
 /**
- * 体验（多模态工作台与生成资产）。
+ * 体验：本机直接用起来的工作台与生成过的作品。
  *
- * 顶上一条页签：聊天 / 绘图 / 视频 | 资产。选中那一格是一枚浮起来的钛白键帽，其余只有字，
- * 不垫灰槽。整条也是窗口的拖拽带。
+ * 顶上一条页签：对话 / 绘图 / 视频 | 作品库（地址里的 id 不变：chat / image / video / assets）。
+ * 选中那一格是一枚浮起来的钛白键帽，其余只有字，不垫灰槽。整条也是窗口的拖拽带。
  */
 import { Fragment, useEffect, useState } from "react";
 import { useRelay } from "../relay/useRelay";
 import { go, type PlaygroundView, type Route } from "../shell/nav";
+import { T } from "../ui/terms";
 import { AssetsView } from "./playground/AssetsView";
+import { hasHandoff } from "./playground/handoff";
 import { PgIcon } from "./playground/PgIcon";
 import { rememberSelected, Workbench } from "./playground/Workbench";
 import "./playground/playground.css";
 
 const VIEW_KEY = "playground.view";
 
-/** 前三个是「做东西」，资产是「看做过的」，中间一道发丝线隔开。 */
+/** 前三个是「做东西」，作品库是「看做过的」，中间一道发丝线隔开。用词见 ui/terms。 */
 const TABS: { id: PlaygroundView; label: string; icon: string }[] = [
-  { id: "chat", label: "聊天", icon: "chat" },
-  { id: "image", label: "绘图", icon: "image" },
-  { id: "video", label: "视频", icon: "video" },
-  { id: "assets", label: "资产", icon: "gallery" },
+  { id: "chat", label: T.chat, icon: "chat" },
+  { id: "image", label: T.image, icon: "image" },
+  { id: "video", label: T.video, icon: "video" },
+  { id: "assets", label: T.works, icon: "gallery" },
 ];
 
 function isView(v: unknown): v is PlaygroundView {
   return v === "chat" || v === "image" || v === "video" || v === "assets";
 }
 
+/** 地址没说去哪个子项时：模型页刚交过来一段试用就去对话，否则回到上次停留的地方。 */
 function readView(): PlaygroundView {
+  if (hasHandoff()) return "chat";
   const v = localStorage.getItem(VIEW_KEY);
   return isView(v) ? v : "chat";
 }
@@ -54,7 +58,7 @@ export function PlaygroundPage({ route, onGo }: { route: Route; onGo: (r: Route)
   return (
     <div className="playground-shell-wrap">
       <header className="playground-subnav-bar" data-tauri-drag-region>
-        <div className="ti-tabs" data-tauri-drag-region="none" role="tablist" aria-label="体验">
+        <div className="ti-tabs" data-tauri-drag-region="none" role="tablist" aria-label={T.playground}>
           {TABS.map((t) => (
             <Fragment key={t.id}>
               {t.id === "assets" ? <span className="ti-tabs-sep" aria-hidden /> : null}
@@ -62,6 +66,7 @@ export function PlaygroundPage({ route, onGo }: { route: Route; onGo: (r: Route)
                 type="button"
                 role="tab"
                 aria-selected={view === t.id}
+                tabIndex={view === t.id ? 0 : -1}
                 className={`ti-tab${view === t.id ? " is-active" : ""}`}
                 onMouseDown={(e) => e.stopPropagation()}
                 onClick={() => switchView(t.id)}

@@ -139,6 +139,12 @@ export function useRun(threadId: string | null): Run | undefined {
   return useSyncExternalStore(subscribe, () => (threadId ? runs.get(threadId) : undefined));
 }
 
+/** 这个会话此刻有没有一路在跑（不订阅，点删除时问一句用）。 */
+export function isRunning(threadId: string): boolean {
+  const r = runs.get(threadId);
+  return Boolean(r && !r.done);
+}
+
 /** 有没有任何一路在跑（侧栏页签上点灯用）。 */
 export function useAnyRunning(kind: Kind): boolean {
   return useSyncExternalStore(subscribe, () => {

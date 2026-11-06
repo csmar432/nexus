@@ -152,9 +152,14 @@ export function tokensPerSecond(completionTokens: number | null | undefined, dur
   return Math.round((completionTokens / (gen / 1000)) * 10) / 10;
 }
 
-/** 会话标题的展示：还没标题时按种类给一个占位。 */
+/** 这一类会话叫什么：新建键、空态、提示里的说法都从它来（对话 / 绘图 / 视频，和顶上的页签同名）。 */
+export function kindNoun(kind: Kind): string {
+  return kind === "chat" ? "对话" : kind === "video" ? "视频" : "绘图";
+}
+
+/** 会话标题的展示：还没标题时按种类给一个占位（新对话 / 新绘图 / 新视频）。 */
 export function threadTitle(title: string, kind: Kind): string {
-  return title.trim() || (kind === "chat" ? "新对话" : kind === "video" ? "新视频" : "新图片");
+  return title.trim() || `新${kindNoun(kind)}`;
 }
 
 /** 列表第二行：把 Markdown 的记号剥掉，只留字。一行灰字里的 `**` 和 `` ` `` 只是噪音。 */

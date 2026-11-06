@@ -60,34 +60,22 @@
   color: var(--color-ink);
 }
 
-/* 输入区上的横幅（条件不齐、附件被拒）：白面一枚，只有那颗点带语气色 —— 整条琥珀底太吵。 */
+/* 输入区上的横幅（条件不齐、附件被拒）：和全局的状态条同一副 —— 透明底、一道带语气色的发丝边、
+   一颗 6px 的点、右边一枚轻键（见 styles.css 的 `.banner`）。这里只收一收内边距，让右边那枚键贴得近一点；
+   之前单独画成一枚浮起的白卡，和别处的横幅不是一家。 */
 .pg-compose .banner {
-  align-items: center;
-  padding: 8px 8px 8px 12px;
-  border: 0;
+  padding: 7px 8px 7px 12px;
   border-radius: 12px;
-  background: var(--color-surface);
-  box-shadow: var(--ti-raise);
 }
 
-.pg-compose .banner-dot {
+/* 只有一行字（没有第二行说明）时，点、字、右边那枚键落在同一条中线上；
+   有第二行时照全局的规矩，点对齐第一行。 */
+.pg-compose .banner:not(:has(.banner-hint)) {
+  align-items: center;
+}
+
+.pg-compose .banner:not(:has(.banner-hint)) .banner-dot {
   margin-top: 0;
-  opacity: 1;
-}
-
-.pg-compose .banner-warn .banner-dot {
-  background: var(--warn);
-  box-shadow: 0 0 0 3px var(--warn-soft);
-}
-
-.pg-compose .banner-bad .banner-dot {
-  background: var(--bad);
-  box-shadow: 0 0 0 3px var(--bad-soft);
-}
-
-.pg-compose .banner-hint {
-  margin-top: 1px;
-  color: var(--color-faint);
 }
 
 /* 盒子：钛白的一整块，一道细边 + 一层远影浮在消息上。整条工具条都在它里面，所以是一个「控制台」，
@@ -168,8 +156,11 @@
   pointer-events: none;
 }
 
+/* 不要 flex: 1。盒子是竖排的 flex、高度跟着内容走：`flex: 1`（basis 0%）在这种容器里会被
+   Chromium 当成按内容定高，autosize / 顶边拖柄写进 style 的 height 就全被无视了 ——
+   输入框永远一行高，模型页交过来的多行提示词也只露第一行。 */
 .pg-input {
-  flex: 1;
+  flex: none;
   min-width: 0;
   min-height: 26px;
   /* 上限不在这里锁死：自动增长的上限在 Composer.tsx（AUTO_MAX），用户从顶边拖可以更高。 */
@@ -369,6 +360,29 @@
   font-weight: 400;
   font-size: 10.5px;
   color: var(--color-faint);
+}
+
+/* 快捷键提示：贴在发送键左边的一行脚注（↵ 发送 · ⇧ ↵ 换行）。有字可发时才出现；
+   输入框失焦就淡掉，免得人不在这儿打字时还挂着一行说明。 */
+.pg-kbd-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+  color: var(--color-faint);
+  font-size: 11px;
+  white-space: nowrap;
+  transition: opacity 0.14s ease;
+  animation: fade 0.16s ease-out;
+}
+
+.pg-kbd-sep {
+  margin: 0 2px;
+  color: var(--line-strong);
+}
+
+.pg-box:not(:focus-within) .pg-kbd-hint {
+  opacity: 0;
 }
 
 /* 发送键：这一页的主 CTA，所以它是整条底栏上唯一带渐变与填充的东西。
