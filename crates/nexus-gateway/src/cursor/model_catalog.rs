@@ -353,7 +353,7 @@ fn collect_nexus_models(gw: &Gateway) -> Vec<(String, String)> {
     if let Ok(routes) = gw.routes.read() {
         if let Some(cursor_route) = routes.get("cursor") {
             let configured = cursor_route.model.trim();
-            if !configured.is_empty() {
+            if !configured.is_empty() && !configured.starts_with("cursor:mesh:") {
                 // 清洗通道与对等节点前缀 (例如 "kiro/kiro-claude-opus-5.5-thinking" 或 "kiro-share/kiro-claude-opus-5.5-thinking")
                 let bare = configured
                     .split_once('/')

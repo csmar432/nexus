@@ -367,6 +367,9 @@ pub fn run() {
             commands::crsr::crsr_set_gateway_url,
             commands::crsr::crsr_sync_custom_model,
             commands::crsr::crsr_get_custom_models,
+            commands::crsr::cursor_direct_status,
+            commands::crsr::cursor_direct_launch,
+            commands::crsr::cursor_direct_detach,
             // Grok Bot 桥（Sand / 网关按需借额度；不是账号管理）
             commands::grokbot::grokbot_status,
             commands::grokbot::grokbot_launch,
@@ -402,6 +405,7 @@ pub fn run() {
             commands::gateway::gateway_start,
             commands::gateway::gateway_stop,
             commands::gateway::gateway_update_settings,
+            commands::gateway::gateway_test_proxy,
             commands::gateway::gateway_set_route,
             commands::gateway::gateway_enroll,
             commands::gateway::gateway_unenroll,
@@ -546,6 +550,8 @@ pub fn run() {
             commands::mesh::mesh_unpair_device,
             commands::mesh::mesh_revoke_authorized_peer,
             commands::mesh::mesh_update_peer_channels,
+            commands::mesh::mesh_update_authorized_peer_channels,
+            commands::mesh::mesh_sync_peer,
             commands::mesh::mesh_update_host_channel,
             commands::mesh::mesh_update_device_name,
         ])

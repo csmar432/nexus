@@ -77,6 +77,7 @@ pub mod media;
 pub mod mesh;
 pub mod models;
 pub mod normalized;
+pub mod outbound;
 pub mod platform;
 pub mod playground;
 pub mod proto;
@@ -117,6 +118,7 @@ pub use normalized::{
     ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Message, Reasoning, Role,
     Sampling, ToolCall, ToolChoice, ToolDef, ToolResult, Usage,
 };
+pub use outbound::ProxyTestOutcome;
 pub use server::Gateway;
 pub use service::{
     ChannelInput, ChannelPatch, ChannelSnapshot, GatewayService, GatewaySettings, GatewayStatus,

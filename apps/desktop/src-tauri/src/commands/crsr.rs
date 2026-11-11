@@ -114,3 +114,52 @@ pub fn crsr_get_custom_models(state: State<'_, AppState>) -> Result<Vec<String>>
     let state_db = nexus_cursor::StateDb::new(&state.switcher.cursor().paths.state_db);
     state_db.read_custom_models()
 }
+
+/// 查询零二进制补丁的 `--test-backend-url` Cursor 原生协议接管状态。
+#[tauri::command(async)]
+pub fn cursor_direct_status(state: State<'_, AppState>) -> nexus_cursor::DirectTakeoverStatus {
+    let paths = state.switcher.cursor().paths;
+    let port = state.gateway.effective_port();
+    nexus_cursor::inspect_direct_takeover(&paths, port)
+}
+
+/// 一键以零补丁模式启动/接管 Cursor（确保本地网关已运行，再以 `--test-backend-url` 拉起 Cursor）。
+#[tauri::command]
+pub async fn cursor_direct_launch(
+    state: State<'_, AppState>,
+) -> Result<nexus_cursor::DirectTakeoverStatus> {
+    if !state.gateway.is_running() {
+        state.gateway.start().await?;
+    }
+    if !state.gateway.settings().autostart {
+        let _ = state.gateway.update_settings(nexus_gateway::SettingsPatch {
+            autostart: Some(true),
+            ..Default::default()
+        });
+    }
+    let paths = state.switcher.cursor().paths;
+    let port = state.gateway.effective_port();
+    let res = run_blocking(move || nexus_cursor::launch_with_direct_takeover(&paths, port)).await?;
+    nexus_store::activity::info(
+        &state.db,
+        "cursor",
+        None,
+        format!("已通过零补丁原生中继模式启动 Cursor（localhost:{port}）"),
+    );
+    Ok(res)
+}
+
+/// 断开零补丁接管并恢复官方直连。
+#[tauri::command]
+pub async fn cursor_direct_detach(
+    state: State<'_, AppState>,
+    relaunch: Option<bool>,
+) -> Result<nexus_cursor::DirectTakeoverStatus> {
+    let paths = state.switcher.cursor().paths;
+    let port = state.gateway.effective_port();
+    let relaunch = relaunch.unwrap_or(true);
+    let res =
+        run_blocking(move || nexus_cursor::detach_direct_takeover(&paths, port, relaunch)).await?;
+    nexus_store::activity::info(&state.db, "cursor", None, "已断开零补丁 Cursor 接管");
+    Ok(res)
+}

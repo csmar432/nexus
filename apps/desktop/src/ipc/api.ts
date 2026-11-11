@@ -47,6 +47,7 @@ import type {
   ExportOutcome,
   GatewaySettings,
   GatewayStatus,
+  ProxyTestOutcome,
   GrokManifestModel,
   ImportOutcome,
   ImportPreview,
@@ -82,6 +83,7 @@ import type {
   CrsrOutcome,
   CrsrProgress,
   CrsrStatus,
+  DirectTakeoverStatus,
   SandStatus,
   SecretKind,
   SwitchOutcome,
@@ -315,6 +317,10 @@ export const crsr = {
   syncCustomModel: (model: string) => call<boolean>("crsr_sync_custom_model", { model }),
   /** 获取当前已同步进 Cursor 库的自定义模型列表 */
   getCustomModels: () => call<string[]>("crsr_get_custom_models"),
+  /** 零补丁 `--test-backend-url` 原生协议中继接管状态 / 一键启动 / 断开 */
+  directStatus: () => call<DirectTakeoverStatus>("cursor_direct_status"),
+  directLaunch: () => call<DirectTakeoverStatus>("cursor_direct_launch"),
+  directDetach: (relaunch = true) => call<DirectTakeoverStatus>("cursor_direct_detach", { relaunch }),
 };
 
 // ── Grok Bot 桥（不是账号系统；Sand / 网关按需借额度）──────────────────────────
@@ -395,7 +401,10 @@ export const gateway = {
     autostart?: boolean;
     forceModel?: string | null;
     defaultChannel?: string;
+    proxyUrl?: string | null;
   }) => call<GatewaySettings>("gateway_update_settings", { patch }),
+  /** 测试可选出站代理是否可达。 */
+  testProxy: (proxyUrl: string) => call<ProxyTestOutcome>("gateway_test_proxy", { proxyUrl }),
   /** 更新指定客户端（如 cursor）的路由。 */
   setRoute: (client: string, route: ClientRoute | null) =>
     call<GatewayStatus>("gateway_set_route", { client, route }),
@@ -783,6 +792,14 @@ export async function meshUnpairDevice(peerNodeId: string): Promise<boolean> {
 
 export async function meshUpdatePeerChannels(peerNodeId: string, sharedChannels: string[]): Promise<boolean> {
   return invoke<boolean>("mesh_update_peer_channels", { peerNodeId, sharedChannels });
+}
+
+export async function meshUpdateAuthorizedPeerChannels(pubkey: string, channels: string[]): Promise<boolean> {
+  return invoke<boolean>("mesh_update_authorized_peer_channels", { pubkey, channels });
+}
+
+export async function meshSyncPeer(peerNodeId: string): Promise<MeshPeer> {
+  return invoke<MeshPeer>("mesh_sync_peer", { peerNodeId });
 }
 
 export async function meshUpdateHostChannel(channel: HostChannel): Promise<boolean> {

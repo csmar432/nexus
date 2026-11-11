@@ -25,7 +25,9 @@ import {
   meshPairDevice,
   meshRevokeAuthorizedPeer,
   meshSetSharing,
+  meshSyncPeer,
   meshUnpairDevice,
+  meshUpdateAuthorizedPeerChannels,
   meshUpdateHostChannel,
 } from "../ipc/api";
 import type { AuthorizedPeerInfo, HostChannel, MeshPeer, MeshStatus, PairingCodeInfo } from "../ipc/types";
@@ -88,6 +90,9 @@ function ChannelsMainView({
   const [connectModalOpen, setConnectModalOpen] = useState<boolean>(false);
   /** 正在出借（或管理出借）的那条通道。 */
   const [lending, setLending] = useState<LocalChannel | null>(null);
+  /** 正在编辑可访问通道列表的已授权设备。 */
+  const [editingPeer, setEditingPeer] = useState<AuthorizedPeerInfo | null>(null);
+  const [syncingPeerId, setSyncingPeerId] = useState<string | null>(null);
 
   // 新建 / 编辑通道：选平台 → 起名字和前缀 → 挑号，一个弹窗里走完。同一个平台可以建好几条。
   const [editor, setEditor] = useState<EditorTarget | null>(null);
@@ -243,6 +248,20 @@ function ChannelsMainView({
     gatewayChanged();
   }
 
+  async function handleSyncPeer(peer: MeshPeer) {
+    setSyncingPeerId(peer.node_id);
+    try {
+      await meshSyncPeer(peer.node_id);
+      toast.ok(`已同步「${peer.device_name}」的最新通道与模型`);
+      await loadMesh();
+      gatewayChanged();
+    } catch (e) {
+      toast.error("同步远端目录失败", { detail: e });
+    } finally {
+      setSyncingPeerId(null);
+    }
+  }
+
   // Filter channels
   const query = search.trim().toLowerCase();
 
@@ -320,6 +339,15 @@ function ChannelsMainView({
       if (!r?.model) continue;
       const toolName = clientNames[tool] || tool;
       // 前缀按通道自己报的认：别名（codex/、xai/）落到这个平台排在最前的那条，Mesh 节点按设备名。
+      if (r.model.startsWith("cursor:mesh:")) {
+        const targetNode = r.model.slice("cursor:mesh:".length).trim();
+        const pm = peers.find((p) => p.node_id === targetNode);
+        const key = pm ? pm.device_name.toLowerCase() : targetNode;
+        const list = map.get(key) ?? [];
+        if (!list.includes(toolName)) list.push(toolName);
+        map.set(key, list);
+        continue;
+      }
       const slash = r.model.indexOf("/");
       let chId = slash > 0 ? channelOfModel(locals, r.model) : defaultId;
       const peerMatch = peers.find((p) => p.device_name.toLowerCase() === chId.toLowerCase() || p.node_id === chId);
@@ -456,6 +484,11 @@ function ChannelsMainView({
                     {" · "}
                     {ap.last_seen_at > 0 ? relTime(ap.last_seen_at) : "尚未使用"}
                   </span>
+                  {sharedHostChannels.length > 0 ? (
+                    <button type="button" className="ti-key is-sm is-quiet" onClick={() => setEditingPeer(ap)}>
+                      通道权限
+                    </button>
+                  ) : null}
                   <button type="button" className="ti-key is-sm is-quiet is-danger" onClick={() => void handleRevokeAuthorized(ap)}>
                     撤销授权
                   </button>
@@ -521,9 +554,20 @@ function ChannelsMainView({
               </div>
               <footer className="chn-card-foot">
                 <Clients list={clients} />
-                <button type="button" className="ti-key is-sm is-quiet is-danger" onClick={() => void handleUnpairPeer(peer)}>
-                  断开
-                </button>
+                <div className="row" style={{ gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ti-key is-sm is-quiet"
+                    disabled={syncingPeerId === peer.node_id}
+                    title="经加密隧道拉取对方最新开放给我的通道与模型"
+                    onClick={() => void handleSyncPeer(peer)}
+                  >
+                    {syncingPeerId === peer.node_id ? "同步中…" : "同步"}
+                  </button>
+                  <button type="button" className="ti-key is-sm is-quiet is-danger" onClick={() => void handleUnpairPeer(peer)}>
+                    断开
+                  </button>
+                </div>
               </footer>
             </article>
           );
@@ -614,8 +658,16 @@ function ChannelsMainView({
                 <button
                   type="button"
                   className="ti-key is-sm is-quiet"
-                  disabled={Boolean(ch.unavailableReason)}
-                  title={ch.unavailableReason ? "这条通道当前不可用" : undefined}
+                  disabled={isCursor ? ready === 0 && !isShared : Boolean(ch.unavailableReason)}
+                  title={
+                    isCursor
+                      ? ready === 0
+                        ? "先往网关号池加入至少一个可用的 Cursor 账号，才能出借原生 Cursor 协议"
+                        : "零补丁全双工中继出借：把本机 Cursor 号池安全出借给配对设备"
+                      : ch.unavailableReason
+                        ? "这条通道当前不可用"
+                        : undefined
+                  }
                   onClick={() => setLending(ch)}
                 >
                   {isShared ? "管理出借" : "出借"}
@@ -656,6 +708,17 @@ function ChannelsMainView({
           users={authorized.filter((ap) => ap.channels.some((c) => c.toLowerCase() === lending.id.toLowerCase()))}
           onChanged={() => loadMesh()}
           onClose={() => setLending(null)}
+        />
+      ) : null}
+
+      {editingPeer ? (
+        <PeerChannelsDialog
+          key={editingPeer.pubkey}
+          peer={editingPeer}
+          sharedChannels={sharedHostChannels}
+          locals={locals}
+          onChanged={() => loadMesh()}
+          onClose={() => setEditingPeer(null)}
         />
       ) : null}
 
@@ -869,7 +932,8 @@ function LendDialog({
       const i = m.indexOf("/");
       return i >= 0 ? m.slice(i + 1) : m;
     });
-    if (models.length === 0) {
+    // Cursor 原生协议中继出借不依赖标准对话模型清单（空数组代表放行该通道全量官方原生模型）。
+    if (models.length === 0 && channel.id !== "cursor") {
       toast.error(`没法出借「${channel.label}」`, { detail: "这条通道还没有可出借的模型" });
       return;
     }
@@ -878,10 +942,10 @@ function LendDialog({
       await meshUpdateHostChannel({
         channel_id: channel.id,
         label: channel.label,
-        tier: "tier1_local",
+        tier: channel.id === "cursor" ? "tier3_residential" : "tier1_local",
         enabled: true,
         max_concurrency: concurrency,
-        allowed_models: models,
+        allowed_models: channel.id === "cursor" ? [] : models,
       });
       await meshSetSharing(true);
     } catch (e) {
@@ -968,6 +1032,18 @@ function LendDialog({
             <button type="button" className="ti-key" onClick={onClose}>
               完成
             </button>
+            {!expired ? (
+              <button
+                type="button"
+                className="ti-key"
+                disabled={busy}
+                title="保留刚才的码继续有效，再生成一个新的配对码发给下一个人"
+                onClick={() => void generate()}
+              >
+                <Icon name="plus" size={13} />
+                再生成一个码
+              </button>
+            ) : null}
             {expired ? (
               <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void generate()}>
                 <Icon name="refresh" size={13} className={busy ? "is-spinning" : undefined} />
@@ -1027,10 +1103,98 @@ function LendDialog({
           <p className="chn-dialog-lead">
             {expired
               ? "过期的码不能再用了。点「重新生成」换一个，出借设置不变。"
-              : "在另一台设备的「通道 › 接入 Mesh」里输入。配对码只能用一次。"}
+              : "在另一台设备的「通道 › 接入 Mesh」里输入。每个配对码单次有效；借给多个人点「再生成一个码」，已发出的未过期码仍然有效。"}
           </p>
         </div>
       )}
+    </Modal>
+  );
+}
+
+/** 动态勾选一台已授权设备能调用本机哪些正在出借的通道（新开通道无需让对方重绑）。 */
+function PeerChannelsDialog({
+  peer,
+  sharedChannels,
+  locals,
+  onChanged,
+  onClose,
+}: {
+  peer: AuthorizedPeerInfo;
+  sharedChannels: HostChannel[];
+  locals: LocalChannel[];
+  onChanged: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const [selected, setSelected] = useState<string[]>(() => peer.channels.map((c) => c.toLowerCase()));
+  const [busy, setBusy] = useState(false);
+
+  function toggle(id: string) {
+    const k = id.toLowerCase();
+    setSelected((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
+  }
+
+  async function save() {
+    setBusy(true);
+    try {
+      await meshUpdateAuthorizedPeerChannels(peer.pubkey, selected);
+      toast.ok(`已更新「${peer.device_name || "未命名设备"}」的通道权限`, {
+        detail: "对方在远端卡片点一次「同步」即可看到新增通道与模型。",
+      });
+      await onChanged();
+      onClose();
+    } catch (e) {
+      toast.error("保存通道权限失败", { detail: e });
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal
+      compact
+      onClose={onClose}
+      title={`通道权限 · ${peer.device_name || "未命名设备"}`}
+      footer={
+        <>
+          <button type="button" className="ti-key" onClick={onClose}>
+            取消
+          </button>
+          <button type="button" className="ti-key is-ink" disabled={busy} onClick={() => void save()}>
+            {busy ? "保存中…" : "保存"}
+          </button>
+        </>
+      }
+    >
+      <div className="chn-dialog">
+        <p className="chn-dialog-lead">勾选允许这台设备调用的本机出借通道，保存后立即生效，无需对方重新输入配对码。</p>
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          {sharedChannels.map((hc) => {
+            const id = hc.channel_id.toLowerCase();
+            const checked = selected.includes(id);
+            const display = channelNames([hc.channel_id], locals)[0] ?? hc.label ?? hc.channel_id;
+            return (
+              <label
+                key={hc.channel_id}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 10,
+                  padding: "8px 10px",
+                  borderRadius: "var(--radius-control)",
+                  background: "var(--well-bg)",
+                  cursor: "pointer",
+                }}
+              >
+                <input type="checkbox" checked={checked} onChange={() => toggle(hc.channel_id)} />
+                <span style={{ fontWeight: 500 }}>{display}</span>
+                <span className="mono" style={{ fontSize: 12, color: "var(--color-faint)", marginLeft: "auto" }}>
+                  {hc.channel_id}/* · {hc.max_concurrency} 路
+                </span>
+              </label>
+            );
+          })}
+        </div>
+      </div>
     </Modal>
   );
 }

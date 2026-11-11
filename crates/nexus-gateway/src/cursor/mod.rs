@@ -6,6 +6,7 @@
 //!   完整保留思考签名、Tool Calling 与 FastApply 混合分流保护）
 
 pub mod agent_server;
+pub mod control_plane;
 pub mod cors;
 pub mod mock_server;
 pub mod model_catalog;
@@ -20,6 +21,7 @@ use crate::server::Gateway;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::middleware;
+use axum::response::IntoResponse;
 use axum::routing::{any, post};
 use axum::Router;
 use std::sync::Arc;
@@ -115,6 +117,31 @@ pub fn cursor_routes(gw: Arc<Gateway>) -> Router {
                 },
             ),
         )
+        .layer(middleware::from_fn(cors::cursor_cors_middleware))
+        .with_state(gw)
+}
+
+/// 供 `--test-backend-url=http://localhost:<port>` 使用的根路径回退服务：
+/// 只有明确属于 Cursor 原生协议的路径（`/aiserver.v1.*`、`/agent.v1.*`、`/auth/*` 或带
+/// `connect-protocol-version` / `x-cursor-*` 头的请求）才进入 Cursor 双轨路由，
+/// 其余未知路径保持 404（由外层 `rewrite_payload_too_large` 翻成标准方言错误 JSON）。
+pub fn cursor_direct_fallback(gw: Arc<Gateway>) -> Router {
+    Router::new()
+        .fallback(any(
+            |State(gw): State<Arc<Gateway>>, headers: HeaderMap, req: Request| async move {
+                let p = req.uri().path();
+                let looks_cursor = p.starts_with("/aiserver.v1.")
+                    || p.starts_with("/agent.v1.")
+                    || p.starts_with("/auth/")
+                    || p.starts_with("/oauth/")
+                    || headers.contains_key("connect-protocol-version")
+                    || headers.keys().any(|k| k.as_str().starts_with("x-cursor-"));
+                if !looks_cursor {
+                    return axum::http::StatusCode::NOT_FOUND.into_response();
+                }
+                router::handle_cursor_route(State(gw), headers, req).await
+            },
+        ))
         .layer(middleware::from_fn(cors::cursor_cors_middleware))
         .with_state(gw)
 }

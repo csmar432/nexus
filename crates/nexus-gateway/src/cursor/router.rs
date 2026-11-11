@@ -117,7 +117,7 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
                 .unwrap_or(bare_requested);
 
             let configured = cursor_route.model.trim();
-            if !configured.is_empty() {
+            if !configured.is_empty() && !configured.starts_with("cursor:mesh:") {
                 let bare_configured = nexus_store::key_providers::bare_model(configured);
                 let model_configured = bare_configured
                     .split_once('/')
@@ -424,9 +424,8 @@ async fn handle_agent_service_run_stream(
     let initial = tokio_stream::once(Ok(Bytes::from(buffered)));
     let rest = stream.map_err(std::io::Error::other);
     let full_stream = initial.chain(rest);
-    let reqwest_body = reqwest::Body::wrap_stream(full_stream);
 
-    native_relay::handle_native_relay_body(State(gw), headers, reqwest_body, path_and_query).await
+    native_relay::handle_native_relay_stream(State(gw), headers, full_stream, path_and_query).await
 }
 
 #[cfg(test)]

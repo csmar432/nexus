@@ -800,6 +800,14 @@ export interface CrsrOutcome {
 export type CrsrBackup = SandBackup;
 export type CrsrProgress = SandProgress;
 
+export interface DirectTakeoverStatus {
+  cursorRunning: boolean;
+  activeBackendUrl: string | null;
+  attachedToGateway: boolean;
+  http2DisabledInSettings: boolean;
+  remoteExtensionInstalled: boolean;
+}
+
 // ── 远程 Sand（remote SSH）─────────────────────────────────────────────────────
 // 与 `nexus_sand::remote` 和 `commands::sand_remote` 逐字段对齐。
 
@@ -924,6 +932,15 @@ export interface GatewaySettings {
   forceModel: string | null;
   /** 裸名 / 空模型走哪条通道。出厂 cursor。 */
   defaultChannel: string;
+  /** 可选出站本地代理（http:// / socks5:// / socks5h://）；null/缺省 = 直连。 */
+  proxyUrl?: string | null;
+}
+
+export interface ProxyTestOutcome {
+  ok: boolean;
+  proxyUrl: string;
+  latencyMs: number;
+  message: string;
 }
 
 export interface GatewayRunning {

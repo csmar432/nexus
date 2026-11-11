@@ -341,6 +341,8 @@ async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn 
         media_jobs: None,
         routes: Arc::default(),
         log: None,
+        mesh: None,
+        bound_port: None,
     });
     let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();

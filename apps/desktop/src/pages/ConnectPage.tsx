@@ -15,9 +15,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { channelOfModel, defaultChannelId, isChannelId, localChannels, modelsOf, splitModelId, type LocalChannel, type LocalChannelId } from "../gateway/channels";
-import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, perms as permsApi, type ConnectTool } from "../ipc/api";
+import { connect as connectApi, errorText, gateway as gatewayApi, meshGetStatus, crsr as crsrApi, accounts as accountsApi, type ConnectTool } from "../ipc/api";
 import type { LocalModel, ModelVendor } from "../ipc/models";
-import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, GatewayStatus, MeshPeer, MeshStatus, PermItem } from "../ipc/types";
+import type { Account, ClientRoute, ClientState, ConnectTest, CrsrStatus, DirectTakeoverStatus, GatewayStatus, MeshPeer, MeshStatus } from "../ipc/types";
 import { planLabel } from "../ui/usage";
 import { ChannelSelect, routeBlockReason } from "../relay/ChannelPicker";
 import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
@@ -214,15 +214,18 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   const peers: MeshPeer[] = useMemo(() => meshStatus?.peers ?? [], [meshStatus?.peers]);
 
   const [cursorStatus, setCursorStatus] = useState<CrsrStatus | null>(null);
+  const [directStatus, setDirectStatus] = useState<DirectTakeoverStatus | null>(null);
 
   const loadStates = useCallback(async () => {
     try {
-      const [cStates, cStatus] = await Promise.all([
+      const [cStates, cStatus, dStatus] = await Promise.all([
         connectApi.inspectAll(),
         crsrApi.status().catch(() => null),
+        crsrApi.directStatus().catch(() => null),
       ]);
       setStates(cStates);
       setCursorStatus(cStatus);
+      setDirectStatus(dStatus);
       setStateError(null);
     } catch (e) {
       setStateError(errorText(e));
@@ -305,7 +308,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         {CLIENT_IDS.map((id) => {
           const meta = CLIENTS[id];
           const saved = relay.gateway?.routes?.[id] ?? null;
-          const look = id === "cursor" ? cursorLook(cursorStatus, saved) : clientLook(byTool.get(id), saved);
+          const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
           return (
             <ClientTab
               key={id}
@@ -332,6 +335,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
       ) : pane === "cursor" ? (
         <CursorClientPanel
           status={cursorStatus}
+          direct={directStatus}
           gateway={relay.gateway}
           local={relay.local}
           channels={channels}
@@ -371,10 +375,22 @@ interface TabLook {
   env?: boolean;
 }
 
-/** Cursor 不写配置文件，看补丁装没装全；接管后有扩展路由就写它走的模型。 */
-function cursorLook(status: CrsrStatus | null, saved: ClientRoute | null): TabLook {
-  const live = Boolean(status?.installed && status?.complete);
-  if (live) return { tone: "ok", label: "已接入", detail: saved?.model ? `扩展模型 ${splitModelId(saved.model).name}` : "原生直通" };
+/** Cursor 优先识别零补丁原生中继模式（`--test-backend-url`），也兼容旧版 CRSR 补丁。 */
+function cursorLook(
+  status: CrsrStatus | null,
+  direct: DirectTakeoverStatus | null,
+  saved: ClientRoute | null,
+): TabLook {
+  const directLive = Boolean(direct?.attachedToGateway);
+  const patchLive = Boolean(status?.installed && status?.complete);
+  if (directLive || patchLive) {
+    const detail = saved?.model
+      ? saved.model.startsWith("cursor:mesh:")
+        ? "Mesh 原生中继"
+        : `扩展模型 ${splitModelId(saved.model).name}`
+      : "原生直通";
+    return { tone: "ok", label: "已接入", detail };
+  }
   if (status?.sandConflict) return { tone: "warn", label: "有旧补丁冲突", detail: status.sandConflict };
   return { tone: "flat", label: "未接管", detail: "官方直连" };
 }
@@ -1222,6 +1238,7 @@ function BaseAccountPicker({
 
 function CursorClientPanel({
   status,
+  direct,
   gateway,
   local,
   channels,
@@ -1231,6 +1248,7 @@ function CursorClientPanel({
   onGo,
 }: {
   status: CrsrStatus | null;
+  direct: DirectTakeoverStatus | null;
   gateway: GatewayStatus | null;
   local: LocalModel[] | null;
   channels: LocalChannel[];
@@ -1242,8 +1260,6 @@ function CursorClientPanel({
   const [cursorAccounts, setCursorAccounts] = useState<Account[]>([]);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [cursorAppPerm, setCursorAppPerm] = useState<PermItem | null>(null);
-  const [checkingPerm, setCheckingPerm] = useState(false);
   const [copiedModel, setCopiedModel] = useState(false);
   const [customModels, setCustomModels] = useState<string[]>([]);
   const [syncingModel, setSyncingModel] = useState(false);
@@ -1254,14 +1270,6 @@ function CursorClientPanel({
     error?: string;
   } | null>(null);
 
-  const checkPerm = useCallback(async () => {
-    try {
-      const rep = await permsApi.check();
-      const p = rep.items.find((i) => i.id === "cursor_app") ?? null;
-      setCursorAppPerm(p);
-    } catch {}
-  }, []);
-
   const refreshCustomModels = useCallback(async () => {
     try {
       const list = await crsrApi.getCustomModels();
@@ -1271,26 +1279,25 @@ function CursorClientPanel({
 
   useEffect(() => {
     void accountsApi.list().then(setCursorAccounts).catch(() => {});
-    void checkPerm();
     void refreshCustomModels();
-  }, [checkPerm, refreshCustomModels]);
+  }, [refreshCustomModels]);
 
-  const isLive = Boolean(status?.installed && status?.complete);
-  const currentGatewayUrl = status?.credential?.gatewayUrl;
+  const directLive = Boolean(direct?.attachedToGateway);
+  const patchLive = Boolean(status?.installed && status?.complete);
+  const isLive = directLive || patchLive;
   const gatewayPort = gateway?.running
     ? Number(gateway.running.addr.split(":").pop())
     : (gateway?.settings?.port ?? 8787);
 
-  // 初始算力来源推导
+  // 初始算力来源推导：同时支持 cursor:local、cursor:mesh:<node_id> 以及扩展模型 mock:<channel>/<model>
   const initialSource = useMemo(() => {
-    if (savedRoute?.model) {
-      return `mock:${savedRoute.model}`;
-    }
-    if (currentGatewayUrl?.includes("/mock")) {
-      return "mock:claude/claude-sonnet-4-6";
+    const saved = savedRoute?.model?.trim();
+    if (saved) {
+      if (saved.startsWith("cursor:mesh:")) return saved;
+      return `mock:${saved}`;
     }
     return "cursor:local";
-  }, [currentGatewayUrl, savedRoute?.model]);
+  }, [savedRoute?.model]);
 
   const [selectedSource, setSelectedSource] = useState<string>(initialSource);
 
@@ -1299,7 +1306,9 @@ function CursorClientPanel({
   }, [initialSource]);
 
   const isSelectedMock = selectedSource.startsWith("mock:");
+  const isSelectedMeshCursor = selectedSource.startsWith("cursor:mesh:");
   const targetModel = isSelectedMock ? selectedSource.slice(5) : null;
+  const wantedSavedModel = isSelectedMock ? targetModel : isSelectedMeshCursor ? selectedSource : null;
   const bareModel = useMemo(() => {
     if (!targetModel) return null;
     return targetModel.includes("/") ? targetModel.split("/").pop()! : targetModel;
@@ -1322,11 +1331,9 @@ function CursorClientPanel({
   }, [bareModel, cursorDisplayName, customModels]);
 
   const targetGatewayUrl = `http://127.0.0.1:${gatewayPort}/cursor/route`;
-
-  const dirty = isLive && (
-    currentGatewayUrl !== targetGatewayUrl ||
-    (isSelectedMock ? savedRoute?.model !== targetModel : Boolean(savedRoute?.model))
-  );
+  const savedModelClean = savedRoute?.model?.trim() || null;
+  const routeDirty = wantedSavedModel !== savedModelClean;
+  const dirty = isLive && routeDirty;
 
   const meshCursorPeers = useMemo(() => {
     return peers.filter(
@@ -1398,31 +1405,15 @@ function CursorClientPanel({
   }
 
   async function handleApply() {
-    let perm = cursorAppPerm;
-    if (perm?.status === "unknown") {
-      try {
-        const rep = await permsApi.request("cursor_app");
-        perm = rep.items.find((i) => i.id === "cursor_app") ?? null;
-        setCursorAppPerm(perm);
-      } catch {}
-    }
-    if (perm?.status === "denied") {
-      toast.error("没有修改 Cursor 的权限", { detail: "在「系统设置 → 隐私与安全性 → App 管理」里允许 Nexus 后重试。" });
-      return;
-    }
-    const verb = isLive ? "保存" : status?.sandConflict ? "清理并接管" : "接管 Cursor";
+    const verb = isLive ? "保存" : "接管并启动 Cursor";
     setBusy(true);
     setTestResult(null);
     try {
       if (gateway && !gateway.running) await setGatewayRunning(true);
-      if (!status?.installed || !status?.complete) {
-        await crsrApi.install(false);
-      }
-      await crsrApi.setGatewayUrl(targetGatewayUrl);
       let syncError: unknown = null;
-      if (isSelectedMock && targetModel) {
-        await gatewayApi.setRoute("cursor", { model: targetModel });
-        if (cursorDisplayName) {
+      if (wantedSavedModel) {
+        await gatewayApi.setRoute("cursor", { model: wantedSavedModel });
+        if (isSelectedMock && cursorDisplayName) {
           try {
             await crsrApi.syncCustomModel(cursorDisplayName);
             if (bareModel && bareModel !== cursorDisplayName) {
@@ -1438,9 +1429,15 @@ function CursorClientPanel({
       } else {
         await gatewayApi.setRoute("cursor", null);
       }
+
+      if (patchLive) {
+        await crsrApi.setGatewayUrl(targetGatewayUrl);
+      } else if (!directLive) {
+        // 零二进制补丁模式：不改 Cursor.app 任何字节，直接以 `--test-backend-url` 接管拉起
+        await crsrApi.directLaunch();
+      }
       gatewayChanged();
-      toast.ok(isLive ? "已保存，不用重开 Cursor" : "已接管 Cursor");
-      // 路由已经生效，只是模型名没能自动写进 Cursor 的列表：单独说，给一个重试。
+      toast.ok(isLive ? "路由已更新，下一轮对话立即生效" : "已以零补丁模式接管 Cursor");
       if (syncError) {
         toast.error(`「${cursorDisplayName}」没能加入 Cursor 的模型列表`, {
           detail: syncError,
@@ -1448,7 +1445,6 @@ function CursorClientPanel({
         });
       }
       await onChanged();
-      void checkPerm();
     } catch (e) {
       toast.error(`${verb}失败`, { detail: e });
     } finally {
@@ -1457,7 +1453,7 @@ function CursorClientPanel({
   }
 
   async function handleRevert() {
-    const ok = await confirm("Cursor 恢复官方直连，请求不再经过本地网关。", {
+    const ok = await confirm("Cursor 将恢复官方直连，请求不再经过本地网关。", {
       title: "断开 Cursor IDE 的接入？",
       okLabel: T.disconnect,
       danger: true,
@@ -1466,13 +1462,17 @@ function CursorClientPanel({
     setBusy(true);
     setTestResult(null);
     try {
-      await crsrApi.setGatewayUrl(null);
-      await crsrApi.uninstall(false);
+      if (directLive) {
+        await crsrApi.directDetach(true);
+      }
+      if (patchLive) {
+        await crsrApi.setGatewayUrl(null);
+        await crsrApi.uninstall(false);
+      }
       await gatewayApi.setRoute("cursor", null);
       gatewayChanged();
-      toast.ok("已断开 Cursor IDE 的接入", { detail: "Cursor 恢复官方直连。" });
+      toast.ok("已断开 Cursor IDE 的接入", { detail: "Cursor 已恢复官方直连。" });
       await onChanged();
-      void checkPerm();
     } catch (e) {
       toast.error("断开接入失败", { detail: e });
     } finally {
@@ -1530,18 +1530,18 @@ function CursorClientPanel({
     }
   }
 
-  const primaryBtn = !isLive ? (status?.sandConflict ? "清理并接管" : "接管 Cursor") : dirty ? "保存" : null;
+  const primaryBtn = !isLive ? "零补丁接管 Cursor" : dirty ? "保存路由" : null;
 
-  const stateLook = cursorLook(status, savedRoute);
-  const hint = status?.sandConflict
-    ? `装着旧版独立补丁（${status.sandConflict}），接管时会一并清理`
-    : !isLive
-      ? "Cursor 现在直连官方，没有经过本地网关"
-      : dirty
-        ? "有未保存的改动，保存后即时生效，不用重开 Cursor"
-        : isSelectedMock
-          ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
-          : "Connect-RPC 原样转发，算力来自本机号池或 Mesh";
+  const stateLook = cursorLook(status, direct, savedRoute);
+  const hint = !isLive
+    ? "零二进制补丁（不改 Cursor.app 任何文件，升级永不失配）：点击右侧按钮自动以原生 h2c 中继拉起 Cursor"
+    : dirty
+      ? "有未保存的路由改动，保存后即时生效，不用重启 Cursor"
+      : isSelectedMock
+        ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
+        : isSelectedMeshCursor
+          ? "Connect-RPC 双向流经端到端加密 Mesh 隧道中继，算力来自远端出借节点的 Cursor 号池"
+          : "Connect-RPC 原样全双工转发，算力与指纹归一化来自本机 Cursor 号池";
 
   return (
     <section className="connect-section">
@@ -1587,37 +1587,11 @@ function CursorClientPanel({
         </header>
 
         <div className="ccur-body">
-          {cursorAppPerm?.status === "denied" ? (
+          {direct?.http2DisabledInSettings ? (
             <Banner
               tone="warn"
-              title="没有修改 Cursor 的权限"
-              hint="在「系统设置 → 隐私与安全性 → App 管理」里允许 Nexus。"
-              action={
-                <span className="row" style={{ gap: 6 }}>
-                  <button type="button" className="btn btn-sm" onClick={() => void permsApi.openSettings("cursor_app")}>
-                    打开系统设置
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-quiet"
-                    disabled={checkingPerm}
-                    onClick={async () => {
-                      setCheckingPerm(true);
-                      try {
-                        const rep = await permsApi.request("cursor_app");
-                        setCursorAppPerm(rep.items.find((i) => i.id === "cursor_app") ?? null);
-                      } catch (e) {
-                        toast.error("检测权限失败", { detail: e });
-                      } finally {
-                        setCheckingPerm(false);
-                      }
-                    }}
-                  >
-                    {checkingPerm ? <Spinner /> : null}
-                    重新检测
-                  </button>
-                </span>
-              }
+              title="检测到 Cursor 设置里关闭了 HTTP/2"
+              hint="点「零补丁接管 Cursor」时会自动把 cursor.general.disableHttp2 恢复为 false，确保原生双向流正常。"
             />
           ) : null}
 

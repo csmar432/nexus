@@ -53,6 +53,10 @@ pub struct Gateway {
     pub routes: Arc<RwLock<ClientRoutes>>,
     /// 最近请求的明细。`None` = 不记（测试、examples）。
     pub log: Option<Arc<RequestLog>>,
+    /// Mesh 共享网络服务（用于全双工 Cursor 原生协议 Mesh 出借/借用）。
+    pub mesh: Option<Arc<nexus_mesh::MeshService>>,
+    /// 本机监听端口（供 `GetServerConfig` 回包把 `agentUrlConfig` 改写为 `http://localhost:<port>`）。
+    pub bound_port: Option<u16>,
 }
 
 impl Gateway {
@@ -65,7 +69,13 @@ impl Gateway {
             media_jobs: None,
             routes: Arc::default(),
             log: None,
+            mesh: None,
+            bound_port: None,
         }
+    }
+
+    pub fn local_cursor_url(&self) -> Option<String> {
+        self.bound_port.map(|p| format!("http://localhost:{p}"))
     }
 
     /// 此刻的通道表。一个请求从头到尾用同一份：中途用户删了通道，在途的这一发照旧跑完。
@@ -331,6 +341,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
 pub fn router(gw: Shared) -> Router {
     let v1 = v1_routes(gw.clone(), Scope(None));
     let cursor = crate::cursor::cursor_routes(gw.clone());
+    let cursor_direct = crate::cursor::cursor_direct_fallback(gw.clone());
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/cursor", cursor)
@@ -345,8 +356,11 @@ pub fn router(gw: Shared) -> Router {
             v1_routes(gw.clone(), Scope(Some(client))),
         );
     }
-    // 后挂的 layer 在最外：先写入上限，再在回程把 Axum 那句英文 413 换成方言 JSON。
-    app.layer(middleware::from_fn(rewrite_payload_too_large))
+    // 零补丁 `--test-backend-url=http://localhost:<port>` 模式下，Cursor 会直接请求根路径下的
+    // `/aiserver.v1.*`、`/agent.v1.*`、`/auth/*`：在 fallback 里识别并交给双轨路由器（非 Connect 请求仍原样回 404）。
+    app.fallback_service(cursor_direct)
+        // 后挂的 layer 在最外：先写入上限，再在回程把 Axum 那句英文 413 换成方言 JSON。
+        .layer(middleware::from_fn(rewrite_payload_too_large))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
@@ -369,7 +383,11 @@ async fn rewrite_payload_too_large(req: Request, next: Next) -> Response {
     let dialect = dialect_for_path(&path);
     let res = next.run(req).await;
     // Cursor 那组口讲的是 Connect-RPC，错误形状由它自己的 handler 管。
-    let from_axum = !path.starts_with("/cursor")
+    let is_cursor_path = path.starts_with("/cursor")
+        || path.starts_with("/aiserver.v1.")
+        || path.starts_with("/agent.v1.")
+        || path.starts_with("/auth/");
+    let from_axum = !is_cursor_path
         && (!res.headers().contains_key(axum::http::header::CONTENT_TYPE)
             || res
                 .headers()
@@ -1769,6 +1787,8 @@ mod tests {
             media_jobs: Some(jobs.clone()),
             routes: Arc::default(),
             log: None,
+            mesh: None,
+            bound_port: None,
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3227,6 +3247,8 @@ mod tests {
             media_jobs: None,
             routes: Arc::default(),
             log: None,
+            mesh: None,
+            bound_port: None,
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();

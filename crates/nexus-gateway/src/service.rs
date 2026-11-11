@@ -46,6 +46,7 @@ pub const SETTING_PORT: &str = "gateway.port";
 pub const SETTING_AUTOSTART: &str = "gateway.autostart";
 pub const SETTING_FORCE_MODEL: &str = "gateway.force_model";
 pub const SETTING_DEFAULT_CHANNEL: &str = "gateway.default_channel";
+pub const SETTING_PROXY_URL: &str = "gateway.proxy_url";
 /// 按客户端的路由（`routes::ClientRoutes` 的 JSON）。
 pub const SETTING_CLIENT_ROUTES: &str = "gateway.client_routes";
 const SECRET_API_KEY: &str = "gateway/api_key";
@@ -74,6 +75,10 @@ pub struct GatewaySettings {
     pub force_model: Option<String>,
     /// 裸名 / 空模型走哪条通道。出厂 `cursor`。改了立刻生效，不用重启网关。
     pub default_channel: String,
+    /// 可选的出站本地代理（`http://`、`https://`、`socks5://`、`socks5h://`）。留空则直连。
+    /// 改了立刻对所有通道生效，不用重启网关。
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for GatewaySettings {
@@ -83,6 +88,7 @@ impl Default for GatewaySettings {
             autostart: false,
             force_model: None,
             default_channel: channel::CURSOR.to_string(),
+            proxy_url: None,
         }
     }
 }
@@ -95,6 +101,8 @@ pub struct SettingsPatch {
     /// `Some("")` / `Some("  ")` = 清空；`None` = 不动。
     pub force_model: Option<String>,
     pub default_channel: Option<String>,
+    /// `Some("")` / `Some("  ")` = 清空回直连；`None` = 不动。
+    pub proxy_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -544,6 +552,7 @@ impl GatewayService {
                 identity: crate::identity::DeviceIdentity::derived("mesh-peer"),
             }));
         let settings = read_settings(&db);
+        let _ = crate::outbound::set_outbound_proxy(settings.proxy_url.clone());
         let roster = Arc::new(Roster::load(db.clone()));
         let (cursor_login, lane) = build_lane(cursor, accounts.clone(), roster.clone());
         let cursor_accounts = accounts;
@@ -791,7 +800,33 @@ impl GatewayService {
             },
         );
 
+        let lane = Arc::new(lane);
+
+        // 注册 Mesh 全双工原生 RPC 钩子（出借方开启了 `cursor` 共享时，远端借用方的 Cursor IDE
+        // 会经端到端加密的 `SealedStream` 发来 Connect-RPC 流，由本机 Cursor 号池归一化指纹后出站）。
+        let cursor_lane_for_bidi: Arc<dyn Lane> = lane.clone();
+        let ledger_for_bidi = ledger.clone();
+        let mesh_bidi_hook: nexus_mesh::tunnel::MeshBidiHook =
+            Arc::new(move |channel_id, _model, path, headers, req_rx| {
+                let cursor_lane = cursor_lane_for_bidi.clone();
+                let ledger = ledger_for_bidi.clone();
+                Box::pin(async move {
+                    if !channel_id.eq_ignore_ascii_case(channel::CURSOR) {
+                        return Err(format!("通道 [{channel_id}] 不支持原生二进制全双工 RPC"));
+                    }
+                    crate::cursor::native_relay::serve_lender_cursor_bidi(
+                        cursor_lane,
+                        ledger,
+                        path,
+                        headers,
+                        req_rx,
+                    )
+                    .await
+                })
+            });
+
         mesh.set_invoke_hook(Some(mesh_invoke_hook));
+        mesh.set_bidi_hook(Some(mesh_bidi_hook));
 
         Self {
             db,
@@ -809,7 +844,7 @@ impl GatewayService {
             roster,
             cursor_login,
             accounts: cursor_accounts,
-            lane: Arc::new(lane),
+            lane,
             store,
             lanes: Mutex::new(HashMap::new()),
             running: Mutex::new(None),
@@ -1622,6 +1657,13 @@ impl GatewayService {
             };
             s.default_channel = id.to_string();
         }
+        let mut proxy_changed = false;
+        if let Some(raw_proxy) = patch.proxy_url {
+            let next_proxy = crate::outbound::normalize_proxy_url(Some(&raw_proxy))
+                .map_err(AppError::invalid)?;
+            proxy_changed = s.proxy_url != next_proxy;
+            s.proxy_url = next_proxy;
+        }
         settings::set(&self.db, SETTING_PORT, &s.port)?;
         settings::set(&self.db, SETTING_AUTOSTART, &s.autostart)?;
         settings::set(
@@ -1629,7 +1671,22 @@ impl GatewayService {
             SETTING_FORCE_MODEL,
             &s.force_model.clone().unwrap_or_default(),
         )?;
+        settings::set(
+            &self.db,
+            SETTING_PROXY_URL,
+            &s.proxy_url.clone().unwrap_or_default(),
+        )?;
         self.write_default_channel(&s.default_channel)?;
+        if proxy_changed {
+            crate::outbound::set_outbound_proxy(s.proxy_url.clone());
+            // 重装通道表以让各通道上游持有绑定了新代理的客户端，且同步给 running.settings 免得界面误报「需重启」。
+            self.rebuild();
+            if let Ok(mut running) = self.running.lock() {
+                if let Some(r) = running.as_mut() {
+                    r.settings.proxy_url = s.proxy_url.clone();
+                }
+            }
+        }
         Ok(s)
     }
 
@@ -1691,6 +1748,7 @@ impl GatewayService {
             return self.status();
         }
         let mut settings = self.settings();
+        crate::outbound::set_outbound_proxy(settings.proxy_url.clone());
         let api_key = self.api_key()?;
         let cfg = StreamConfig {
             client_type: CLIENT_TYPE.into(),
@@ -1700,15 +1758,6 @@ impl GatewayService {
         // Cursor 通道按这次的设置装；通道表整张重装，正在听的网关和状态快照用同一张。
         *self.cursor_cfg.write().expect("cursor cfg") = cfg;
         self.rebuild();
-        let gw = Arc::new(Gateway {
-            channels: self.slot().clone(),
-            api_key: Some(api_key),
-            ledger: Some(self.ledger.clone()),
-            media_jobs: Some(self.media_jobs.clone()),
-            routes: self.routes.clone(),
-            log: Some(self.log.clone()),
-        });
-
         // 端口被占就往后找一个空的。找到的那个写回设置：下次开还是它，客户端里抄过的地址
         // 才不会失效。
         let (listener, bound) = bind_near(settings.port).await?;
@@ -1722,9 +1771,48 @@ impl GatewayService {
             settings::set(&self.db, SETTING_PORT, &settings.port)?;
         }
 
+        let gw = Arc::new(Gateway {
+            channels: self.slot().clone(),
+            api_key: Some(api_key),
+            ledger: Some(self.ledger.clone()),
+            media_jobs: Some(self.media_jobs.clone()),
+            routes: self.routes.clone(),
+            log: Some(self.log.clone()),
+            mesh: Some(self.mesh.clone()),
+            bound_port: Some(bound.port()),
+        });
+
+        // 同时尝试绑定 IPv6 回环 `[::1]:port`（`--test-backend-url=http://localhost:<port>`
+        // 在部分系统的 Node / Electron 里会优先解析到 `::1`，占住则跳过不报错）。
+        let v6_listener = if bound.port() > 0 {
+            let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], bound.port()));
+            server::bind(v6_addr).await.ok()
+        } else {
+            None
+        };
+
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
+        let app_router = server::router(gw);
+        let v6_router = app_router.clone();
         let task = tokio::spawn(async move {
-            if let Err(err) = server::serve(listener, server::router(gw), async {
+            if let Some(v6) = v6_listener {
+                let (v6_stop_tx, v6_stop_rx) = oneshot::channel::<()>();
+                let v6_task = tokio::spawn(async move {
+                    let _ = server::serve(v6, v6_router, async {
+                        let _ = v6_stop_rx.await;
+                    })
+                    .await;
+                });
+                if let Err(err) = server::serve(listener, app_router, async {
+                    let _ = stop_rx.await;
+                })
+                .await
+                {
+                    tracing::error!(%err, "网关服务异常退出");
+                }
+                let _ = v6_stop_tx.send(());
+                let _ = tokio::time::timeout(std::time::Duration::from_millis(500), v6_task).await;
+            } else if let Err(err) = server::serve(listener, app_router, async {
                 let _ = stop_rx.await;
             })
             .await
@@ -1792,6 +1880,12 @@ impl GatewayService {
     pub fn reset_lane(&self) -> Result<GatewayStatus> {
         self.lane().reset();
         self.status()
+    }
+
+    pub async fn test_proxy(&self, proxy_url: &str) -> Result<crate::outbound::ProxyTestOutcome> {
+        crate::outbound::test_outbound_proxy(proxy_url)
+            .await
+            .map_err(AppError::invalid)
     }
 
     pub fn status(&self) -> Result<GatewayStatus> {
@@ -1870,6 +1964,7 @@ async fn bind_near(preferred: u16) -> Result<(tokio::net::TcpListener, SocketAdd
 fn read_settings(db: &Db) -> GatewaySettings {
     let d = GatewaySettings::default();
     let force_raw: String = settings::get_or(db, SETTING_FORCE_MODEL, String::new());
+    let proxy_raw: String = settings::get_or(db, SETTING_PROXY_URL, String::new());
     GatewaySettings {
         port: settings::get_or(db, SETTING_PORT, d.port),
         autostart: settings::get_or(db, SETTING_AUTOSTART, d.autostart),
@@ -1892,6 +1987,9 @@ fn read_settings(db: &Db) -> GatewaySettings {
                 id
             }
         },
+        proxy_url: crate::outbound::normalize_proxy_url(Some(&proxy_raw))
+            .ok()
+            .flatten(),
     }
 }
 
@@ -1970,12 +2068,30 @@ mod tests {
             .update_settings(SettingsPatch {
                 port: Some(9000),
                 autostart: Some(true),
+                proxy_url: Some(" http://127.0.0.1:7890 ".into()),
                 ..Default::default()
             })
             .unwrap();
         assert_eq!(s.port, 9000);
         assert!(s.autostart);
+        assert_eq!(s.proxy_url.as_deref(), Some("http://127.0.0.1:7890"));
         assert_eq!(svc.settings(), s, "落库了");
+
+        let cleared = svc
+            .update_settings(SettingsPatch {
+                proxy_url: Some("".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(cleared.proxy_url, None);
+        assert!(
+            svc.update_settings(SettingsPatch {
+                proxy_url: Some("not-a-proxy".into()),
+                ..Default::default()
+            })
+            .is_err(),
+            "非法代理地址必须被拒"
+        );
     }
 
     #[test]

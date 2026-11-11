@@ -8,11 +8,16 @@
 //! 编排在 `nexus-switcher`。
 
 pub mod app;
+pub mod direct;
 pub mod locate;
 pub mod machine;
 pub mod state_db;
 
 pub use app::{CursorControl, QuitOutcome, SystemCursor};
+pub use direct::{
+    detach_direct_takeover, inspect_direct_takeover, launch_with_direct_takeover,
+    DirectTakeoverStatus,
+};
 pub use locate::{is_cursor_install, normalize_app_dir, normalize_user_dir, CursorPaths};
 pub use machine::MachineIds;
 pub use state_db::{

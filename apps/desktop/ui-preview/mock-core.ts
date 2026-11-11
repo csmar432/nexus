@@ -1641,8 +1641,16 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return v(undefined);
     case "gateway_update_settings": {
       const patch = (args?.patch ?? {}) as Partial<GatewayStatus["settings"]>;
+      if (typeof patch.proxyUrl === "string") {
+        patch.proxyUrl = patch.proxyUrl.trim() || null;
+      }
       Object.assign(GATEWAY.settings, Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined)));
       return v({ ...GATEWAY.settings });
+    }
+    case "gateway_test_proxy": {
+      const proxyUrl = String(args?.proxyUrl ?? "").trim();
+      if (!proxyUrl) throw { code: "invalid_input", message: "先填一个代理地址再测试" };
+      return delay({ ok: true, proxyUrl, latencyMs: 38, message: "代理连通（HTTP 204 · 38 ms）" } as T, 280);
     }
     case "gateway_reveal_key":
     case "gateway_rotate_key":
@@ -1833,7 +1841,43 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "crsr_status":
       return v(CRSR);
     case "crsr_backups":
+    case "crsr_get_custom_models":
       return v([]);
+    case "crsr_sync_custom_model":
+      return v(true);
+    case "cursor_direct_status":
+      return v({
+        cursorRunning: true,
+        activeBackendUrl: "http://localhost:8787",
+        attachedToGateway: true,
+        http2DisabledInSettings: false,
+        remoteExtensionInstalled: true,
+      });
+    case "cursor_direct_launch":
+      if (!GATEWAY.running) {
+        GATEWAY.running = { addr: "127.0.0.1:8787", baseUrl: "http://127.0.0.1:8787", startedAt: new Date().toISOString() };
+      }
+      return delay(
+        {
+          cursorRunning: true,
+          activeBackendUrl: `http://localhost:${GATEWAY.settings.port}`,
+          attachedToGateway: true,
+          http2DisabledInSettings: false,
+          remoteExtensionInstalled: true,
+        } as T,
+        350,
+      );
+    case "cursor_direct_detach":
+      return delay(
+        {
+          cursorRunning: true,
+          activeBackendUrl: null,
+          attachedToGateway: false,
+          http2DisabledInSettings: false,
+          remoteExtensionInstalled: false,
+        } as T,
+        300,
+      );
     case "sand_remote_overview":
       return delay(REMOTE_OVERVIEW as T, 500);
     case "sand_remote_hosts":
@@ -2033,7 +2077,27 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       return v(true);
 
     case "mesh_update_peer_channels":
+    case "mesh_update_authorized_peer_channels":
       return v(true);
+    case "mesh_sync_peer": {
+      const peerNodeId = String(args?.peerNodeId ?? "node_peer_demo");
+      return delay(
+        {
+          node_id: peerNodeId,
+          device_name: "家中台式机",
+          status: "connected",
+          latency_ms: 21,
+          is_self: false,
+          shared_channels: ["cursor", "claude", "chatgpt"],
+          remote_models: ["claude-sonnet-5", "gpt-6.1-sol"],
+          pubkey: "e3".repeat(32),
+          fingerprint: "C0DE-1A2B-3C4D-5E6F-7081",
+          paired_at: Math.floor(Date.now() / 1000) - 3600,
+          last_seen_at: Math.floor(Date.now() / 1000),
+        } as T,
+        240,
+      );
+    }
 
     case "mesh_update_host_channel":
       return v(true);
