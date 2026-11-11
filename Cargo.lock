@@ -3046,7 +3046,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "nexus-accounts"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-core",
@@ -3065,7 +3065,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-antigravity"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-core",
@@ -3085,7 +3085,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-chatgpt"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3106,7 +3106,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-claude"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "boring2",
@@ -3130,7 +3130,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-connect"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "nexus-core",
  "saphyr-parser",
@@ -3144,7 +3144,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-core"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "rand 0.10.2",
  "serde",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-crsr"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-accounts",
@@ -3177,7 +3177,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-cursor"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "nexus-core",
  "rusqlite",
@@ -3189,7 +3189,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-desktop"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "core-foundation 0.10.1",
  "log",
@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-gateway"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3271,7 +3271,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-gemini-web"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "nexus-core",
  "nexus-store",
@@ -3287,7 +3287,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-grok"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3307,7 +3307,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-grokbot"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3328,7 +3328,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-kiro"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-core",
@@ -3348,7 +3348,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-mesh"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "axum",
  "base64 0.23.1",
@@ -3379,7 +3379,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-playground"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-core",
@@ -3397,7 +3397,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-qoder"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -3420,7 +3420,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-sand"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "nexus-core",
@@ -3438,7 +3438,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-store"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "nexus-core",
  "rusqlite",
@@ -3453,7 +3453,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-switcher"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "nexus-core",
  "nexus-cursor",
@@ -3467,7 +3467,7 @@ dependencies = [
 
 [[package]]
 name = "nexus-zcode"
-version = "0.9.2"
+version = "0.9.3"
 dependencies = [
  "base64 0.23.1",
  "iana-time-zone",
