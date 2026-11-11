@@ -4,7 +4,7 @@ import {
   antigravityQuotaRows,
   formatTierLabel,
   formatTimeUntilShort,
-  hasArgon4Access,
+  isArgonModel,
   parseAntigravityCategories,
 } from "./antigravity";
 
@@ -35,7 +35,6 @@ describe("antigravity usage & argon parsing", () => {
     expect(categories[0]!.title).toBe("Gemini");
     expect(categories[1]!.category).toBe("claude_gpt");
     expect(categories[1]!.title).toBe("Claude & GPT");
-    expect(hasArgon4Access(usage)).toBe(false);
   });
 
   it("labels quota rows like ChatGPT does: 5 小时 before 7 天, percent used", () => {
@@ -93,7 +92,6 @@ describe("antigravity usage & argon parsing", () => {
 
     expect(categories[2]!.category).toBe("argon");
     expect(categories[2]!.title).toBe("Gemini 4 Argon");
-    expect(hasArgon4Access(usage)).toBe(true);
 
     const rows = antigravityQuotaRows(usage);
     // Keys should all be unique
@@ -101,11 +99,14 @@ describe("antigravity usage & argon parsing", () => {
     expect(new Set(keys).size).toBe(keys.length);
   });
 
-  it("detects Argon 4 access from modelBuckets fallback", () => {
-    const usage: AntigravityUsage = {
+  it("detects real Argon 4 models and ignores -disabled placeholders in modelBuckets", () => {
+    expect(isArgonModel("gemini-4-argon-high")).toBe(true);
+    expect(isArgonModel("gemini-4-argon-disabled")).toBe(false);
+
+    const withRealArgon: AntigravityUsage = {
       modelBuckets: [
         {
-          modelId: "gemini-4-argon",
+          modelId: "gemini-4-argon-high",
           displayName: "Gemini 4 Argon",
           remainingFraction: 0.8,
           percentRemaining: 80,
@@ -113,7 +114,20 @@ describe("antigravity usage & argon parsing", () => {
         },
       ],
     };
-    expect(hasArgon4Access(usage)).toBe(true);
+    expect(parseAntigravityCategories(withRealArgon).some((c) => c.category === "argon")).toBe(true);
+
+    const withDisabledArgon: AntigravityUsage = {
+      modelBuckets: [
+        {
+          modelId: "gemini-4-argon-disabled",
+          displayName: "Gemini 4 Argon",
+          remainingFraction: 1.0,
+          percentRemaining: 100,
+          percentUsed: 0,
+        },
+      ],
+    };
+    expect(parseAntigravityCategories(withDisabledArgon).some((c) => c.category === "argon")).toBe(false);
   });
 
   it("formats countdown with '已就绪' when reset time has passed", () => {

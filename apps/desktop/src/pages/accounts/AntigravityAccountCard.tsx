@@ -6,7 +6,7 @@
  */
 import { VendorLogo } from "../../relay/VendorLogo";
 import { DeviceCard, type DeviceCardBase } from "./DeviceListParts";
-import { antigravityQuotaRows, formatTierLabel, hasArgon4Access, planClassName } from "./antigravity";
+import { antigravityQuotaRows, formatTierLabel, planClassName } from "./antigravity";
 
 export function AntigravityAccountCard({
   prefix,
@@ -42,14 +42,13 @@ export function AntigravityAccountCard({
   // 自己的 GCP 项目才值得写出来；默认那个 aicode-consumer 人人都一样。
   const customProject = a.projectId && !a.projectId.includes("aicode-consumer") ? a.projectId : null;
 
-  // 头上至多一枚：客户端在用比 Argon 4 更要紧（切号前要知道动的是不是 IDE 正在用的那个号）。
+  // 头上只留这一枚：切号前要知道动的是不是 IDE 正在用的那个号。
+  // 原来还有一枚「Argon 4」，撤了 —— 它靠名字里有没有 `argon` 判断，而没权限的号上游给的是
+  // `gemini-4-argon-disabled`，于是张张卡都挂着。真有权限的号，下面本来就有一整组
+  // 「Gemini 4 Argon」的额度条，那里说的是还剩多少，比一枚「有权限」有用。
   const tag = isClientActive ? (
     <span className="pill pill-quiet" title="本机 Antigravity 客户端此刻登着这个号">
       客户端在用
-    </span>
-  ) : hasArgon4Access(usage) ? (
-    <span className="pill pill-quiet" title="这个号能用 Gemini 4 Argon">
-      Argon 4
     </span>
   ) : undefined;
 

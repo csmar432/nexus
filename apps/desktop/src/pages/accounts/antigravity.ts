@@ -5,6 +5,10 @@
  * 1. Gemini：Gemini 2.5 / 3 系列共用一份；
  * 2. Claude & GPT：Claude Sonnet / Opus 与 GPT 模型共用一份；
  * 3. Gemini 4 Argon：部分旗舰 / 内测账号单独有一份 Argon 4 的用量桶。
+ *
+ * **没有 Argon 权限的号，模型目录里给的是 `gemini-4-argon-disabled`**（实测 10 个 PRO 号里 4 个是它，
+ * 另外 6 个给的是 `-high` / `-low` / `-medium` 并且真有一个「Gemini 4 Argon」配额组）。所以认 Argon
+ * 不能只看名字里有没有 `argon` —— 那会把「明确停掉」读成「有权限」，见 [`isArgonModel`]。
  */
 import type { AntigravityUsage } from "../../ipc/types";
 import { googleTier, tierClass } from "../../ui/tier";
@@ -64,8 +68,9 @@ export function parseAntigravityCategories(
 
   const buckets = usage?.modelBuckets ?? [];
 
-  // 1. Argon 4 Models: 匹配以 gemini-4-argon 开头的模型桶
-  const argonBuckets = buckets.filter((b) => b.modelId.toLowerCase().includes("argon"));
+  // 1. Argon 4 Models：真有 Argon 的那几个桶。`gemini-4-argon-disabled` 不算（它的
+  //    remainingFraction 恒为 1，当成 Argon 会给没权限的号凭空摆一条「还剩 100%」）。
+  const argonBuckets = buckets.filter((b) => isArgonModel(b.modelId));
   const argonActive = argonBuckets.length > 0
     ? argonBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
     : null;
@@ -171,16 +176,17 @@ export function formatTimeUntilShort(resetTimeIso?: string | null): string | nul
   return `${Math.floor(hours / 24)} 天后重置`;
 }
 
-/** 账号是否具备 Gemini 4 Argon 前沿模型权限。 */
-export function hasArgon4Access(usage: AntigravityUsage | null | undefined): boolean {
-  if (!usage) return false;
-  if (usage.quotaGroups?.some((g) => g.displayName.toLowerCase().includes("argon"))) {
-    return true;
-  }
-  if (usage.modelBuckets?.some((b) => b.modelId.toLowerCase().includes("argon"))) {
-    return true;
-  }
-  return false;
+/**
+ * 这个模型 id 是不是一份**真的** Argon 配额。
+ *
+ * 上游对没有权限的号也会在目录里摆一条 Argon，名字写成 `gemini-4-argon-disabled`：名字里有 `argon`，
+ * 但它不是额度，是一句「这个号没有」。卡片和抽屉原来头上那枚「Argon 4」小标就是这么来的 —— 10 个号
+ * 张张都挂着，其中 4 个其实没有权限。小标已经撤掉（有权限的号，卡上本来就有一整组「Gemini 4 Argon」
+ * 的额度条，比一枚「有权限」说得多）；这个判断只留给分组用。
+ */
+export function isArgonModel(modelId: string): boolean {
+  const id = modelId.toLowerCase();
+  return id.includes("argon") && !id.includes("disabled");
 }
 
 export function formatTierLabel(tier?: string | null): string {

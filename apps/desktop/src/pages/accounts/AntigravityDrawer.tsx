@@ -26,7 +26,7 @@ import {
   type MeterRow,
 } from "./DeviceDrawer";
 import { deviceCanServe, stampText } from "./DeviceListParts";
-import { antigravityQuotaRows, formatTierLabel, hasArgon4Access, planClassName } from "./antigravity";
+import { antigravityQuotaRows, formatTierLabel, planClassName } from "./antigravity";
 
 /** 切号前那一句后果。 */
 const SWITCH_WARNING =
@@ -65,7 +65,6 @@ export function AntigravityDrawer({
       plan={rawPlan ? formatTierLabel(rawPlan) : null}
       planClass={planClassName(rawPlan)}
       health={deviceHealth(a, worst)}
-      meta={hasArgon4Access(usage) ? <span title="这个号能用 Gemini 4 Argon">Argon 4</span> : undefined}
       checked={usageStamp(usage?.checkedAt)}
       reauth={{ label: deviceCanServe(a) ? "重新授权" : "授权" }}
       actions={(ctx) =>

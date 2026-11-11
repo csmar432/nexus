@@ -1103,6 +1103,11 @@ fn model_buckets_from_catalog(val: &Value) -> Vec<ModelQuotaBucket> {
         if !keep {
             continue;
         }
+        // 上游对没权限的号也在目录里摆一条，名字直接写着 disabled（实测 `gemini-4-argon-disabled`，
+        // remainingFraction 还是 1）。它不是额度，是一句「这个号没有」：留着会被当成「此刻能用的模型」。
+        if name.ends_with("-disabled") {
+            continue;
+        }
         let quota = info.get("quotaInfo");
         let remaining_fraction = quota
             .and_then(|q| q.get("remainingFraction"))
