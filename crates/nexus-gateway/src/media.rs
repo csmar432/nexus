@@ -235,17 +235,7 @@ pub fn status_body(request_id: &str, s: &VideoStatus) -> Value {
 
 /// 把成片拉回来。签名 URL 自带鉴权，不加任何头。
 pub async fn download(url: &str) -> Result<(String, Vec<u8>), UpstreamError> {
-    // 进程里只建一次：新建一个客户端要把系统根证书库读一遍（见 `inference::http_client`）。
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
-        std::sync::OnceLock::new();
-    let client = CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(120))
-                .build()
-                .map_err(|e| e.to_string())
-        })
-        .clone()
+    let client = crate::outbound::media_http_client()
         .map_err(|e| UpstreamError::new(UpstreamKind::Upstream, 502, e))?;
     let res = client.get(url).send().await.map_err(|e| {
         UpstreamError::new(UpstreamKind::Upstream, 502, format!("下载视频失败：{e}"))

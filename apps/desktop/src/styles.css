@@ -7743,6 +7743,11 @@ kbd {
   border-color: var(--bad);
 }
 
+.gw-modal-proxy {
+  width: 178px;
+  font-size: 12px;
+}
+
 /* 亮出来的口令：一整行的井，长口令不截断，能直接选中。 */
 .gw-modal-key {
   flex: 1;

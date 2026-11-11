@@ -81,32 +81,9 @@ impl Default for StreamConfig {
     }
 }
 
-/// 网关用的 HTTP 客户端。不设总超时——流可以很长，空闲超时在 [`stream`] 里按分片管。
-///
-/// 协议跟 Cursor 默认一样走 HTTP/2（`cursor.general.disableHttp2` 未开）。Connect
-/// 本就是 protobuf over h2。要避开的不是 Clash，是 **系统 HTTP 代理那条 CONNECT**：
-/// reqwest 若走 `127.0.0.1:7897` 再在隧道里谈 h2，长流会占着连接不吐帧。`no_proxy`
-/// 之后和 Cursor 一样出网（本机 Clash TUN 仍会拦，那是透明 TLS，h2 正常）。
-/// 空闲 PING 给 4.7 那种先默想几十秒的流保活，免得中间设备当死连接切掉。
-///
-/// **进程里只建一次，之后都是同一个客户端的克隆。** `reqwest::Client` 内部是 `Arc`，克隆几乎免费；
-/// 而建一个新的要把整个系统根证书库读一遍——macOS 上每次 100~300 ms，还是在调用线程上同步阻塞
-/// （见 `service::tests::polling_status_is_cheap` 的说明）。每条通道的上游都从这里拿客户端，
-/// 所以它们也共用一个连接池：一条通道刚建好的 h2 连接，别的通道的下一发可以直接复用。
+/// 网关用的 HTTP 客户端（跟随网关设置的出站代理，未配代理则直连）。
 pub fn http_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(15))
-                .no_proxy()
-                .http2_keep_alive_interval(Duration::from_secs(10))
-                .http2_keep_alive_timeout(Duration::from_secs(10))
-                .http2_keep_alive_while_idle(true)
-                .build()
-                .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
-        })
-        .clone()
+    crate::outbound::http_client()
 }
 
 // ---------- 请求构造 ----------

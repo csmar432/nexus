@@ -51,19 +51,8 @@ pub struct QoderUpstream {
 
 impl QoderUpstream {
     pub fn new(routing: Arc<dyn QoderRouting>) -> Self {
-        // 进程里只建一次：建客户端要把系统根证书库读一遍（见 `inference::http_client`）。
-        static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-        let client = CLIENT
-            .get_or_init(|| {
-                reqwest::Client::builder()
-                    .connect_timeout(Duration::from_secs(15))
-                    .no_proxy()
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new())
-            })
-            .clone();
         Self {
-            client,
+            client: crate::outbound::http_client(),
             routing,
             endpoint_override: None,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,

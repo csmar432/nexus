@@ -11,7 +11,7 @@ use nexus_gateway::playground::{self, TryEvent};
 use nexus_gateway::reqlog::LogEntry;
 use nexus_gateway::{
     ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob, PlatformAccountView,
-    SettingsPatch, UsageSummary,
+    ProxyTestOutcome, SettingsPatch, UsageSummary,
 };
 use nexus_playground::Endpoint;
 use nexus_store::activity;
@@ -83,6 +83,14 @@ pub fn gateway_update_settings(
     patch: SettingsPatch,
 ) -> Result<GatewaySettings> {
     state.gateway.update_settings(patch)
+}
+
+#[tauri::command]
+pub async fn gateway_test_proxy(
+    state: State<'_, AppState>,
+    proxy_url: String,
+) -> Result<ProxyTestOutcome> {
+    state.gateway.test_proxy(&proxy_url).await
 }
 
 #[tauri::command(async)]

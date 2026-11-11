@@ -129,8 +129,12 @@ export function GatewayInspectorModal({
 }) {
   const savedPort = status?.settings.port ?? 8787;
   const savedAutostart = status?.settings.autostart ?? false;
+  const savedProxy = status?.settings.proxyUrl ?? "";
   const [portInput, setPortInput] = useState<string>(String(savedPort));
   const [autostart, setAutostart] = useState<boolean>(savedAutostart);
+  const [proxyInput, setProxyInput] = useState<string>(savedProxy);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTest, setProxyTest] = useState<{ ok: boolean; message: string } | null>(null);
   const [key, setKey] = useState<string | null>(null);
   /** 待保存：保存时换一把新口令。 */
   const [rotate, setRotate] = useState(false);
@@ -147,10 +151,27 @@ export function GatewayInspectorModal({
   const port = Number.parseInt(portInput.trim(), 10);
   const portValid = Number.isInteger(port) && port >= 1024 && port <= 65535;
   const portChanged = portValid && port !== savedPort;
-  const settingsDirty = portChanged || autostart !== savedAutostart;
+  const cleanProxy = proxyInput.trim();
+  const proxyChanged = cleanProxy !== savedProxy.trim();
+  const settingsDirty = portChanged || autostart !== savedAutostart || proxyChanged;
   const dirty = settingsDirty || rotate;
-  // 端口要重新绑定才算数：开着的网关改了端口，保存时顺手重启，用户不用再去找重启键。
+  // 端口要重新绑定才算数：开着的网关改了端口，保存时顺手重启，用户不用再去找重启键；出站代理热生效无需重启。
   const restartOnSave = running && portChanged;
+
+  async function runProxyTest() {
+    if (!cleanProxy) return;
+    setTestingProxy(true);
+    setProxyTest(null);
+    setError(null);
+    try {
+      const res = await gatewayApi.testProxy(cleanProxy);
+      setProxyTest({ ok: res.ok, message: res.message });
+    } catch (e) {
+      setProxyTest({ ok: false, message: errorText(e) });
+    } finally {
+      setTestingProxy(false);
+    }
+  }
 
   async function revealKey(): Promise<string | null> {
     try {
@@ -193,7 +214,13 @@ export function GatewayInspectorModal({
     setSaving(true);
     setError(null);
     try {
-      if (settingsDirty) await gatewayApi.updateSettings({ port, autostart });
+      if (settingsDirty) {
+        await gatewayApi.updateSettings({
+          port,
+          autostart,
+          proxyUrl: cleanProxy,
+        });
+      }
       if (restartOnSave) {
         await gatewayApi.stop();
         await gatewayApi.start();
@@ -276,6 +303,44 @@ export function GatewayInspectorModal({
         </Opt>
         <Opt icon="power" title="随应用启动" desc="打开 Nexus 时自动开启网关" tone={autostart ? "on" : undefined}>
           <Switch checked={autostart} disabled={Boolean(rotated)} label="随应用启动" onChange={setAutostart} />
+        </Opt>
+        <Opt
+          icon="route"
+          title="出站代理"
+          desc={
+            proxyTest
+              ? proxyTest.message
+              : cleanProxy
+                ? "所有通道出站经该本地代理，回环与内网自动直连"
+                : "留空则直连（支持 http:// 与 socks5h://）"
+          }
+          tone={proxyTest ? (proxyTest.ok ? "on" : "bad") : undefined}
+        >
+          <span className="opt-acts">
+            <input
+              className="input gw-modal-proxy mono"
+              aria-label="出站代理"
+              placeholder="http://127.0.0.1:7890"
+              spellCheck={false}
+              disabled={Boolean(rotated)}
+              value={proxyInput}
+              onChange={(e) => {
+                setProxyInput(e.target.value);
+                setProxyTest(null);
+                setError(null);
+              }}
+            />
+            {cleanProxy && !rotated ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                disabled={testingProxy || saving}
+                onClick={() => void runProxyTest()}
+              >
+                {testingProxy ? <Spinner /> : "测一下"}
+              </button>
+            ) : null}
+          </span>
         </Opt>
         <Opt
           icon="key"

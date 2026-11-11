@@ -78,7 +78,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"
 # `rustls-tls`）：公司网络普遍用代理重签 TLS，那张自签 CA 只装在系统证书库里。
 # 认死 webpki 的话，一进这类网络用量刷新 / OAuth 轮询会全线握手失败，
 # 而且报错是「证书无效」这种用户完全无从下手的形态。Windows 上尤其常见。
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "http2", "gzip", "cookies", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots", "http2", "gzip", "cookies", "stream", "socks"] }
 sha2 = "0.10"
 base64 = "0.23"
 # ZCode 官方客户端的凭证文件是 AES-256-GCM，V4 请求签名还要 HKDF / HMAC / Ed25519。

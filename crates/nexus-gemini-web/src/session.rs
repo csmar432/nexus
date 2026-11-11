@@ -18,20 +18,74 @@ const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 /// 换票、开页这类一次性请求的总时长上限。生成请求只等到响应头，正文按 `STREAM_IDLE` 管。
 const QUICK_REQUEST: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// 进程里只建一次，之后都是同一个客户端的克隆（`reqwest::Client` 内部是 `Arc`）。建一个新的要把
-/// 系统根证书库读一遍，macOS 上每次 100~300 ms 且同步阻塞调用线程；网关每读一次状态都会装一遍通道，
-/// 这里不缓存就等于每次状态轮询白读一遍证书库。
+#[derive(Default)]
+struct ProxyClientSlot {
+    configured: bool,
+    proxy_url: Option<String>,
+    client: Option<reqwest::Client>,
+}
+
+static OUTBOUND_PROXY: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+static SESSION_SLOT: std::sync::OnceLock<std::sync::RwLock<ProxyClientSlot>> =
+    std::sync::OnceLock::new();
+static IMAGE_SLOT: std::sync::OnceLock<std::sync::RwLock<ProxyClientSlot>> =
+    std::sync::OnceLock::new();
+
+pub fn set_outbound_proxy(proxy_url: Option<String>) {
+    let clean = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let lock = OUTBOUND_PROXY.get_or_init(|| std::sync::RwLock::new(None));
+    *lock.write().expect("gemini web outbound proxy") = clean;
+}
+
+fn current_proxy() -> Option<String> {
+    OUTBOUND_PROXY
+        .get()
+        .and_then(|l| l.read().expect("gemini web outbound proxy").clone())
+}
+
+fn client_from_slot(
+    slot_cell: &'static std::sync::OnceLock<std::sync::RwLock<ProxyClientSlot>>,
+    build: impl FnOnce(Option<&str>) -> reqwest::Client,
+) -> reqwest::Client {
+    let wanted = current_proxy();
+    let lock = slot_cell.get_or_init(|| std::sync::RwLock::new(ProxyClientSlot::default()));
+    {
+        let g = lock.read().expect("gemini client slot");
+        if g.configured && g.proxy_url == wanted {
+            if let Some(c) = &g.client {
+                return c.clone();
+            }
+        }
+    }
+    let mut g = lock.write().expect("gemini client slot");
+    if g.configured && g.proxy_url == wanted {
+        if let Some(c) = &g.client {
+            return c.clone();
+        }
+    }
+    let c = build(wanted.as_deref());
+    g.configured = true;
+    g.proxy_url = wanted;
+    g.client = Some(c.clone());
+    c
+}
+
+/// 进程里按当前代理配置只建一次，之后都是同一个客户端的克隆（`reqwest::Client` 内部是 `Arc`）。
 pub fn http_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .http1_only()
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+    client_from_slot(&SESSION_SLOT, |proxy| {
+        let mut b = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(std::time::Duration::from_secs(15));
+        if let Some(url) = proxy {
+            if let Ok(p) = reqwest::Proxy::all(url) {
+                b = b.proxy(p);
+            }
+        }
+        b.build().unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 /// 只有 1PSID 时也去换一张短票。失败不阻断：有的浏览器导出会被设备绑定拒绝。
@@ -242,17 +296,18 @@ const MAX_IMAGE_HOPS: usize = 5;
 /// 时一换主机就把 Cookie 头摘掉，那一跳就成了匿名请求。所以手动跟：每一跳都先确认还是
 /// Google 的域名，再带上登录态。
 fn image_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .http1_only()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(std::time::Duration::from_secs(15))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+    client_from_slot(&IMAGE_SLOT, |proxy| {
+        let mut b = reqwest::Client::builder()
+            .http1_only()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(15));
+        if let Some(url) = proxy {
+            if let Ok(p) = reqwest::Proxy::all(url) {
+                b = b.proxy(p);
+            }
+        }
+        b.build().unwrap_or_else(|_| reqwest::Client::new())
+    })
 }
 
 /// 把网页生成的一张图拉回来，返回字节和 MIME。地址要带登录态才拉得到；只往 Google 的域名带。

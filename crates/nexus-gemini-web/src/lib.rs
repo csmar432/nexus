@@ -12,3 +12,4 @@ pub use protocol::{
     MODELS, ROUTE_PREFIXES,
 };
 pub use service::{GeminiWebAccount, GeminiWebService, GeminiWebStatus};
+pub use session::set_outbound_proxy;

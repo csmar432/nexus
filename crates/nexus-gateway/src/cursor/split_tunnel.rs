@@ -17,19 +17,8 @@ use reqwest::header::{HeaderName, HeaderValue as ReqHeaderValue};
 pub const DEFAULT_CURSOR_UPSTREAM: &str = "https://api2.cursor.sh";
 pub const AGENT_GLOBAL_UPSTREAM: &str = "https://agent.global.api5.cursor.sh";
 
-/// 分流用的客户端，进程里只建一次（原因见 `native_relay::relay_client`）。
 fn tunnel_client() -> reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(10))
-                .no_proxy()
-                .http2_prior_knowledge()
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new())
-        })
-        .clone()
+    crate::outbound::h2_prior_client()
 }
 
 /// 透明代理分流转发给官方 Cursor 后端。

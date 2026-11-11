@@ -787,15 +787,8 @@ async fn read_body(target: &Target, resp: UpResp) -> Result<String, UpstreamErro
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn client() -> &'static reqwest::Client {
-    use std::sync::OnceLock;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+fn client() -> reqwest::Client {
+    crate::outbound::http_client()
 }
 
 fn encode(target: &Target, request: &ChatRequest) -> Value {

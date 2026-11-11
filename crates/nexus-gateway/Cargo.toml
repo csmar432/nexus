@@ -40,7 +40,7 @@ tracing.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 # http2：ConnectRPC 流走 HTTP/2（和官方客户端一致）；workspace 默认关了 default-features，
 # 所以要显式点亮。
-reqwest = { workspace = true, features = ["http2", "stream"] }
+reqwest = { workspace = true, features = ["http2", "stream", "socks"] }
 # protobuf 编解码（derive 形式，不依赖 protoc）；prost-types 提供 google.protobuf.Struct / Value。
 prost = "0.14.3"
 prost-types = "0.14.3"
