@@ -950,6 +950,14 @@ const PATHS: Record<string, ReactNode> = {
       <path d="M5 19.6h14" opacity="0.55" />
     </>
   ),
+      network: (
+    <>
+      <rect x="3" y="4" width="6" height="5" rx="1.4" />
+      <rect x="15" y="4" width="6" height="5" rx="1.4" />
+      <rect x="9" y="15" width="6" height="5" rx="1.4" />
+      <path d="M6 9v3h12V9M12 12v3" opacity="0.65" />
+    </>
+  ),
   // 3节点互联拓扑：Mesh 网络。
   mesh: (
     <>

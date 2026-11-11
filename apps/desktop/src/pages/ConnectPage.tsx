@@ -269,25 +269,6 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
 
   return (
     <div className="connect">
-      {/* 极简一级标题栏 */}
-      <div className="page-head">
-        <div className="page-title-line">
-          <h1>接入</h1>
-        </div>
-        <div className="row" style={{ gap: 8 }}>
-          <button
-            type="button"
-            className="btn btn-sm btn-icon btn-soft"
-            onClick={() => void reloadAll()}
-            disabled={relay.loading}
-            title="刷新状态"
-            aria-label="刷新"
-          >
-            <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
-          </button>
-        </div>
-      </div>
-
       {relay.gateway && !running ? (
         <Banner
           tone="warn"
@@ -303,7 +284,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
       ) : null}
       {stateError ? <Banner tone="bad" title="读不出客户端配置" hint={stateError} /> : null}
 
-      {/* 客户端选择条：一项一颗状态点；← → 切换（全局给 role=tablist 装了方向键）。 */}
+      {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
       <div className="cstrip" role="tablist" aria-label="客户端">
         {CLIENT_IDS.map((id) => {
           const meta = CLIENTS[id];
@@ -328,6 +309,17 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           active={pane === "other"}
           onPick={() => choose("other")}
         />
+        <span className="grow" />
+        <button
+          type="button"
+          className="ti-key is-icon tip-end"
+          onClick={() => void reloadAll()}
+          disabled={relay.loading}
+          aria-label="刷新"
+          data-tip="刷新"
+        >
+          <Icon name="refresh" size={14} className={relay.loading ? "is-spinning" : undefined} />
+        </button>
       </div>
 
       {pane === "other" ? (

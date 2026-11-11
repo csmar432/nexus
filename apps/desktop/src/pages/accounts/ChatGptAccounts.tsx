@@ -41,7 +41,6 @@ import { Select } from "../../ui/Select";
 import { toast } from "../../ui/toast";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
-import { ChannelHint } from "./ChannelHint";
 import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { accountsChanged } from "./platformCounts";
@@ -326,13 +325,6 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
       ) : null}
 
       <ErrorNote error={error} onRetry={() => void reload()} />
-      <ChannelHint
-        platform="chatgpt"
-        label="ChatGPT"
-        status={status}
-        accountIds={list.filter((a) => a.enabled && chatgptUsable(a)).map((a) => a.id)}
-        onChanged={reloadStatus}
-      />
 
       {!loaded ? (
         <SkeletonCards height={CARD_HEIGHT} />

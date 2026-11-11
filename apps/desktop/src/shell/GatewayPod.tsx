@@ -305,15 +305,9 @@ export function GatewayInspectorModal({
           <Switch checked={autostart} disabled={Boolean(rotated)} label="随应用启动" onChange={setAutostart} />
         </Opt>
         <Opt
-          icon="route"
+          icon="network"
           title="出站代理"
-          desc={
-            proxyTest
-              ? proxyTest.message
-              : cleanProxy
-                ? "所有通道出站经该本地代理，回环与内网自动直连"
-                : "留空则直连（支持 http:// 与 socks5h://）"
-          }
+          desc={proxyTest ? proxyTest.message : undefined}
           tone={proxyTest ? (proxyTest.ok ? "on" : "bad") : undefined}
         >
           <span className="opt-acts">

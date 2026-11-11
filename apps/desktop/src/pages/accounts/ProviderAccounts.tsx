@@ -18,7 +18,6 @@ import { toast } from "../../ui/toast";
 import { fmtMs } from "../../ui/traffic";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, type ChannelPick } from "./ChannelChips";
-import { ChannelHint } from "./ChannelHint";
 import { placeAndToast } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import { GatewayCard } from "./GatewayCard";
@@ -270,13 +269,6 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
       ) : null}
 
       <ErrorNote error={error} onRetry={() => void load()} />
-      <ChannelHint
-        platform="provider"
-        label="供应商"
-        status={status}
-        accountIds={providers.filter((p) => p.enabled).map((p) => p.id)}
-        onChanged={reloadStatus}
-      />
 
       {!loaded ? (
         <SkeletonCards height={CARD_HEIGHT} count={2} />

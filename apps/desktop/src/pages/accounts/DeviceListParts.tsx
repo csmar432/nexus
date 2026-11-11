@@ -27,7 +27,6 @@ import { toast } from "../../ui/toast";
 import { usageTone } from "../../ui/usage";
 import { AccountsToolbar, type MenuItem, type StatusPillItem } from "./AccountsToolbar";
 import { ChannelChips, type ChannelPick } from "./ChannelChips";
-import { ChannelHint } from "./ChannelHint";
 import { channelsOfAccount, isCurrentIn, placeAndToast } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import type { DeviceDrawerBase } from "./DeviceDrawer";
@@ -585,13 +584,6 @@ export function DeviceList({
       ) : null}
 
       <ErrorNote error={page.error} onRetry={() => void page.reload()} />
-      <ChannelHint
-        platform={page.platform}
-        label={page.title}
-        status={page.status}
-        accountIds={page.all.filter((a) => a.enabled && deviceUsable(a)).map((a) => a.id)}
-        onChanged={page.reloadStatus}
-      />
 
       {!loaded ? (
         <SkeletonCards height={cardHeight} count={2} />
