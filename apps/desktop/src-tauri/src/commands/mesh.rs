@@ -74,6 +74,29 @@ pub async fn mesh_update_peer_channels(
         .await)
 }
 
+/// 出借方修改某台已授权使用方设备（按它的公钥）可调用的通道列表。
+#[tauri::command]
+pub async fn mesh_update_authorized_peer_channels(
+    state: State<'_, AppState>,
+    pubkey: String,
+    channels: Vec<String>,
+) -> Result<bool> {
+    Ok(state
+        .mesh
+        .update_authorized_peer_channels(&pubkey, channels)
+        .await)
+}
+
+/// 使用方经加密隧道同步某台远端出借节点最新开放给我的通道与模型清单。
+#[tauri::command]
+pub async fn mesh_sync_peer(state: State<'_, AppState>, peer_node_id: String) -> Result<MeshPeer> {
+    state
+        .mesh
+        .sync_peer_catalog(&peer_node_id)
+        .await
+        .map_err(nexus_core::AppError::network)
+}
+
 #[tauri::command]
 pub async fn mesh_update_host_channel(
     state: State<'_, AppState>,

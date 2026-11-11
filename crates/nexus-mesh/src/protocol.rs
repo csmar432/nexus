@@ -10,6 +10,8 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// 出借隧道经 HTTP(S) 升级建立时用的路径与协议名（`Upgrade` 头的值）。客户端与 Broker 必须一致。
 pub const TUNNEL_UPGRADE_PATH: &str = "/v2/mesh/tunnel";
 pub const TUNNEL_UPGRADE_PROTOCOL: &str = "nexus-tunnel/2";
+/// 全双工加密 RPC（如 Cursor `AgentService/Run` 双向流）经 HTTP(S) 升级建立时用的协议名。
+pub const RPC_UPGRADE_PROTOCOL: &str = "nexus-rpc/2";
 
 pub type StreamId = u64;
 
@@ -84,6 +86,14 @@ pub enum TunnelFrame {
     /// 端到端加密的数据：请求或回复的密文字节。Broker 只转发，看不懂内容。
     /// `fin` 表示这个方向的数据到此结束。
     Sealed {
+        stream_id: StreamId,
+        #[serde(with = "base64_payload")]
+        data: Bytes,
+        fin: bool,
+    },
+    /// 端到端加密的全双工流式字节（双向流式 RPC，如 Cursor `AgentService/Run`）。
+    /// 与 `Sealed`（等整包请求收齐再执行）不同，每一帧到达立即流式解密推进。
+    SealedStream {
         stream_id: StreamId,
         #[serde(with = "base64_payload")]
         data: Bytes,

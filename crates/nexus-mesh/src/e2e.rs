@@ -41,6 +41,8 @@ pub const PROTOCOL_V: u8 = 2;
 const PROLOGUE_REQUEST: &[u8] = b"nexus-mesh/v2/request";
 const PROLOGUE_RESPONSE: &[u8] = b"nexus-mesh/v2/response";
 const PROLOGUE_POP: &[u8] = b"nexus-mesh/v2/pop";
+const PROLOGUE_BIDI_UP: &[u8] = b"nexus-mesh/v2/bidi-up";
+const PROLOGUE_BIDI_DOWN: &[u8] = b"nexus-mesh/v2/bidi-down";
 
 /// Noise 规范规定的单条消息上限。
 const MAX_NOISE_MSG: usize = 65_535;
@@ -961,6 +963,398 @@ pub fn pop_prove(
     let mut out = [0u8; 512];
     let n = hs.write_message(identity.node_id().as_bytes(), &mut out)?;
     Ok(out[..n].to_vec())
+}
+
+// ───────────────────────── 全双工加密 RPC 字节流（Bidi RPC） ─────────────────────────
+
+/// 全双工 RPC 上行首帧里的加密元数据。Broker 看不到路径与请求头。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BidiRequestHeader {
+    pub v: u8,
+    pub ts: i64,
+    pub rid: String,
+    pub channel: String,
+    pub model: String,
+    pub path: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl BidiRequestHeader {
+    pub fn new(
+        channel: &str,
+        model: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+        now: i64,
+    ) -> Result<Self, E2eError> {
+        Ok(Self {
+            v: PROTOCOL_V,
+            ts: now,
+            rid: to_hex(&random_bytes::<16>()?),
+            channel: channel.to_string(),
+            model: model.to_string(),
+            path: path.to_string(),
+            headers,
+        })
+    }
+}
+
+/// 全双工 RPC 下行首帧里的加密响应头元数据。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BidiResponseHeader {
+    pub v: u8,
+    pub rid: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+}
+
+const BIDI_CHUNK: u8 = 0;
+const BIDI_EOF: u8 = 1;
+const BIDI_ERR: u8 = 2;
+
+fn bidi_down_prologue(binding: &[u8; 32]) -> Vec<u8> {
+    let mut p = PROLOGUE_BIDI_DOWN.to_vec();
+    p.extend_from_slice(binding);
+    p
+}
+
+/// 使用方上行加密流（Consumer → Provider）。
+pub struct BidiUpSealer {
+    tr: TransportState,
+    buf: Vec<u8>,
+    pub binding: [u8; 32],
+}
+
+/// 开始一条全双工上行流，返回加密器与首段握手密文记录。
+pub fn start_bidi_up(
+    consumer: &Identity,
+    provider_pk: &[u8; 32],
+    header: &BidiRequestHeader,
+) -> Result<(BidiUpSealer, Vec<u8>), E2eError> {
+    let hdr = serde_json::to_vec(header).map_err(|e| E2eError::Header(e.to_string()))?;
+    if hdr.len() > MAX_NOISE_MSG - 128 {
+        return Err(E2eError::TooLarge);
+    }
+    let mut hs = Builder::new(noise_params()?)
+        .local_private_key(&consumer.secret)?
+        .remote_public_key(provider_pk)?
+        .prologue(PROLOGUE_BIDI_UP)?
+        .build_initiator()?;
+    let mut buf = vec![0u8; MAX_NOISE_MSG];
+    let n = hs.write_message(&hdr, &mut buf)?;
+    let mut first = Vec::with_capacity(n + 2);
+    push_record(&mut first, &buf[..n]);
+    let binding = handshake_hash(&hs);
+    let tr = hs.into_transport_mode()?;
+    Ok((BidiUpSealer { tr, buf, binding }, first))
+}
+
+impl BidiUpSealer {
+    pub fn seal_chunk(&mut self, data: &[u8]) -> Result<Vec<u8>, E2eError> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        let mut plain = Vec::with_capacity(CHUNK + 1);
+        for slice in data.chunks(CHUNK) {
+            plain.clear();
+            plain.push(BIDI_CHUNK);
+            plain.extend_from_slice(slice);
+            let n = self.tr.write_message(&plain, &mut self.buf)?;
+            push_record(&mut out, &self.buf[..n]);
+        }
+        Ok(out)
+    }
+
+    pub fn seal_eof(&mut self) -> Result<Vec<u8>, E2eError> {
+        let mut out = Vec::with_capacity(32);
+        let n = self.tr.write_message(&[BIDI_EOF], &mut self.buf)?;
+        push_record(&mut out, &self.buf[..n]);
+        Ok(out)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BidiUpItem {
+    Header {
+        sender: [u8; 32],
+        header: BidiRequestHeader,
+        binding: [u8; 32],
+    },
+    Chunk(Vec<u8>),
+    Eof,
+}
+
+/// 出借方接收上行密文流并逐块还原。
+pub struct BidiUpOpener {
+    secret: [u8; 32],
+    now: i64,
+    state: Option<TransportState>,
+    pending: Vec<u8>,
+    ended: bool,
+    buf: Vec<u8>,
+}
+
+impl BidiUpOpener {
+    pub fn new(provider: &Identity, now: i64) -> Self {
+        Self {
+            secret: provider.secret,
+            now,
+            state: None,
+            pending: Vec::new(),
+            ended: false,
+            buf: vec![0u8; MAX_NOISE_MSG],
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<BidiUpItem>, E2eError> {
+        if self.ended && !data.is_empty() {
+            return Err(E2eError::BadRecord);
+        }
+        self.pending.extend_from_slice(data);
+        let mut items = Vec::new();
+        loop {
+            if self.pending.len() < 2 {
+                break;
+            }
+            let len = u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize;
+            if len == 0 {
+                return Err(E2eError::BadRecord);
+            }
+            if self.pending.len() < 2 + len {
+                break;
+            }
+            let rec = self.pending[2..2 + len].to_vec();
+            self.pending.drain(..2 + len);
+            if self.ended {
+                return Err(E2eError::BadRecord);
+            }
+            if let Some(tr) = self.state.as_mut() {
+                let n = tr.read_message(&rec, &mut self.buf)?;
+                if n == 0 {
+                    return Err(E2eError::BadRecord);
+                }
+                match self.buf[0] {
+                    BIDI_CHUNK => items.push(BidiUpItem::Chunk(self.buf[1..n].to_vec())),
+                    BIDI_EOF => {
+                        self.ended = true;
+                        items.push(BidiUpItem::Eof);
+                    }
+                    _ => return Err(E2eError::BadRecord),
+                }
+            } else {
+                let mut hs = Builder::new(noise_params()?)
+                    .local_private_key(&self.secret)?
+                    .prologue(PROLOGUE_BIDI_UP)?
+                    .build_responder()?;
+                let n = hs.read_message(&rec, &mut self.buf)?;
+                let header: BidiRequestHeader = serde_json::from_slice(&self.buf[..n])
+                    .map_err(|e| E2eError::Header(e.to_string()))?;
+                if header.v != PROTOCOL_V {
+                    return Err(E2eError::Version);
+                }
+                if (self.now - header.ts).abs() > MAX_SKEW_SECS {
+                    return Err(E2eError::ClockSkew);
+                }
+                let sender: [u8; 32] = hs
+                    .get_remote_static()
+                    .ok_or(E2eError::WrongPeer)?
+                    .try_into()
+                    .map_err(|_| E2eError::BadKey)?;
+                let binding = handshake_hash(&hs);
+                self.state = Some(hs.into_transport_mode()?);
+                items.push(BidiUpItem::Header {
+                    sender,
+                    header,
+                    binding,
+                });
+            }
+        }
+        Ok(items)
+    }
+}
+
+impl Drop for BidiUpOpener {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
+/// 出借方下行加密流（Provider → Consumer）。
+pub struct BidiDownSealer {
+    tr: TransportState,
+    buf: Vec<u8>,
+}
+
+pub fn start_bidi_down(
+    provider: &Identity,
+    consumer_pk: &[u8; 32],
+    binding: &[u8; 32],
+    header: &BidiResponseHeader,
+) -> Result<(BidiDownSealer, Vec<u8>), E2eError> {
+    let hdr = serde_json::to_vec(header).map_err(|e| E2eError::Header(e.to_string()))?;
+    if hdr.len() > MAX_NOISE_MSG - 128 {
+        return Err(E2eError::TooLarge);
+    }
+    let prologue = bidi_down_prologue(binding);
+    let mut hs = Builder::new(noise_params()?)
+        .local_private_key(&provider.secret)?
+        .remote_public_key(consumer_pk)?
+        .prologue(&prologue)?
+        .build_initiator()?;
+    let mut buf = vec![0u8; MAX_NOISE_MSG];
+    let n = hs.write_message(&hdr, &mut buf)?;
+    let mut first = Vec::with_capacity(n + 2);
+    push_record(&mut first, &buf[..n]);
+    let tr = hs.into_transport_mode()?;
+    Ok((BidiDownSealer { tr, buf }, first))
+}
+
+impl BidiDownSealer {
+    pub fn seal_chunk(&mut self, data: &[u8]) -> Result<Vec<u8>, E2eError> {
+        let mut out = Vec::with_capacity(data.len() + 32);
+        let mut plain = Vec::with_capacity(CHUNK + 1);
+        for slice in data.chunks(CHUNK) {
+            plain.clear();
+            plain.push(BIDI_CHUNK);
+            plain.extend_from_slice(slice);
+            let n = self.tr.write_message(&plain, &mut self.buf)?;
+            push_record(&mut out, &self.buf[..n]);
+        }
+        Ok(out)
+    }
+
+    pub fn seal_eof(&mut self) -> Result<Vec<u8>, E2eError> {
+        let mut out = Vec::with_capacity(32);
+        let n = self.tr.write_message(&[BIDI_EOF], &mut self.buf)?;
+        push_record(&mut out, &self.buf[..n]);
+        Ok(out)
+    }
+
+    pub fn seal_error(&mut self, code: &str, message: &str) -> Result<Vec<u8>, E2eError> {
+        let err_json = serde_json::json!({ "code": code, "message": message }).to_string();
+        let bytes = err_json.as_bytes();
+        let mut plain = Vec::with_capacity(bytes.len() + 1);
+        plain.push(BIDI_ERR);
+        plain.extend_from_slice(&bytes[..bytes.len().min(CHUNK)]);
+        let mut out = Vec::with_capacity(plain.len() + 32);
+        let n = self.tr.write_message(&plain, &mut self.buf)?;
+        push_record(&mut out, &self.buf[..n]);
+        Ok(out)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BidiDownItem {
+    Header(BidiResponseHeader),
+    Chunk(Vec<u8>),
+    Error { code: String, message: String },
+    Eof,
+}
+
+pub struct BidiDownOpener {
+    secret: [u8; 32],
+    provider_pk: [u8; 32],
+    binding: [u8; 32],
+    state: Option<TransportState>,
+    pending: Vec<u8>,
+    ended: bool,
+    buf: Vec<u8>,
+}
+
+impl BidiDownOpener {
+    pub fn new(consumer: &Identity, provider_pk: [u8; 32], binding: [u8; 32]) -> Self {
+        Self {
+            secret: consumer.secret,
+            provider_pk,
+            binding,
+            state: None,
+            pending: Vec::new(),
+            ended: false,
+            buf: vec![0u8; MAX_NOISE_MSG],
+        }
+    }
+
+    pub fn is_ended(&self) -> bool {
+        self.ended
+    }
+
+    pub fn push(&mut self, data: &[u8]) -> Result<Vec<BidiDownItem>, E2eError> {
+        if self.ended && !data.is_empty() {
+            return Err(E2eError::BadRecord);
+        }
+        self.pending.extend_from_slice(data);
+        let mut items = Vec::new();
+        loop {
+            if self.pending.len() < 2 {
+                break;
+            }
+            let len = u16::from_be_bytes([self.pending[0], self.pending[1]]) as usize;
+            if len == 0 {
+                return Err(E2eError::BadRecord);
+            }
+            if self.pending.len() < 2 + len {
+                break;
+            }
+            let rec = self.pending[2..2 + len].to_vec();
+            self.pending.drain(..2 + len);
+            if self.ended {
+                return Err(E2eError::BadRecord);
+            }
+            if let Some(tr) = self.state.as_mut() {
+                let n = tr.read_message(&rec, &mut self.buf)?;
+                if n == 0 {
+                    return Err(E2eError::BadRecord);
+                }
+                match self.buf[0] {
+                    BIDI_CHUNK => items.push(BidiDownItem::Chunk(self.buf[1..n].to_vec())),
+                    BIDI_ERR => {
+                        self.ended = true;
+                        #[derive(Deserialize)]
+                        struct ErrWire {
+                            code: String,
+                            message: String,
+                        }
+                        let e: ErrWire =
+                            serde_json::from_slice(&self.buf[1..n]).unwrap_or(ErrWire {
+                                code: "ERROR".into(),
+                                message: "远端返回了错误".into(),
+                            });
+                        items.push(BidiDownItem::Error {
+                            code: e.code,
+                            message: e.message,
+                        });
+                    }
+                    BIDI_EOF => {
+                        self.ended = true;
+                        items.push(BidiDownItem::Eof);
+                    }
+                    _ => return Err(E2eError::BadRecord),
+                }
+            } else {
+                let prologue = bidi_down_prologue(&self.binding);
+                let mut hs = Builder::new(noise_params()?)
+                    .local_private_key(&self.secret)?
+                    .prologue(&prologue)?
+                    .build_responder()?;
+                let n = hs.read_message(&rec, &mut self.buf)?;
+                let header: BidiResponseHeader = serde_json::from_slice(&self.buf[..n])
+                    .map_err(|e| E2eError::Header(e.to_string()))?;
+                if header.v != PROTOCOL_V {
+                    return Err(E2eError::Version);
+                }
+                if hs.get_remote_static() != Some(&self.provider_pk[..]) {
+                    return Err(E2eError::WrongPeer);
+                }
+                self.state = Some(hs.into_transport_mode()?);
+                items.push(BidiDownItem::Header(header));
+            }
+        }
+        Ok(items)
+    }
+}
+
+impl Drop for BidiDownOpener {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
 }
 
 #[cfg(test)]

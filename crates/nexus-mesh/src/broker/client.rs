@@ -3,7 +3,9 @@
 //! 这里不接触任何明文：请求在调用方手里就已经加密好，回复也是密文，解密在 [`pump_sealed_response`]。
 
 use crate::e2e::{ResponseItem, ResponseOpener};
-use crate::protocol::{TunnelFrame, TUNNEL_UPGRADE_PATH, TUNNEL_UPGRADE_PROTOCOL};
+use crate::protocol::{
+    TunnelFrame, RPC_UPGRADE_PROTOCOL, TUNNEL_UPGRADE_PATH, TUNNEL_UPGRADE_PROTOCOL,
+};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use serde::Deserialize;
@@ -350,6 +352,39 @@ impl MeshConsumerClient {
                 msg.unwrap_or_else(|| "没有给出原因".to_string())
             ),
         })
+    }
+
+    /// 建立一条到指定出借节点的全双工密文中继连接（`Upgrade: nexus-rpc/2`）。
+    pub async fn open_bidi_rpc(&self, node_id: &str) -> Result<reqwest::Upgraded, String> {
+        use reqwest::header::{CONNECTION, UPGRADE};
+        let url = self.url(&format!("/v2/mesh/rpc/{node_id}"))?;
+        let http = tunnel_http_client()?;
+        let resp = http
+            .get(&url)
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, RPC_UPGRADE_PROTOCOL)
+            .timeout(UPGRADE_TIMEOUT)
+            .send()
+            .await
+            .map_err(|e| format!("连不上协调服务器：{}", error_chain(&e)))?;
+
+        if resp.status() != reqwest::StatusCode::SWITCHING_PROTOCOLS {
+            let (status, msg, _) = Self::reason(resp).await;
+            return Err(match status {
+                404 | 405 => {
+                    "协调服务器版本过旧，还不支持全双工 RPC 中继（请升级 Broker）".to_string()
+                }
+                429 => "出借方正忙或连接太频繁，请稍后再试".to_string(),
+                503 => "出借节点当前离线，无法中继请求".to_string(),
+                _ => format!(
+                    "协调服务器拒绝了全双工中继升级（HTTP {status}）：{}",
+                    msg.unwrap_or_else(|| "未知错误".to_string())
+                ),
+            });
+        }
+        resp.upgrade()
+            .await
+            .map_err(|e| format!("全双工中继协议升级失败：{}", error_chain(&e)))
     }
 }
 

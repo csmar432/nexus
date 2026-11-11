@@ -21,6 +21,9 @@ pub struct PairConfirmRequest {
     pub confirm_mac: String,
 }
 
+/// `(开放给该设备的通道 id 列表, 开放的模型裸名列表)`。
+pub type PeerCatalogResult = Result<(Vec<String>, Vec<String>), (String, String)>;
+
 /// 隧道层需要向出借方本机查询 / 通知的事情。由 `MeshService` 实现。
 pub trait ProviderHost: Send + Sync + 'static {
     /// 本机身份。
@@ -40,6 +43,16 @@ pub trait ProviderHost: Send + Sync + 'static {
         &self,
         req: PairConfirmRequest,
     ) -> BoxFuture<'static, Result<String, String>>;
+
+    /// 已认证的使用方同步它当前被授权的通道与模型清单（E2EE 返回 JSON，Broker 看不到）。
+    fn peer_catalog(&self, _sender_pubkey: String) -> BoxFuture<'static, PeerCatalogResult> {
+        Box::pin(async {
+            Err((
+                "UNSUPPORTED".to_string(),
+                "出借方暂不支持目录同步".to_string(),
+            ))
+        })
+    }
 }
 
 fn now_secs() -> i64 {
@@ -189,7 +202,51 @@ pub(crate) async fn serve(
         }
     };
 
-    // 3. 授权：这把公钥是不是我亲手授权过的设备，能不能用这个通道和模型。
+    // 3. 内置目录同步信道（`_mesh_catalog`）：只认使用方已授权公钥，回传它当前被授权的通道与模型 JSON。
+    if channel == "_mesh_catalog" {
+        match ctx.host.peer_catalog(sender_hex).await {
+            Ok((channels, models)) => {
+                let fresh = ctx
+                    .replay
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .check_and_insert(&opened.binding, now);
+                if !fresh {
+                    emitter
+                        .refuse("REPLAY", "这个请求已经处理过了".to_string())
+                        .await;
+                    return;
+                }
+                let catalog_json = serde_json::json!({
+                    "channels": channels,
+                    "models": models,
+                })
+                .to_string();
+                let delta = TunnelFrame::Delta {
+                    stream_id,
+                    text: catalog_json,
+                    is_thinking: false,
+                };
+                if emitter.event(&delta).await.is_ok() {
+                    let finish = TunnelFrame::Finish {
+                        stream_id,
+                        total_tokens: None,
+                        finish_reason: Some("stop".to_string()),
+                        tool_calls: None,
+                        thinking_signature: None,
+                    };
+                    let _ = emitter.event(&finish).await;
+                    let _ = emitter.finish().await;
+                }
+            }
+            Err((code, message)) => {
+                emitter.refuse(&code, message).await;
+            }
+        }
+        return;
+    }
+
+    // 4. 授权：这把公钥是不是我亲手授权过的设备，能不能用这个通道和模型。
     if let Err((code, message)) = ctx
         .host
         .authorize(sender_hex.clone(), channel.clone(), model.clone())

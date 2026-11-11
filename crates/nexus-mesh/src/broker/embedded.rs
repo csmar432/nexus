@@ -25,8 +25,8 @@ const SEALED_FRAME_BYTES: usize = 192 * 1024;
 pub const MAX_INFLIGHT_PER_NODE: usize = 16;
 /// 配对码登记的有效期。
 pub const PAIRING_TTL_SECS: i64 = 600;
-/// 每个出借节点同时保留几个有效配对码。
-const MAX_PAIRINGS_PER_NODE: usize = 5;
+/// 每个出借节点同时保留几个有效配对码（与客户端 `MAX_PENDING_PAIRINGS` 对齐）。
+const MAX_PAIRINGS_PER_NODE: usize = 10;
 /// 等出借方确认配对的最长时间。
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 /// 使用方读得太慢、缓冲区一直满，超过这么久就放弃这一路，免得拖住整条隧道。
@@ -108,6 +108,54 @@ pub struct EmbeddedBroker {
 impl Default for EmbeddedBroker {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// 一路正在进行的全双工密文中继（使用方一侧的双向句柄）。
+pub struct BidiRelayHandle {
+    pub stream_id: StreamId,
+    outbound: mpsc::Sender<TunnelFrame>,
+    rx: mpsc::Receiver<SealedOut>,
+    guard: StreamGuard,
+}
+
+impl BidiRelayHandle {
+    pub(crate) fn outbound_cloner(&self) -> mpsc::Sender<TunnelFrame> {
+        self.outbound.clone()
+    }
+
+    pub async fn send_chunk(&self, data: Bytes, fin: bool) -> Result<(), RelayError> {
+        let mut offset = 0;
+        if data.is_empty() {
+            return self
+                .outbound
+                .send(TunnelFrame::SealedStream {
+                    stream_id: self.stream_id,
+                    data: Bytes::new(),
+                    fin,
+                })
+                .await
+                .map_err(|_| RelayError::Offline);
+        }
+        while offset < data.len() {
+            let end = (offset + SEALED_FRAME_BYTES).min(data.len());
+            let is_last = fin && end == data.len();
+            self.outbound
+                .send(TunnelFrame::SealedStream {
+                    stream_id: self.stream_id,
+                    data: data.slice(offset..end),
+                    fin: is_last,
+                })
+                .await
+                .map_err(|_| RelayError::Offline)?;
+            offset = end;
+        }
+        Ok(())
+    }
+
+    pub async fn recv(&mut self) -> Option<SealedOut> {
+        let _ = &self.guard;
+        self.rx.recv().await
     }
 }
 
@@ -292,6 +340,38 @@ impl EmbeddedBroker {
         })
     }
 
+    /// 打开一条到出借方的全双工密文中继流（用于双向流式 RPC，如 Cursor `AgentService/Run`）。
+    pub async fn open_bidi_sealed(&self, node_id: &NodeId) -> Result<BidiRelayHandle, RelayError> {
+        let (outbound_tx, sealed_txs, inflight) = {
+            let providers = self.providers.read().await;
+            let s = providers.get(node_id).ok_or(RelayError::Offline)?;
+            (
+                s.outbound_tx.clone(),
+                Arc::clone(&s.sealed_txs),
+                Arc::clone(&s.inflight),
+            )
+        };
+        if inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT_PER_NODE {
+            inflight.fetch_sub(1, Ordering::SeqCst);
+            return Err(RelayError::Busy);
+        }
+        let stream_id = self.next_stream_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = mpsc::channel(128);
+        sealed_txs.write().await.insert(stream_id, tx);
+        let guard = StreamGuard {
+            stream_id,
+            inflight,
+            txs: sealed_txs,
+            outbound: outbound_tx.clone(),
+        };
+        Ok(BidiRelayHandle {
+            stream_id,
+            outbound: outbound_tx,
+            rx,
+            guard,
+        })
+    }
+
     /// 登记出借方的配对码。校验过了才收：公钥必须就是这条隧道握手时证明过的那把。
     async fn register_pairing(
         &self,
@@ -457,6 +537,11 @@ impl EmbeddedBroker {
                             }
                         }
                         TunnelFrame::Sealed {
+                            stream_id,
+                            data,
+                            fin,
+                        }
+                        | TunnelFrame::SealedStream {
                             stream_id,
                             data,
                             fin,

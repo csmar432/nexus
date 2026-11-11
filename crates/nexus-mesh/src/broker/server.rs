@@ -17,7 +17,8 @@ use super::embedded::{EmbeddedBroker, PairError, RelayError, SealedOut};
 use super::tls::{self, CertFiles};
 use crate::e2e::{self, PopChallenge};
 use crate::protocol::{
-    read_frame, write_frame, TunnelFrame, TUNNEL_UPGRADE_PATH, TUNNEL_UPGRADE_PROTOCOL,
+    read_frame, write_frame, TunnelFrame, RPC_UPGRADE_PROTOCOL, TUNNEL_UPGRADE_PATH,
+    TUNNEL_UPGRADE_PROTOCOL,
 };
 use crate::types::NodeId;
 use axum::body::Body;
@@ -212,6 +213,7 @@ fn router(state: Arc<AppState>) -> Router {
             "/v2/mesh/relay/{node_id}",
             post(relay_handler).layer(DefaultBodyLimit::max(MAX_RELAY_BODY)),
         )
+        .route("/v2/mesh/rpc/{node_id}", get(rpc_upgrade_handler))
         .route(TUNNEL_UPGRADE_PATH, get(tunnel_upgrade_handler))
         // 旧版（明文）接口：给旧客户端一个看得懂的说明，而不是 404。
         .route("/v1/mesh/pair/register", post(upgrade_pair))
@@ -432,6 +434,217 @@ async fn relay_handler(
         .header("x-accel-buffering", "no")
         .body(Body::from_stream(ReceiverStream::new(out_rx)))
         .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "构建响应流失败"))
+}
+
+// ───────────────────────── 全双工密文 RPC 中继 ─────────────────────────
+
+const RPC_FRAME_CHUNK: u8 = 0x01;
+const RPC_FRAME_EOF: u8 = 0x02;
+const RPC_FRAME_ERR: u8 = 0x03;
+
+/// 全双工密文流升级入口：`GET /v2/mesh/rpc/{node_id}`，带 `Connection: Upgrade` 与
+/// `Upgrade: nexus-rpc/2`。101 升级后的字节流帧格式：`[kind: u8][len: u32 BE][payload]`：
+/// - `0x01`：一段 Noise 密文记录（Broker 完全看不懂明文）；
+/// - `0x02`：本方向密文流结束；
+/// - `0x03`：传输层错误 JSON（仅用于对端掉线/解不开首包等握手外错误）。
+async fn rpc_upgrade_handler(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(node_id): Path<String>,
+    mut req: Request,
+) -> Response {
+    let ip = client_ip(&state, peer, req.headers());
+    if !state.rate.allow(&ip, now_secs(), RATE_PER_MIN) {
+        return err_json(StatusCode::TOO_MANY_REQUESTS, "请求太频繁");
+    }
+    if !valid_node_id(&node_id) {
+        return err_json(StatusCode::BAD_REQUEST, "node_id 格式不对");
+    }
+    let wants_rpc = header_has_token(req.headers(), header::CONNECTION, "upgrade")
+        && header_has_token(req.headers(), header::UPGRADE, RPC_UPGRADE_PROTOCOL);
+    if !wants_rpc {
+        return (
+            StatusCode::UPGRADE_REQUIRED,
+            [
+                (header::UPGRADE, RPC_UPGRADE_PROTOCOL),
+                (header::CONNECTION, "Upgrade"),
+            ],
+            Json(json!({
+                "success": false,
+                "error": format!("这个地址只接受 {RPC_UPGRADE_PROTOCOL} 协议的升级请求")
+            })),
+        )
+            .into_response();
+    }
+
+    let handle = match state.broker.open_bidi_sealed(&NodeId(node_id)).await {
+        Ok(h) => h,
+        Err(RelayError::Offline) => {
+            return err_json(StatusCode::SERVICE_UNAVAILABLE, "出借节点当前离线")
+        }
+        Err(RelayError::Busy) => return err_json(StatusCode::TOO_MANY_REQUESTS, "出借方正忙"),
+    };
+
+    let on_upgrade = hyper::upgrade::on(&mut req);
+    tokio::spawn(async move {
+        let Ok(upgraded) = on_upgrade.await else {
+            return;
+        };
+        pump_rpc_upgraded(TokioIo::new(upgraded), handle).await;
+    });
+
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::CONNECTION, "Upgrade")
+        .header(header::UPGRADE, RPC_UPGRADE_PROTOCOL)
+        .body(Body::empty())
+        .unwrap_or_else(|_| err_json(StatusCode::INTERNAL_SERVER_ERROR, "构建升级响应失败"))
+}
+
+async fn write_rpc_wire<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    kind: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut head = [0u8; 5];
+    head[0] = kind;
+    head[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    w.write_all(&head).await?;
+    if !payload.is_empty() {
+        w.write_all(payload).await?;
+    }
+    w.flush().await
+}
+
+async fn pump_rpc_upgraded<S>(stream: S, mut handle: super::embedded::BidiRelayHandle)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncReadExt;
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let handle_up_tx = handle.outbound_cloner();
+    let stream_id = handle.stream_id;
+
+    let up_task = async move {
+        let mut head = [0u8; 5];
+        loop {
+            match tokio::time::timeout(IDLE_TIMEOUT, reader.read_exact(&mut head)).await {
+                Ok(Ok(_)) => {}
+                _ => {
+                    let _ = handle_up_tx
+                        .send(TunnelFrame::Close {
+                            stream_id,
+                            reason: Some("consumer_closed".into()),
+                        })
+                        .await;
+                    break;
+                }
+            }
+            let kind = head[0];
+            let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
+            if len > MAX_RELAY_BODY {
+                break;
+            }
+            let mut payload = vec![0u8; len];
+            if len > 0 && reader.read_exact(&mut payload).await.is_err() {
+                break;
+            }
+            match kind {
+                RPC_FRAME_CHUNK => {
+                    if send_sealed_stream_slices(
+                        &handle_up_tx,
+                        stream_id,
+                        Bytes::from(payload),
+                        false,
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+                RPC_FRAME_EOF => {
+                    let _ = send_sealed_stream_slices(&handle_up_tx, stream_id, Bytes::new(), true)
+                        .await;
+                    break;
+                }
+                _ => break,
+            }
+        }
+    };
+
+    let down_task = async move {
+        while let Some(out) = handle.recv().await {
+            match out {
+                SealedOut::Data(d) => {
+                    if write_rpc_wire(&mut writer, RPC_FRAME_CHUNK, &d)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                SealedOut::End => {
+                    let _ = write_rpc_wire(&mut writer, RPC_FRAME_EOF, &[]).await;
+                    break;
+                }
+                SealedOut::Error { code, message } => {
+                    let err_bytes = json!({ "code": code, "message": message }).to_string();
+                    let _ = write_rpc_wire(&mut writer, RPC_FRAME_ERR, err_bytes.as_bytes()).await;
+                    break;
+                }
+            }
+        }
+    };
+
+    // 注意：双向流里上行先发完 EOF 是常态（客户端发完请求体等回复），只有下行结束才关闭整条连接！
+    tokio::pin!(up_task);
+    tokio::pin!(down_task);
+    let mut up_done = false;
+    loop {
+        tokio::select! {
+            _ = &mut up_task, if !up_done => {
+                up_done = true;
+            }
+            _ = &mut down_task => {
+                break;
+            }
+        }
+    }
+}
+
+async fn send_sealed_stream_slices(
+    tx: &mpsc::Sender<TunnelFrame>,
+    stream_id: u64,
+    data: Bytes,
+    fin: bool,
+) -> Result<(), ()> {
+    const SLICE: usize = 192 * 1024;
+    if data.is_empty() {
+        return tx
+            .send(TunnelFrame::SealedStream {
+                stream_id,
+                data: Bytes::new(),
+                fin,
+            })
+            .await
+            .map_err(|_| ());
+    }
+    let mut off = 0;
+    while off < data.len() {
+        let end = (off + SLICE).min(data.len());
+        let is_last = fin && end == data.len();
+        tx.send(TunnelFrame::SealedStream {
+            stream_id,
+            data: data.slice(off..end),
+            fin: is_last,
+        })
+        .await
+        .map_err(|_| ())?;
+        off = end;
+    }
+    Ok(())
 }
 
 // ───────────────────────── 出借隧道 ─────────────────────────

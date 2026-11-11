@@ -217,7 +217,9 @@ fn authorize_peer(
     check_channel_and_model(cfg, channel, model).map_err(|m| ("FORBIDDEN".to_string(), m))
 }
 
-/// 出借方当前等待使用方确认的那个配对码。用一次就作废。
+/// 出借方当前等待使用方确认的配对码。每个码用一次就作废，支持同时保留多个待确认码（方便连续生成发给多个人）。
+const MAX_PENDING_PAIRINGS: usize = 10;
+
 struct PendingPairing {
     info: PairingCodeInfo,
     lookup_id: String,
@@ -230,7 +232,7 @@ struct PendingPairing {
 struct HostCore {
     config: Arc<RwLock<MeshConfig>>,
     identity: Arc<Identity>,
-    pairing: Arc<Mutex<Option<PendingPairing>>>,
+    pairing: Arc<Mutex<Vec<PendingPairing>>>,
     on_save: Option<MeshSaveHook>,
 }
 
@@ -277,15 +279,17 @@ impl ProviderHost for HostCore {
         Box::pin(async move {
             let now = now_secs();
             let (channels, ack) = {
-                let mut slot = pairing.lock().await;
-                let Some(p) = slot.as_ref() else {
+                let mut list = pairing.lock().await;
+                if list.is_empty() {
                     return Err("这个配对码已经失效（用过了或已过期）".to_string());
-                };
-                if p.lookup_id != req.lookup_id {
-                    return Err("配对码不匹配".to_string());
                 }
-                if p.info.expires_at <= now {
-                    *slot = None;
+                let Some(idx) = list.iter().position(|p| p.lookup_id == req.lookup_id) else {
+                    list.retain(|p| p.info.expires_at > now);
+                    return Err("配对码不匹配或已经失效".to_string());
+                };
+                if list[idx].info.expires_at <= now {
+                    list.remove(idx);
+                    list.retain(|p| p.info.expires_at > now);
                     return Err("配对码已过期".to_string());
                 }
                 let consumer_pk = req.consumer_pubkey.to_ascii_lowercase();
@@ -294,7 +298,7 @@ impl ProviderHost for HostCore {
                 }
                 // 只有知道配对码的人才算得出这个 MAC；它同时把使用方的公钥钉在这次配对上。
                 if !e2e::verify_confirm_mac(
-                    &p.keys,
+                    &list[idx].keys,
                     &req.lookup_id,
                     &identity.public_hex(),
                     &consumer_pk,
@@ -303,37 +307,92 @@ impl ProviderHost for HostCore {
                 ) {
                     return Err("配对码签名不对".to_string());
                 }
-                let out = (
-                    p.channels.clone(),
+                let p = list.remove(idx); // 用一次就作废，不影响其它并发待确认码
+                list.retain(|item| item.info.expires_at > now);
+                (
+                    p.channels,
                     e2e::ack_mac(&p.keys, &req.lookup_id, &consumer_pk),
-                );
-                *slot = None; // 用一次就作废
-                out
+                )
             };
 
             // 注意：上面的 pairing 锁已经放开，再去拿配置的写锁（避免与 get_status 互相等）。
             let mut cfg = config.write().await;
             let pubkey = req.consumer_pubkey.to_ascii_lowercase();
-            let peer = AuthorizedPeer {
-                pubkey: pubkey.clone(),
-                device_name: clean_name(&req.consumer_name),
-                channels,
-                paired_at: now,
-                last_seen_at: 0,
-            };
+            let clean_device = clean_name(&req.consumer_name);
             if let Some(existing) = cfg
                 .authorized_peers
                 .iter_mut()
                 .find(|p| p.pubkey.eq_ignore_ascii_case(&pubkey))
             {
-                *existing = peer;
+                // 同一台设备再次输入配对码（例如出借方新开了第二条通道发码给老朋友）：合并新旧通道权限。
+                existing.device_name = clean_device;
+                existing.paired_at = now;
+                for ch in channels {
+                    if !existing
+                        .channels
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&ch))
+                    {
+                        existing.channels.push(ch);
+                    }
+                }
             } else {
-                cfg.authorized_peers.push(peer);
+                cfg.authorized_peers.push(AuthorizedPeer {
+                    pubkey,
+                    device_name: clean_device,
+                    channels,
+                    paired_at: now,
+                    last_seen_at: 0,
+                });
             }
             if let Some(save) = &on_save {
                 save(&cfg);
             }
             Ok(ack)
+        })
+    }
+
+    fn peer_catalog(
+        &self,
+        sender_pubkey: String,
+    ) -> BoxFuture<'static, tunnel::sealed::PeerCatalogResult> {
+        let config = Arc::clone(&self.config);
+        Box::pin(async move {
+            let cfg = config.read().await;
+            if cfg.role != MeshRole::Provider {
+                return Err((
+                    "FORBIDDEN".to_string(),
+                    "出借方当前未开启通道共享".to_string(),
+                ));
+            }
+            let Some(peer) = cfg
+                .authorized_peers
+                .iter()
+                .find(|p| p.pubkey.eq_ignore_ascii_case(&sender_pubkey))
+            else {
+                return Err((
+                    "UNAUTHORIZED".to_string(),
+                    "出借方没有授权这台设备（可能已被撤销），请重新配对".to_string(),
+                ));
+            };
+            let mut channels = Vec::new();
+            let mut models = Vec::new();
+            for host in cfg.host_channels.iter().filter(|h| h.enabled) {
+                if peer
+                    .channels
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case(&host.channel_id))
+                {
+                    channels.push(host.channel_id.clone());
+                    for m in &host.allowed_models {
+                        let clean = bare_model(&host.channel_id, m);
+                        if !clean.is_empty() && !models.contains(&clean) {
+                            models.push(clean);
+                        }
+                    }
+                }
+            }
+            Ok((channels, models))
         })
     }
 }
@@ -347,7 +406,7 @@ pub struct MeshService {
     forwarder: Arc<L4Forwarder>,
     tunnel_client: Arc<tunnel::TunnelClient>,
     consumer_client: Arc<RwLock<MeshConsumerClient>>,
-    pairing: Arc<Mutex<Option<PendingPairing>>>,
+    pairing: Arc<Mutex<Vec<PendingPairing>>>,
     on_save: Option<MeshSaveHook>,
     tunnel_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     stop_signal: Arc<AtomicBool>,
@@ -423,7 +482,7 @@ impl MeshService {
         let stop_signal = Arc::new(AtomicBool::new(!is_provider));
         let tunnel_handle = Arc::new(RwLock::new(None));
         let config = Arc::new(RwLock::new(config));
-        let pairing = Arc::new(Mutex::new(None));
+        let pairing = Arc::new(Mutex::new(Vec::new()));
 
         let host: Arc<dyn ProviderHost> = Arc::new(HostCore {
             config: Arc::clone(&config),
@@ -472,14 +531,15 @@ impl MeshService {
     /// 获取实时运行状态。
     pub async fn get_status(&self) -> MeshStatus {
         // 先读配对码、再读配置，不要同时持有两把锁（见 `confirm_pairing`）。
+        let now = now_secs();
         let (pairing_code_str, pairing_expires_in) = {
             let guard = self.pairing.lock().await;
-            match guard.as_ref() {
-                Some(p) if p.info.expires_at > now_secs() => (
+            match guard.iter().rev().find(|p| p.info.expires_at > now) {
+                Some(p) => (
                     Some(p.info.code.clone()),
-                    Some((p.info.expires_at - now_secs()) as u64),
+                    Some((p.info.expires_at - now) as u64),
                 ),
-                _ => (None, None),
+                None => (None, None),
             }
         };
         let cfg = self.config.read().await;
@@ -599,12 +659,20 @@ impl MeshService {
             created_at: now,
             expires_at,
         };
-        *self.pairing.lock().await = Some(PendingPairing {
-            info: info.clone(),
-            lookup_id: keys.lookup_id.clone(),
-            keys,
-            channels,
-        });
+        {
+            let mut list = self.pairing.lock().await;
+            list.retain(|p| p.info.expires_at > now);
+            if list.len() >= MAX_PENDING_PAIRINGS {
+                let drain_count = list.len() + 1 - MAX_PENDING_PAIRINGS;
+                list.drain(..drain_count);
+            }
+            list.push(PendingPairing {
+                info: info.clone(),
+                lookup_id: keys.lookup_id.clone(),
+                keys,
+                channels,
+            });
+        }
         Ok(info)
     }
 
@@ -676,8 +744,11 @@ impl MeshService {
                 );
             }
         } else {
-            // 自配（同机自测）：码就此作废，别再让别人用。
-            *self.pairing.lock().await = None;
+            // 自配（同机自测）：只消耗当前这一个码，别把发给别人的待确认码清掉。
+            self.pairing
+                .lock()
+                .await
+                .retain(|p| p.lookup_id != keys.lookup_id);
         }
 
         let mut cfg = self.config.write().await;
@@ -755,6 +826,74 @@ impl MeshService {
         }
     }
 
+    /// 出借方更新某台已授权设备（按公钥）允许调用的通道集合。立即对下一发请求生效。
+    pub async fn update_authorized_peer_channels(
+        &self,
+        pubkey: &str,
+        channels: Vec<String>,
+    ) -> bool {
+        let mut cfg = self.config.write().await;
+        let Some(peer) = cfg
+            .authorized_peers
+            .iter_mut()
+            .find(|p| p.pubkey.eq_ignore_ascii_case(pubkey.trim()))
+        else {
+            return false;
+        };
+        let mut cleaned: Vec<String> = Vec::with_capacity(channels.len());
+        for ch in channels {
+            let trimmed = ch.trim().to_ascii_lowercase();
+            if !trimmed.is_empty() && !cleaned.iter().any(|c| c == &trimmed) {
+                cleaned.push(trimmed);
+            }
+        }
+        peer.channels = cleaned;
+        self.notify_save(&cfg);
+        true
+    }
+
+    /// 计算某台已授权使用方此刻可见的共享通道与模型目录（出借方在响应 `_mesh_catalog` 同步时用）。
+    pub async fn catalog_for_authorized_peer(
+        &self,
+        sender_pubkey: &str,
+    ) -> Result<(Vec<String>, Vec<String>), (String, String)> {
+        let cfg = self.config.read().await;
+        if cfg.role != MeshRole::Provider {
+            return Err((
+                "FORBIDDEN".to_string(),
+                "出借方当前未开启通道共享".to_string(),
+            ));
+        }
+        let Some(peer) = cfg
+            .authorized_peers
+            .iter()
+            .find(|p| p.pubkey.eq_ignore_ascii_case(sender_pubkey))
+        else {
+            return Err((
+                "UNAUTHORIZED".to_string(),
+                "出借方没有授权这台设备（可能已被撤销），请重新配对".to_string(),
+            ));
+        };
+        let mut channels = Vec::new();
+        let mut models = Vec::new();
+        for host in cfg.host_channels.iter().filter(|h| h.enabled) {
+            if peer
+                .channels
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&host.channel_id))
+            {
+                channels.push(host.channel_id.clone());
+                for m in &host.allowed_models {
+                    let clean = bare_model(&host.channel_id, m);
+                    if !clean.is_empty() && !models.contains(&clean) {
+                        models.push(clean);
+                    }
+                }
+            }
+        }
+        Ok((channels, models))
+    }
+
     /// 更新本地 Host 通道共享配置。
     pub async fn update_host_channel(&self, channel: HostChannel) -> bool {
         let mut cfg = self.config.write().await;
@@ -820,6 +959,79 @@ impl MeshService {
         check_channel_and_model(&cfg, channel_id, model)
     }
 
+    /// 使用方主动经端到端加密隧道同步远端出借节点最新开放给我的通道与模型清单（无需重新配对）。
+    pub async fn sync_peer_catalog(&self, peer_node_id: &str) -> Result<MeshPeer, String> {
+        let is_self = {
+            let cfg = self.config.read().await;
+            cfg.peers
+                .iter()
+                .find(|p| p.node_id == peer_node_id)
+                .ok_or_else(|| "没有找到这个 Mesh 节点".to_string())?
+                .is_self
+        };
+        let (channels, models, latency_ms) = if is_self {
+            let cfg = self.config.read().await;
+            let chans: Vec<String> = cfg
+                .host_channels
+                .iter()
+                .filter(|c| c.enabled)
+                .map(|c| c.channel_id.clone())
+                .collect();
+            let mods = shared_models(&cfg);
+            (chans, mods, 1u32)
+        } else {
+            let started = Instant::now();
+            let mut rx = self
+                .invoke_remote(peer_node_id, "_mesh_catalog", "sync", "{}".to_string())
+                .await?;
+            let mut buf = String::new();
+            let mut finished = false;
+            while let Some(frame) = rx.recv().await {
+                match frame {
+                    TunnelFrame::Delta { text, .. } => buf.push_str(&text),
+                    TunnelFrame::Finish { .. } => {
+                        finished = true;
+                        break;
+                    }
+                    TunnelFrame::Error { message, .. } => {
+                        return Err(format!("同步远端目录失败：{message}"));
+                    }
+                    _ => {}
+                }
+            }
+            if !finished {
+                return Err("同步远端目录时连接中断".to_string());
+            }
+            #[derive(serde::Deserialize)]
+            struct Synced {
+                channels: Vec<String>,
+                models: Vec<String>,
+            }
+            let parsed: Synced =
+                serde_json::from_str(&buf).map_err(|e| format!("解析远端目录失败：{e}"))?;
+            (
+                parsed.channels,
+                parsed.models,
+                started.elapsed().as_millis().max(1) as u32,
+            )
+        };
+
+        let mut cfg = self.config.write().await;
+        let peer = cfg
+            .peers
+            .iter_mut()
+            .find(|p| p.node_id == peer_node_id)
+            .ok_or_else(|| "没有找到这个 Mesh 节点".to_string())?;
+        peer.shared_channels = channels;
+        peer.remote_models = models;
+        peer.latency_ms = latency_ms;
+        peer.last_seen_at = now_secs();
+        peer.status = "connected".to_string();
+        let out = peer.clone();
+        self.notify_save(&cfg);
+        Ok(out)
+    }
+
     /// 使用方：把一次调用加密后经 Broker 送到出借节点，返回解密后的事件流
     /// （`Delta` / `Finish` / `Error`）。
     ///
@@ -867,6 +1079,109 @@ impl MeshService {
         let (tx, rx) = mpsc::channel(256);
         tokio::spawn(pump_sealed_response(resp, opener, tx));
         Ok(rx)
+    }
+
+    /// 使用方：向已配对的远端（或本机自配）节点打开一条端到端加密全双工 RPC 流
+    /// （如 Cursor `agent.v1.AgentService/Run` 双向流）。
+    pub async fn open_bidi_remote(
+        &self,
+        peer_node_id: &str,
+        channel: &str,
+        model: &str,
+        path: &str,
+        headers: Vec<(String, String)>,
+    ) -> Result<tunnel::ConsumerBidiStream, String> {
+        let peer = {
+            let cfg = self.config.read().await;
+            cfg.peers
+                .iter()
+                .find(|p| p.node_id == peer_node_id)
+                .cloned()
+        }
+        .ok_or_else(|| "没有找到这个 Mesh 节点，请重新配对".to_string())?;
+
+        if peer.is_self {
+            let hook = self
+                .get_bidi_hook()
+                .ok_or_else(|| "本机原生 RPC 钩子尚未就绪".to_string())?;
+            let (req_tx, req_rx) = mpsc::channel::<bytes::Bytes>(128);
+            let (resp_tx, resp_rx) = mpsc::channel::<tunnel::ConsumerBidiEvent>(128);
+            let ch = channel.to_string();
+            let mdl = model.to_string();
+            let p = path.to_string();
+            tokio::spawn(async move {
+                match hook(ch, mdl, p, headers, req_rx).await {
+                    Ok(mut up) => {
+                        if resp_tx
+                            .send(tunnel::ConsumerBidiEvent::ResponseHead {
+                                status: up.status,
+                                headers: up.headers,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        while let Some(item) = up.body_rx.recv().await {
+                            match item {
+                                Ok(b) => {
+                                    if resp_tx
+                                        .send(tunnel::ConsumerBidiEvent::Chunk(b))
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                }
+                                Err(msg) => {
+                                    let _ = resp_tx
+                                        .send(tunnel::ConsumerBidiEvent::Error {
+                                            code: "STREAM_ERROR".into(),
+                                            message: msg,
+                                        })
+                                        .await;
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = resp_tx.send(tunnel::ConsumerBidiEvent::Eof).await;
+                    }
+                    Err(msg) => {
+                        let _ = resp_tx
+                            .send(tunnel::ConsumerBidiEvent::Error {
+                                code: "UPSTREAM_ERROR".into(),
+                                message: msg,
+                            })
+                            .await;
+                    }
+                }
+            });
+            return Ok(tunnel::ConsumerBidiStream { req_tx, resp_rx });
+        }
+
+        if peer.pubkey.is_empty() {
+            return Err("这个节点是用旧版本配对的，不支持端到端加密，请重新配对".to_string());
+        }
+        let provider_pk = e2e::key_from_hex(&peer.pubkey)
+            .map_err(|_| "本地保存的节点公钥格式不对，请重新配对".to_string())?;
+        if e2e::node_id_of(&provider_pk) != peer.node_id {
+            return Err("本地保存的节点信息对不上（公钥与节点 id 不一致），请重新配对".to_string());
+        }
+
+        let req_header = e2e::BidiRequestHeader::new(channel, model, path, headers, now_secs())
+            .map_err(|e| e.to_string())?;
+        let (up_sealer, first_up) = e2e::start_bidi_up(&self.identity, &provider_pk, &req_header)
+            .map_err(|e| e.to_string())?;
+        let down_opener = e2e::BidiDownOpener::new(&self.identity, provider_pk, up_sealer.binding);
+
+        let client = self.consumer_client.read().await.clone();
+        let upgraded = client.open_bidi_rpc(&peer.node_id).await?;
+        Ok(tunnel::bidi::drive_consumer_bidi(
+            upgraded,
+            up_sealer,
+            first_up,
+            down_opener,
+        ))
     }
 
     /// 启动后台韧性反向安全隧道任务。
@@ -950,7 +1265,7 @@ impl MeshService {
             if let Some(h) = handle_guard.take() {
                 h.abort();
             }
-            *self.pairing.lock().await = None;
+            self.pairing.lock().await.clear();
         }
         self.notify_save(&cfg);
     }
@@ -973,6 +1288,15 @@ impl MeshService {
     /// 获取本地通道真实执行钩子。
     pub fn get_invoke_hook(&self) -> Option<tunnel::client::MeshInvokeHook> {
         self.tunnel_client.get_invoke_hook()
+    }
+
+    /// 注册全双工原生 RPC 执行钩子（如 Cursor 原生协议中继出借）。
+    pub fn set_bidi_hook(&self, hook: Option<tunnel::MeshBidiHook>) {
+        self.tunnel_client.set_bidi_hook(hook);
+    }
+
+    pub fn get_bidi_hook(&self) -> Option<tunnel::MeshBidiHook> {
+        self.tunnel_client.get_bidi_hook()
     }
 
     /// 获取消费方客户端。
@@ -1493,7 +1817,7 @@ mod tests {
         let keys = e2e::derive_pairing_keys(&secret);
         let lookup = keys.lookup_id.clone();
         let now = now_secs();
-        *svc.pairing.lock().await = Some(PendingPairing {
+        svc.pairing.lock().await.push(PendingPairing {
             info: PairingCodeInfo {
                 code: e2e::format_pairing_code(&secret),
                 created_at: now,
@@ -1535,7 +1859,7 @@ mod tests {
 
         // 没有待确认的码。
         let (keys, lookup) = arm(&svc, 600).await;
-        *svc.pairing.lock().await = None;
+        svc.pairing.lock().await.clear();
         let err = c
             .confirm_pairing(confirm_req(&svc, &keys, &lookup, &consumer, "笔记本"))
             .await;
@@ -1568,8 +1892,9 @@ mod tests {
             .unwrap_err()
             .contains("签名"));
         assert!(svc.get_status().await.authorized_peers.is_empty());
-        assert!(svc.pairing.lock().await.is_some(), "失败的尝试不该烧掉码");
+        assert!(!svc.pairing.lock().await.is_empty(), "失败的尝试不该烧掉码");
 
+        svc.pairing.lock().await.clear();
         let (keys2, lookup2) = arm(&svc, -1).await; // 已过期
         let expired = confirm_req(&svc, &keys2, &lookup2, &consumer, "笔记本");
         assert!(c
@@ -1577,7 +1902,7 @@ mod tests {
             .await
             .unwrap_err()
             .contains("过期"));
-        assert!(svc.pairing.lock().await.is_none());
+        assert!(svc.pairing.lock().await.is_empty());
 
         // 正确的确认:授权这把公钥,回执 MAC 可被使用方验证,码随即作废。
         let (keys, lookup) = arm(&svc, 600).await;
@@ -1601,7 +1926,7 @@ mod tests {
             .await;
         assert!(again.is_err(), "同一个码不能第二次使用");
 
-        // 同一台设备重新配对:更新而不是堆叠。
+        // 同一台设备重新配对:更新名字并合并通道而不是堆叠。
         let (keys, lookup) = arm(&svc, 600).await;
         c.confirm_pairing(confirm_req(&svc, &keys, &lookup, &consumer, "新名字"))
             .await
@@ -1609,6 +1934,44 @@ mod tests {
         let peers = svc.get_status().await.authorized_peers;
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].device_name, "新名字");
+
+        // 多个人并发配对：连续生成 3 个配对码，3 台不同设备按任意顺序确认，互不顶掉。
+        let c1 = Identity::generate().unwrap();
+        let c2 = Identity::generate().unwrap();
+        let c3 = Identity::generate().unwrap();
+        let (k1, l1) = arm(&svc, 600).await;
+        let (k2, l2) = arm(&svc, 600).await;
+        let (k3, l3) = arm(&svc, 600).await;
+        assert!(c
+            .confirm_pairing(confirm_req(&svc, &k2, &l2, &c2, "老王"))
+            .await
+            .is_ok());
+        assert!(c
+            .confirm_pairing(confirm_req(&svc, &k1, &l1, &c1, "小李"))
+            .await
+            .is_ok());
+        assert!(c
+            .confirm_pairing(confirm_req(&svc, &k3, &l3, &c3, "阿张"))
+            .await
+            .is_ok());
+        assert_eq!(svc.get_status().await.authorized_peers.len(), 4);
+
+        // 动态调整已授权设备的可用通道。
+        assert!(
+            svc.update_authorized_peer_channels(
+                &c1.public_hex(),
+                strs(&["claude", "chatgpt", "cursor"])
+            )
+            .await
+        );
+        let p_c1 = svc
+            .get_status()
+            .await
+            .authorized_peers
+            .into_iter()
+            .find(|p| p.pubkey == c1.public_hex())
+            .unwrap();
+        assert_eq!(p_c1.channels, strs(&["claude", "chatgpt", "cursor"]));
     }
 
     // ── 状态与限流 ──

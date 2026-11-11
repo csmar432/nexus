@@ -1029,3 +1029,150 @@ async fn plain_http_to_a_remote_broker_is_refused() {
         .unwrap_err();
     assert!(err.contains("https"), "{err}");
 }
+
+#[tokio::test]
+async fn full_duplex_encrypted_bidi_rpc_streams_tool_results_mid_turn_and_syncs_catalog() {
+    use bytes::Bytes;
+    use nexus_mesh::tunnel::{BidiUpstreamResponse, ConsumerBidiEvent};
+
+    let net = Net::start(false).await;
+    let lender = provider_with(
+        net.config("home-studio"),
+        &[
+            ("cursor", 4, &["claude-sonnet-4-6", "gpt-5.4"]),
+            ("claude", 2, &["claude-sonnet-5"]),
+        ],
+    )
+    .await;
+
+    // 出借方挂一个真实的全双工回声/交互钩子：收到客户端第 1 帧 → 回服务端工具请求帧 → 等客户端第 2 帧 → 回完成帧。
+    let bidi_hook: nexus_mesh::tunnel::MeshBidiHook =
+        Arc::new(|channel, _model, path, headers, mut req_rx| {
+            Box::pin(async move {
+                assert_eq!(channel, "cursor");
+                assert_eq!(path, "/agent.v1.AgentService/Run");
+                assert!(headers
+                    .iter()
+                    .any(|(k, v)| k == "connect-protocol-version" && v == "1"));
+
+                let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, String>>(16);
+                tokio::spawn(async move {
+                    // 第 1 步：等客户端推上来的首包 RunRequest
+                    let first = req_rx.recv().await.expect("首帧 RunRequest");
+                    assert_eq!(&first[..], b"client:run_request");
+                    // 第 2 步：服务端推回一个工具调用（客户端此时并未关闭上行流！）
+                    body_tx
+                        .send(Ok(Bytes::from_static(b"server:tool_call_read_file")))
+                        .await
+                        .unwrap();
+                    // 第 3 步：客户端本地读完文件，沿同一条上行流回传工具结果
+                    let second = req_rx.recv().await.expect("第二帧 tool_result");
+                    assert_eq!(&second[..], b"client:tool_result_contents");
+                    // 第 4 步：服务端吐出最终回复并结束流
+                    body_tx
+                        .send(Ok(Bytes::from_static(b"server:final_assistant_answer")))
+                        .await
+                        .unwrap();
+                });
+
+                Ok(BidiUpstreamResponse {
+                    status: 200,
+                    headers: vec![(
+                        "content-type".to_string(),
+                        "application/connect+proto".to_string(),
+                    )],
+                    body_rx,
+                })
+            })
+        });
+    lender.set_bidi_hook(Some(bidi_hook));
+
+    // 多人并发发码并配对两台不同的消费方设备
+    let code_a = lender.generate_pairing_code().await.unwrap().code;
+    let code_b = lender.generate_pairing_code().await.unwrap().code;
+
+    let borrower_a = MeshService::new(net.config("macbook-air"));
+    let borrower_b = MeshService::new(net.config("thinkpad"));
+
+    let peer_b = borrower_b
+        .pair_device(&code_b, Some("home-studio".into()))
+        .await
+        .unwrap();
+    let peer_a = borrower_a
+        .pair_device(&code_a, Some("home-studio".into()))
+        .await
+        .unwrap();
+    assert_eq!(lender.get_status().await.authorized_peers.len(), 2);
+
+    // 验证全双工加密流交互
+    let mut stream = borrower_a
+        .open_bidi_remote(
+            &peer_a.node_id,
+            "cursor",
+            "claude-sonnet-4-6",
+            "/agent.v1.AgentService/Run",
+            vec![("connect-protocol-version".into(), "1".into())],
+        )
+        .await
+        .unwrap();
+
+    stream
+        .req_tx
+        .send(Bytes::from_static(b"client:run_request"))
+        .await
+        .unwrap();
+
+    match stream.resp_rx.recv().await.unwrap() {
+        ConsumerBidiEvent::ResponseHead { status, headers } => {
+            assert_eq!(status, 200);
+            assert!(headers
+                .iter()
+                .any(|(k, v)| k == "content-type" && v == "application/connect+proto"));
+        }
+        other => panic!("期望先收到响应头, 实际: {other:?}"),
+    }
+
+    match stream.resp_rx.recv().await.unwrap() {
+        ConsumerBidiEvent::Chunk(b) => assert_eq!(&b[..], b"server:tool_call_read_file"),
+        other => panic!("期望工具调用块, 实际: {other:?}"),
+    }
+
+    // 收到服务端帧后，继续向同一条流发送第二帧上行数据！
+    stream
+        .req_tx
+        .send(Bytes::from_static(b"client:tool_result_contents"))
+        .await
+        .unwrap();
+    drop(stream.req_tx);
+
+    match stream.resp_rx.recv().await.unwrap() {
+        ConsumerBidiEvent::Chunk(b) => assert_eq!(&b[..], b"server:final_assistant_answer"),
+        other => panic!("期望最终回复块, 实际: {other:?}"),
+    }
+    assert!(matches!(
+        stream.resp_rx.recv().await.unwrap(),
+        ConsumerBidiEvent::Eof
+    ));
+
+    // 验证出借方新开一条通道并动态勾选给老设备后，老设备无需重新配对即可通过 sync_peer_catalog 拉到新目录
+    lender
+        .update_host_channel(host_channel("kiro", true, 2, &["kiro-claude-sonnet-5"]))
+        .await;
+    let b_pubkey = lender
+        .get_status()
+        .await
+        .authorized_peers
+        .into_iter()
+        .find(|p| p.device_name == "thinkpad")
+        .unwrap()
+        .pubkey;
+    lender
+        .update_authorized_peer_channels(&b_pubkey, vec!["cursor".into(), "kiro".into()])
+        .await;
+
+    let synced = borrower_b.sync_peer_catalog(&peer_b.node_id).await.unwrap();
+    assert_eq!(synced.shared_channels, vec!["cursor", "kiro"]);
+    assert!(synced
+        .remote_models
+        .contains(&"kiro-claude-sonnet-5".to_string()));
+}

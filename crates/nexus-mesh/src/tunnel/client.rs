@@ -3,6 +3,7 @@
 //! 出借方主动连到 Broker，把自己「挂」在那里；使用方的请求以密文形式从这条隧道进来，
 //! 在 [`super::sealed`] 里解密、鉴权、执行，回复同样以密文形式送回。
 
+use super::bidi::{self, BidiServeCtx, MeshBidiHook};
 use super::sealed::{self, PairConfirmRequest, ProviderHost, ServeCtx};
 use crate::e2e::{self, ReplayCache};
 use crate::policy::ConcurrencyLimiter;
@@ -44,6 +45,7 @@ const LINK_IDLE: Duration = Duration::from_secs(60);
 
 type PendingRegister = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
 type Inbound = Arc<Mutex<HashMap<StreamId, Vec<u8>>>>;
+type BidiInbound = Arc<Mutex<HashMap<StreamId, mpsc::Sender<(bytes::Bytes, bool)>>>>;
 type Tasks = Arc<Mutex<HashMap<StreamId, tokio::task::AbortHandle>>>;
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -57,10 +59,12 @@ struct SessionCtx {
     limiter: Arc<ConcurrencyLimiter>,
     replay: Arc<Mutex<ReplayCache>>,
     invoke_hook: Arc<std::sync::RwLock<Option<MeshInvokeHook>>>,
+    bidi_hook: Arc<std::sync::RwLock<Option<MeshBidiHook>>>,
     registered: Arc<AtomicBool>,
     last_error: Arc<Mutex<Option<String>>>,
     pending_register: PendingRegister,
     inbound: Inbound,
+    bidi_inbound: BidiInbound,
     tasks: Tasks,
 }
 
@@ -70,6 +74,7 @@ pub struct TunnelClient {
     replay: Arc<Mutex<ReplayCache>>,
     session_outbound: Arc<RwLock<Option<mpsc::Sender<TunnelFrame>>>>,
     invoke_hook: Arc<std::sync::RwLock<Option<MeshInvokeHook>>>,
+    bidi_hook: Arc<std::sync::RwLock<Option<MeshBidiHook>>>,
     /// 握手被 Broker 接受之后为 `true`。界面上的「已连接」就是它，不是「打算连」。
     registered: Arc<AtomicBool>,
     /// 当前这条隧道是不是走 TLS。
@@ -90,6 +95,7 @@ impl TunnelClient {
             replay: Arc::new(Mutex::new(ReplayCache::new())),
             session_outbound: Arc::new(RwLock::new(None)),
             invoke_hook: Arc::new(std::sync::RwLock::new(None)),
+            bidi_hook: Arc::new(std::sync::RwLock::new(None)),
             registered: Arc::new(AtomicBool::new(false)),
             secure: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(None)),
@@ -143,6 +149,16 @@ impl TunnelClient {
 
     pub fn get_invoke_hook(&self) -> Option<MeshInvokeHook> {
         self.invoke_hook.read().ok().and_then(|g| g.clone())
+    }
+
+    pub fn set_bidi_hook(&self, hook: Option<MeshBidiHook>) {
+        if let Ok(mut guard) = self.bidi_hook.write() {
+            *guard = hook;
+        }
+    }
+
+    pub fn get_bidi_hook(&self) -> Option<MeshBidiHook> {
+        self.bidi_hook.read().ok().and_then(|g| g.clone())
     }
 
     pub async fn send_frame(&self, frame: TunnelFrame) -> Result<(), String> {
@@ -232,13 +248,16 @@ impl TunnelClient {
             limiter: Arc::clone(&self.limiter),
             replay: Arc::clone(&self.replay),
             invoke_hook: Arc::clone(&self.invoke_hook),
+            bidi_hook: Arc::clone(&self.bidi_hook),
             registered: Arc::clone(&self.registered),
             last_error: Arc::clone(&self.last_error),
             pending_register: Arc::clone(&self.pending_register),
             inbound: Arc::new(Mutex::new(HashMap::new())),
+            bidi_inbound: Arc::new(Mutex::new(HashMap::new())),
             tasks: Arc::new(Mutex::new(HashMap::new())),
         };
         let inbound = Arc::clone(&ctx.inbound);
+        let bidi_inbound = Arc::clone(&ctx.bidi_inbound);
         let tasks = Arc::clone(&ctx.tasks);
         let is_running = Arc::clone(&self.is_running);
         let outbound_tx_clone = outbound_tx.clone();
@@ -290,6 +309,7 @@ impl TunnelClient {
             h.abort();
         }
         lock(&inbound).clear();
+        lock(&bidi_inbound).clear();
         // 还在等登记确认的调用方立刻得到“隧道断开”，而不是干等到超时。
         lock(&self.pending_register).clear();
         info!("Provider 反向隧道会话已结束");
@@ -457,9 +477,64 @@ impl TunnelClient {
                 t.insert(stream_id, handle.abort_handle());
             }
 
+            TunnelFrame::SealedStream {
+                stream_id,
+                data,
+                fin,
+            } => {
+                // 全双工流式密文：第一帧到达即启动 serve_bidi，后续帧送进它的通道。
+                let tx = {
+                    let mut map = lock(&ctx.bidi_inbound);
+                    if let Some(existing) = map.get(&stream_id).cloned() {
+                        if fin {
+                            map.remove(&stream_id);
+                        }
+                        Some(existing)
+                    } else if map.len() >= MAX_INBOUND_STREAMS {
+                        None
+                    } else {
+                        let (tx, rx) = mpsc::channel::<(bytes::Bytes, bool)>(128);
+                        if !fin {
+                            map.insert(stream_id, tx.clone());
+                        }
+                        let bidi_ctx = BidiServeCtx {
+                            host: Arc::clone(&ctx.host),
+                            limiter: Arc::clone(&ctx.limiter),
+                            replay: Arc::clone(&ctx.replay),
+                            hook: ctx.bidi_hook.read().ok().and_then(|g| g.clone()),
+                        };
+                        let out = outbound_tx.clone();
+                        let tasks = Arc::clone(&ctx.tasks);
+                        let bidi_map = Arc::clone(&ctx.bidi_inbound);
+                        let handle = tokio::spawn(async move {
+                            bidi::serve_bidi(bidi_ctx, stream_id, rx, out).await;
+                            lock(&bidi_map).remove(&stream_id);
+                        });
+                        let mut t = lock(&tasks);
+                        t.retain(|_, h| !h.is_finished());
+                        t.insert(stream_id, handle.abort_handle());
+                        Some(tx)
+                    }
+                };
+                let Some(tx) = tx else {
+                    let _ = outbound_tx
+                        .send(TunnelFrame::Error {
+                            stream_id,
+                            code: "BUSY".to_string(),
+                            message: "出借方正忙，请稍后再试".to_string(),
+                        })
+                        .await;
+                    return;
+                };
+                if tx.send((data, fin)).await.is_err() {
+                    lock(&ctx.bidi_inbound).remove(&stream_id);
+                }
+            }
+
             TunnelFrame::Close { stream_id, .. } => {
                 // 使用方走了：停掉这一路，别继续烧上游额度。
                 lock(&ctx.inbound).remove(&stream_id);
+                lock(&ctx.bidi_inbound).remove(&stream_id);
                 if let Some(h) = lock(&ctx.tasks).remove(&stream_id) {
                     h.abort();
                 }
