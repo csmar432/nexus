@@ -536,6 +536,39 @@ UPDATE settings SET value = json_set(value, '$.host_channels', json('[]'))
  WHERE key = 'mesh.config' AND json_valid(value);
 "#,
         ),
+        // v27：网关分发子密钥（Sub-Keys）、通道/子密钥倍率计费与微美元账单明细。
+        M::up(
+            r#"
+CREATE TABLE gateway_sub_keys (
+  id                 TEXT PRIMARY KEY,
+  label              TEXT NOT NULL,
+  key_hash           TEXT UNIQUE NOT NULL,
+  key_hint           TEXT NOT NULL,
+  secret_ref         TEXT NOT NULL,
+  enabled            INTEGER NOT NULL DEFAULT 1,
+  multiplier_bps     INTEGER NOT NULL DEFAULT 10000,
+  per_request_micros INTEGER,
+  allowed_channels   TEXT,
+  client_routes_json TEXT,
+  quota_micros       INTEGER,
+  used_micros        INTEGER NOT NULL DEFAULT 0,
+  period_anchor_ms   INTEGER NOT NULL,
+  expires_at_ms      INTEGER,
+  rpm_limit          INTEGER,
+  note               TEXT,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL
+);
+ALTER TABLE gateway_channels ADD COLUMN multiplier_bps INTEGER NOT NULL DEFAULT 10000;
+ALTER TABLE gateway_requests ADD COLUMN sub_key_id TEXT;
+ALTER TABLE gateway_requests ADD COLUMN sub_key_label TEXT;
+ALTER TABLE gateway_requests ADD COLUMN client TEXT;
+ALTER TABLE gateway_requests ADD COLUMN base_cost_micros INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE gateway_requests ADD COLUMN billed_micros INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX gateway_requests_at_ok ON gateway_requests(at_ms DESC, ok);
+CREATE INDEX gateway_requests_subkey_at ON gateway_requests(sub_key_id, at_ms DESC);
+"#,
+        ),
     ])
 }
 
@@ -556,12 +589,15 @@ fn restrict(path: &Path, mode: u32) {
 #[cfg(not(unix))]
 fn restrict(_path: &Path, _mode: u32) {}
 
-/// 一个进程一个连接，用 `Mutex` 串行化。
-///
-/// 不做连接池：这是单用户桌面应用，并发度是「一个人点鼠标」，池子只会带来
-/// WAL 之外额外的锁竞争面。
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(5000);
+const JOURNAL_SIZE_LIMIT: i64 = 67_108_864;
+const READER_POOL_SIZE: usize = 2;
+
+/// 写走一条主连接（`Mutex` 串行化），文件库额外挂两条只读连接走 WAL 并发读。
 pub struct Db {
     conn: Mutex<Connection>,
+    readers: Vec<Mutex<Connection>>,
+    reader_rr: std::sync::atomic::AtomicUsize,
     /// 库文件的位置；内存库是 `None`。
     ///
     /// 留着它只为一件事：备份要能**另开一条连接**去跑 `VACUUM INTO`，而不是占着上面那把
@@ -596,8 +632,11 @@ impl Db {
     }
 
     fn prepare(mut conn: Connection, path: Option<PathBuf>) -> Result<Self> {
+        conn.busy_timeout(BUSY_TIMEOUT).sql()?;
         // WAL：读不挡写。桌面端会边看列表边后台刷用量。
         conn.pragma_update(None, "journal_mode", "WAL").sql()?;
+        conn.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT)
+            .sql()?;
         conn.pragma_update(None, "foreign_keys", "ON").sql()?;
         // 崩溃时最多丢最后一次事务，换来切号时明显更快的写入。
         conn.pragma_update(None, "synchronous", "NORMAL").sql()?;
@@ -605,10 +644,45 @@ impl Db {
             AppError::new(ErrorCode::Database, format!("数据库迁移失败：{err}"))
                 .with_hint("这通常意味着库文件来自更新版本的应用。")
         })?;
+        let mut readers = Vec::new();
+        if let Some(ref p) = path {
+            let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+            for _ in 0..READER_POOL_SIZE {
+                let r = Connection::open_with_flags(p, flags).sql()?;
+                r.busy_timeout(BUSY_TIMEOUT).sql()?;
+                let _ = r.pragma_update(None, "journal_size_limit", JOURNAL_SIZE_LIMIT);
+                r.pragma_update(None, "query_only", "ON").sql()?;
+                readers.push(Mutex::new(r));
+            }
+        }
         Ok(Self {
             conn: Mutex::new(conn),
+            readers,
+            reader_rr: std::sync::atomic::AtomicUsize::new(0),
             path,
         })
+    }
+
+    /// 只读查询：文件库走 WAL 只读连接池（先 `try_lock` 空闲读连接，全忙则按轮询等一把），
+    /// 与主写连接完全解耦，真正在高并发网关下做到读写不互锁；内存库自动回退到 `self.conn`。
+    pub fn read<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        if self.readers.is_empty() {
+            return self.with(f);
+        }
+        let start = self
+            .reader_rr
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let n = self.readers.len();
+        for offset in 0..n {
+            let idx = (start + offset) % n;
+            if let Ok(guard) = self.readers[idx].try_lock() {
+                return f(&guard).sql();
+            }
+        }
+        let idx = start % n;
+        let guard = self.readers[idx].lock().map_err(|_| lock_poisoned())?;
+        f(&guard).sql()
     }
 
     /// 只读 / 单语句写。闭包里直接用 rusqlite 的 `Result`。
@@ -1147,5 +1221,138 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn wal_readers_run_concurrently_with_an_open_write_transaction_and_refuse_writes() {
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Db::open(dir.path().join("nexus.db")).unwrap());
+        assert_eq!(db.readers.len(), 2);
+        put_setting(&db, "committed", "before-tx");
+
+        // 只读连接拒绝写语句。
+        let write_err = db
+            .read(|c| c.execute("INSERT INTO settings (key, value) VALUES ('x', '1')", []))
+            .unwrap_err();
+        assert_eq!(write_err.code, ErrorCode::Database);
+
+        // 主写连接占着事务锁时，两条 WAL 读连接仍能并发读出快照，不排队等待 self.conn。
+        let tx_entered = Arc::new(Barrier::new(3));
+        let readers_done = Arc::new(Barrier::new(3));
+
+        let db_writer = db.clone();
+        let tx_entered_w = tx_entered.clone();
+        let readers_done_w = readers_done.clone();
+        let writer = std::thread::spawn(move || {
+            db_writer
+                .tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO settings (key, value) VALUES ('in_tx', 'uncommitted')",
+                        [],
+                    )
+                    .sql()?;
+                    tx_entered_w.wait();
+                    readers_done_w.wait();
+                    Ok(())
+                })
+                .unwrap();
+        });
+
+        let mut reader_handles = Vec::new();
+        for _ in 0..2 {
+            let db_r = db.clone();
+            let b1 = tx_entered.clone();
+            let b2 = readers_done.clone();
+            reader_handles.push(std::thread::spawn(move || {
+                b1.wait();
+                let val: String = db_r
+                    .read(|c| {
+                        c.query_row(
+                            "SELECT value FROM settings WHERE key = 'committed'",
+                            [],
+                            |r| r.get(0),
+                        )
+                    })
+                    .unwrap();
+                assert_eq!(val, "before-tx");
+                b2.wait();
+            }));
+        }
+
+        for h in reader_handles {
+            h.join().unwrap();
+        }
+        writer.join().unwrap();
+
+        // 写事务提交后，读连接立即能看到新提交的行。
+        let committed_after: String = db
+            .read(|c| {
+                c.query_row("SELECT value FROM settings WHERE key = 'in_tx'", [], |r| {
+                    r.get(0)
+                })
+            })
+            .unwrap();
+        assert_eq!(committed_after, "uncommitted");
+
+        // journal_size_limit 生效。
+        let limit: i64 = db
+            .with(|c| c.query_row("PRAGMA journal_size_limit", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(limit, 67_108_864);
+
+        // 内存库回退正常。
+        let mem = Db::open_in_memory().unwrap();
+        assert!(mem.readers.is_empty());
+        put_setting(&mem, "m", "ok");
+        let got: String = mem
+            .read(|c| c.query_row("SELECT value FROM settings WHERE key = 'm'", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(got, "ok");
+    }
+
+    #[test]
+    fn migration_v27_creates_sub_keys_and_snapshots_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("nexus.db")).unwrap();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO gateway_sub_keys
+                   (id, label, key_hash, key_hint, secret_ref, period_anchor_ms, created_at, updated_at)
+                 VALUES ('sk1', 'Friend', 'hash1', 'nxk-…1234', 'subkey/sk1', 1000, 't', 't')",
+                [],
+            )?;
+            c.execute(
+                "INSERT INTO gateway_channels (id, platform, label, position, multiplier_bps, created_at, updated_at)
+                 VALUES ('ch1', 'claude', 'Claude', 0, 15000, 't', 't')",
+                [],
+            )
+        })
+        .unwrap();
+
+        let snap = dir.path().join("snap.db");
+        db.snapshot_to(&snap).unwrap();
+        db.with(|c| c.execute("DELETE FROM gateway_sub_keys", []))
+            .unwrap();
+        db.restore_from(&snap).unwrap();
+
+        let (label, mult): (String, i64) = db
+            .read(|c| {
+                let l: String = c.query_row(
+                    "SELECT label FROM gateway_sub_keys WHERE id = 'sk1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let m: i64 = c.query_row(
+                    "SELECT multiplier_bps FROM gateway_channels WHERE id = 'ch1'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((l, m))
+            })
+            .unwrap();
+        assert_eq!(label, "Friend");
+        assert_eq!(mult, 15000);
     }
 }

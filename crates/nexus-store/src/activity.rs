@@ -74,7 +74,7 @@ pub fn error(db: &Db, scope: &str, email: Option<&str>, message: impl AsRef<str>
 
 /// 最近 N 条，新的在前。
 pub fn recent(db: &Db, limit: u32) -> Result<Vec<Entry>> {
-    db.with(|c| {
+    db.read(|c| {
         let mut stmt = c.prepare(
             "SELECT id, at, level, scope, email, message FROM activity ORDER BY id DESC LIMIT ?1",
         )?;

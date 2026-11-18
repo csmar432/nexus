@@ -69,7 +69,7 @@ impl SqliteSecrets {
 
 impl SecretStore for SqliteSecrets {
     fn get(&self, key: &SecretRef) -> Result<Option<Secret>> {
-        self.db.with(|c| {
+        self.db.read(|c| {
             c.query_row(
                 "SELECT value FROM secrets WHERE ref = ?1",
                 [key.as_str()],
@@ -109,7 +109,7 @@ impl SecretStore for SqliteSecrets {
     /// 走 SQL 的 `EXISTS`，不必把明文读出来再扔掉。
     fn exists(&self, key: &SecretRef) -> bool {
         self.db
-            .with(|c| {
+            .read(|c| {
                 c.query_row(
                     "SELECT EXISTS(SELECT 1 FROM secrets WHERE ref = ?1)",
                     [key.as_str()],

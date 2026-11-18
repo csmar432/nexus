@@ -20,7 +20,9 @@ use std::process::Command;
 use std::time::Duration;
 
 const SERVER_CONFIG_DB_KEY: &str = "cursorai/serverConfig";
+const TAKEOVER_AUTH_BACKUP_DB_KEY: &str = "nexus/directTakeoverAuthBackup";
 const REMOTE_EXT_FOLDER: &str = "nexus.nexus-remote-route-1.0.0";
+const MACOS_LAUNCHER_APP_NAME: &str = "Cursor (Nexus).app";
 
 /// 当前本机正在运行的 Cursor 处于哪种接管状态。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -30,12 +32,15 @@ pub struct DirectTakeoverStatus {
     pub cursor_running: bool,
     /// 若正在运行且带了 `--test-backend-url=...`，这里返回它实际指向的 URL。
     pub active_backend_url: Option<String>,
-    /// 是否正指向给定的期望网关地址（如 `http://localhost:8787`）。
+    /// 是否正指向给定的期望网关地址（如 `http://localhost:8787` 或云端池 `https://pool.example.com`）。
     pub attached_to_gateway: bool,
     /// `User/settings.json` 里是否把 HTTP/2 关掉了（关掉会导致双向流降级失败）。
     pub http2_disabled_in_settings: bool,
     /// Remote-SSH 守护扩展是否已就位。
     pub remote_extension_installed: bool,
+    /// 冷启动持久化启动垫片路径（如 `~/.nexus/bin/cursor`），存在时退出重开仍保留 `--test-backend-url`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shim_path: Option<String>,
 }
 
 /// 检测本机正在运行的 Cursor 进程命令行里是否带了 `--test-backend-url=...`。
@@ -54,7 +59,9 @@ pub fn detect_running_backend_url() -> Option<String> {
             let trimmed = line.trim();
             if !(trimmed.contains("Cursor.app/Contents/MacOS/Cursor")
                 || trimmed.ends_with("/cursor")
-                || trimmed.contains("/cursor "))
+                || trimmed.contains("/cursor ")
+                || trimmed.ends_with("/Cursor")
+                || trimmed.contains("/Cursor "))
             {
                 continue;
             }
@@ -109,7 +116,29 @@ pub fn detect_running_backend_url() -> Option<String> {
     }
 }
 
-pub fn inspect_direct_takeover(paths: &CursorPaths, gateway_port: u16) -> DirectTakeoverStatus {
+fn urls_match_takeover(actual: &str, expected: &str) -> bool {
+    let clean_actual = actual.trim().trim_end_matches('/');
+    let clean_expected = expected.trim().trim_end_matches('/');
+    if clean_actual.eq_ignore_ascii_case(clean_expected) {
+        return true;
+    }
+    if let Some(port) = clean_expected
+        .strip_prefix("http://localhost:")
+        .or_else(|| clean_expected.strip_prefix("http://127.0.0.1:"))
+    {
+        let expected_localhost = format!("http://localhost:{port}");
+        let expected_v4 = format!("http://127.0.0.1:{port}");
+        return clean_actual.eq_ignore_ascii_case(&expected_localhost)
+            || clean_actual.eq_ignore_ascii_case(&expected_v4);
+    }
+    false
+}
+
+/// 按给定期望 `backend_url` 检查 Cursor 零补丁接管与冷启动垫片状态。
+pub fn inspect_backend_url_takeover(
+    paths: &CursorPaths,
+    expected_backend_url: &str,
+) -> DirectTakeoverStatus {
     let ctrl = SystemCursor::new(paths.app.clone());
     let cursor_running = ctrl.is_running().unwrap_or(false);
     let active_backend_url = if cursor_running {
@@ -117,17 +146,19 @@ pub fn inspect_direct_takeover(paths: &CursorPaths, gateway_port: u16) -> Direct
     } else {
         None
     };
-    let expected_localhost = format!("http://localhost:{gateway_port}");
-    let expected_v4 = format!("http://127.0.0.1:{gateway_port}");
+    let persisted_shim_url = read_persisted_shim_backend_url();
     let attached_to_gateway = active_backend_url.as_deref().is_some_and(|u| {
-        let clean = u.trim_end_matches('/');
-        clean.eq_ignore_ascii_case(&expected_localhost) || clean.eq_ignore_ascii_case(&expected_v4)
+        urls_match_takeover(u, expected_backend_url)
+            || persisted_shim_url
+                .as_deref()
+                .is_some_and(|pu| urls_match_takeover(u, pu))
     });
     let settings_path = paths.user_dir.join("User/settings.json");
     let http2_disabled_in_settings = check_http2_disabled(&settings_path);
     let remote_extension_installed = extensions_root()
         .map(|r| r.join(REMOTE_EXT_FOLDER).join("extension.js").is_file())
         .unwrap_or(false);
+    let shim_path = existing_launcher_shim_path().map(|p| p.to_string_lossy().into_owned());
 
     DirectTakeoverStatus {
         cursor_running,
@@ -135,42 +166,82 @@ pub fn inspect_direct_takeover(paths: &CursorPaths, gateway_port: u16) -> Direct
         attached_to_gateway,
         http2_disabled_in_settings,
         remote_extension_installed,
+        shim_path,
     }
 }
 
-/// 零补丁一键接管并启动（或重启）Cursor，使其原生流量指向 `http://localhost:<gateway_port>`。
-pub fn launch_with_direct_takeover(
-    paths: &CursorPaths,
-    gateway_port: u16,
+pub fn inspect_direct_takeover(paths: &CursorPaths, gateway_port: u16) -> DirectTakeoverStatus {
+    inspect_backend_url_takeover(paths, &format!("http://localhost:{gateway_port}"))
+}
+
+/// 通用零补丁接管入口：支持本机网关（`http://localhost:<port>`）与云端直连池（`https://pool.example.com`），
+/// 可选注入签发的 Nexus Cursor JWT 并生成持久化冷启动垫片 `~/.nexus/bin/cursor`。
+pub fn launch_with_backend_url(
+    cursor: &crate::Cursor,
+    backend_url: &str,
+    access_jwt: Option<&str>,
 ) -> Result<DirectTakeoverStatus> {
-    let backend_url = format!("http://localhost:{gateway_port}");
+    let clean_url = backend_url.trim().trim_end_matches('/');
+    if clean_url.is_empty()
+        || clean_url
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '"' | '\'' | '`'))
+    {
+        return Err(AppError::new(
+            ErrorCode::CursorControl,
+            "无效的 Cursor 后端接管地址。",
+        ));
+    }
+
+    let paths = &cursor.paths;
     let ctrl = SystemCursor::new(paths.app.clone());
 
     // 1. 修正 User/settings.json 中的 disableHttp2 / useHttp1（保留原有键和格式）
     let settings_path = paths.user_dir.join("User/settings.json");
     let _ = ensure_http2_enabled_in_settings(&settings_path);
 
-    // 2. 安装 Remote-SSH 路由守护扩展（让远程窗口对话自动回本机）
+    // 2. 安装 Remote-SSH 路由守护扩展（让远程窗口对话自动回本机/指定网关）
     let _ = install_remote_route_extension();
 
-    // 3. 若 Cursor 正在跑且没指向当前网关端口，优雅退出它以便用新参数拉起
+    // 3. 安装冷启动持久化启动垫片（`~/.nexus/bin/cursor` / macOS 轻量包装器）
+    let _ = install_launcher_shim(paths.app.as_deref(), clean_url);
+
+    // 4. 若提供了 access_jwt 但库里当前 token 不一致，也需先退出 Cursor 再安全落盘
+    let clean_jwt = access_jwt.map(str::trim).filter(|s| !s.is_empty());
+    let jwt_needs_write = if let Some(jwt) = clean_jwt {
+        cursor.state.exists()
+            && cursor
+                .state
+                .read_auth()
+                .ok()
+                .and_then(|a| a.access_token().map(str::to_string))
+                .as_deref()
+                != Some(jwt)
+    } else {
+        false
+    };
+
     let current_url = detect_running_backend_url();
-    let already_attached = current_url
-        .as_deref()
-        .is_some_and(|u| u.trim_end_matches('/').eq_ignore_ascii_case(&backend_url));
+    let already_attached = !jwt_needs_write
+        && current_url
+            .as_deref()
+            .is_some_and(|u| urls_match_takeover(u, clean_url));
 
     if !already_attached && ctrl.is_running()? {
         ctrl.quit(Duration::from_secs(10))?;
     }
 
-    // 4. 在 Cursor 退出状态下顺手钉住 state.vscdb 里的 serverConfig 缓存与占位登录态（若完全未登录）
+    // 5. 在 Cursor 退出状态下钉住 state.vscdb 里的 serverConfig 与（可选）JWT 凭证或占位登录态
     if !already_attached {
-        let db = StateDb::new(&paths.state_db);
-        if db.exists() {
-            let _ = pin_server_config_in_db(&db, &backend_url);
-            let _ = ensure_placeholder_login_if_logged_out(&db);
+        if cursor.state.exists() {
+            let _ = pin_server_config_in_db(&cursor.state, clean_url);
+            if let Some(jwt) = clean_jwt {
+                let _ = apply_takeover_jwt_in_db(&cursor.state, jwt);
+            } else {
+                let _ = ensure_placeholder_login_if_logged_out(&cursor.state);
+            }
         }
-        spawn_cursor_with_backend_url(paths.app.as_deref(), &backend_url)?;
+        spawn_cursor_with_backend_url(paths.app.as_deref(), clean_url)?;
         // 给进程一点时间出现在进程表里，使紧接着的状态查询准确反映「已接管」。
         for _ in 0..15 {
             if detect_running_backend_url().is_some() {
@@ -180,21 +251,43 @@ pub fn launch_with_direct_takeover(
         }
     }
 
-    Ok(inspect_direct_takeover(paths, gateway_port))
+    Ok(inspect_backend_url_takeover(paths, clean_url))
 }
 
-/// 断开零补丁接管：卸载守护扩展，若当前 Cursor 是以 `--test-backend-url` 跑着的则重启回官方直连。
+/// 零补丁一键接管并启动（或重启）Cursor，使其原生流量指向 `http://localhost:<gateway_port>`。
+pub fn launch_with_direct_takeover(
+    paths: &CursorPaths,
+    gateway_port: u16,
+) -> Result<DirectTakeoverStatus> {
+    let cursor = crate::Cursor::from_paths(paths.clone());
+    launch_with_backend_url(&cursor, &format!("http://localhost:{gateway_port}"), None)
+}
+
+/// 断开零补丁接管：卸载守护扩展与冷启动垫片，还原备份凭证，若当前 Cursor 以 `--test-backend-url` 运行则重启回官方直连。
 pub fn detach_direct_takeover(
     paths: &CursorPaths,
     gateway_port: u16,
     relaunch: bool,
 ) -> Result<DirectTakeoverStatus> {
-    let _ = uninstall_remote_route_extension();
     let st = inspect_direct_takeover(paths, gateway_port);
-    if st.attached_to_gateway {
+    let _ = uninstall_remote_route_extension();
+    let _ = uninstall_launcher_shim();
+
+    let db = StateDb::new(&paths.state_db);
+    let has_backup = db.exists() && has_takeover_auth_backup(&db);
+    let should_restart_or_restore =
+        st.attached_to_gateway || st.active_backend_url.is_some() || has_backup;
+
+    if should_restart_or_restore {
         let ctrl = SystemCursor::new(paths.app.clone());
-        ctrl.quit(Duration::from_secs(10))?;
-        if relaunch {
+        let was_running = ctrl.is_running().unwrap_or(false);
+        if was_running {
+            ctrl.quit(Duration::from_secs(10))?;
+        }
+        if db.exists() {
+            let _ = restore_takeover_db_state(&db);
+        }
+        if relaunch && (was_running || st.attached_to_gateway) {
             ctrl.launch()?;
         }
     }
@@ -371,6 +464,365 @@ fn pin_server_config_in_db(db: &StateDb, backend_url: &str) -> Result<()> {
     Ok(())
 }
 
+/// 远端云池接管时注入签发的 Nexus Cursor JWT，并在首次接管时备份原有的真实账号凭证。
+fn apply_takeover_jwt_in_db(db: &StateDb, jwt: &str) -> Result<()> {
+    let existing = db.read_auth()?;
+    if let Some(existing_tok) = existing.access_token() {
+        let is_placeholder = existing_tok.ends_with(".nexus_local_relay_placeholder")
+            || existing.email().as_deref() == Some("relay@nexus.local")
+            || existing.email().as_deref() == Some("pool@nexus.remote");
+        if existing_tok != jwt && !is_placeholder && !has_takeover_auth_backup(db) {
+            if let Ok(backup_json) = serde_json::to_string(&existing) {
+                if let Ok(conn) = rusqlite::Connection::open(db.path()) {
+                    let _ = conn.busy_timeout(Duration::from_secs(2));
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+                        rusqlite::params![TAKEOVER_AUTH_BACKUP_DB_KEY, backup_json],
+                    );
+                }
+            }
+        }
+    }
+
+    let mut bundle = crate::state_db::AuthBundle::new();
+    bundle.insert("cursorAuth/accessToken", jwt);
+    bundle.insert("cursorAuth/refreshToken", jwt);
+    let email = existing
+        .email()
+        .filter(|e| e != "relay@nexus.local")
+        .unwrap_or_else(|| "pool@nexus.remote".to_string());
+    bundle.insert("cursorAuth/cachedEmail", email);
+    bundle.insert("cursorAuth/cachedSignUpType", "Auth_0");
+    bundle.insert("cursorAuth/stripeMembershipType", "pro");
+    bundle.insert("cursorAuth/stripeSubscriptionStatus", "active");
+    db.write_auth(&bundle, false)?;
+    Ok(())
+}
+
+fn has_takeover_auth_backup(db: &StateDb) -> bool {
+    let Ok(conn) = rusqlite::Connection::open(db.path()) else {
+        return false;
+    };
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+    conn.query_row(
+        "SELECT 1 FROM ItemTable WHERE key = ?1",
+        [TAKEOVER_AUTH_BACKUP_DB_KEY],
+        |_| Ok(()),
+    )
+    .is_ok()
+}
+
+fn restore_takeover_db_state(db: &StateDb) -> Result<()> {
+    let conn = rusqlite::Connection::open(db.path())
+        .map_err(|e| AppError::new(ErrorCode::Database, format!("打开状态库失败：{e}")))?;
+    let _ = conn.busy_timeout(Duration::from_secs(2));
+
+    // 1. 清理 serverConfig 里的本地/云池 agentUrlConfig 覆盖，恢复官方直连发现
+    if let Ok(existing_cfg) = conn.query_row(
+        "SELECT value FROM ItemTable WHERE key = ?1",
+        [SERVER_CONFIG_DB_KEY],
+        |r| r.get::<_, String>(0),
+    ) {
+        if let Ok(mut obj) = serde_json::from_str::<serde_json::Value>(&existing_cfg) {
+            if let Some(map) = obj.as_object_mut() {
+                map.remove("agentUrlConfig");
+                map.remove("agent_url_config");
+                if let Ok(serialized) = serde_json::to_string(&obj) {
+                    let _ = conn.execute(
+                        "INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?1, ?2)",
+                        rusqlite::params![SERVER_CONFIG_DB_KEY, serialized],
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. 若曾备份过用户真实登录态，原样恢复并移除备份键
+    let backup_raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM ItemTable WHERE key = ?1",
+            [TAKEOVER_AUTH_BACKUP_DB_KEY],
+            |r| r.get(0),
+        )
+        .ok();
+    drop(conn);
+
+    if let Some(raw) = backup_raw {
+        if let Ok(bundle) = serde_json::from_str::<crate::state_db::AuthBundle>(&raw) {
+            if !bundle.is_empty() {
+                db.write_auth(&bundle, true)?;
+            }
+        }
+        if let Ok(conn) = rusqlite::Connection::open(db.path()) {
+            let _ = conn.busy_timeout(Duration::from_secs(2));
+            let _ = conn.execute(
+                "DELETE FROM ItemTable WHERE key = ?1",
+                [TAKEOVER_AUTH_BACKUP_DB_KEY],
+            );
+        }
+    }
+    Ok(())
+}
+
+fn nexus_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|h| h.join(".nexus"))
+}
+
+fn launcher_shim_path_in(nexus_dir: &Path) -> PathBuf {
+    if cfg!(target_os = "windows") {
+        nexus_dir.join("bin").join("cursor.cmd")
+    } else {
+        nexus_dir.join("bin").join("cursor")
+    }
+}
+
+fn existing_launcher_shim_path() -> Option<PathBuf> {
+    let p = launcher_shim_path_in(&nexus_home_dir()?);
+    p.is_file().then_some(p)
+}
+
+fn read_persisted_shim_backend_url() -> Option<String> {
+    let shim = existing_launcher_shim_path()?;
+    let raw = std::fs::read_to_string(shim).ok()?;
+    extract_backend_url_from_shim(&raw)
+}
+
+fn extract_backend_url_from_shim(script: &str) -> Option<String> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("BACKEND_URL=") {
+            let unquoted = rest.trim_matches('\'').trim_matches('"').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+        if let Some(rest) = trimmed.strip_prefix("set \"BACKEND_URL=") {
+            let unquoted = rest.trim_end_matches('"').trim();
+            if !unquoted.is_empty() {
+                return Some(unquoted.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn posix_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+fn build_posix_macos_shim_script(app_bundle: &Path, backend_url: &str) -> String {
+    let cli_bin = app_bundle.join("Contents/Resources/app/bin/cursor");
+    let macos_bin = app_bundle.join("Contents/MacOS/Cursor");
+    format!(
+        "#!/bin/sh\n\
+# Generated by Nexus Direct Takeover — cold-start wrapper preserving --test-backend-url.\n\
+BACKEND_URL={url}\n\
+if [ -x {cli} ]; then\n\
+  exec {cli} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+elif [ -x {bin} ]; then\n\
+  exec {bin} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+else\n\
+  exec open -a {bundle} --args \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+fi\n",
+        url = posix_quote(backend_url),
+        cli = posix_quote(&cli_bin.to_string_lossy()),
+        bin = posix_quote(&macos_bin.to_string_lossy()),
+        bundle = posix_quote(&app_bundle.to_string_lossy()),
+    )
+}
+
+fn build_posix_linux_shim_script(app_dir: Option<&Path>, backend_url: &str) -> String {
+    let configured_cli = app_dir
+        .map(|d| d.join("bin/cursor").to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let configured_bin = app_dir
+        .map(|d| d.join("cursor").to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let configured_upper = app_dir
+        .map(|d| d.join("Cursor").to_string_lossy().into_owned())
+        .unwrap_or_default();
+    format!(
+        "#!/bin/sh\n\
+# Generated by Nexus Direct Takeover — cold-start wrapper preserving --test-backend-url.\n\
+BACKEND_URL={url}\n\
+SELF_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
+for candidate in {c_cli} {c_bin} {c_up} '/usr/share/cursor/bin/cursor' '/usr/share/cursor/cursor' '/opt/cursor/cursor' '/opt/Cursor/cursor'; do\n\
+  if [ -n \"$candidate\" ] && [ -x \"$candidate\" ]; then\n\
+    exec \"$candidate\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+  fi\n\
+done\n\
+OLD_IFS=$IFS\n\
+IFS=:\n\
+for dir in $PATH; do\n\
+  if [ \"$dir\" != \"$SELF_DIR\" ]; then\n\
+    if [ -x \"$dir/cursor\" ]; then\n\
+      IFS=$OLD_IFS\n\
+      exec \"$dir/cursor\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+    fi\n\
+    if [ -x \"$dir/Cursor\" ]; then\n\
+      IFS=$OLD_IFS\n\
+      exec \"$dir/Cursor\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+    fi\n\
+  fi\n\
+done\n\
+IFS=$OLD_IFS\n\
+echo \"Nexus cursor shim: could not locate Cursor executable\" >&2\n\
+exit 127\n",
+        url = posix_quote(backend_url),
+        c_cli = posix_quote(&configured_cli),
+        c_bin = posix_quote(&configured_bin),
+        c_up = posix_quote(&configured_upper),
+    )
+}
+
+fn build_windows_cmd_shim_script(app_dir: Option<&Path>, backend_url: &str) -> String {
+    let mut lines = vec![
+        "@echo off".to_string(),
+        "setlocal".to_string(),
+        format!("set \"BACKEND_URL={backend_url}\""),
+    ];
+    if let Some(dir) = app_dir {
+        let cli_cmd = dir.join("bin").join("cursor.cmd");
+        let exe = dir.join("Cursor.exe");
+        lines.push(format!(
+            "if exist \"{}\" (\r\n  call \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)",
+            cli_cmd.display(),
+            cli_cmd.display()
+        ));
+        lines.push(format!(
+            "if exist \"{}\" (\r\n  start \"\" \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)",
+            exe.display(),
+            exe.display()
+        ));
+    }
+    lines.push(
+        "if exist \"%LOCALAPPDATA%\\Programs\\cursor\\bin\\cursor.cmd\" (\r\n  call \"%LOCALAPPDATA%\\Programs\\cursor\\bin\\cursor.cmd\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)".to_string(),
+    );
+    lines.push(
+        "if exist \"%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe\" (\r\n  start \"\" \"%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)".to_string(),
+    );
+    lines.push("echo Nexus cursor shim: could not locate Cursor.exe 1>&2".to_string());
+    lines.push("exit /b 1".to_string());
+    lines.join("\r\n") + "\r\n"
+}
+
+fn write_macos_launcher_app_in(
+    nexus_dir: &Path,
+    app_bundle: &Path,
+    backend_url: &str,
+) -> Result<()> {
+    let wrapper_app = nexus_dir.join(MACOS_LAUNCHER_APP_NAME);
+    let contents_dir = wrapper_app.join("Contents");
+    let macos_dir = contents_dir.join("MacOS");
+    std::fs::create_dir_all(&macos_dir)?;
+
+    let info_plist = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key>
+  <string>cursor-nexus-launcher</string>
+  <key>CFBundleIdentifier</key>
+  <string>com.roviix.nexus.cursor-launcher</string>
+  <key>CFBundleName</key>
+  <string>Cursor (Nexus)</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleVersion</key>
+  <string>1.0</string>
+  <key>LSUIElement</key>
+  <true/>
+</dict>
+</plist>
+"#;
+    std::fs::write(contents_dir.join("Info.plist"), info_plist)?;
+
+    let exec_path = macos_dir.join("cursor-nexus-launcher");
+    let launcher_script = format!(
+        "#!/bin/sh\nexec open -a {} --args \"--test-backend-url={}\" \"$@\"\n",
+        posix_quote(&app_bundle.to_string_lossy()),
+        backend_url.replace('"', "")
+    );
+    std::fs::write(&exec_path, launcher_script)?;
+    set_executable_mode(&exec_path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_executable_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms)?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn set_executable_mode(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn install_launcher_shim_in(
+    nexus_dir: &Path,
+    app_dir: Option<&Path>,
+    backend_url: &str,
+) -> Result<PathBuf> {
+    let shim_path = launcher_shim_path_in(nexus_dir);
+    if let Some(parent) = shim_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    if cfg!(target_os = "windows") {
+        let script = build_windows_cmd_shim_script(app_dir, backend_url);
+        std::fs::write(&shim_path, script)?;
+    } else if cfg!(target_os = "macos") {
+        let app_bundle = app_dir
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/Applications/Cursor.app"));
+        let script = build_posix_macos_shim_script(&app_bundle, backend_url);
+        std::fs::write(&shim_path, script)?;
+        set_executable_mode(&shim_path)?;
+        let _ = write_macos_launcher_app_in(nexus_dir, &app_bundle, backend_url);
+    } else {
+        let script = build_posix_linux_shim_script(app_dir, backend_url);
+        std::fs::write(&shim_path, script)?;
+        set_executable_mode(&shim_path)?;
+    }
+
+    Ok(shim_path)
+}
+
+fn uninstall_launcher_shim_in(nexus_dir: &Path) -> Result<()> {
+    for rel in ["bin/cursor", "bin/cursor.cmd"] {
+        let p = nexus_dir.join(rel);
+        if p.exists() {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+    let macos_wrapper = nexus_dir.join(MACOS_LAUNCHER_APP_NAME);
+    if macos_wrapper.exists() {
+        let _ = std::fs::remove_dir_all(&macos_wrapper);
+    }
+    Ok(())
+}
+
+pub fn install_launcher_shim(app_dir: Option<&Path>, backend_url: &str) -> Result<Option<PathBuf>> {
+    let Some(nexus_dir) = nexus_home_dir() else {
+        return Ok(None);
+    };
+    install_launcher_shim_in(&nexus_dir, app_dir, backend_url).map(Some)
+}
+
+pub fn uninstall_launcher_shim() -> Result<()> {
+    let Some(nexus_dir) = nexus_home_dir() else {
+        return Ok(());
+    };
+    uninstall_launcher_shim_in(&nexus_dir)
+}
+
 /// 当借用方电脑上的 Cursor 从未登录过任何账号时，UI 会卡在「Sign in to use Agent」遮罩；
 /// 写入一枚本地合成的未过期会话形状占位，仅用于解锁本地 Composer 面板，实际出站凭证全由本机网关或远端出借方替换。
 /// （若用户已经登着自己的免费号则完全不碰它的登录态！）
@@ -514,5 +966,90 @@ mod tests {
         );
         // 已经有登录态时绝不覆盖
         assert!(!ensure_placeholder_login_if_logged_out(&db).unwrap());
+    }
+
+    #[test]
+    fn remote_backend_jwt_takeover_backs_up_and_restores_previous_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("state.vscdb");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let db = StateDb::new(&db_path);
+        let mut orig = crate::state_db::AuthBundle::new();
+        orig.insert("cursorAuth/accessToken", "orig_access_tok");
+        orig.insert("cursorAuth/refreshToken", "orig_refresh_tok");
+        orig.insert("cursorAuth/cachedEmail", "alice@example.com");
+        orig.insert("cursorAuth/stripeMembershipType", "free_trial");
+        db.write_auth(&orig, true).unwrap();
+
+        pin_server_config_in_db(&db, "https://pool.example.com").unwrap();
+        apply_takeover_jwt_in_db(&db, "nexus_minted_jwt_v1").unwrap();
+
+        let active = db.read_auth().unwrap();
+        assert_eq!(active.access_token(), Some("nexus_minted_jwt_v1"));
+        assert_eq!(active.refresh_token(), Some("nexus_minted_jwt_v1"));
+        assert_eq!(active.email().as_deref(), Some("alice@example.com"));
+        assert!(has_takeover_auth_backup(&db));
+
+        // 连续更新远端池 JWT 不会把第一次备份的真实账号冲掉
+        apply_takeover_jwt_in_db(&db, "nexus_minted_jwt_v2").unwrap();
+        assert_eq!(
+            db.read_auth().unwrap().access_token(),
+            Some("nexus_minted_jwt_v2")
+        );
+
+        // detach 恢复原始真实账号并移除 serverConfig 中的 agentUrlConfig
+        restore_takeover_db_state(&db).unwrap();
+        assert!(!has_takeover_auth_backup(&db));
+        let restored = db.read_auth().unwrap();
+        assert_eq!(restored.access_token(), Some("orig_access_tok"));
+        assert_eq!(restored.refresh_token(), Some("orig_refresh_tok"));
+        assert_eq!(restored.email().as_deref(), Some("alice@example.com"));
+    }
+
+    #[test]
+    fn cold_start_launcher_shim_installs_and_cleans_up_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let nexus_dir = dir.path().join(".nexus");
+        let shim = install_launcher_shim_in(
+            &nexus_dir,
+            Some(Path::new("/Applications/Cursor.app")),
+            "https://pool.example.com",
+        )
+        .unwrap();
+        assert!(shim.is_file());
+
+        let content = std::fs::read_to_string(&shim).unwrap();
+        assert!(content.contains("--test-backend-url="));
+        assert_eq!(
+            extract_backend_url_from_shim(&content).as_deref(),
+            Some("https://pool.example.com")
+        );
+
+        let win_script = build_windows_cmd_shim_script(
+            Some(Path::new(r"C:\Users\dev\AppData\Local\Programs\cursor")),
+            "https://pool.example.com",
+        );
+        assert!(win_script.contains("--test-backend-url=%BACKEND_URL%"));
+        assert_eq!(
+            extract_backend_url_from_shim(&win_script).as_deref(),
+            Some("https://pool.example.com")
+        );
+
+        if cfg!(target_os = "macos") {
+            assert!(nexus_dir
+                .join(MACOS_LAUNCHER_APP_NAME)
+                .join("Contents/MacOS/cursor-nexus-launcher")
+                .is_file());
+        }
+
+        uninstall_launcher_shim_in(&nexus_dir).unwrap();
+        assert!(!shim.exists());
+        assert!(!nexus_dir.join(MACOS_LAUNCHER_APP_NAME).exists());
     }
 }

@@ -25,8 +25,11 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use nexus_mesh::tunnel::{BidiUpstreamResponse, ConsumerBidiEvent};
+use prost::Message as _;
 use reqwest::header::{HeaderName, HeaderValue as ReqHeaderValue};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -259,16 +262,740 @@ pub fn resolve_mesh_cursor_peer(gw: &Gateway) -> Option<String> {
     None
 }
 
+/// 根据入站请求头动态解析当前 Cursor 网关对外可达基址（用于改写 `GetServerConfig` 的 `agent_url_config`）。
+///
+/// 优先级：
+/// 1. 先读 `x-forwarded-host`，再回退到 `host`（取首个逗号分隔 token）；
+///    若非空、不属于 Cursor 官方域名（`.cursor.sh` / `cursor.com`）且不是回环地址（`localhost` / `127.0.0.1` / `[::1]`）：
+///    - 协议优先取 `x-forwarded-proto`（`https` / `http`）；
+///    - 未提供时：公网域名默认 `"https"`；私网裸 IPv4 且显式带非 443 端口时取 `"http"`；
+///    - 返回 `Some(format!("{scheme}://{host}"))`，让通过 `--test-backend-url=https://pool.example.com` 接入的远端客户端保持钉在云池域名上！
+/// 2. 否则回退到 `gw.local_cursor_url()`。
+pub fn resolve_cursor_gateway_url(gw: &Gateway, headers: &HeaderMap) -> Option<String> {
+    let raw_host = headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    if let Some(candidate) = raw_host {
+        let host = candidate
+            .strip_prefix("https://")
+            .or_else(|| candidate.strip_prefix("http://"))
+            .unwrap_or(candidate)
+            .trim_end_matches('/')
+            .trim();
+
+        if !host.is_empty() && !host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            let (host_only, port_opt) = split_host_and_port(host);
+            let host_lower = host_only.to_ascii_lowercase();
+            let is_cursor_official = host_lower == "cursor.sh"
+                || host_lower.ends_with(".cursor.sh")
+                || host_lower == "cursor.com"
+                || host_lower.ends_with(".cursor.com");
+            let is_loopback = host_lower == "localhost"
+                || host_lower == "127.0.0.1"
+                || host_lower.starts_with("127.")
+                || host_lower == "[::1]"
+                || host_lower == "::1";
+
+            if !host_lower.is_empty() && !is_cursor_official && !is_loopback {
+                let forwarded_proto = headers
+                    .get("x-forwarded-proto")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.split(',').next())
+                    .map(|s| s.trim().to_ascii_lowercase());
+
+                let scheme = match forwarded_proto.as_deref() {
+                    Some("https") => "https",
+                    Some("http") => "http",
+                    _ => {
+                        if is_private_ipv4(&host_lower) && matches!(port_opt, Some(p) if p != 443) {
+                            "http"
+                        } else {
+                            "https"
+                        }
+                    }
+                };
+                return Some(format!("{scheme}://{host}"));
+            }
+        }
+    }
+
+    gw.effective_public_url()
+}
+
+fn split_host_and_port(host: &str) -> (&str, Option<u16>) {
+    if host.starts_with('[') {
+        if let Some(close) = host.find(']') {
+            let bracketed = &host[..=close];
+            let rest = &host[close + 1..];
+            let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+            return (bracketed, port);
+        }
+        return (host, None);
+    }
+    if let Some((left, right)) = host.rsplit_once(':') {
+        if !left.contains(':') && !right.is_empty() && right.bytes().all(|b| b.is_ascii_digit()) {
+            return (left, right.parse::<u16>().ok());
+        }
+    }
+    (host, None)
+}
+
+fn is_private_ipv4(host_only: &str) -> bool {
+    let Ok(ip) = host_only.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let octets = ip.octets();
+    ip.is_private() || ip.is_link_local() || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+}
+
+// ============================================================================
+// Connect-RPC `FLAG_END_STREAM` 错误嗅探、会话粘性与首帧前多号重试
+// ============================================================================
+
+pub const CONNECT_FLAG_COMPRESSED: u8 = 0x01;
+pub const CONNECT_FLAG_END_STREAM: u8 = 0x02;
+
+const MAX_END_STREAM_CAPTURE_BYTES: usize = 64 * 1024;
+const MAX_PRE_FRAME_RETRY_BUFFER: usize = 256 * 1024;
+const MAX_CURSOR_POOL_ATTEMPTS: usize = 3;
+
+const STICKY_CONV_MAX_ENTRIES: usize = 512;
+const STICKY_CONV_TTL: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// 会话级账号亲和性表：`conversation_id` -> `(preferred_account_label, touched_at)`
+static STICKY_CURSOR_CONVERSATIONS: LazyLock<Mutex<HashMap<String, (String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn get_sticky_account_label(conv_id: &str) -> Option<String> {
+    let mut map = STICKY_CURSOR_CONVERSATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    map.retain(|_, (_, ts)| now.duration_since(*ts) < STICKY_CONV_TTL);
+    if let Some((label, ts)) = map.get_mut(conv_id) {
+        *ts = now;
+        return Some(label.clone());
+    }
+    None
+}
+
+fn bind_sticky_account_label(conv_id: &str, account_label: &str) {
+    if conv_id.trim().is_empty() || account_label.trim().is_empty() {
+        return;
+    }
+    let mut map = STICKY_CURSOR_CONVERSATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    map.retain(|_, (_, ts)| now.duration_since(*ts) < STICKY_CONV_TTL);
+    while map.len() >= STICKY_CONV_MAX_ENTRIES && !map.contains_key(conv_id) {
+        let Some(oldest_key) = map
+            .iter()
+            .min_by_key(|(_, (_, ts))| *ts)
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest_key);
+    }
+    map.insert(conv_id.to_string(), (account_label.to_string(), now));
+}
+
+fn clear_sticky_account_if_matches(conv_id: &str, failed_label: &str) {
+    let mut map = STICKY_CURSOR_CONVERSATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if map.get(conv_id).is_some_and(|(lbl, _)| lbl == failed_label) {
+        map.remove(conv_id);
+    }
+}
+
+/// 从请求头或首帧 Protobuf 载荷中提取 `conversation_id`（用于同一会话多轮粘性选号）。
+pub fn extract_sticky_conversation_id(headers: &HeaderMap, initial_bytes: &[u8]) -> Option<String> {
+    for hdr in ["x-cursor-conversation-id", "x-conversation-id"] {
+        if let Some(val) = headers
+            .get(hdr)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+
+    if let Some(cid) = peek_conversation_id_from_payload(initial_bytes) {
+        return Some(cid);
+    }
+
+    for hdr in ["x-request-id", "x-cursor-request-id"] {
+        if let Some(val) = headers
+            .get(hdr)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn extract_sticky_conversation_id_from_vec(
+    headers: &[(String, String)],
+    initial_bytes: &[u8],
+) -> Option<String> {
+    for target in ["x-cursor-conversation-id", "x-conversation-id"] {
+        if let Some((_, val)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(target)) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if let Some(cid) = peek_conversation_id_from_payload(initial_bytes) {
+        return Some(cid);
+    }
+    for target in ["x-request-id", "x-cursor-request-id"] {
+        if let Some((_, val)) = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(target)) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn peek_conversation_id_from_payload(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    use super::proto::agent::v1 as agent;
+    use super::proto::aiserver::v1 as ai;
+
+    let mut candidates: Vec<Vec<u8>> = Vec::new();
+    let mut decoder = crate::connect::EnvelopeDecoder::default();
+    decoder.push(raw);
+    if let Ok(Some(env)) = decoder.next_envelope() {
+        if env.flags & CONNECT_FLAG_END_STREAM == 0 && !env.data.is_empty() {
+            let dec = super::agent_server::decompress_if_needed(&env.data);
+            candidates.push(dec);
+            candidates.push(env.data);
+        }
+    } else {
+        candidates.push(super::agent_server::extract_connect_payload(raw));
+    }
+
+    for payload in &candidates {
+        if let Ok(client_msg) = agent::AgentClientMessage::decode(payload.as_slice()) {
+            if let Some(agent::agent_client_message::Message::RunRequest(r)) = client_msg.message {
+                if let Some(cid) = r
+                    .conversation_id
+                    .or(r.agent_session_id)
+                    .or(r.conversation_group_id)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(cid);
+                }
+            }
+        }
+        if let Ok(run_req) = agent::AgentRunRequest::decode(payload.as_slice()) {
+            if run_req.requested_model.is_some()
+                || run_req.dev_raw_model_slug.is_some()
+                || run_req.action.is_some()
+            {
+                if let Some(cid) = run_req
+                    .conversation_id
+                    .or(run_req.agent_session_id)
+                    .or(run_req.conversation_group_id)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(cid);
+                }
+            }
+        }
+        if let Ok(append_req) = ai::BidiAppendRequest::decode(payload.as_slice()) {
+            if let Some(rid) = append_req
+                .request_id
+                .map(|r| r.request_id.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(rid);
+            }
+        }
+        if let Ok(inf_req) = crate::proto::InferenceStreamRequest::decode(payload.as_slice()) {
+            if !inf_req.messages.is_empty() || inf_req.requested_model.is_some() {
+                if let Some(cid) = inf_req
+                    .conversation_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    return Some(cid);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 解析 Connect-RPC `FLAG_END_STREAM (0x02)` 尾帧 JSON 中的错误并分类为 `(UpstreamKind, http_status, summary)`。
+pub fn classify_connect_error_kind(
+    flags: u8,
+    payload: &[u8],
+) -> Option<(crate::error::UpstreamKind, u16, String)> {
+    if flags & CONNECT_FLAG_END_STREAM == 0 || payload.is_empty() {
+        return None;
+    }
+    let decoded_vec;
+    let json_slice: &[u8] = if flags & CONNECT_FLAG_COMPRESSED != 0 {
+        decoded_vec = super::agent_server::decompress_if_needed(payload);
+        &decoded_vec
+    } else {
+        payload
+    };
+
+    let val: serde_json::Value = serde_json::from_slice(json_slice).ok()?;
+    let err_obj = val.get("error").filter(|v| !v.is_null())?;
+
+    let code = err_obj
+        .get("code")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let message = err_obj
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+
+    let code_lower = code.to_ascii_lowercase();
+    let haystack = format!("{code} {message} {err_obj}").to_ascii_lowercase();
+    let summary = if !message.is_empty() && !code.is_empty() {
+        format!("Cursor Connect error ({code}): {message}")
+    } else if !message.is_empty() {
+        format!("Cursor Connect error: {message}")
+    } else if !code.is_empty() {
+        format!("Cursor Connect error: {code}")
+    } else {
+        "Cursor Connect stream error".to_string()
+    };
+
+    let (kind, status) = if haystack.contains("too many computers")
+        || code_lower == "unauthenticated"
+        || code_lower == "permission_denied"
+        || haystack.contains("unauthenticated")
+        || haystack.contains("permission_denied")
+        || haystack.contains("invalid token")
+        || haystack.contains("unauthorized")
+    {
+        (crate::error::UpstreamKind::Auth, 401)
+    } else if haystack.contains("usage limit")
+        || haystack.contains("usage_limit")
+        || haystack.contains("monthly limit")
+        || haystack.contains("out of fast")
+        || haystack.contains("quota")
+    {
+        (crate::error::UpstreamKind::Quota, 429)
+    } else if code_lower == "rate_limit"
+        || code_lower == "too_many_requests"
+        || haystack.contains("rate_limit")
+        || haystack.contains("rate limit")
+        || haystack.contains("too_many_requests")
+        || haystack.contains("too many requests")
+    {
+        (crate::error::UpstreamKind::RateLimit, 429)
+    } else if code_lower == "resource_exhausted" || haystack.contains("resource_exhausted") {
+        (crate::error::UpstreamKind::Quota, 429)
+    } else {
+        (crate::error::UpstreamKind::Upstream, 502)
+    };
+
+    Some((kind, status, summary))
+}
+
+/// 解析 Connect-RPC `FLAG_END_STREAM (0x02)` 尾帧 JSON 中的错误并分类为规范 `UpstreamError`。
+pub fn classify_connect_end_stream_error(
+    flags: u8,
+    payload: &[u8],
+) -> Option<crate::error::UpstreamError> {
+    classify_connect_error_kind(flags, payload)
+        .map(|(kind, status, summary)| crate::error::UpstreamError::new(kind, status, summary))
+}
+
+#[derive(Debug)]
+enum SnifferState {
+    ReadingHeader {
+        header: [u8; 5],
+        filled: usize,
+    },
+    SkippingData {
+        remaining: usize,
+    },
+    ReadingEndStream {
+        flags: u8,
+        buf: Vec<u8>,
+        remaining: usize,
+    },
+    Disabled,
+}
+
+/// 零延迟、零大块拷贝的 Connect-RPC 下行流信封嗅探器：
+/// 对 `0x00` 数据帧仅推进字节计数，对 `0x02` EndStream 帧提取 JSON 错误分类。
+pub struct ConnectFrameSniffer {
+    state: SnifferState,
+    saw_non_empty_data: bool,
+    saw_end_stream: bool,
+    pub detected_error: Option<crate::error::UpstreamError>,
+}
+
+impl Default for ConnectFrameSniffer {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl ConnectFrameSniffer {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            state: if enabled {
+                SnifferState::ReadingHeader {
+                    header: [0; 5],
+                    filled: 0,
+                }
+            } else {
+                SnifferState::Disabled
+            },
+            saw_non_empty_data: false,
+            saw_end_stream: false,
+            detected_error: None,
+        }
+    }
+
+    pub fn saw_non_empty_data_frame(&self) -> bool {
+        self.saw_non_empty_data
+    }
+
+    pub fn saw_end_stream_frame(&self) -> bool {
+        self.saw_end_stream
+    }
+
+    pub fn take_error(&mut self) -> Option<crate::error::UpstreamError> {
+        self.detected_error.take()
+    }
+
+    pub fn feed(&mut self, mut chunk: &[u8]) {
+        while !chunk.is_empty() {
+            match &mut self.state {
+                SnifferState::Disabled => return,
+                SnifferState::ReadingHeader { header, filled } => {
+                    let need = 5 - *filled;
+                    let take = need.min(chunk.len());
+                    header[*filled..*filled + take].copy_from_slice(&chunk[..take]);
+                    *filled += take;
+                    chunk = &chunk[take..];
+                    if *filled == 5 {
+                        let flags = header[0];
+                        let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]])
+                            as usize;
+                        // 非法标志位或超大异常长度：放弃解析，不影响透传流本身
+                        if flags & !0x03 != 0 || len > 64 * 1024 * 1024 {
+                            self.state = SnifferState::Disabled;
+                            return;
+                        }
+                        if flags & CONNECT_FLAG_END_STREAM != 0 {
+                            self.saw_end_stream = true;
+                            if len == 0 {
+                                self.state = SnifferState::ReadingHeader {
+                                    header: [0; 5],
+                                    filled: 0,
+                                };
+                            } else if len <= MAX_END_STREAM_CAPTURE_BYTES {
+                                self.state = SnifferState::ReadingEndStream {
+                                    flags,
+                                    buf: Vec::with_capacity(len),
+                                    remaining: len,
+                                };
+                            } else {
+                                self.state = SnifferState::SkippingData { remaining: len };
+                            }
+                        } else {
+                            if len > 0 {
+                                self.saw_non_empty_data = true;
+                            }
+                            if len == 0 {
+                                self.state = SnifferState::ReadingHeader {
+                                    header: [0; 5],
+                                    filled: 0,
+                                };
+                            } else {
+                                self.state = SnifferState::SkippingData { remaining: len };
+                            }
+                        }
+                    }
+                }
+                SnifferState::SkippingData { remaining } => {
+                    let skip = (*remaining).min(chunk.len());
+                    *remaining -= skip;
+                    chunk = &chunk[skip..];
+                    if *remaining == 0 {
+                        self.state = SnifferState::ReadingHeader {
+                            header: [0; 5],
+                            filled: 0,
+                        };
+                    }
+                }
+                SnifferState::ReadingEndStream {
+                    flags,
+                    buf,
+                    remaining,
+                } => {
+                    let take = (*remaining).min(chunk.len());
+                    buf.extend_from_slice(&chunk[..take]);
+                    *remaining -= take;
+                    chunk = &chunk[take..];
+                    if *remaining == 0 {
+                        let f = *flags;
+                        let captured = std::mem::take(buf);
+                        if self.detected_error.is_none() {
+                            self.detected_error = classify_connect_end_stream_error(f, &captured);
+                        }
+                        self.state = SnifferState::ReadingHeader {
+                            header: [0; 5],
+                            filled: 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn classify_http_failure(code_u16: u16) -> Option<crate::error::UpstreamError> {
+    match code_u16 {
+        401 | 403 => Some(crate::error::UpstreamError::new(
+            crate::error::UpstreamKind::Auth,
+            code_u16,
+            format!("Cursor 上游鉴权拒绝 (HTTP {code_u16})"),
+        )),
+        429 => Some(crate::error::UpstreamError::new(
+            crate::error::UpstreamKind::RateLimit,
+            429,
+            "Cursor 上游限流 (HTTP 429)",
+        )),
+        500..=599 => Some(crate::error::UpstreamError::new(
+            crate::error::UpstreamKind::Upstream,
+            code_u16,
+            format!("Cursor 上游服务异常 (HTTP {code_u16})"),
+        )),
+        _ => None,
+    }
+}
+
+fn is_connect_streaming_content_type(headers: &reqwest::header::HeaderMap) -> bool {
+    headers
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().contains("application/connect"))
+}
+
+fn copy_upstream_headers(
+    upstream_headers: &reqwest::header::HeaderMap,
+) -> Vec<(HeaderName, HeaderValue)> {
+    let mut out = Vec::with_capacity(upstream_headers.len());
+    for (name, val) in upstream_headers {
+        let key = name.as_str().to_ascii_lowercase();
+        if key == "content-length" || key == "transfer-encoding" {
+            continue;
+        }
+        if let Ok(v) = HeaderValue::from_bytes(val.as_bytes()) {
+            out.push((name.clone(), v));
+        }
+    }
+    out
+}
+
+fn build_response_with_headers(
+    code_u16: u16,
+    headers: &[(HeaderName, HeaderValue)],
+    body: Body,
+) -> Response {
+    let status = StatusCode::from_u16(code_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+    let mut builder = Response::builder().status(status);
+    if let Some(hmap) = builder.headers_mut() {
+        for (k, v) in headers {
+            hmap.insert(k.clone(), v.clone());
+        }
+    }
+    builder
+        .body(body)
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+struct DownstreamReportGuard {
+    lane: Arc<dyn Lane>,
+    cred: Credential,
+    conv_id: Option<String>,
+    sniffer: ConnectFrameSniffer,
+    total_bytes: usize,
+    reported: bool,
+}
+
+impl DownstreamReportGuard {
+    fn finish(&mut self) {
+        if self.reported {
+            return;
+        }
+        self.reported = true;
+        if let Some(ref err) = self.sniffer.detected_error {
+            if let Some(ref cid) = self.conv_id {
+                clear_sticky_account_if_matches(cid, &self.cred.label);
+            }
+            self.lane.report(&self.cred, "auto", Outcome::Err(err));
+        } else {
+            let usage = Usage {
+                output_tokens: (self.total_bytes / 4) as u32,
+                ..Usage::default()
+            };
+            self.lane.report(&self.cred, "auto", Outcome::Ok(&usage));
+        }
+    }
+}
+
+impl Drop for DownstreamReportGuard {
+    fn drop(&mut self) {
+        self.finish();
+    }
+}
+
+fn wrap_monitored_downstream<S>(
+    code_u16: u16,
+    headers: Vec<(HeaderName, HeaderValue)>,
+    pre_chunks: Vec<Bytes>,
+    mut rest_stream: S,
+    lane: Arc<dyn Lane>,
+    cred: Credential,
+    conv_id: Option<String>,
+    sniffer: ConnectFrameSniffer,
+    initial_bytes_len: usize,
+) -> Response
+where
+    S: futures_util::Stream<Item = reqwest::Result<Bytes>> + Send + Unpin + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(128);
+    tokio::spawn(async move {
+        let mut guard = DownstreamReportGuard {
+            lane,
+            cred,
+            conv_id,
+            sniffer,
+            total_bytes: initial_bytes_len,
+            reported: false,
+        };
+        for chunk in pre_chunks {
+            if tx.send(Ok(chunk)).await.is_err() {
+                guard.finish();
+                return;
+            }
+        }
+        while let Some(item) = rest_stream.next().await {
+            match item {
+                Ok(b) => {
+                    guard.total_bytes += b.len();
+                    guard.sniffer.feed(&b);
+                    if tx.send(Ok(b)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.send(Err(std::io::Error::other(e))).await;
+                    break;
+                }
+            }
+        }
+        guard.finish();
+    });
+
+    build_response_with_headers(
+        code_u16,
+        &headers,
+        Body::from_stream(ReceiverStream::new(rx)),
+    )
+}
+
+async fn acquire_pooled_cursor_cred(
+    lane: &Arc<dyn Lane>,
+    preferred_label: Option<&str>,
+    exclude_labels: &[String],
+) -> Option<Credential> {
+    let first = lane.acquire("auto").await.ok()?;
+    let is_excluded = |lbl: &str| exclude_labels.iter().any(|x| x == lbl);
+
+    if let Some(pref) = preferred_label.filter(|p| !p.is_empty() && !is_excluded(p)) {
+        if first.label == pref {
+            return Some(first);
+        }
+        let mut fallback_unexcluded: Option<Credential> =
+            (!is_excluded(&first.label)).then(|| first.clone());
+        for _ in 0..8 {
+            let Ok(cand) = lane.acquire("auto").await else {
+                break;
+            };
+            if cand.label == pref {
+                return Some(cand);
+            }
+            if fallback_unexcluded.is_none() && !is_excluded(&cand.label) {
+                fallback_unexcluded = Some(cand.clone());
+            }
+            if cand.label == first.label {
+                break;
+            }
+        }
+        return Some(fallback_unexcluded.unwrap_or(first));
+    }
+
+    if is_excluded(&first.label) {
+        for _ in 0..8 {
+            let Ok(cand) = lane.acquire("auto").await else {
+                break;
+            };
+            if !is_excluded(&cand.label) {
+                return Some(cand);
+            }
+            if cand.label == first.label {
+                break;
+            }
+        }
+    }
+
+    Some(first)
+}
+
 async fn acquire_local_cursor_cred(
     gw: &Gateway,
     need_pool: bool,
+    preferred_label: Option<&str>,
+    exclude_labels: &[String],
 ) -> Option<(Arc<dyn Lane>, Credential)> {
     if !need_pool {
         return None;
     }
     let reg = gw.registry();
     let cursor_ch = reg.get(crate::channel::CURSOR)?;
-    let cred = cursor_ch.lane.acquire("auto").await.ok()?;
+    let cred = acquire_pooled_cursor_cred(&cursor_ch.lane, preferred_label, exclude_labels).await?;
     Some((cursor_ch.lane.clone(), cred))
 }
 
@@ -276,61 +1003,559 @@ async fn execute_outbound_request(
     out_req: reqwest::RequestBuilder,
     target_url: &str,
     lane_report: Option<(Arc<dyn Lane>, Credential)>,
+    conv_id: Option<String>,
 ) -> Response {
     match out_req.send().await {
         Ok(upstream_res) => {
             let code_u16 = upstream_res.status().as_u16();
+            let resp_headers = copy_upstream_headers(upstream_res.headers());
+            let is_connect = is_connect_streaming_content_type(upstream_res.headers());
+
             if let Some((lane, cred)) = lane_report {
-                if code_u16 == 401 || code_u16 == 403 {
-                    lane.report(
-                        &cred,
-                        "auto",
-                        Outcome::Err(&crate::error::UpstreamError::new(
-                            crate::error::UpstreamKind::Auth,
+                if let Some(http_err) = classify_http_failure(code_u16) {
+                    if let Some(ref cid) = conv_id {
+                        clear_sticky_account_if_matches(cid, &cred.label);
+                    }
+                    lane.report(&cred, "auto", Outcome::Err(&http_err));
+                    return build_response_with_headers(
+                        code_u16,
+                        &resp_headers,
+                        Body::from_stream(upstream_res.bytes_stream()),
+                    );
+                }
+                if (200..300).contains(&code_u16) {
+                    if let Some(ref cid) = conv_id {
+                        bind_sticky_account_label(cid, &cred.label);
+                    }
+                    if is_connect {
+                        return wrap_monitored_downstream(
                             code_u16,
-                            "Cursor 上游鉴权拒绝",
-                        )),
-                    );
-                } else if code_u16 == 429 {
-                    lane.report(
-                        &cred,
-                        "auto",
-                        Outcome::Err(&crate::error::UpstreamError::new(
-                            crate::error::UpstreamKind::RateLimit,
-                            429,
-                            "Cursor 上游限流",
-                        )),
-                    );
-                } else if (200..300).contains(&code_u16) {
+                            resp_headers,
+                            Vec::new(),
+                            upstream_res.bytes_stream(),
+                            lane,
+                            cred,
+                            conv_id,
+                            ConnectFrameSniffer::new(true),
+                            0,
+                        );
+                    }
                     lane.report(&cred, "auto", Outcome::Ok(&Usage::default()));
                 }
             }
 
-            let status = StatusCode::from_u16(code_u16).unwrap_or(StatusCode::BAD_GATEWAY);
-            let mut res_builder = Response::builder().status(status);
-
-            if let Some(headers_mut) = res_builder.headers_mut() {
-                for (name, val) in upstream_res.headers() {
-                    let key = name.as_str().to_ascii_lowercase();
-                    if key == "content-length" || key == "transfer-encoding" {
-                        continue;
-                    }
-                    if let Ok(v) = HeaderValue::from_bytes(val.as_bytes()) {
-                        headers_mut.insert(name.clone(), v);
-                    }
-                }
-            }
-
-            let stream = upstream_res.bytes_stream();
-            res_builder
-                .body(Body::from_stream(stream))
-                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+            build_response_with_headers(
+                code_u16,
+                &resp_headers,
+                Body::from_stream(upstream_res.bytes_stream()),
+            )
         }
         Err(err) => {
+            if let Some((lane, cred)) = lane_report {
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                let up_err = crate::error::UpstreamError::new(
+                    crate::error::UpstreamKind::Upstream,
+                    502,
+                    format!("Cursor 原生中继出站失败：{err}"),
+                );
+                lane.report(&cred, "auto", Outcome::Err(&up_err));
+            }
             tracing::error!(error = %err, target = %target_url, "Cursor 原生中继出站失败");
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
+}
+
+/// 本地 Cursor 号池缓冲请求（支持会话粘性与首帧前最多 3 个账号无缝重试）。
+async fn relay_unary_with_pool_retry(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    req_body: Bytes,
+    target_url: &str,
+) -> Option<Response> {
+    let reg = gw.registry();
+    let cursor_ch = reg.get(crate::channel::CURSOR)?;
+    let lane = cursor_ch.lane.clone();
+    let client = relay_client();
+    let in_headers = header_map_to_vec(headers);
+    let conv_id = extract_sticky_conversation_id(headers, &req_body);
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+
+    let mut failed_labels: Vec<String> = Vec::new();
+
+    for attempt in 0..MAX_CURSOR_POOL_ATTEMPTS {
+        let preferred = if attempt == 0 {
+            sticky_label.as_deref()
+        } else {
+            None
+        };
+        let Some(cred) = acquire_pooled_cursor_cred(&lane, preferred, &failed_labels).await else {
+            break;
+        };
+        let already_failed_same = failed_labels.iter().any(|l| l == &cred.label);
+
+        let out_req =
+            build_normalized_outbound_request(&client, target_url, &in_headers, Some(&cred))
+                .body(req_body.clone());
+
+        let upstream_res = match out_req.send().await {
+            Ok(r) => r,
+            Err(err) => {
+                let up_err = crate::error::UpstreamError::new(
+                    crate::error::UpstreamKind::Upstream,
+                    502,
+                    format!("Cursor 原生中继出站失败：{err}"),
+                );
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Err(&up_err));
+                failed_labels.push(cred.label.clone());
+                if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && !already_failed_same {
+                    continue;
+                }
+                return Some(StatusCode::BAD_GATEWAY.into_response());
+            }
+        };
+
+        let code_u16 = upstream_res.status().as_u16();
+        let resp_headers = copy_upstream_headers(upstream_res.headers());
+
+        if let Some(http_err) = classify_http_failure(code_u16) {
+            if let Some(ref cid) = conv_id {
+                clear_sticky_account_if_matches(cid, &cred.label);
+            }
+            lane.report(&cred, "auto", Outcome::Err(&http_err));
+            failed_labels.push(cred.label.clone());
+            if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && !already_failed_same {
+                continue;
+            }
+            return Some(build_response_with_headers(
+                code_u16,
+                &resp_headers,
+                Body::from_stream(upstream_res.bytes_stream()),
+            ));
+        }
+
+        let is_connect = is_connect_streaming_content_type(upstream_res.headers());
+        if !(200..300).contains(&code_u16) || !is_connect {
+            if (200..300).contains(&code_u16) {
+                if let Some(ref cid) = conv_id {
+                    bind_sticky_account_label(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Ok(&Usage::default()));
+            }
+            return Some(build_response_with_headers(
+                code_u16,
+                &resp_headers,
+                Body::from_stream(upstream_res.bytes_stream()),
+            ));
+        }
+
+        // Connect 流式响应：在尚未吐出任何非空 0x00 数据帧前嗅探首帧，若立即返回 0x02 错误则自动切号重试！
+        let mut byte_stream = upstream_res.bytes_stream();
+        let mut sniffer = ConnectFrameSniffer::new(true);
+        let mut pre_chunks: Vec<Bytes> = Vec::new();
+        let mut pre_bytes_len = 0usize;
+        let mut stream_read_err = false;
+
+        while !sniffer.saw_non_empty_data_frame() && sniffer.detected_error.is_none() {
+            match byte_stream.next().await {
+                Some(Ok(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    pre_bytes_len += chunk.len();
+                    sniffer.feed(&chunk);
+                    pre_chunks.push(chunk);
+                    if sniffer.saw_end_stream_frame() {
+                        break;
+                    }
+                }
+                Some(Err(_)) => {
+                    stream_read_err = true;
+                    break;
+                }
+                None => break,
+            }
+        }
+
+        if stream_read_err && !sniffer.saw_non_empty_data_frame() {
+            let up_err = crate::error::UpstreamError::new(
+                crate::error::UpstreamKind::Upstream,
+                502,
+                "Cursor 上游首帧前断开连接",
+            );
+            if let Some(ref cid) = conv_id {
+                clear_sticky_account_if_matches(cid, &cred.label);
+            }
+            lane.report(&cred, "auto", Outcome::Err(&up_err));
+            failed_labels.push(cred.label.clone());
+            if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && !already_failed_same {
+                continue;
+            }
+            return Some(StatusCode::BAD_GATEWAY.into_response());
+        }
+
+        if !sniffer.saw_non_empty_data_frame() {
+            if let Some(conn_err) = sniffer.take_error() {
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Err(&conn_err));
+                failed_labels.push(cred.label.clone());
+                if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && !already_failed_same {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        account = %cred.label,
+                        error = %conn_err.message,
+                        "Cursor 号池账号首帧即返回 Connect 错误，自动切换下一账号重试"
+                    );
+                    continue;
+                }
+                let combined: Bytes = if pre_chunks.len() == 1 {
+                    pre_chunks.into_iter().next().unwrap()
+                } else {
+                    let mut all = Vec::with_capacity(pre_bytes_len);
+                    for c in pre_chunks {
+                        all.extend_from_slice(&c);
+                    }
+                    Bytes::from(all)
+                };
+                return Some(build_response_with_headers(
+                    code_u16,
+                    &resp_headers,
+                    Body::from(combined),
+                ));
+            }
+        }
+
+        if let Some(ref cid) = conv_id {
+            bind_sticky_account_label(cid, &cred.label);
+        }
+        return Some(wrap_monitored_downstream(
+            code_u16,
+            resp_headers,
+            pre_chunks,
+            byte_stream,
+            lane,
+            cred,
+            conv_id,
+            sniffer,
+            pre_bytes_len,
+        ));
+    }
+
+    None
+}
+
+/// 本地 Cursor 号池双向流请求（缓存初始入站帧，支持首帧前 HTTP 401/403/429/5xx 或 Connect `0x02` 错误最多 3 次切号重试）。
+async fn relay_stream_with_pool_retry<S>(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    mut inbound_stream: S,
+    target_url: &str,
+) -> Option<Response>
+where
+    S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + Unpin + 'static,
+{
+    let reg = gw.registry();
+    let cursor_ch = reg.get(crate::channel::CURSOR)?;
+    let lane = cursor_ch.lane.clone();
+    let client = relay_client();
+    let in_headers = header_map_to_vec(headers);
+
+    // 1. 捕获初始入站帧（不等待双向流 EOF！）
+    let mut initial_buf: Vec<u8> = Vec::new();
+    let mut inbound_eof = false;
+    let mut env_decoder = crate::connect::EnvelopeDecoder::default();
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(item) = inbound_stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    env_decoder.push(&chunk);
+                    initial_buf.extend_from_slice(&chunk);
+                    if matches!(env_decoder.next_envelope(), Ok(Some(_)))
+                        || initial_buf.len() >= MAX_PRE_FRAME_RETRY_BUFFER
+                    {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    inbound_eof = true;
+                    break;
+                }
+            }
+        }
+        if initial_buf.is_empty() {
+            inbound_eof = true;
+        }
+    })
+    .await;
+
+    let conv_id = extract_sticky_conversation_id(headers, &initial_buf);
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+    let mut failed_labels: Vec<String> = Vec::new();
+    let mut can_retry_further = initial_buf.len() <= MAX_PRE_FRAME_RETRY_BUFFER;
+
+    for attempt in 0..MAX_CURSOR_POOL_ATTEMPTS {
+        let preferred = if attempt == 0 {
+            sticky_label.as_deref()
+        } else {
+            None
+        };
+        let Some(cred) = acquire_pooled_cursor_cred(&lane, preferred, &failed_labels).await else {
+            break;
+        };
+        let already_failed_same = failed_labels.iter().any(|l| l == &cred.label);
+
+        let (attempt_tx, attempt_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(256);
+        if !initial_buf.is_empty() {
+            let _ = attempt_tx.try_send(Ok(Bytes::copy_from_slice(&initial_buf)));
+        }
+        let mut attempt_tx_opt = if inbound_eof { None } else { Some(attempt_tx) };
+
+        let out_req =
+            build_normalized_outbound_request(&client, target_url, &in_headers, Some(&cred))
+                .body(reqwest::Body::wrap_stream(ReceiverStream::new(attempt_rx)));
+
+        let send_fut = out_req.send();
+        tokio::pin!(send_fut);
+
+        let send_res = loop {
+            tokio::select! {
+                res = &mut send_fut => break res,
+                maybe_in = inbound_stream.next(), if attempt_tx_opt.is_some() => {
+                    match maybe_in {
+                        Some(Ok(chunk)) => {
+                            if !chunk.is_empty() {
+                                if initial_buf.len() + chunk.len() <= MAX_PRE_FRAME_RETRY_BUFFER {
+                                    initial_buf.extend_from_slice(&chunk);
+                                } else {
+                                    can_retry_further = false;
+                                }
+                                if let Some(ref tx) = attempt_tx_opt {
+                                    let _ = tx.send(Ok(chunk)).await;
+                                }
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            inbound_eof = true;
+                            attempt_tx_opt = None;
+                        }
+                    }
+                }
+            }
+        };
+
+        let upstream_res = match send_res {
+            Ok(r) => r,
+            Err(err) => {
+                let up_err = crate::error::UpstreamError::new(
+                    crate::error::UpstreamKind::Upstream,
+                    502,
+                    format!("Cursor 双向中继连接失败：{err}"),
+                );
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Err(&up_err));
+                failed_labels.push(cred.label.clone());
+                drop(attempt_tx_opt);
+                if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS
+                    && can_retry_further
+                    && !already_failed_same
+                {
+                    continue;
+                }
+                return Some(StatusCode::BAD_GATEWAY.into_response());
+            }
+        };
+
+        let code_u16 = upstream_res.status().as_u16();
+        let resp_headers = copy_upstream_headers(upstream_res.headers());
+
+        if let Some(http_err) = classify_http_failure(code_u16) {
+            if let Some(ref cid) = conv_id {
+                clear_sticky_account_if_matches(cid, &cred.label);
+            }
+            lane.report(&cred, "auto", Outcome::Err(&http_err));
+            failed_labels.push(cred.label.clone());
+            drop(attempt_tx_opt);
+            if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && can_retry_further && !already_failed_same {
+                continue;
+            }
+            return Some(build_response_with_headers(
+                code_u16,
+                &resp_headers,
+                Body::from_stream(upstream_res.bytes_stream()),
+            ));
+        }
+
+        let is_connect = is_connect_streaming_content_type(upstream_res.headers());
+        if !(200..300).contains(&code_u16) || !is_connect {
+            if (200..300).contains(&code_u16) {
+                if let Some(ref cid) = conv_id {
+                    bind_sticky_account_label(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Ok(&Usage::default()));
+            }
+            if let Some(tx) = attempt_tx_opt {
+                tokio::spawn(async move {
+                    while let Some(Ok(chunk)) = inbound_stream.next().await {
+                        if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+            return Some(build_response_with_headers(
+                code_u16,
+                &resp_headers,
+                Body::from_stream(upstream_res.bytes_stream()),
+            ));
+        }
+
+        // 在吐出首个非空 0x00 数据帧前检查是否出现即时 0x02 EndStream 错误
+        let mut byte_stream = upstream_res.bytes_stream();
+        let mut sniffer = ConnectFrameSniffer::new(true);
+        let mut pre_chunks: Vec<Bytes> = Vec::new();
+        let mut pre_bytes_len = 0usize;
+        let mut stream_read_err = false;
+
+        while !sniffer.saw_non_empty_data_frame() && sniffer.detected_error.is_none() {
+            tokio::select! {
+                down_item = byte_stream.next() => {
+                    match down_item {
+                        Some(Ok(chunk)) => {
+                            if chunk.is_empty() {
+                                continue;
+                            }
+                            pre_bytes_len += chunk.len();
+                            sniffer.feed(&chunk);
+                            pre_chunks.push(chunk);
+                            if sniffer.saw_end_stream_frame() {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => {
+                            stream_read_err = true;
+                            break;
+                        }
+                        None => break,
+                    }
+                }
+                maybe_in = inbound_stream.next(), if attempt_tx_opt.is_some() => {
+                    match maybe_in {
+                        Some(Ok(chunk)) => {
+                            if !chunk.is_empty() {
+                                if initial_buf.len() + chunk.len() <= MAX_PRE_FRAME_RETRY_BUFFER {
+                                    initial_buf.extend_from_slice(&chunk);
+                                } else {
+                                    can_retry_further = false;
+                                }
+                                if let Some(ref tx) = attempt_tx_opt {
+                                    let _ = tx.send(Ok(chunk)).await;
+                                }
+                            }
+                        }
+                        Some(Err(_)) | None => {
+                            inbound_eof = true;
+                            attempt_tx_opt = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        if stream_read_err && !sniffer.saw_non_empty_data_frame() {
+            let up_err = crate::error::UpstreamError::new(
+                crate::error::UpstreamKind::Upstream,
+                502,
+                "Cursor 上游双向流首帧前中断",
+            );
+            if let Some(ref cid) = conv_id {
+                clear_sticky_account_if_matches(cid, &cred.label);
+            }
+            lane.report(&cred, "auto", Outcome::Err(&up_err));
+            failed_labels.push(cred.label.clone());
+            drop(attempt_tx_opt);
+            if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS && can_retry_further && !already_failed_same {
+                continue;
+            }
+            return Some(StatusCode::BAD_GATEWAY.into_response());
+        }
+
+        if !sniffer.saw_non_empty_data_frame() {
+            if let Some(conn_err) = sniffer.take_error() {
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                lane.report(&cred, "auto", Outcome::Err(&conn_err));
+                failed_labels.push(cred.label.clone());
+                drop(attempt_tx_opt);
+                if attempt + 1 < MAX_CURSOR_POOL_ATTEMPTS
+                    && can_retry_further
+                    && !already_failed_same
+                {
+                    tracing::warn!(
+                        attempt = attempt + 1,
+                        account = %cred.label,
+                        error = %conn_err.message,
+                        "Cursor 双向流首帧即返回 Connect 错误，自动切换下一号池账号重试"
+                    );
+                    continue;
+                }
+                let combined: Bytes = if pre_chunks.len() == 1 {
+                    pre_chunks.into_iter().next().unwrap()
+                } else {
+                    let mut all = Vec::with_capacity(pre_bytes_len);
+                    for c in pre_chunks {
+                        all.extend_from_slice(&c);
+                    }
+                    Bytes::from(all)
+                };
+                return Some(build_response_with_headers(
+                    code_u16,
+                    &resp_headers,
+                    Body::from(combined),
+                ));
+            }
+        }
+
+        // 首个真实数据帧已就绪：固定会话亲和性并将剩余入站流持续泵入当前账号上游！
+        if let Some(ref cid) = conv_id {
+            bind_sticky_account_label(cid, &cred.label);
+        }
+        if let Some(tx) = attempt_tx_opt {
+            tokio::spawn(async move {
+                while let Some(Ok(chunk)) = inbound_stream.next().await {
+                    if !chunk.is_empty() && tx.send(Ok(chunk)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+
+        return Some(wrap_monitored_downstream(
+            code_u16,
+            resp_headers,
+            pre_chunks,
+            byte_stream,
+            lane,
+            cred,
+            conv_id,
+            sniffer,
+            pre_bytes_len,
+        ));
+    }
+
+    None
 }
 
 ///Connect-RPC 错误帧构造：当 Mesh 节点离线或拒绝时，给 Cursor IDE 返回可读的 Connect 错误而不是空 502。
@@ -500,9 +1725,27 @@ pub async fn handle_native_relay(
 
     let base = upstream_base_for_path(path_and_query);
     let target_url = format!("{base}{path_and_query}");
+
+    // 核心对话 / 模型面 RPC 且本地 Cursor 号池可用：启用会话粘性与首帧前多账号故障切换
+    if is_relay_target && !is_server_cfg && !is_statsig {
+        if let Some(pool_res) =
+            relay_unary_with_pool_retry(&gw, &headers, req_body.clone(), &target_url).await
+        {
+            return pool_res;
+        }
+    }
+
     let client = relay_client();
     let in_headers = header_map_to_vec(&headers);
-    let cred_pair = acquire_local_cursor_cred(&gw, is_relay_target || is_server_cfg).await;
+    let conv_id = extract_sticky_conversation_id(&headers, &req_body);
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+    let cred_pair = acquire_local_cursor_cred(
+        &gw,
+        is_relay_target || is_server_cfg,
+        sticky_label.as_deref(),
+        &[],
+    )
+    .await;
     let out_req = build_normalized_outbound_request(
         &client,
         &target_url,
@@ -511,12 +1754,12 @@ pub async fn handle_native_relay(
     )
     .body(req_body);
 
-    let res = execute_outbound_request(out_req, &target_url, cred_pair).await;
+    let res = execute_outbound_request(out_req, &target_url, cred_pair, conv_id).await;
     if !is_server_cfg && !is_statsig {
         return res;
     }
 
-    // 控制面拦截改写：GetServerConfig（拢回 api5 + 强制 HTTP/2）与 BootstrapStatsig（关 local_loop）
+    // 控制面拦截改写：GetServerConfig（拢回对外/本地网关 URL + 强制 HTTP/2）与 BootstrapStatsig（关 local_loop）
     if !res.status().is_success() {
         return res;
     }
@@ -530,10 +1773,9 @@ pub async fn handle_native_relay(
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
     let rewritten = if is_server_cfg {
-        let local_url = gw
-            .local_cursor_url()
+        let gateway_url = resolve_cursor_gateway_url(&gw, &headers)
             .unwrap_or_else(|| "http://localhost:8787".to_string());
-        super::control_plane::rewrite_server_config_body(&raw_bytes, ct.as_deref(), &local_url)
+        super::control_plane::rewrite_server_config_body(&raw_bytes, ct.as_deref(), &gateway_url)
     } else {
         super::control_plane::rewrite_statsig_bootstrap_body(&raw_bytes, ct.as_deref())
     };
@@ -567,9 +1809,22 @@ where
 
     let base = upstream_base_for_path(path_and_query);
     let target_url = format!("{base}{path_and_query}");
+
+    if is_relay_target && gw.registry().get(crate::channel::CURSOR).is_some() {
+        if let Some(pool_res) =
+            relay_stream_with_pool_retry(&gw, &headers, inbound_stream, &target_url).await
+        {
+            return pool_res;
+        }
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
     let client = relay_client();
     let in_headers = header_map_to_vec(&headers);
-    let cred_pair = acquire_local_cursor_cred(&gw, is_relay_target).await;
+    let conv_id = extract_sticky_conversation_id(&headers, &[]);
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+    let cred_pair =
+        acquire_local_cursor_cred(&gw, is_relay_target, sticky_label.as_deref(), &[]).await;
     let reqwest_body = reqwest::Body::wrap_stream(inbound_stream);
     let out_req = build_normalized_outbound_request(
         &client,
@@ -579,7 +1834,7 @@ where
     )
     .body(reqwest_body);
 
-    execute_outbound_request(out_req, &target_url, cred_pair).await
+    execute_outbound_request(out_req, &target_url, cred_pair, conv_id).await
 }
 
 /// 兼容旧签名的 Body 包装入口。
@@ -594,7 +1849,10 @@ pub async fn handle_native_relay_body(
     let client = relay_client();
     let in_headers = header_map_to_vec(&headers);
     let is_relay_target = super::control_plane::is_relay_target_path(path_and_query);
-    let cred_pair = acquire_local_cursor_cred(&gw, is_relay_target).await;
+    let conv_id = extract_sticky_conversation_id(&headers, &[]);
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+    let cred_pair =
+        acquire_local_cursor_cred(&gw, is_relay_target, sticky_label.as_deref(), &[]).await;
     let out_req = build_normalized_outbound_request(
         &client,
         &target_url,
@@ -603,7 +1861,7 @@ pub async fn handle_native_relay_body(
     )
     .body(reqwest_body);
 
-    execute_outbound_request(out_req, &target_url, cred_pair).await
+    execute_outbound_request(out_req, &target_url, cred_pair, conv_id).await
 }
 
 /// 出借方一侧的执行器：当远端已授权设备经 Mesh 双向流调用本机 `cursor` 通道时，
@@ -617,16 +1875,34 @@ pub async fn serve_lender_cursor_bidi(
     mut req_rx: mpsc::Receiver<Bytes>,
 ) -> Result<BidiUpstreamResponse, String> {
     let started = std::time::Instant::now();
-    let cred = lane
-        .acquire("auto")
+
+    // 快速偷看首个入站块（如有）以提取会话粘性 ID，同时不阻塞空体一元请求
+    let first_chunk = tokio::time::timeout(Duration::from_millis(50), req_rx.recv())
         .await
-        .map_err(|e| format!("出借方 Cursor 号池暂无可用账号：{e}"))?;
+        .ok()
+        .flatten();
+    let conv_id = extract_sticky_conversation_id_from_vec(
+        &inbound_headers,
+        first_chunk.as_deref().unwrap_or(&[]),
+    );
+    let sticky_label = conv_id.as_deref().and_then(get_sticky_account_label);
+
+    let cred = match acquire_pooled_cursor_cred(&lane, sticky_label.as_deref(), &[]).await {
+        Some(c) => c,
+        None => lane
+            .acquire("auto")
+            .await
+            .map_err(|e| format!("出借方 Cursor 号池暂无可用账号：{e}"))?,
+    };
 
     let base = upstream_base_for_path(&path_and_query);
     let target_url = format!("{base}{path_and_query}");
     let client = relay_client();
 
-    let req_stream = async_byte_stream_from_mpsc(&mut req_rx);
+    let owned_rx = std::mem::replace(&mut req_rx, mpsc::channel(1).1);
+    let prefix: Vec<Result<Bytes, std::io::Error>> = first_chunk.into_iter().map(Ok).collect();
+    let req_stream =
+        futures_util::stream::iter(prefix).chain(ReceiverStream::new(owned_rx).map(Ok));
     let out_req =
         build_normalized_outbound_request(&client, &target_url, &inbound_headers, Some(&cred))
             .body(reqwest::Body::wrap_stream(req_stream));
@@ -634,6 +1910,9 @@ pub async fn serve_lender_cursor_bidi(
     let upstream_res = match out_req.send().await {
         Ok(r) => r,
         Err(err) => {
+            if let Some(ref cid) = conv_id {
+                clear_sticky_account_if_matches(cid, &cred.label);
+            }
             let up_err = crate::error::UpstreamError::new(
                 crate::error::UpstreamKind::Upstream,
                 502,
@@ -652,6 +1931,7 @@ pub async fn serve_lender_cursor_bidi(
     };
 
     let status = upstream_res.status().as_u16();
+    let is_connect = is_connect_streaming_content_type(upstream_res.headers());
     let mut resp_headers = Vec::new();
     for (name, val) in upstream_res.headers() {
         let k = name.as_str().to_ascii_lowercase();
@@ -663,17 +1943,10 @@ pub async fn serve_lender_cursor_bidi(
         }
     }
 
-    if status == 401 || status == 403 || status == 429 {
-        let kind = if status == 429 {
-            crate::error::UpstreamKind::RateLimit
-        } else {
-            crate::error::UpstreamKind::Auth
-        };
-        let up_err = crate::error::UpstreamError::new(
-            kind,
-            status,
-            format!("Cursor 官方返回 HTTP {status}"),
-        );
+    if let Some(up_err) = classify_http_failure(status) {
+        if let Some(ref cid) = conv_id {
+            clear_sticky_account_if_matches(cid, &cred.label);
+        }
         lane.report(&cred, "auto", Outcome::Err(&up_err));
         ledger.record_lent(
             "cursor",
@@ -682,55 +1955,89 @@ pub async fn serve_lender_cursor_bidi(
             crate::ledger::LentOutcome::Failed(&up_err),
             started.elapsed().as_millis() as u64,
         );
-    } else if (200..300).contains(&status) {
-        lane.report(&cred, "auto", Outcome::Ok(&Usage::default()));
     }
 
     let (body_tx, body_rx) = mpsc::channel::<Result<Bytes, String>>(128);
     let label = cred.label.clone();
+    let lane_for_stream = lane.clone();
     tokio::spawn(async move {
         let mut byte_stream = upstream_res.bytes_stream();
+        let mut sniffer = ConnectFrameSniffer::new(is_connect);
         let mut total_bytes = 0usize;
         while let Some(chunk_res) = byte_stream.next().await {
             match chunk_res {
                 Ok(b) => {
                     total_bytes += b.len();
+                    sniffer.feed(&b);
                     if body_tx.send(Ok(b)).await.is_err() {
                         break;
                     }
                 }
                 Err(e) => {
                     let _ = body_tx.send(Err(format!("上游流读取中断：{e}"))).await;
+                    if (200..300).contains(&status) {
+                        if let Some(up_err) = sniffer.take_error() {
+                            if let Some(ref cid) = conv_id {
+                                clear_sticky_account_if_matches(cid, &cred.label);
+                            }
+                            lane_for_stream.report(&cred, "auto", Outcome::Err(&up_err));
+                            ledger.record_lent(
+                                "cursor",
+                                &label,
+                                "cursor-native",
+                                crate::ledger::LentOutcome::Failed(&up_err),
+                                started.elapsed().as_millis() as u64,
+                            );
+                        }
+                    }
                     return;
                 }
             }
         }
         if (200..300).contains(&status) {
             let turn_ms = started.elapsed().as_millis() as u64;
-            let done = crate::normalized::Completion {
-                text: String::new(),
-                thinking: String::new(),
-                tool_calls: Vec::new(),
-                finish_reason: crate::normalized::FinishReason::Stop,
-                usage: Usage {
-                    output_tokens: (total_bytes / 4) as u32,
-                    ..Usage::default()
-                },
-                usage_measured: false,
-                routed_model: Some("cursor-native".into()),
-                ttft_ms: None,
-                turn_ms,
-                raw_response: None,
-                thinking_signature: None,
-                redacted_thinking: None,
-            };
-            ledger.record_lent(
-                "cursor",
-                &label,
-                "cursor-native",
-                crate::ledger::LentOutcome::Served(&done),
-                turn_ms,
-            );
+            if let Some(up_err) = sniffer.take_error() {
+                if let Some(ref cid) = conv_id {
+                    clear_sticky_account_if_matches(cid, &cred.label);
+                }
+                lane_for_stream.report(&cred, "auto", Outcome::Err(&up_err));
+                ledger.record_lent(
+                    "cursor",
+                    &label,
+                    "cursor-native",
+                    crate::ledger::LentOutcome::Failed(&up_err),
+                    turn_ms,
+                );
+            } else {
+                if let Some(ref cid) = conv_id {
+                    bind_sticky_account_label(cid, &cred.label);
+                }
+                let done = crate::normalized::Completion {
+                    text: String::new(),
+                    thinking: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: crate::normalized::FinishReason::Stop,
+                    usage: Usage {
+                        output_tokens: (total_bytes / 4) as u32,
+                        ..Usage::default()
+                    },
+                    usage_measured: false,
+                    routed_model: Some("cursor-native".into()),
+                    ttft_ms: None,
+                    turn_ms,
+                    raw_response: None,
+                    thinking_signature: None,
+                    redacted_thinking: None,
+                };
+                lane_for_stream.report(&cred, "auto", Outcome::Ok(&done.usage));
+                ledger.record_lent(
+                    "cursor",
+                    &label,
+                    "cursor-native",
+                    crate::ledger::LentOutcome::Served(&done),
+                    turn_ms,
+                );
+            }
         }
     });
 
@@ -741,16 +2048,32 @@ pub async fn serve_lender_cursor_bidi(
     })
 }
 
-fn async_byte_stream_from_mpsc(
-    rx: &mut mpsc::Receiver<Bytes>,
-) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
-    let owned_rx = std::mem::replace(rx, mpsc::channel(1).1);
-    ReceiverStream::new(owned_rx).map(Ok)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dummy_gateway() -> Gateway {
+        struct DummyUpstream;
+        impl crate::upstream::Upstream for DummyUpstream {
+            fn stream<'a>(
+                &'a self,
+                _credential: &'a crate::lane::Credential,
+                _request: &'a crate::normalized::ChatRequest,
+                _on_delta: crate::upstream::DeltaSink<'a>,
+            ) -> crate::lane::BoxFuture<
+                'a,
+                Result<crate::normalized::Completion, crate::error::UpstreamError>,
+            > {
+                Box::pin(async { unimplemented!() })
+            }
+        }
+        let lane = Arc::new(crate::lane::StaticLane::new(Credential {
+            label: "test".into(),
+            access_token: "".into(),
+            identity: DeviceIdentity::derived("tok"),
+        }));
+        Gateway::single(lane, Arc::new(DummyUpstream))
+    }
 
     #[test]
     fn routes_agent_v1_to_api5_and_aiserver_to_api2() {
@@ -769,6 +2092,165 @@ mod tests {
         assert_eq!(
             upstream_base_for_path("/aiserver.v1.RepositoryService/SyncMerkleSubtreeV2"),
             DEFAULT_CURSOR_API2
+        );
+    }
+
+    #[test]
+    fn resolves_cursor_gateway_url_for_cloud_lan_and_loopback() {
+        let gw = dummy_gateway();
+
+        // 1. x-forwarded-host + x-forwarded-proto (反向代理 / Cloudflare 云池)
+        let mut h1 = HeaderMap::new();
+        h1.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("pool.example.com, edge.internal"),
+        );
+        h1.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        h1.insert("host", HeaderValue::from_static("127.0.0.1:8787"));
+        assert_eq!(
+            resolve_cursor_gateway_url(&gw, &h1).as_deref(),
+            Some("https://pool.example.com")
+        );
+
+        // 2. 直连域名 Host（未带 x-forwarded-proto 时默认 https）
+        let mut h2 = HeaderMap::new();
+        h2.insert("host", HeaderValue::from_static("cursor-pool.company.io"));
+        assert_eq!(
+            resolve_cursor_gateway_url(&gw, &h2).as_deref(),
+            Some("https://cursor-pool.company.io")
+        );
+
+        // 3. 局域网裸私网 IPv4 + 非 443 显式端口 -> 默认 http
+        let mut h3 = HeaderMap::new();
+        h3.insert("host", HeaderValue::from_static("192.168.1.50:8787"));
+        assert_eq!(
+            resolve_cursor_gateway_url(&gw, &h3).as_deref(),
+            Some("http://192.168.1.50:8787")
+        );
+
+        // 4. 官方域名与回环地址一律忽略并回退到 gw.local_cursor_url()
+        for ignored in [
+            "api2.cursor.sh",
+            "agent.global.api5.cursor.sh",
+            "www.cursor.com",
+            "localhost:8787",
+            "127.0.0.1:8787",
+            "[::1]:8787",
+        ] {
+            let mut h = HeaderMap::new();
+            h.insert("host", HeaderValue::from_str(ignored).unwrap());
+            assert_eq!(
+                resolve_cursor_gateway_url(&gw, &h),
+                gw.local_cursor_url(),
+                "host {ignored} must fall back to local_cursor_url"
+            );
+        }
+    }
+
+    #[test]
+    fn classifies_connect_end_stream_errors_and_streams_across_split_chunks() {
+        // 1. Quota: resource_exhausted / usage limit
+        let quota_json =
+            br#"{"error":{"code":"resource_exhausted","message":"You have hit your usage limit"}}"#;
+        let (kind_q, _, _) = classify_connect_error_kind(CONNECT_FLAG_END_STREAM, quota_json)
+            .expect("quota error classified");
+        assert!(matches!(kind_q, crate::error::UpstreamKind::Quota));
+
+        // 2. RateLimit: rate_limit / too_many_requests
+        let rl_json = br#"{"error":{"code":"too_many_requests","message":"rate_limit exceeded"}}"#;
+        let (kind_r, _, _) = classify_connect_error_kind(CONNECT_FLAG_END_STREAM, rl_json)
+            .expect("rate limit classified");
+        assert!(matches!(kind_r, crate::error::UpstreamKind::RateLimit));
+
+        // 3. Auth: unauthenticated / permission_denied / Too many computers
+        for auth_json in [
+            &br#"{"error":{"code":"unauthenticated","message":"Invalid session"}}"#[..],
+            &br#"{"error":{"code":"permission_denied","message":"Forbidden"}}"#[..],
+            &br#"{"error":{"code":"resource_exhausted","message":"Too many computers used on this account"}}"#[..],
+        ] {
+            let (kind_a, _, _) =
+                classify_connect_error_kind(CONNECT_FLAG_END_STREAM, auth_json).unwrap();
+            assert!(matches!(kind_a, crate::error::UpstreamKind::Auth));
+        }
+
+        // 4. 正常空结束帧 `{}` 不报错
+        assert!(classify_connect_error_kind(CONNECT_FLAG_END_STREAM, b"{}").is_none());
+
+        // 5. ConnectFrameSniffer 逐字节切分流式解析验证（零数据帧 + 0x02 错误帧 vs 有数据帧 + 0x02 错误帧）
+        let mut frame = Vec::new();
+        frame.push(CONNECT_FLAG_END_STREAM);
+        frame.extend_from_slice(&(quota_json.len() as u32).to_be_bytes());
+        frame.extend_from_slice(quota_json);
+
+        let mut sniffer = ConnectFrameSniffer::new(true);
+        for b in frame.chunks(3) {
+            sniffer.feed(b);
+        }
+        assert!(!sniffer.saw_non_empty_data_frame());
+        assert!(sniffer.saw_end_stream_frame());
+        assert!(sniffer.take_error().is_some());
+
+        // 先有一帧 0x00 数据再跟正常 0x02 `{}`
+        let mut ok_stream = vec![
+            0x00,
+            0,
+            0,
+            0,
+            4,
+            1,
+            2,
+            3,
+            4,
+            CONNECT_FLAG_END_STREAM,
+            0,
+            0,
+            0,
+            2,
+        ];
+        ok_stream.extend_from_slice(b"{}");
+        let mut sniffer2 = ConnectFrameSniffer::new(true);
+        for b in ok_stream.chunks(2) {
+            sniffer2.feed(b);
+        }
+        assert!(sniffer2.saw_non_empty_data_frame());
+        assert!(sniffer2.saw_end_stream_frame());
+        assert!(sniffer2.take_error().is_none());
+    }
+
+    #[test]
+    fn sticky_conversation_affinity_tracks_and_clears_failed_account() {
+        let cid = "conv-sticky-unit-test-1";
+        bind_sticky_account_label(cid, "acct-alpha@example.com");
+        assert_eq!(
+            get_sticky_account_label(cid).as_deref(),
+            Some("acct-alpha@example.com")
+        );
+        clear_sticky_account_if_matches(cid, "other@example.com");
+        assert_eq!(
+            get_sticky_account_label(cid).as_deref(),
+            Some("acct-alpha@example.com")
+        );
+        clear_sticky_account_if_matches(cid, "acct-alpha@example.com");
+        assert!(get_sticky_account_label(cid).is_none());
+
+        // 从 AgentClientMessage(RunRequest) 首包自动提取 conversation_id
+        use super::super::proto::agent::v1 as agent;
+        let run_req = agent::AgentRunRequest {
+            conversation_id: Some("conv-proto-peek-42".into()),
+            requested_model: Some(agent::RequestedModel {
+                model_id: "claude-3.7-sonnet".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let client_msg = agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::RunRequest(run_req)),
+        };
+        let encoded = crate::connect::Envelope::message(client_msg.encode_to_vec()).encode();
+        let empty_headers = HeaderMap::new();
+        assert_eq!(
+            extract_sticky_conversation_id(&empty_headers, &encoded).as_deref(),
+            Some("conv-proto-peek-42")
         );
     }
 

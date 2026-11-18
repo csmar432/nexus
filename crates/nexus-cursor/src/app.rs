@@ -58,13 +58,27 @@ impl SystemCursor {
 const SETTLE: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(400);
 
+const LINUX_PROCESS_NAMES: [&str; 2] = ["Cursor", "cursor"];
+
+fn pgrep_exact(name: &str) -> Result<bool> {
+    let out = command("pgrep").args(["-x", name]).output()?;
+    Ok(out.status.success() && !out.stdout.is_empty())
+}
+
 impl CursorControl for SystemCursor {
     fn is_running(&self) -> Result<bool> {
-        if cfg!(target_os = "macos") || cfg!(target_os = "linux") {
+        if cfg!(target_os = "macos") {
             // 用 pgrep 而不是 osascript：快一个数量级，且不会触发 macOS 的
             // 「Nexus 想要控制 Cursor」自动化授权弹窗——那个弹窗只在真要 quit 时才该出现。
-            let out = command("pgrep").args(["-x", "Cursor"]).output()?;
-            Ok(out.status.success() && !out.stdout.is_empty())
+            pgrep_exact("Cursor")
+        } else if cfg!(target_os = "linux") {
+            // Linux 发行版安装包 / AppImage 进程名可能是 "Cursor" 或小写 "cursor"，两者都查。
+            for name in LINUX_PROCESS_NAMES {
+                if pgrep_exact(name)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
         } else if cfg!(target_os = "windows") {
             // 不用 `/NH` 的纯文本：中文系统的表头和换行位置都会变。`/FO CSV` 是
             // 稳定的机器格式，判断依据也从「输出里有没有这个词」收紧成「第一列是不是它」。
@@ -202,7 +216,9 @@ fn request_quit() -> Result<()> {
             .output();
         Ok(())
     } else if cfg!(target_os = "linux") {
-        let _ = command("pkill").args(["-x", "Cursor"]).output();
+        for name in LINUX_PROCESS_NAMES {
+            let _ = command("pkill").args(["-x", name]).output();
+        }
         Ok(())
     } else {
         Err(AppError::unsupported_platform("退出 Cursor"))
@@ -214,6 +230,10 @@ fn force_quit() -> Result<()> {
         let _ = command("taskkill")
             .args(["/F", "/T", "/IM", "Cursor.exe"])
             .output();
+    } else if cfg!(target_os = "linux") {
+        for name in LINUX_PROCESS_NAMES {
+            let _ = command("pkill").args(["-9", "-x", name]).output();
+        }
     } else {
         let _ = command("pkill").args(["-9", "-x", "Cursor"]).output();
     }

@@ -8,16 +8,24 @@
 //! 内存里留一份当前的通道和成员：网关每个请求都要问「这个号在不在队里」，不能每次查库。
 
 use crate::lane::{ChannelMembers, Member};
+use crate::pricing::DEFAULT_MULTIPLIER_BPS;
 use nexus_core::{now_iso, AppError, Result};
 use nexus_store::{Db, SqlExt};
 use rusqlite::params;
 use std::sync::{Arc, RwLock};
+
+pub const MAX_MULTIPLIER_BPS: u32 = 1_000_000;
+
+pub const fn default_multiplier_bps() -> u32 {
+    DEFAULT_MULTIPLIER_BPS
+}
 
 #[derive(Clone)]
 pub struct StoredChannel {
     pub id: String,
     pub platform: String,
     pub label: String,
+    pub multiplier_bps: u32,
     pub created_at: String,
     /// 和接力队共用的那一份：改了立刻生效。
     pub members: Arc<ChannelMembers>,
@@ -29,6 +37,7 @@ impl std::fmt::Debug for StoredChannel {
             .field("id", &self.id)
             .field("platform", &self.platform)
             .field("label", &self.label)
+            .field("multiplier_bps", &self.multiplier_bps)
             .field("members", &self.members.len())
             .finish()
     }
@@ -79,10 +88,22 @@ impl ChannelStore {
             .cloned()
     }
 
+    /// 内存直取通道计费倍率基点（`10_000 = 1.0x`）；内置通道或未找到时回退 `10_000`。
+    pub fn multiplier_bps(&self, id: &str) -> u32 {
+        let id = id.trim();
+        self.active
+            .read()
+            .expect("channel store")
+            .iter()
+            .find(|c| c.id.eq_ignore_ascii_case(id))
+            .map(|c| c.multiplier_bps)
+            .unwrap_or(DEFAULT_MULTIPLIER_BPS)
+    }
+
     /// 删掉的通道（墓碑）。
     pub fn retired(&self) -> Vec<RetiredChannel> {
         self.db
-            .with(|c| {
+            .read(|c| {
                 let mut stmt = c.prepare(
                     "SELECT id, platform, label FROM gateway_channels
                      WHERE deleted_at IS NOT NULL ORDER BY deleted_at",
@@ -105,7 +126,7 @@ impl ChannelStore {
     /// 这个平台建过的全部通道 id（含删掉的）。账本按通道记，按平台合计时要它。
     pub fn ids_ever(&self, platform: &str) -> Vec<String> {
         self.db
-            .with(|c| {
+            .read(|c| {
                 let mut stmt = c.prepare("SELECT id FROM gateway_channels WHERE platform = ?1")?;
                 let rows = stmt.query_map([platform], |r| r.get::<_, String>(0))?;
                 rows.collect()
@@ -122,6 +143,20 @@ impl ChannelStore {
         label: &str,
         members: Vec<Member>,
     ) -> Result<StoredChannel> {
+        self.create_with_multiplier(id, platform, label, members, DEFAULT_MULTIPLIER_BPS)
+    }
+
+    pub fn create_with_multiplier(
+        &self,
+        id: &str,
+        platform: &str,
+        label: &str,
+        members: Vec<Member>,
+        multiplier_bps: u32,
+    ) -> Result<StoredChannel> {
+        if multiplier_bps > MAX_MULTIPLIER_BPS {
+            return Err(AppError::invalid("通道计费倍率不能超过 100x（1000000 bps）。"));
+        }
         let id = id.trim().to_ascii_lowercase();
         let label = clean_label(label, &id);
         let mut active = self.active.write().expect("channel store");
@@ -145,9 +180,10 @@ impl ChannelStore {
                 )
                 .sql()?;
             tx.execute(
-                "INSERT INTO gateway_channels (id, platform, label, position, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, platform, label, position, now],
+                "INSERT INTO gateway_channels
+                   (id, platform, label, position, multiplier_bps, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+                params![id, platform, label, position, i64::from(multiplier_bps), now],
             )
             .sql()?;
             write_members(tx, &id, &members, &now)
@@ -156,11 +192,31 @@ impl ChannelStore {
             id,
             platform: platform.to_string(),
             label,
+            multiplier_bps,
             created_at: now,
             members: Arc::new(ChannelMembers::new(members)),
         };
         active.push(stored.clone());
         Ok(stored)
+    }
+
+    pub fn set_multiplier(&self, id: &str, multiplier_bps: u32) -> Result<StoredChannel> {
+        if multiplier_bps > MAX_MULTIPLIER_BPS {
+            return Err(AppError::invalid("通道计费倍率不能超过 100x（1000000 bps）。"));
+        }
+        let id = id.trim().to_ascii_lowercase();
+        let mut active = self.active.write().expect("channel store");
+        let Some(ch) = active.iter_mut().find(|c| c.id == id) else {
+            return Err(no_such(&id));
+        };
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE gateway_channels SET multiplier_bps = ?2, updated_at = ?3 WHERE id = ?1",
+                params![id, i64::from(multiplier_bps), now_iso()],
+            )
+        })?;
+        ch.multiplier_bps = multiplier_bps;
+        Ok(ch.clone())
     }
 
     pub fn rename(&self, id: &str, label: &str) -> Result<StoredChannel> {
@@ -299,13 +355,15 @@ fn write_members(
 }
 
 fn read_active(db: &Db) -> Result<Vec<StoredChannel>> {
-    db.with(|c| {
+    db.read(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, platform, label, created_at FROM gateway_channels
+            "SELECT id, platform, label, multiplier_bps, created_at FROM gateway_channels
              WHERE deleted_at IS NULL ORDER BY position, created_at",
         )?;
-        let channels: Vec<(String, String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        let channels: Vec<(String, String, String, i64, String)> = stmt
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         let mut stmt = c.prepare(
             "SELECT channel_id, account_id, label FROM gateway_channel_members
@@ -324,7 +382,7 @@ fn read_active(db: &Db) -> Result<Vec<StoredChannel>> {
             .collect::<rusqlite::Result<_>>()?;
         Ok(channels
             .into_iter()
-            .map(|(id, platform, label, created_at)| {
+            .map(|(id, platform, label, multiplier_bps, created_at)| {
                 let list: Vec<Member> = members
                     .iter()
                     .filter(|(cid, _)| *cid == id)
@@ -334,6 +392,8 @@ fn read_active(db: &Db) -> Result<Vec<StoredChannel>> {
                     id,
                     platform,
                     label,
+                    multiplier_bps: u32::try_from(multiplier_bps.max(0))
+                        .unwrap_or(DEFAULT_MULTIPLIER_BPS),
                     created_at,
                     members: Arc::new(ChannelMembers::new(list)),
                 }
@@ -436,5 +496,22 @@ mod tests {
             .unwrap()
             .members
             .is_empty());
+    }
+
+    #[test]
+    fn channel_multiplier_bps_defaults_and_updates_in_memory_and_db() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let store = ChannelStore::load(db.clone());
+        let ch = store.create("claude", "claude", "Claude", vec![]).unwrap();
+        assert_eq!(ch.multiplier_bps, 10_000);
+        assert_eq!(store.multiplier_bps("claude"), 10_000);
+        assert_eq!(store.multiplier_bps("nonexistent"), 10_000);
+
+        let updated = store.set_multiplier("claude", 15_000).unwrap();
+        assert_eq!(updated.multiplier_bps, 15_000);
+        assert_eq!(store.multiplier_bps("claude"), 15_000);
+
+        let reloaded = ChannelStore::load(db);
+        assert_eq!(reloaded.multiplier_bps("claude"), 15_000);
     }
 }

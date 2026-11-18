@@ -24,7 +24,7 @@ use prost_types::value::Kind;
 
 /// 将 `InferenceStreamRequest` 反解为 Nexus 的统一中间表示 `ChatRequest`。
 pub fn from_inference_request(req: &InferenceStreamRequest) -> ChatRequest {
-    let model = resolve_requested_model(req);
+    let (model, effort_opt) = resolve_requested_model_and_effort(req);
     let messages = from_inference_messages(&req.messages);
     let tools: Vec<ToolDef> = req.tools.iter().map(from_inference_tool).collect();
     let tool_choice = if tools.is_empty() {
@@ -39,6 +39,15 @@ pub fn from_inference_request(req: &InferenceStreamRequest) -> ChatRequest {
         .map(from_model_config)
         .unwrap_or_default();
 
+    let raw_inbound = effort_opt.map(|eff| crate::normalized::RawInbound {
+        dialect: crate::inbound::Dialect::OpenAiChat,
+        body: std::sync::Arc::new(serde_json::json!({
+            "reasoning_effort": super::normalize_reasoning_effort(&eff),
+        })),
+        stream: true,
+        headers: Vec::new(),
+    });
+
     ChatRequest {
         model,
         messages,
@@ -48,13 +57,17 @@ pub fn from_inference_request(req: &InferenceStreamRequest) -> ChatRequest {
         conversation_id: req.conversation_id.clone(),
         raw_responses: None,
         client_headers: std::collections::HashMap::new(),
-        raw_inbound: None,
+        raw_inbound,
     }
 }
 
 /// 从请求中提取用户指定的模型名，自动剥离 (Nexus) 或 [Nexus] 扩展标，
 /// 并识别 Cursor 下发的推理深度（Reasoning Effort: high/medium/low/max）与变体参数。
 pub fn resolve_requested_model(req: &InferenceStreamRequest) -> String {
+    resolve_requested_model_and_effort(req).0
+}
+
+fn resolve_requested_model_and_effort(req: &InferenceStreamRequest) -> (String, Option<String>) {
     let raw = if let Some(ref m) = req.requested_model {
         if !m.model_id.trim().is_empty() {
             m.model_id.trim().to_string()
@@ -65,36 +78,11 @@ pub fn resolve_requested_model(req: &InferenceStreamRequest) -> String {
         req.model_id.as_deref().unwrap_or("").trim().to_string()
     };
 
-    let mut cleaned = raw
-        .trim_end_matches("(Nexus)")
-        .trim_end_matches("[Nexus]")
-        .trim_end_matches("(nexus)")
-        .trim_end_matches("[nexus]")
-        .trim()
-        .to_string();
+    let spec = super::parse_cursor_model_spec(&raw);
+    let cleaned = spec.model_id;
 
-    // 1. 如果 Cursor 采用了 variant 字符串表示，例如 "gpt-5.6-luna[reasoning=high,context=1m]"
-    let mut variant_effort: Option<String> = None;
-    if let Some(start_bracket) = cleaned.find('[') {
-        if let Some(end_bracket) = cleaned.rfind(']') {
-            if end_bracket > start_bracket {
-                let inside = &cleaned[start_bracket + 1..end_bracket];
-                for part in inside.split(',') {
-                    if let Some((k, v)) = part.split_once('=') {
-                        let k = k.trim().to_ascii_lowercase();
-                        let v = v.trim().to_ascii_lowercase();
-                        if k == "reasoning" || k == "effort" {
-                            variant_effort = Some(v);
-                        }
-                    }
-                }
-                cleaned = cleaned[..start_bracket].trim().to_string();
-            }
-        }
-    }
-
-    // 2. 从 req.requested_model.parameters 及 max_mode 提取 effort
-    let mut effort = variant_effort;
+    // 2. 从 req.requested_model.parameters 及 max_mode 提取 effort（显式参数优先）
+    let mut effort = spec.effort;
     if let Some(ref m) = req.requested_model {
         for p in &m.parameters {
             let id = p.id.trim().to_ascii_lowercase();
@@ -112,7 +100,7 @@ pub fn resolve_requested_model(req: &InferenceStreamRequest) -> String {
     }
 
     // 3. 标准化 effort 档位：low, medium, high, xhigh, max
-    if let Some(eff) = effort {
+    if let Some(ref eff) = effort {
         let norm_effort = match eff.as_str() {
             "extra_high" | "extra-high" | "xhigh" => "xhigh",
             "max" => "max",
@@ -124,11 +112,11 @@ pub fn resolve_requested_model(req: &InferenceStreamRequest) -> String {
 
         // 如果模型名末尾尚未包含对应的 effort 后缀，自动追加（供 upstream_model 反解）
         if !cleaned.ends_with(&format!("-{norm_effort}")) {
-            return format!("{cleaned}-{norm_effort}");
+            return (format!("{cleaned}-{norm_effort}"), effort);
         }
     }
 
-    cleaned
+    (cleaned, effort)
 }
 
 /// 将 Cursor 的 `InferenceCoreMessage` 数组反解为 Nexus 规范 `Message` 数组。

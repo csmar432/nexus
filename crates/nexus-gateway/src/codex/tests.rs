@@ -337,12 +337,17 @@ async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn 
     let gw = Arc::new(Gateway {
         channels: channels.into(),
         api_key: None,
+        keyring: Arc::default(),
+        sub_keys: None,
+        channel_store: None,
         ledger: None,
         media_jobs: None,
         routes: Arc::default(),
         log: None,
         mesh: None,
         bound_port: None,
+        public_url: Arc::default(),
+        response_cache: Arc::default(),
     });
     let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let addr = listener.local_addr().unwrap();

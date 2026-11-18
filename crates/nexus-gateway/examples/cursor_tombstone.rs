@@ -21,13 +21,14 @@ async fn main() {
     );
     let gateway = Arc::new(Gateway {
         channels: ChannelRegistry::new(cursor).into(),
-        api_key: None,
-        ledger: None,
-        media_jobs: None,
-        routes: Arc::default(),
-        log: None,
-        mesh: None,
-        bound_port: None,
+        ..Gateway::single(
+            Arc::new(StaticLane::new(Credential {
+                label: "unused@example.invalid".into(),
+                access_token: "unused".into(),
+                identity: DeviceIdentity::derived("unused"),
+            })),
+            Arc::new(CursorUpstream::new(StreamConfig::default())),
+        )
     });
     let listener = server::bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let address = listener.local_addr().unwrap();

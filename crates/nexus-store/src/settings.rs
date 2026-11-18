@@ -22,7 +22,7 @@ pub const CURSOR_USER_DIR: &str = "cursor.user_dir";
 pub const CURSOR_APP_DIR: &str = "cursor.app_dir";
 
 pub fn get_raw(db: &Db, key: &str) -> Result<Option<String>> {
-    db.with(|c| {
+    db.read(|c| {
         c.query_row("SELECT value FROM settings WHERE key = ?1", [key], |r| {
             r.get(0)
         })

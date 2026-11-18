@@ -10,11 +10,12 @@
 
 use crate::normalized::Usage;
 use nexus_core::Result;
-use nexus_store::Db;
+use nexus_store::{Db, SqlExt};
 use rusqlite::params;
 use serde::Serialize;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::OffsetDateTime;
 
 /// 账本里只保留这么多天。再往前的数字没人回头看，而这张表是随请求线性长的。
@@ -25,9 +26,45 @@ pub const KEEP_DAYS: i64 = 90;
 const LEGACY_IDE_AGENT: &str = "ide-agent";
 
 const DAY_MS: i64 = 86_400_000;
+const BATCH_FLUSH_THRESHOLD: usize = 32;
+const BATCH_FLUSH_INTERVAL: Duration = Duration::from_millis(500);
+
+static CLOCK_FLOOR_MS: AtomicI64 = AtomicI64::new(0);
+
+struct PendingLedgerRow {
+    at_ms: i64,
+    account: String,
+    model: String,
+    routed: Option<String>,
+    dialect: String,
+    ok: i64,
+    status: i64,
+    kind: Option<String>,
+    input_tokens: i64,
+    output_tokens: i64,
+    cache_read: i64,
+    cache_write: i64,
+    measured: i64,
+    ttft_ms: Option<i64>,
+    duration_ms: i64,
+    channel: String,
+    sub_key_id: Option<String>,
+    sub_key_label: Option<String>,
+    client: Option<String>,
+    base_cost_micros: i64,
+    billed_micros: i64,
+}
 
 pub struct Ledger {
     db: Arc<Db>,
+    pending: Arc<Mutex<Vec<PendingLedgerRow>>>,
+    ticker_started: AtomicBool,
+}
+
+impl Drop for Ledger {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 /// 账本里 `dialect` 一栏记「这是别的设备借这台机器的号跑的请求」。
@@ -57,26 +94,186 @@ pub struct RequestRecord<'a> {
     pub duration_ms: u64,
 }
 
-fn now_ms() -> i64 {
-    SystemTime::now()
+/// 记账附加的子密钥身份、客户端作用域与微美元账单明细。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BillingMeta<'a> {
+    pub sub_key_id: Option<&'a str>,
+    pub sub_key_label: Option<&'a str>,
+    pub client: Option<&'a str>,
+    pub base_cost_micros: i64,
+    pub billed_micros: i64,
+}
+
+pub(crate) fn now_ms() -> i64 {
+    let sys = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+        .unwrap_or(0);
+    sys.max(CLOCK_FLOOR_MS.load(Ordering::Relaxed))
+}
+
+/// 把单调时钟底线推进到至少 `min_next_ms`，保证同一毫秒内连续操作（如 `settle_reset` 后立刻再请求）
+/// 账单周期边界严格切开、不漏也不重算。
+pub(crate) fn advance_clock_past(min_next_ms: i64) -> i64 {
+    let mut cur = CLOCK_FLOOR_MS.load(Ordering::Relaxed);
+    while cur < min_next_ms {
+        match CLOCK_FLOOR_MS.compare_exchange_weak(
+            cur,
+            min_next_ms,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    now_ms()
+}
+
+fn flush_batch(db: &Db, rows: &[PendingLedgerRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    let result = db.tx(|tx| {
+        let mut stmt = tx
+            .prepare_cached(
+                "INSERT INTO gateway_requests
+                   (at_ms, account, model, routed, dialect, ok, status, kind,
+                    input_tokens, output_tokens, cache_read, cache_write, measured,
+                    ttft_ms, duration_ms, channel, sub_key_id, sub_key_label, client,
+                    base_cost_micros, billed_micros)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            )
+            .sql()?;
+        for row in rows {
+            stmt.execute(params![
+                row.at_ms,
+                row.account,
+                row.model,
+                row.routed,
+                row.dialect,
+                row.ok,
+                row.status,
+                row.kind,
+                row.input_tokens,
+                row.output_tokens,
+                row.cache_read,
+                row.cache_write,
+                row.measured,
+                row.ttft_ms,
+                row.duration_ms,
+                row.channel,
+                row.sub_key_id,
+                row.sub_key_label,
+                row.client,
+                row.base_cost_micros,
+                row.billed_micros,
+            ])
+            .sql()?;
+        }
+        Ok(())
+    });
+    if let Err(err) = result {
+        tracing::warn!(%err, count = rows.len(), "网关请求账本批量落盘失败");
+    }
+}
+
+fn default_billing_for(r: &RequestRecord<'_>, uncached_input: u32) -> BillingMeta<'static> {
+    if !r.ok {
+        return BillingMeta::default();
+    }
+    let priced_model = r.routed.unwrap_or(r.model);
+    let base = match r.dialect {
+        "images" => crate::pricing::image_cost_micros(priced_model, 1, None),
+        "videos" => crate::pricing::video_cost_micros(priced_model, 5, None),
+        _ => crate::pricing::chat_cost_micros(
+            priced_model,
+            u64::from(uncached_input),
+            u64::from(r.usage.output_tokens),
+            u64::from(r.usage.cache_read_tokens),
+            u64::from(r.usage.cache_write_tokens),
+        ),
+    };
+    BillingMeta {
+        base_cost_micros: base,
+        billed_micros: base,
+        ..BillingMeta::default()
+    }
 }
 
 impl Ledger {
     pub fn new(db: Arc<Db>) -> Self {
-        Self { db }
+        let s = Self {
+            db,
+            pending: Arc::new(Mutex::new(Vec::new())),
+            ticker_started: AtomicBool::new(false),
+        };
+        s.maybe_spawn_ticker();
+        s
+    }
+
+    fn maybe_spawn_ticker(&self) {
+        if self.ticker_started.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if self
+            .ticker_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let weak_db = Arc::downgrade(&self.db);
+        let weak_pending = Arc::downgrade(&self.pending);
+        handle.spawn(async move {
+            let mut ticker = tokio::time::interval(BATCH_FLUSH_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let (Some(db), Some(pending)) = (weak_db.upgrade(), weak_pending.upgrade()) else {
+                    break;
+                };
+                let batch = {
+                    let mut guard = pending.lock().expect("ledger buffer");
+                    if guard.is_empty() {
+                        continue;
+                    }
+                    std::mem::take(&mut *guard)
+                };
+                flush_batch(&db, &batch);
+            }
+        });
+    }
+
+    /// 立即把内存缓冲里的待写请求刷入 SQLite 单事务。
+    pub fn flush(&self) {
+        let batch = {
+            let mut guard = self.pending.lock().expect("ledger buffer");
+            if guard.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *guard)
+        };
+        flush_batch(&self.db, &batch);
     }
 
     /// 某条通道按账号合计，不截断。账号卡要每个号自己的数字，概览那份 `by_account` 只留前 8。
     pub fn channel_account_totals(&self, channel: &str, days: u32) -> Result<Vec<NamedUsage>> {
+        self.flush();
         let days = days.clamp(1, KEEP_DAYS as u32) as i64;
         let since_ms = now_ms() - days * DAY_MS;
         let channel = channel.trim();
-        self.db.with(|c| {
+        self.db.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT account, COUNT(*), SUM(ok = 0), SUM(input_tokens + output_tokens)
+                "SELECT account, COUNT(*), COALESCE(SUM(ok = 0), 0),
+                        COALESCE(SUM(input_tokens + output_tokens), 0),
+                        COALESCE(SUM(cache_write), 0),
+                        COALESCE(SUM(base_cost_micros), 0),
+                        COALESCE(SUM(billed_micros), 0)
                  FROM gateway_requests
                  WHERE at_ms >= ?1 AND channel = ?2
                  GROUP BY account ORDER BY COUNT(*) DESC",
@@ -87,6 +284,9 @@ impl Ledger {
                     calls: r.get(1)?,
                     errors: r.get(2)?,
                     tokens: r.get(3)?,
+                    cache_write_tokens: r.get(4)?,
+                    base_cost_micros: r.get(5)?,
+                    billed_micros: r.get(6)?,
                 })
             })?;
             rows.collect::<rusqlite::Result<Vec<_>>>()
@@ -96,6 +296,11 @@ impl Ledger {
     /// 记一行。失败只 warn：账本是给人看的，不该反过来影响请求。
     pub fn record(&self, r: RequestRecord<'_>) {
         self.record_at(now_ms(), r);
+    }
+
+    /// 记一行并附带子密钥 / 客户端 / 微美元倍率计费明细。
+    pub fn record_billed(&self, r: RequestRecord<'_>, billing: BillingMeta<'_>) {
+        self.record_billed_at(now_ms(), r, billing);
     }
 
     /// 记一次**出借**给别的设备的请求（Mesh 对端借这台机器的号跑的）。
@@ -157,39 +362,53 @@ impl Ledger {
     /// 所以写之前统一换算；换算不了的（口径没声明）原样写。
     fn record_at(&self, at_ms: i64, r: RequestRecord<'_>) {
         let uncached_input = r.usage.uncached_input();
-        let result = self.db.with(|c| {
-            c.execute(
-                "INSERT INTO gateway_requests
-                   (at_ms, account, model, routed, dialect, ok, status, kind,
-                    input_tokens, output_tokens, cache_read, cache_write, measured, ttft_ms, duration_ms, channel)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-                params![
-                    at_ms,
-                    r.account.trim().to_lowercase(),
-                    r.model,
-                    r.routed,
-                    r.dialect,
-                    r.ok as i64,
-                    i64::from(r.status),
-                    r.kind,
-                    i64::from(uncached_input),
-                    i64::from(r.usage.output_tokens),
-                    i64::from(r.usage.cache_read_tokens),
-                    i64::from(r.usage.cache_write_tokens),
-                    r.usage_measured as i64,
-                    r.ttft_ms.map(|v| v as i64),
-                    r.duration_ms as i64,
-                    r.channel,
-                ],
-            )
-        });
-        if let Err(err) = result {
-            tracing::warn!(%err, "网关请求账本写入失败");
+        let billing = default_billing_for(&r, uncached_input);
+        self.record_billed_at(at_ms, r, billing);
+    }
+
+    fn record_billed_at(&self, at_ms: i64, r: RequestRecord<'_>, billing: BillingMeta<'_>) {
+        self.maybe_spawn_ticker();
+        let uncached_input = r.usage.uncached_input();
+        let row = PendingLedgerRow {
+            at_ms,
+            account: r.account.trim().to_lowercase(),
+            model: r.model.to_string(),
+            routed: r.routed.map(str::to_string),
+            dialect: r.dialect.to_string(),
+            ok: i64::from(r.ok),
+            status: i64::from(r.status),
+            kind: r.kind.map(str::to_string),
+            input_tokens: i64::from(uncached_input),
+            output_tokens: i64::from(r.usage.output_tokens),
+            cache_read: i64::from(r.usage.cache_read_tokens),
+            cache_write: i64::from(r.usage.cache_write_tokens),
+            measured: i64::from(r.usage_measured),
+            ttft_ms: r.ttft_ms.map(|v| v as i64),
+            duration_ms: r.duration_ms as i64,
+            channel: r.channel.to_string(),
+            sub_key_id: billing.sub_key_id.map(str::to_string),
+            sub_key_label: billing.sub_key_label.map(str::to_string),
+            client: billing.client.map(str::to_string),
+            base_cost_micros: billing.base_cost_micros,
+            billed_micros: billing.billed_micros,
+        };
+        let to_flush = {
+            let mut guard = self.pending.lock().expect("ledger buffer");
+            guard.push(row);
+            if guard.len() >= BATCH_FLUSH_THRESHOLD {
+                Some(std::mem::take(&mut *guard))
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = to_flush {
+            flush_batch(&self.db, &batch);
         }
     }
 
     /// 裁掉 `KEEP_DAYS` 之前的行，顺手清掉已拆掉的 IDE 拦截留下的行。启动时跑一次。
     pub fn prune(&self) -> Result<usize> {
+        self.flush();
         let cutoff = now_ms() - KEEP_DAYS * DAY_MS;
         self.db.with(|c| {
             let expired = c.execute("DELETE FROM gateway_requests WHERE at_ms < ?1", [cutoff])?;
@@ -201,6 +420,13 @@ impl Ledger {
         })
     }
 
+    /// 最近 `limit` 条账本请求，新的在前。
+    pub fn recent(&self, limit: usize) -> Result<Vec<RecentRequest>> {
+        self.flush();
+        let limit = limit.clamp(1, 500) as i64;
+        self.db.read(|c| query_recent(c, limit))
+    }
+
     /// 最近 `days` 天（含今天）的账。
     ///
     /// `tz_offset_min` 是前端给的本地时区偏移（`-new Date().getTimezoneOffset()`，东八区是
@@ -210,6 +436,7 @@ impl Ledger {
     }
 
     fn summary_at(&self, now_ms: i64, days: u32, tz_offset_min: i32) -> Result<UsageSummary> {
+        self.flush();
         let days = days.clamp(1, KEEP_DAYS as u32) as i64;
         let tz_ms = i64::from(tz_offset_min) * 60_000;
         let today_idx = (now_ms + tz_ms).div_euclid(DAY_MS);
@@ -217,7 +444,7 @@ impl Ledger {
         let since_ms = first_idx * DAY_MS - tz_ms;
         let today_since_ms = today_idx * DAY_MS - tz_ms;
 
-        self.db.with(|c| {
+        self.db.read(|c| {
             // 逐天。SQLite 里按 (at_ms + tz) / 86400000 整除分桶，空的天在下面补零。
             let mut by_day: Vec<DayUsage> = (0..days)
                 .map(|i| DayUsage {
@@ -295,86 +522,12 @@ impl Ledger {
                 }
             }
 
-            let today = totals(c, today_since_ms)?;
-            let window = totals(c, since_ms)?;
+            let (today, window) = totals_and_medians(c, today_since_ms, since_ms)?;
 
-            let by_model = {
-                let mut stmt = c.prepare(
-                    "SELECT model, COUNT(*), SUM(ok = 0), SUM(input_tokens + output_tokens)
-                     FROM gateway_requests WHERE at_ms >= ?1
-                     GROUP BY model ORDER BY COUNT(*) DESC LIMIT 8",
-                )?;
-                let rows = stmt.query_map([since_ms], |r| {
-                    Ok(NamedUsage {
-                        name: r.get(0)?,
-                        calls: r.get(1)?,
-                        errors: r.get(2)?,
-                        tokens: r.get(3)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-
-            let by_account = {
-                let mut stmt = c.prepare(
-                    "SELECT account, COUNT(*), SUM(ok = 0), SUM(input_tokens + output_tokens)
-                     FROM gateway_requests WHERE at_ms >= ?1
-                     GROUP BY account ORDER BY COUNT(*) DESC LIMIT 8",
-                )?;
-                let rows = stmt.query_map([since_ms], |r| {
-                    Ok(NamedUsage {
-                        name: r.get(0)?,
-                        calls: r.get(1)?,
-                        errors: r.get(2)?,
-                        tokens: r.get(3)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-
-            let by_channel = {
-                let mut stmt = c.prepare(
-                    "SELECT channel, COUNT(*), SUM(ok = 0), SUM(input_tokens + output_tokens)
-                     FROM gateway_requests WHERE at_ms >= ?1
-                     GROUP BY channel ORDER BY COUNT(*) DESC",
-                )?;
-                let rows = stmt.query_map([since_ms], |r| {
-                    Ok(NamedUsage {
-                        name: r.get(0)?,
-                        calls: r.get(1)?,
-                        errors: r.get(2)?,
-                        tokens: r.get(3)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
-
-            let recent = {
-                let mut stmt = c.prepare(
-                    "SELECT at_ms, account, model, routed, ok, status, kind,
-                            input_tokens, output_tokens, ttft_ms, duration_ms, channel, dialect
-                     FROM gateway_requests WHERE 1 = 1 ORDER BY id DESC LIMIT 8",
-                )?;
-                let rows = stmt.query_map([], |r| {
-                    Ok(RecentRequest {
-                        at: nexus_core::clock::iso_from_millis(r.get::<_, i64>(0)?)
-                            .unwrap_or_default(),
-                        account: r.get(1)?,
-                        model: r.get(2)?,
-                        routed: r.get(3)?,
-                        ok: r.get::<_, i64>(4)? != 0,
-                        status: r.get::<_, i64>(5)? as u16,
-                        kind: r.get(6)?,
-                        input_tokens: r.get(7)?,
-                        output_tokens: r.get(8)?,
-                        ttft_ms: r.get(9)?,
-                        duration_ms: r.get(10)?,
-                        channel: r.get(11)?,
-                        dialect: r.get(12)?,
-                    })
-                })?;
-                rows.collect::<rusqlite::Result<Vec<_>>>()?
-            };
+            let by_model = query_named_usage(c, "model", since_ms, Some(8))?;
+            let by_account = query_named_usage(c, "account", since_ms, Some(8))?;
+            let by_channel = query_named_usage(c, "channel", since_ms, None)?;
+            let recent = query_recent(c, 8)?;
 
             let first_at: Option<i64> = c
                 .query_row(
@@ -399,46 +552,163 @@ impl Ledger {
     }
 }
 
-/// 一段时间的合计。首字 / 总耗时取**中位数**而不是平均：一次卡了 40 秒的请求会把平均值
-/// 拖到没人信，中位数说的才是「平时什么感觉」。
-fn totals(c: &rusqlite::Connection, since_ms: i64) -> rusqlite::Result<Totals> {
-    let (calls, errors, input, output, cache_read): (i64, i64, i64, i64, i64) = c.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(ok = 0), 0), COALESCE(SUM(input_tokens), 0),
-                    COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read), 0)
-             FROM gateway_requests WHERE at_ms >= ?1",
-        [since_ms],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
-    let median = |col: &str| -> rusqlite::Result<Option<i64>> {
-        // 只看成功的：失败的请求 ttft 多半是空的，耗时也说不明什么。
-        let n: i64 = c.query_row(
-            &format!(
-                "SELECT COUNT(*) FROM gateway_requests WHERE at_ms >= ?1 AND ok = 1 AND {col} IS NOT NULL"
-            ),
-            [since_ms],
-            |r| r.get(0),
-        )?;
-        if n == 0 {
-            return Ok(None);
-        }
-        c.query_row(
-            &format!(
-                "SELECT {col} FROM gateway_requests WHERE at_ms >= ?1 AND ok = 1 AND {col} IS NOT NULL
-                 ORDER BY {col} LIMIT 1 OFFSET ?2"
-            ),
-            params![since_ms, n / 2],
-            |r| r.get::<_, Option<i64>>(0),
-        )
+fn query_named_usage(
+    c: &rusqlite::Connection,
+    col: &str,
+    since_ms: i64,
+    limit: Option<usize>,
+) -> rusqlite::Result<Vec<NamedUsage>> {
+    let tail = match limit {
+        Some(n) => format!(" LIMIT {n}"),
+        None => String::new(),
     };
-    Ok(Totals {
-        calls,
-        errors,
-        input_tokens: input,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        ttft_p50_ms: median("ttft_ms")?,
-        duration_p50_ms: median("duration_ms")?,
-    })
+    let sql = format!(
+        "SELECT {col}, COUNT(*), COALESCE(SUM(ok = 0), 0),
+                COALESCE(SUM(input_tokens + output_tokens), 0),
+                COALESCE(SUM(cache_write), 0),
+                COALESCE(SUM(base_cost_micros), 0),
+                COALESCE(SUM(billed_micros), 0)
+         FROM gateway_requests WHERE at_ms >= ?1
+         GROUP BY {col} ORDER BY COUNT(*) DESC{tail}"
+    );
+    let mut stmt = c.prepare(&sql)?;
+    let rows = stmt.query_map([since_ms], |r| {
+        Ok(NamedUsage {
+            name: r.get(0)?,
+            calls: r.get(1)?,
+            errors: r.get(2)?,
+            tokens: r.get(3)?,
+            cache_write_tokens: r.get(4)?,
+            base_cost_micros: r.get(5)?,
+            billed_micros: r.get(6)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn query_recent(c: &rusqlite::Connection, limit: i64) -> rusqlite::Result<Vec<RecentRequest>> {
+    let mut stmt = c.prepare(
+        "SELECT at_ms, account, model, routed, ok, status, kind,
+                input_tokens, output_tokens, ttft_ms, duration_ms, channel, dialect,
+                cache_read, cache_write, sub_key_id, sub_key_label, client,
+                base_cost_micros, billed_micros
+         FROM gateway_requests WHERE 1 = 1 ORDER BY id DESC LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], |r| {
+        Ok(RecentRequest {
+            at: nexus_core::clock::iso_from_millis(r.get::<_, i64>(0)?).unwrap_or_default(),
+            account: r.get(1)?,
+            model: r.get(2)?,
+            routed: r.get(3)?,
+            ok: r.get::<_, i64>(4)? != 0,
+            status: r.get::<_, i64>(5)? as u16,
+            kind: r.get(6)?,
+            input_tokens: r.get(7)?,
+            output_tokens: r.get(8)?,
+            ttft_ms: r.get(9)?,
+            duration_ms: r.get(10)?,
+            channel: r.get(11)?,
+            dialect: r.get(12)?,
+            cache_read_tokens: r.get(13)?,
+            cache_write_tokens: r.get(14)?,
+            sub_key_id: r.get(15)?,
+            sub_key_label: r.get(16)?,
+            client: r.get(17)?,
+            base_cost_micros: r.get(18)?,
+            billed_micros: r.get(19)?,
+        })
+    })?;
+    rows.collect()
+}
+
+fn median_in_place(vals: &mut [i64]) -> Option<i64> {
+    if vals.is_empty() {
+        return None;
+    }
+    let mid = vals.len() / 2;
+    let (_, &mut m, _) = vals.select_nth_unstable(mid);
+    Some(m)
+}
+
+fn aggregate_totals(c: &rusqlite::Connection, since_ms: i64) -> rusqlite::Result<Totals> {
+    c.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(ok = 0), 0), COALESCE(SUM(input_tokens), 0),
+                COALESCE(SUM(output_tokens), 0), COALESCE(SUM(cache_read), 0),
+                COALESCE(SUM(cache_write), 0), COALESCE(SUM(base_cost_micros), 0),
+                COALESCE(SUM(billed_micros), 0)
+         FROM gateway_requests WHERE at_ms >= ?1",
+        [since_ms],
+        |r| {
+            Ok(Totals {
+                calls: r.get(0)?,
+                errors: r.get(1)?,
+                input_tokens: r.get(2)?,
+                output_tokens: r.get(3)?,
+                cache_read_tokens: r.get(4)?,
+                cache_write_tokens: r.get(5)?,
+                base_cost_micros: r.get(6)?,
+                billed_micros: r.get(7)?,
+                ttft_p50_ms: None,
+                duration_p50_ms: None,
+            })
+        },
+    )
+}
+
+/// 一段时间的合计。首字 / 总耗时取**中位数**而不是平均：用单次索引扫描（`gateway_requests_at_ok`）
+/// 把 `window` 与 `today` 的成功耗时一次性拉到 Rust 用 `select_nth_unstable` 算 P50，避免四次全表排序。
+fn totals_and_medians(
+    c: &rusqlite::Connection,
+    today_since_ms: i64,
+    window_since_ms: i64,
+) -> rusqlite::Result<(Totals, Totals)> {
+    let mut today = aggregate_totals(c, today_since_ms)?;
+    let mut window = aggregate_totals(c, window_since_ms)?;
+
+    let min_since = today_since_ms.min(window_since_ms);
+    let mut today_ttfts: Vec<i64> = Vec::new();
+    let mut today_durs: Vec<i64> = Vec::new();
+    let mut win_ttfts: Vec<i64> = Vec::new();
+    let mut win_durs: Vec<i64> = Vec::new();
+
+    let mut stmt = c.prepare(
+        "SELECT at_ms, ttft_ms, duration_ms
+         FROM gateway_requests
+         WHERE at_ms >= ?1 AND ok = 1",
+    )?;
+    let rows = stmt.query_map([min_since], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, Option<i64>>(2)?,
+        ))
+    })?;
+    for row in rows {
+        let (at_ms, ttft, dur) = row?;
+        if at_ms >= window_since_ms {
+            if let Some(t) = ttft {
+                win_ttfts.push(t);
+            }
+            if let Some(d) = dur {
+                win_durs.push(d);
+            }
+        }
+        if at_ms >= today_since_ms {
+            if let Some(t) = ttft {
+                today_ttfts.push(t);
+            }
+            if let Some(d) = dur {
+                today_durs.push(d);
+            }
+        }
+    }
+
+    today.ttft_p50_ms = median_in_place(&mut today_ttfts);
+    today.duration_p50_ms = median_in_place(&mut today_durs);
+    window.ttft_p50_ms = median_in_place(&mut win_ttfts);
+    window.duration_p50_ms = median_in_place(&mut win_durs);
+
+    Ok((today, window))
 }
 
 /// 第 `idx` 个「本地日」的日期串（`2026-09-03`）。
@@ -476,7 +746,7 @@ pub struct HourUsage {
     pub output_tokens: i64,
 }
 
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Totals {
     pub calls: i64,
@@ -484,19 +754,35 @@ pub struct Totals {
     pub input_tokens: i64,
     pub output_tokens: i64,
     pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub base_cost_micros: i64,
+    #[serde(default)]
+    pub billed_micros: i64,
     pub ttft_p50_ms: Option<i64>,
     pub duration_p50_ms: Option<i64>,
 }
 
-/// 按模型 / 按账号的一行。
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub type UsageWindow = Totals;
+
+/// 按模型 / 按账号 / 按通道的一行。
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NamedUsage {
     pub name: String,
     pub calls: i64,
     pub errors: i64,
     pub tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub base_cost_micros: i64,
+    #[serde(default)]
+    pub billed_micros: i64,
 }
+
+pub type ModelTokens = NamedUsage;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -510,11 +796,25 @@ pub struct RecentRequest {
     pub kind: Option<String>,
     pub input_tokens: i64,
     pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
     pub ttft_ms: Option<i64>,
     pub duration_ms: i64,
     pub channel: String,
     /// 请求用的协议（`openai` / `anthropic` / `responses`）；别的设备借这台机器的号跑的是 `mesh`。
     pub dialect: String,
+    #[serde(default)]
+    pub sub_key_id: Option<String>,
+    #[serde(default)]
+    pub sub_key_label: Option<String>,
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub base_cost_micros: i64,
+    #[serde(default)]
+    pub billed_micros: i64,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -908,5 +1208,82 @@ mod tests {
             (failed.status, failed.kind.as_deref()),
             (402, Some("quota"))
         );
+    }
+
+    #[test]
+    fn buffered_batch_flushes_at_32_on_query_and_on_drop() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        {
+            let l = Ledger::new(db.clone());
+            for i in 0..31 {
+                l.record_billed_at(
+                    NOW - i,
+                    RequestRecord {
+                        usage: Usage {
+                            input_tokens: 100,
+                            output_tokens: 20,
+                            cache_write_tokens: 10,
+                            ..Default::default()
+                        },
+                        ..ok_record("a@x.com", "claude-sonnet-5", 100, 20)
+                    },
+                    BillingMeta {
+                        sub_key_id: Some("sk_1"),
+                        sub_key_label: Some("Alice"),
+                        client: Some("claude"),
+                        base_cost_micros: 600,
+                        billed_micros: 900,
+                    },
+                );
+            }
+            // 尚未满 32，直接查底层表是 0 行。
+            let raw_before: i64 = db
+                .read(|c| c.query_row("SELECT COUNT(*) FROM gateway_requests", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(raw_before, 0);
+
+            // 第 32 行触发整批落盘。
+            l.record_billed_at(
+                NOW,
+                ok_record("a@x.com", "claude-sonnet-5", 100, 20),
+                BillingMeta {
+                    sub_key_id: Some("sk_1"),
+                    sub_key_label: Some("Alice"),
+                    client: Some("claude"),
+                    base_cost_micros: 600,
+                    billed_micros: 900,
+                },
+            );
+            let raw_after_32: i64 = db
+                .read(|c| c.query_row("SELECT COUNT(*) FROM gateway_requests", [], |r| r.get(0)))
+                .unwrap();
+            assert_eq!(raw_after_32, 32);
+
+            // 再写 3 行未满阈值，Drop 时自动刷盘。
+            for i in 0..3 {
+                l.record_billed_at(
+                    NOW + i + 1,
+                    ok_record("a@x.com", "claude-sonnet-5", 10, 5),
+                    BillingMeta {
+                        base_cost_micros: 100,
+                        billed_micros: 150,
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let after_drop: i64 = db
+            .read(|c| c.query_row("SELECT COUNT(*) FROM gateway_requests", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(after_drop, 35);
+
+        let l2 = Ledger::new(db);
+        let s = l2.summary_at(NOW + 100, 1, 0).unwrap();
+        assert_eq!(s.today.calls, 35);
+        assert_eq!(s.today.cache_write_tokens, 310);
+        assert_eq!(s.today.base_cost_micros, 32 * 600 + 3 * 100);
+        assert_eq!(s.today.billed_micros, 32 * 900 + 3 * 150);
+        let rec = l2.recent(5).unwrap();
+        assert_eq!(rec.len(), 5);
     }
 }

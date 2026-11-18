@@ -80,6 +80,7 @@ pub mod normalized;
 pub mod outbound;
 pub mod platform;
 pub mod playground;
+pub mod pricing;
 pub mod proto;
 #[cfg(test)]
 mod proto_tests;
@@ -92,6 +93,7 @@ mod scope_tests;
 pub mod server;
 pub mod service;
 pub mod sse;
+pub mod sub_keys;
 pub mod subscriptions;
 pub mod upstream;
 pub mod zcode;
@@ -112,7 +114,10 @@ pub use lane::{
     ChannelMembers, Credential, CursorLoginSource, Lane, LaneSnapshot, Member, Outcome, RelayLane,
     Roster, StaticLane, StoredAccountsSource, SubscriptionAccounts, SubscriptionSource,
 };
-pub use ledger::{Ledger, NamedUsage, RequestRecord, UsageSummary};
+pub use ledger::{
+    BillingMeta, Ledger, ModelTokens, NamedUsage, RecentRequest, RequestRecord, Totals,
+    UsageSummary, UsageWindow,
+};
 pub use media::{MediaJob, MediaJobs, VideoJob, VideoRequest, VideoStatus};
 pub use normalized::{
     ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Message, Reasoning, Role,
@@ -121,7 +126,12 @@ pub use normalized::{
 pub use outbound::ProxyTestOutcome;
 pub use server::Gateway;
 pub use service::{
-    normalize_bind_host, ChannelInput, ChannelPatch, ChannelSnapshot, GatewayService,
-    GatewaySettings, GatewayStatus, PlatformAccountView, SettingsPatch, SubscriptionServices,
+    normalize_bind_host, normalize_public_url, ChannelInput, ChannelPatch, ChannelSnapshot,
+    ChannelView, GatewayService, GatewaySettings, GatewaySettingsPatch, GatewayStatus,
+    PlatformAccountView, SettingsPatch, SubscriptionServices,
+};
+pub use sub_keys::{
+    AuthError, AuthPrincipal, KeyRing, RuntimeSubKey, SubKeyCreated, SubKeyInput,
+    SubKeyModelBreakdown, SubKeyPatch, SubKeyStatement, SubKeyStore, SubKeyView,
 };
 pub use upstream::{CursorUpstream, Upstream};

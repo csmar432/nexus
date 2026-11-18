@@ -16,9 +16,9 @@
 use super::proto::agent::v1 as agent;
 use super::proto::aiserver::v1 as ai;
 use crate::channel::Capability;
-use crate::lane::{Credential, Outcome};
+use crate::lane::{Credential, Lane, Outcome};
 use crate::normalized::{
-    ChatRequest, Delta, Message, Role, Sampling, ToolChoice, ToolDef, ToolResult,
+    ChatRequest, Delta, ImageInput, Message, Role, Sampling, ToolChoice, ToolDef, ToolResult,
 };
 use crate::server::Gateway;
 use crate::upstream::Upstream;
@@ -26,10 +26,11 @@ use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use base64::Engine as _;
 use prost::Message as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -37,6 +38,18 @@ use tracing::{debug, error, info, warn};
 
 /// Connect 协议流式终结标志位 (bit 1)
 pub const CONNECT_END_STREAM_FLAG: u8 = 0x02;
+
+const MAX_CUSTOM_CONVERSATION_RECORDS: usize = 512;
+const MAX_SESSION_TOOL_RESULTS: usize = 128;
+
+/// 跨轮持久化的自定义会话元数据与已执行工具结果缓存（供后续 `ConversationAction` 路由及历史 `ToolResult` 无损回放）
+#[derive(Clone, Debug)]
+pub struct CustomConversationMeta {
+    pub conversation_id: Option<String>,
+    pub model_id: String,
+    pub tool_results: VecDeque<ToolResult>,
+    pub updated_at: Instant,
+}
 
 /// 单个活跃 Agent 会话内部通道状态
 pub struct SessionHandle {
@@ -47,6 +60,9 @@ pub struct SessionHandle {
     pub interaction_tx: mpsc::UnboundedSender<agent::InteractionResponse>,
     pub interaction_rx:
         std::sync::Mutex<Option<mpsc::UnboundedReceiver<agent::InteractionResponse>>>,
+    pub cancelled: AtomicBool,
+    pub cancel_notify: tokio::sync::Notify,
+    pub active_exec_id: AtomicU32,
     pub created_at: Instant,
 }
 
@@ -63,16 +79,49 @@ impl SessionHandle {
                 exec_rx: std::sync::Mutex::new(Some(exec_rx)),
                 interaction_tx,
                 interaction_rx: std::sync::Mutex::new(Some(interaction_rx)),
+                cancelled: AtomicBool::new(false),
+                cancel_notify: tokio::sync::Notify::new(),
+                active_exec_id: AtomicU32::new(0),
                 created_at: Instant::now(),
             },
             tx,
         )
     }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub fn set_active_exec(&self, exec_id: u32) {
+        self.active_exec_id.store(exec_id, Ordering::SeqCst);
+    }
+
+    pub fn clear_active_exec(&self, exec_id: u32) {
+        let _ =
+            self.active_exec_id
+                .compare_exchange(exec_id, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    /// 标记取消并在当前有本地工具执行时向客户端下发 `ExecServerAbort`
+    pub fn cancel_and_abort(&self) -> Option<u32> {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel_notify.notify_waiters();
+        let running_exec = self.active_exec_id.swap(0, Ordering::SeqCst);
+        if running_exec != 0 {
+            let abort_msg = build_exec_server_abort(running_exec);
+            let _ = self.tx.send(Ok(encode_agent_server_message(&abort_msg)));
+            Some(running_exec)
+        } else {
+            None
+        }
+    }
 }
 
-/// 全局 Agent 会话注册表（双向通道总线）
+/// 全局 Agent 会话注册表（双向通道总线 + 跨轮自定义会话与工具输出状态池）
 pub struct AgentSessionRegistry {
     sessions: RwLock<HashMap<String, Arc<SessionHandle>>>,
+    custom_conversations: RwLock<HashMap<String, CustomConversationMeta>>,
+    alias_to_conversation: RwLock<HashMap<String, String>>,
 }
 
 impl Default for AgentSessionRegistry {
@@ -85,7 +134,14 @@ impl AgentSessionRegistry {
     pub fn new() -> Self {
         Self {
             sessions: RwLock::new(HashMap::new()),
+            custom_conversations: RwLock::new(HashMap::new()),
+            alias_to_conversation: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn get_handle(&self, key: &str) -> Option<Arc<SessionHandle>> {
+        let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+        map.get(key).cloned()
     }
 
     /// 获取或创建下行发送端
@@ -130,15 +186,283 @@ impl AgentSessionRegistry {
         rx
     }
 
-    /// 注册会话别名（将 conversation_id 映射至同一 SessionHandle）
+    /// 注册会话别名（将 conversation_id 映射至同一 SessionHandle，并持久化 request_id -> conversation_id 索引）
     pub fn register_aliases(&self, request_id: &str, conv_id: Option<&str>) {
-        if let Some(cid) = conv_id {
-            if !cid.trim().is_empty() && cid != request_id {
-                let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
-                if let Some(handle) = map.get(request_id).cloned() {
-                    map.insert(cid.to_string(), handle);
+        if let Some(cid) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if cid != request_id {
+                {
+                    let mut map = self.sessions.write().unwrap_or_else(|e| e.into_inner());
+                    if let Some(handle) = map.get(request_id).cloned() {
+                        map.insert(cid.to_string(), handle);
+                    }
+                }
+                if !request_id.trim().is_empty() {
+                    let mut aliases = self
+                        .alias_to_conversation
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if aliases.len() >= MAX_CUSTOM_CONVERSATION_RECORDS * 2
+                        && !aliases.contains_key(request_id)
+                    {
+                        aliases.clear();
+                    }
+                    aliases.insert(request_id.to_string(), cid.to_string());
                 }
             }
+        }
+    }
+
+    /// 记录自定义模型路由的 `conversation_id` 与模型名（供后续无模型字段的 `ConversationAction` 识别归属）
+    pub fn record_custom_conversation(
+        &self,
+        conv_id: Option<&str>,
+        request_id: Option<&str>,
+        model_id: &str,
+    ) {
+        let clean_cid = conv_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_rid = request_id.map(str::trim).filter(|s| !s.is_empty());
+        if let (Some(rid), Some(cid)) = (clean_rid, clean_cid) {
+            let mut aliases = self
+                .alias_to_conversation
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if aliases.len() >= MAX_CUSTOM_CONVERSATION_RECORDS * 2 && !aliases.contains_key(rid) {
+                aliases.clear();
+            }
+            aliases.insert(rid.to_string(), cid.to_string());
+        }
+
+        let primary_key = match clean_cid.or(clean_rid) {
+            Some(k) => k,
+            None => return,
+        };
+
+        let mut map = self
+            .custom_conversations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::evict_custom_conversations(&mut map, primary_key);
+
+        let now = Instant::now();
+        let entry = map
+            .entry(primary_key.to_string())
+            .or_insert_with(|| CustomConversationMeta {
+                conversation_id: clean_cid.map(str::to_string),
+                model_id: model_id.trim().to_string(),
+                tool_results: VecDeque::new(),
+                updated_at: now,
+            });
+        entry.updated_at = now;
+        if clean_cid.is_some() {
+            entry.conversation_id = clean_cid.map(str::to_string);
+        }
+        if !model_id.trim().is_empty() {
+            entry.model_id = model_id.trim().to_string();
+        }
+    }
+
+    /// 按 `conversation_id` 或 `request_id` 查询自定义模型名
+    pub fn lookup_custom_model(&self, key: &str) -> Option<String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let resolved_cid = self
+            .alias_to_conversation
+            .read()
+            .ok()
+            .and_then(|a| a.get(trimmed).cloned());
+
+        let map = self
+            .custom_conversations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(meta) = map.get(trimmed) {
+            if meta.updated_at.elapsed() < HISTORY_TTL {
+                return Some(meta.model_id.clone());
+            }
+        }
+        if let Some(ref cid) = resolved_cid {
+            if let Some(meta) = map.get(cid) {
+                if meta.updated_at.elapsed() < HISTORY_TTL {
+                    return Some(meta.model_id.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// 按 `request_id` 查找绑定的 `conversation_id`
+    pub fn lookup_conversation_id(&self, key: &str) -> Option<String> {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(cid) = self
+            .alias_to_conversation
+            .read()
+            .ok()
+            .and_then(|a| a.get(trimmed).cloned())
+        {
+            return Some(cid);
+        }
+        self.custom_conversations
+            .read()
+            .ok()
+            .and_then(|m| m.get(trimmed).and_then(|meta| meta.conversation_id.clone()))
+    }
+
+    /// 持久化会话内执行完毕的 `ToolResult`（有界保留最近 128 条）
+    pub fn record_tool_result(
+        &self,
+        conv_id: Option<&str>,
+        request_id: Option<&str>,
+        result: ToolResult,
+    ) {
+        if result.tool_call_id.trim().is_empty() {
+            return;
+        }
+        let clean_cid = conv_id.map(str::trim).filter(|s| !s.is_empty());
+        let clean_rid = request_id.map(str::trim).filter(|s| !s.is_empty());
+        let Some(primary_key) = clean_cid.or(clean_rid) else {
+            return;
+        };
+
+        let mut map = self
+            .custom_conversations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        Self::evict_custom_conversations(&mut map, primary_key);
+
+        let now = Instant::now();
+        let entry = map
+            .entry(primary_key.to_string())
+            .or_insert_with(|| CustomConversationMeta {
+                conversation_id: clean_cid.map(str::to_string),
+                model_id: String::new(),
+                tool_results: VecDeque::new(),
+                updated_at: now,
+            });
+        entry.updated_at = now;
+        entry
+            .tool_results
+            .retain(|existing| existing.tool_call_id != result.tool_call_id);
+        while entry.tool_results.len() >= MAX_SESSION_TOOL_RESULTS {
+            entry.tool_results.pop_front();
+        }
+        entry.tool_results.push_back(result);
+    }
+
+    /// 按 `conversation_id` 与 `tool_call_id` 检索真实工具执行输出
+    pub fn lookup_tool_result(
+        &self,
+        conv_id: Option<&str>,
+        tool_call_id: &str,
+    ) -> Option<ToolResult> {
+        let tc_id = tool_call_id.trim();
+        if tc_id.is_empty() {
+            return None;
+        }
+        let resolved_alias = conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|cid| self.lookup_conversation_id(cid));
+
+        let map = self
+            .custom_conversations
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cid) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(meta) = map.get(cid) {
+                if let Some(found) = meta
+                    .tool_results
+                    .iter()
+                    .rev()
+                    .find(|tr| tr.tool_call_id == tc_id)
+                {
+                    return Some(found.clone());
+                }
+            }
+            if let Some(ref alias_cid) = resolved_alias {
+                if let Some(meta) = map.get(alias_cid) {
+                    if let Some(found) = meta
+                        .tool_results
+                        .iter()
+                        .rev()
+                        .find(|tr| tr.tool_call_id == tc_id)
+                    {
+                        return Some(found.clone());
+                    }
+                }
+            }
+            return None;
+        }
+        for meta in map.values() {
+            if meta.updated_at.elapsed() < HISTORY_TTL {
+                if let Some(found) = meta
+                    .tool_results
+                    .iter()
+                    .rev()
+                    .find(|tr| tr.tool_call_id == tc_id)
+                {
+                    return Some(found.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// 取消指定会话并在有工具正在运行时立即下发 `ExecServerAbort`
+    pub fn cancel_session(&self, request_id: Option<&str>, conv_id: Option<&str>) -> bool {
+        let mut handles: Vec<Arc<SessionHandle>> = Vec::new();
+        let resolved_cid = conv_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| request_id.and_then(|rid| self.lookup_conversation_id(rid)));
+
+        {
+            let map = self.sessions.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(rid) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(h) = map.get(rid) {
+                    handles.push(h.clone());
+                }
+            }
+            if let Some(ref cid) = resolved_cid {
+                if let Some(h) = map.get(cid) {
+                    if !handles.iter().any(|existing| Arc::ptr_eq(existing, h)) {
+                        handles.push(h.clone());
+                    }
+                }
+            }
+        }
+
+        let mut cancelled_any = false;
+        for h in handles {
+            let aborted_exec = h.cancel_and_abort();
+            info!(
+                aborted_exec = ?aborted_exec,
+                "已触发 Agent 会话取消信号"
+            );
+            cancelled_any = true;
+        }
+        cancelled_any
+    }
+
+    fn evict_custom_conversations(
+        map: &mut HashMap<String, CustomConversationMeta>,
+        keep_key: &str,
+    ) {
+        map.retain(|_, v| v.updated_at.elapsed() < HISTORY_TTL);
+        while map.len() >= MAX_CUSTOM_CONVERSATION_RECORDS && !map.contains_key(keep_key) {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest);
         }
     }
 
@@ -362,6 +686,29 @@ pub fn wrap_exec_server_message(msg: agent::ExecServerMessage) -> agent::AgentSe
         ttft_breakdown: None,
         message: Some(agent::agent_server_message::Message::ExecServerMessage(msg)),
     }
+}
+
+/// 构造 `ExecServerAbort` 控制消息（当用户点击 Stop 触发 `CancelAction` 时立即终止客户端正在运行的工具）
+pub fn build_exec_server_abort(exec_id: u32) -> agent::AgentServerMessage {
+    agent::AgentServerMessage {
+        ttft_breakdown: None,
+        message: Some(
+            agent::agent_server_message::Message::ExecServerControlMessage(
+                agent::ExecServerControlMessage {
+                    message: Some(agent::exec_server_control_message::Message::Abort(
+                        agent::ExecServerAbort { id: exec_id },
+                    )),
+                },
+            ),
+        ),
+    }
+}
+
+fn is_cancel_conversation_action(action: &agent::ConversationAction) -> bool {
+    matches!(
+        action.action,
+        Some(agent::conversation_action::Action::CancelAction(_))
+    )
 }
 
 /// 构造包装有 InteractionQuery 的 AgentServerMessage（用于 AskQuestion 弹窗等）
@@ -605,12 +952,62 @@ where
         "直接流式触发 AgentRunRequest 推理执行与双向通道监听"
     );
 
-    let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
-
-    // 注册别名关联
+    // 先在 GLOBAL_SESSIONS 中创建 request_id 会话槽，再注册 conversation_id 别名（确保别名指向真实 SessionHandle！）
+    let tx = GLOBAL_SESSIONS.get_or_create_tx(&request_id);
     GLOBAL_SESSIONS.register_aliases(&request_id, conv_id.as_deref());
+    let rx = GLOBAL_SESSIONS.take_rx(&request_id);
 
-    // 启动 HTTP/2 入站上行流监听（接收客户端下发的 ExecClientMessage 与 InteractionResponse）
+    if let Some(raw_model) = run_req
+        .requested_model
+        .as_ref()
+        .map(|m| m.model_id.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            run_req
+                .model_details
+                .as_ref()
+                .map(|m| m.model_id.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            run_req
+                .dev_raw_model_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+    {
+        GLOBAL_SESSIONS.record_custom_conversation(
+            conv_id.as_deref(),
+            Some(&request_id),
+            raw_model,
+        );
+    }
+
+    // 若首包就是 CancelAction，直接向对应活跃会话广播取消与 ExecServerAbort，不启动新的 LLM 轮次
+    if run_req
+        .action
+        .as_ref()
+        .is_some_and(is_cancel_conversation_action)
+    {
+        let _ = GLOBAL_SESSIONS.cancel_session(Some(&request_id), conv_id.as_deref());
+        let _ = tx.send(Ok(encode_agent_server_message(&build_turn_ended(None))));
+        let _ = tx.send(Ok(encode_end_stream()));
+        GLOBAL_SESSIONS.remove(&request_id, None);
+        let body_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "application/connect+proto")
+            .header("connect-protocol-version", "1")
+            .header("access-control-allow-origin", "*")
+            .header(
+                "access-control-expose-headers",
+                "connect-protocol-version, content-type",
+            )
+            .body(Body::from_stream(body_stream))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+
+    // 启动 HTTP/2 入站上行流监听（接收客户端下发的 ExecClientMessage、InteractionResponse 与 CancelAction）
     let req_id_clone = request_id.clone();
     let conv_id_clone = conv_id.clone();
     tokio::spawn(async move {
@@ -654,6 +1051,20 @@ where
                                             .dispatch_interaction(&req_id_clone, resp.clone());
                                         if let Some(ref cid) = conv_id_clone {
                                             GLOBAL_SESSIONS.dispatch_interaction(cid, resp);
+                                        }
+                                    }
+                                    agent::agent_client_message::Message::ConversationAction(
+                                        act,
+                                    ) => {
+                                        if is_cancel_conversation_action(&act) {
+                                            info!(
+                                                request_id = %req_id_clone,
+                                                "收到 Inbound Stream 的 CancelAction，取消当前会话并下发 ExecServerAbort"
+                                            );
+                                            GLOBAL_SESSIONS.cancel_session(
+                                                Some(&req_id_clone),
+                                                conv_id_clone.as_deref(),
+                                            );
                                         }
                                     }
                                     agent::agent_client_message::Message::ClientHeartbeat(_) => {
@@ -820,11 +1231,20 @@ pub async fn handle_bidi_append(
             }
         };
 
+    let had_existing_handle = GLOBAL_SESSIONS.get_handle(&request_id).is_some();
     let tx = GLOBAL_SESSIONS.get_or_create_tx(&request_id);
     debug!(
         "BidiAppend parsed: request_id={request_id}, bytes_len={}",
         client_msg_bytes.len()
     );
+
+    let header_conv_id = _headers
+        .get("x-cursor-conversation-id")
+        .or_else(|| _headers.get("x-conversation-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
 
     // 根据消息类型进行分发处理
     if let Some(msg) = client_msg.message {
@@ -837,15 +1257,32 @@ pub async fn handle_bidi_append(
                 info!(request_id = %request_id, resp_id = resp.id, "收到 BidiAppend 的 InteractionResponse，投递至会话总线");
                 GLOBAL_SESSIONS.dispatch_interaction(&request_id, resp);
             }
-            agent::agent_client_message::Message::RunRequest(run_req) => {
-                let is_custom = super::router::is_custom_agent_run_request(&gw, &run_req);
+            agent::agent_client_message::Message::RunRequest(mut run_req) => {
+                let is_custom = super::router::resolve_custom_agent_run_routing(
+                    &gw,
+                    &mut run_req,
+                    &_headers,
+                    Some(&request_id),
+                );
                 if is_custom {
-                    info!(
-                        request_id = %request_id,
-                        conversation_id = ?run_req.conversation_id,
-                        "触发 AgentRunRequest 自定义模型推理执行"
-                    );
-                    tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
+                    GLOBAL_SESSIONS
+                        .register_aliases(&request_id, run_req.conversation_id.as_deref());
+                    if run_req
+                        .action
+                        .as_ref()
+                        .is_some_and(is_cancel_conversation_action)
+                    {
+                        info!(request_id = %request_id, "收到 RunRequest(CancelAction)，取消会话并下发 ExecServerAbort");
+                        GLOBAL_SESSIONS
+                            .cancel_session(Some(&request_id), run_req.conversation_id.as_deref());
+                    } else {
+                        info!(
+                            request_id = %request_id,
+                            conversation_id = ?run_req.conversation_id,
+                            "触发 AgentRunRequest 自定义模型推理执行"
+                        );
+                        tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
+                    }
                 } else {
                     info!(
                         request_id = %request_id,
@@ -860,28 +1297,85 @@ pub async fn handle_bidi_append(
                 }
             }
             agent::agent_client_message::Message::ConversationAction(action) => {
-                let run_req = agent::AgentRunRequest {
-                    action: Some(action),
-                    ..Default::default()
-                };
-                let is_custom = super::router::is_custom_agent_run_request(&gw, &run_req);
-                if is_custom {
-                    info!(
-                        request_id = %request_id,
-                        "收到 ConversationAction，包装为自定义模型 AgentRunRequest 触发推理执行"
-                    );
-                    tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
+                if is_cancel_conversation_action(&action) {
+                    let mut probe_req = agent::AgentRunRequest {
+                        action: Some(action),
+                        conversation_id: header_conv_id.clone(),
+                        ..Default::default()
+                    };
+                    let is_custom = had_existing_handle
+                        || super::router::resolve_custom_agent_run_routing(
+                            &gw,
+                            &mut probe_req,
+                            &_headers,
+                            Some(&request_id),
+                        );
+                    if is_custom {
+                        info!(
+                            request_id = %request_id,
+                            conversation_id = ?probe_req.conversation_id,
+                            "收到 BidiAppend CancelAction，取消自定义会话并下发 ExecServerAbort（不启动新轮次）"
+                        );
+                        GLOBAL_SESSIONS.cancel_session(
+                            Some(&request_id),
+                            probe_req.conversation_id.as_deref(),
+                        );
+                        if !had_existing_handle {
+                            let _ =
+                                tx.send(Ok(encode_agent_server_message(&build_turn_ended(None))));
+                            let _ = tx.send(Ok(encode_end_stream()));
+                            GLOBAL_SESSIONS.remove(&request_id, None);
+                        }
+                    } else {
+                        let gw_c = gw.clone();
+                        let headers_c = _headers.clone();
+                        let body_c = body.clone();
+                        GLOBAL_SESSIONS.remove(&request_id, None);
+                        tokio::spawn(async move {
+                            let _ = super::native_relay::handle_native_relay(
+                                State(gw_c),
+                                headers_c,
+                                body_c,
+                                "/aiserver.v1.BidiService/BidiAppend",
+                            )
+                            .await;
+                        });
+                    }
                 } else {
-                    info!(
-                        request_id = %request_id,
-                        "ConversationAction 为官方底座模型，出站中继至 Cursor 官方"
+                    let mut run_req = agent::AgentRunRequest {
+                        action: Some(action),
+                        conversation_id: header_conv_id,
+                        ..Default::default()
+                    };
+                    let is_custom = super::router::resolve_custom_agent_run_routing(
+                        &gw,
+                        &mut run_req,
+                        &_headers,
+                        Some(&request_id),
                     );
-                    let gw_c = gw.clone();
-                    let headers_c = _headers.clone();
-                    let body_c = body.clone();
-                    tokio::spawn(async move {
-                        forward_official_agent_turn(gw_c, request_id, headers_c, body_c, tx).await;
-                    });
+                    if is_custom {
+                        GLOBAL_SESSIONS
+                            .register_aliases(&request_id, run_req.conversation_id.as_deref());
+                        info!(
+                            request_id = %request_id,
+                            conversation_id = ?run_req.conversation_id,
+                            model = ?run_req.dev_raw_model_slug,
+                            "收到 ConversationAction，保留在自定义模型引擎执行"
+                        );
+                        tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
+                    } else {
+                        info!(
+                            request_id = %request_id,
+                            "ConversationAction 为官方底座模型，出站中继至 Cursor 官方"
+                        );
+                        let gw_c = gw.clone();
+                        let headers_c = _headers.clone();
+                        let body_c = body.clone();
+                        tokio::spawn(async move {
+                            forward_official_agent_turn(gw_c, request_id, headers_c, body_c, tx)
+                                .await;
+                        });
+                    }
                 }
             }
             agent::agent_client_message::Message::ClientHeartbeat(_) => {
@@ -1256,10 +1750,135 @@ fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
+/// 工具执行结果（携带文本、错误标记以及可选的多模态图片附件，如二进制 PNG/JPEG/WebP/GIF 读取结果）
+pub struct ToolExecOutcome {
+    pub output: String,
+    pub is_error: bool,
+    pub images: Vec<ImageInput>,
+}
+
+impl ToolExecOutcome {
+    fn text(output: String, is_error: bool) -> Self {
+        Self {
+            output,
+            is_error,
+            images: Vec::new(),
+        }
+    }
+}
+
+/// 识别二进制图片魔数（PNG / JPEG / GIF / WebP），避免对二进制图片做 `from_utf8_lossy` 产生乱码。
+pub fn detect_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+/// 计算编辑前后的增删行数与简洁 Unified Diff 摘要（供 `EditSuccess` 渲染 Composer Diff 卡片）。
+pub fn compute_edit_diff_stats(
+    path: &str,
+    before: Option<&str>,
+    after: &str,
+) -> (i32, i32, String) {
+    let old_lines: Vec<&str> = before.unwrap_or("").lines().collect();
+    let new_lines: Vec<&str> = after.lines().collect();
+
+    let mut pre = 0usize;
+    while pre < old_lines.len() && pre < new_lines.len() && old_lines[pre] == new_lines[pre] {
+        pre += 1;
+    }
+
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > pre && new_end > pre && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let mid_old = &old_lines[pre..old_end];
+    let mid_new = &new_lines[pre..new_end];
+    if mid_old.is_empty() && mid_new.is_empty() {
+        return (0, 0, String::new());
+    }
+
+    let mut diff_body = String::new();
+    let (added, removed) = if mid_old.len().saturating_mul(mid_new.len()) <= 250_000 {
+        let m = mid_old.len();
+        let n = mid_new.len();
+        let mut dp = vec![vec![0u32; n + 1]; m + 1];
+        for i in (0..m).rev() {
+            for j in (0..n).rev() {
+                dp[i][j] = if mid_old[i] == mid_new[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let lcs = dp[0][0] as usize;
+        let mut i = 0;
+        let mut j = 0;
+        while i < m || j < n {
+            if i < m && j < n && mid_old[i] == mid_new[j] {
+                diff_body.push(' ');
+                diff_body.push_str(mid_old[i]);
+                diff_body.push('\n');
+                i += 1;
+                j += 1;
+            } else if j < n && (i == m || dp[i][j + 1] >= dp[i + 1][j]) {
+                diff_body.push('+');
+                diff_body.push_str(mid_new[j]);
+                diff_body.push('\n');
+                j += 1;
+            } else {
+                diff_body.push('-');
+                diff_body.push_str(mid_old[i]);
+                diff_body.push('\n');
+                i += 1;
+            }
+            if diff_body.len() > 8 * 1024 {
+                diff_body.push_str("... [diff truncated] ...\n");
+                break;
+            }
+        }
+        ((n - lcs) as i32, (m - lcs) as i32)
+    } else {
+        for l in mid_old.iter().take(40) {
+            diff_body.push('-');
+            diff_body.push_str(l);
+            diff_body.push('\n');
+        }
+        for l in mid_new.iter().take(40) {
+            diff_body.push('+');
+            diff_body.push_str(l);
+            diff_body.push('\n');
+        }
+        (mid_new.len() as i32, mid_old.len() as i32)
+    };
+
+    let header = format!(
+        "--- a/{path}\n+++ b/{path}\n@@ -{},{} +{},{} @@\n",
+        pre + 1,
+        mid_old.len(),
+        pre + 1,
+        mid_new.len()
+    );
+    (added, removed, format!("{header}{diff_body}"))
+}
+
 /// 经 Cursor 读一个文件：路径按 Cursor 自己的工作区规则解析，读到的就是编辑器里的真内容。
 async fn read_file_via_client(
     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
+    session_handle: Option<&Arc<SessionHandle>>,
     exec_id: u32,
     path: &str,
 ) -> Result<String, String> {
@@ -1280,7 +1899,8 @@ async fn read_file_via_client(
     let _ = tx.send(Ok(encode_agent_server_message(&wrap_exec_server_message(
         msg,
     ))));
-    let reply = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(30)).await?;
+    let reply =
+        wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(30)).await?;
     let Some(agent::exec_client_message::Message::ReadResult(rr)) = reply.message else {
         return Err(format!("Could not read {path} before editing it."));
     };
@@ -1323,16 +1943,33 @@ async fn read_file_via_client(
     }
 }
 
-/// 用 `find` 按文件名找（macOS / Linux）。参数来自模型，单引号包好，
-/// 带引号、分号的输入也只是一个文件名模式，拼不出第二条命令。
+const GLOB_MAX_DEPTH: usize = 10;
+const GLOB_EXCLUDED_DIRS: [&str; 3] = [".git", "node_modules", "target"];
+
+fn normalize_find_start(path: &str) -> String {
+    if path.starts_with('/')
+        || path == "."
+        || path == ".."
+        || path.starts_with("./")
+        || path.starts_with("../")
+    {
+        path.to_string()
+    } else {
+        format!("./{path}")
+    }
+}
+
+/// 用 `find` 搜文件（macOS / Linux），支持含 `/` 的相对路径 Glob（深度 10，自动排除 `.git`、`node_modules`、`target`）。
 async fn find_files_via_shell(
     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
+    session_handle: Option<&Arc<SessionHandle>>,
     exec_id: u32,
     path: &str,
     query: &str,
     tool_call_id: &str,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
+    let start = normalize_find_start(path);
     let cmd = find_command(path, query);
     let shell_args = agent::ShellArgs {
         command: cmd.clone(),
@@ -1354,47 +1991,91 @@ async fn find_files_via_shell(
     let _ = tx.send(Ok(encode_agent_server_message(&wrap_exec_server_message(
         msg,
     ))));
-    let reply = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(30))
+    let reply = wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(30))
         .await
         .map_err(|e| format!("[Error] {e}"))?;
     let Some(agent::exec_client_message::Message::ShellResult(sr)) = reply.message else {
         return Err("[Error] Unexpected response for file_search".to_string());
     };
-    match sr.result {
-        Some(agent::shell_result::Result::Success(s)) => Ok(s.stdout),
+    let raw_stdout = match sr.result {
+        Some(agent::shell_result::Result::Success(s)) => s.stdout,
         // 有目录没权限读时 find 退出码非零，已经找到的照样有效。
-        Some(agent::shell_result::Result::Failure(f)) if !f.stdout.trim().is_empty() => {
-            Ok(f.stdout)
-        }
-        _ => Err(format!("Search failed for '{query}'")),
+        Some(agent::shell_result::Result::Failure(f)) if !f.stdout.trim().is_empty() => f.stdout,
+        _ => return Err(format!("Search failed for '{query}'")),
+    };
+
+    Ok(filter_shell_found_paths(&start, &raw_stdout, query))
+}
+
+/// 生成安全的 `find` 命令（最大深度 10，排除 `.git`、`node_modules`、`target`）。
+/// 当 `query` 包含路径分隔符 `/` 或花括号展开 `{` 时，`find` 列出候选文件并交由网关按路径 Glob 过滤。
+fn find_command(path: &str, query: &str) -> String {
+    let start = normalize_find_start(path);
+    let q_norm = query.trim().replace('\\', "/");
+    if q_norm.contains('/') || q_norm.contains('{') {
+        format!(
+            "find {} -maxdepth 10 -type f -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*'",
+            sh_quote(&start)
+        )
+    } else {
+        format!(
+            "find {} -maxdepth 10 -name {} -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*'",
+            sh_quote(&start),
+            sh_quote(&format!("*{query}*"))
+        )
     }
 }
 
-/// 按文件名找的 `find` 命令。单引号挡住了第二条 shell 命令，但挡不住 `find` 自己的语法：
-/// GNU find 把 `-`、`(`、`!` 开头的参数当表达式，路径写成 `-delete` 就会删光工作区。
-/// 所以相对路径一律写成 `./…`，它只能是一个起点。
-fn find_command(path: &str, query: &str) -> String {
-    let start = if path.starts_with('/')
-        || path == "."
-        || path == ".."
-        || path.starts_with("./")
-        || path.starts_with("../")
-    {
-        path.to_string()
-    } else {
-        format!("./{path}")
-    };
-    format!(
-        "find {} -maxdepth 5 -name {} -not -path '*/.git/*' -not -path '*/node_modules/*'",
-        sh_quote(&start),
-        sh_quote(&format!("*{query}*"))
-    )
+fn filter_shell_found_paths(start: &str, stdout: &str, query: &str) -> Vec<String> {
+    const MAX_FILES: usize = 500;
+    let needs_path_glob = query.contains('/') || query.contains('\\') || query.contains('{');
+    let clean_start = start.trim_end_matches('/');
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = trimmed.replace('\\', "/");
+        if norm.split('/').any(|seg| {
+            GLOB_EXCLUDED_DIRS
+                .iter()
+                .any(|ex| seg.eq_ignore_ascii_case(ex))
+        }) {
+            continue;
+        }
+        if !needs_path_glob {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_FILES {
+                break;
+            }
+            continue;
+        }
+        let rel = norm
+            .strip_prefix(clean_start)
+            .unwrap_or(&norm)
+            .trim_start_matches("./")
+            .trim_start_matches('/');
+        let depth = rel.split('/').filter(|s| !s.is_empty()).count();
+        if depth == 0 || depth > GLOB_MAX_DEPTH {
+            continue;
+        }
+        let file_name = rel.rsplit('/').next().unwrap_or(rel);
+        if matches_file_glob(rel, file_name, query) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_FILES {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// 经 Cursor 列目录树：路径按工作区解析，不经过终端。
 async fn list_tree_via_client(
     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
+    session_handle: Option<&Arc<SessionHandle>>,
     exec_id: u32,
     path: &str,
     tool_call_id: &str,
@@ -1414,7 +2095,7 @@ async fn list_tree_via_client(
     let _ = tx.send(Ok(encode_agent_server_message(&wrap_exec_server_message(
         msg,
     ))));
-    let reply = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(20))
+    let reply = wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(20))
         .await
         .map_err(|e| format!("[Error] {e}"))?;
     let Some(agent::exec_client_message::Message::LsResult(lr)) = reply.message else {
@@ -1431,29 +2112,170 @@ async fn list_tree_via_client(
     }
 }
 
-/// 在目录树里按文件名找，和 `find -name '*query*'` 同样的规则：`*`、`?` 是通配符，
-/// 两头隐含 `*`；不分大小写（Windows 的文件名本来就不分）。最多收 500 个。
-fn collect_matching_files(node: &agent::LsDirectoryTreeNode, query: &str, out: &mut Vec<String>) {
+/// 在目录树里按文件名或含 `/` 的相对路径 Glob 搜索（最大深度 10，自动排除 `.git`、`node_modules`、`target`，最多收 500 个）。
+pub fn collect_matching_files(
+    node: &agent::LsDirectoryTreeNode,
+    query: &str,
+    out: &mut Vec<String>,
+) {
+    collect_matching_files_inner(node, "", 1, query, out);
+}
+
+fn collect_matching_files_inner(
+    node: &agent::LsDirectoryTreeNode,
+    rel_prefix: &str,
+    depth: usize,
+    query: &str,
+    out: &mut Vec<String>,
+) {
     const MAX_FILES: usize = 500;
-    let pattern: Vec<char> = format!("*{}*", query.trim().to_lowercase())
-        .chars()
-        .collect();
+    if depth > GLOB_MAX_DEPTH || out.len() >= MAX_FILES {
+        return;
+    }
+
     let dir = std::path::Path::new(&node.abs_path);
     for f in &node.children_files {
         if out.len() >= MAX_FILES {
             return;
         }
-        let name: Vec<char> = f.name.to_lowercase().chars().collect();
-        if wildcard_match(&name, &pattern) {
+        let rel_path = if rel_prefix.is_empty() {
+            f.name.clone()
+        } else {
+            format!("{rel_prefix}/{}", f.name)
+        };
+        if matches_file_glob(&rel_path, &f.name, query) {
             out.push(dir.join(&f.name).display().to_string());
         }
     }
+
+    if depth >= GLOB_MAX_DEPTH {
+        return;
+    }
+
     for d in &node.children_dirs {
         if out.len() >= MAX_FILES {
             return;
         }
-        collect_matching_files(d, query, out);
+        let norm_abs = d.abs_path.replace('\\', "/");
+        let dir_name = norm_abs
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("");
+        if dir_name.is_empty()
+            || GLOB_EXCLUDED_DIRS
+                .iter()
+                .any(|ex| dir_name.eq_ignore_ascii_case(ex))
+        {
+            continue;
+        }
+        let child_rel = if rel_prefix.is_empty() {
+            dir_name.to_string()
+        } else {
+            format!("{rel_prefix}/{dir_name}")
+        };
+        collect_matching_files_inner(d, &child_rel, depth + 1, query, out);
     }
+}
+
+/// 支持纯文件名模式（如 `*.rs`、`router`）以及含 `/` 的相对路径 Glob（如 `src/*.rs`、`crates/**/router.rs`、`cursor/{mod,router}.rs`）。
+pub fn matches_file_glob(rel_path: &str, file_name: &str, query: &str) -> bool {
+    let raw_norm = query.trim().replace('\\', "/");
+    let anchored = raw_norm.starts_with('/') || raw_norm.starts_with("./");
+    let mut clean = raw_norm.as_str();
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest;
+    }
+    clean = clean.trim_start_matches('/');
+    if clean.is_empty() {
+        return true;
+    }
+
+    for expanded in expand_glob_braces(clean) {
+        if matches_single_glob(rel_path, file_name, &expanded, anchored) {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_glob_braces(pat: &str) -> Vec<String> {
+    if let Some(open) = pat.find('{') {
+        if let Some(rel_close) = pat[open + 1..].find('}') {
+            let close = open + 1 + rel_close;
+            let prefix = &pat[..open];
+            let suffix = &pat[close + 1..];
+            let choices = &pat[open + 1..close];
+            if choices.contains(',') {
+                let mut out = Vec::new();
+                for opt in choices.split(',') {
+                    let combined = format!("{prefix}{}{suffix}", opt.trim());
+                    out.extend(expand_glob_braces(&combined));
+                }
+                return out;
+            }
+        }
+    }
+    vec![pat.to_string()]
+}
+
+fn matches_single_glob(rel_path: &str, file_name: &str, pat: &str, anchored: bool) -> bool {
+    let pat_low = pat.to_lowercase();
+    if !pat_low.contains('/') {
+        let pattern_chars: Vec<char> = format!("*{pat_low}*").chars().collect();
+        let name_chars: Vec<char> = file_name.to_lowercase().chars().collect();
+        return wildcard_match(&name_chars, &pattern_chars);
+    }
+
+    let rel_low = rel_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_lowercase();
+
+    if !pat_low.contains('*') && !pat_low.contains('?') {
+        return rel_low.contains(&pat_low);
+    }
+
+    let path_segs: Vec<&str> = rel_low.split('/').filter(|s| !s.is_empty()).collect();
+    let pat_segs: Vec<&str> = pat_low.split('/').filter(|s| !s.is_empty()).collect();
+
+    if glob_segments_match(&path_segs, &pat_segs) {
+        return true;
+    }
+    if !anchored && !pat_segs.first().is_some_and(|s| *s == "**") {
+        for start_idx in 1..path_segs.len() {
+            if glob_segments_match(&path_segs[start_idx..], &pat_segs) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn glob_segments_match(path_segs: &[&str], pat_segs: &[&str]) -> bool {
+    if pat_segs.is_empty() {
+        return path_segs.is_empty();
+    }
+    if pat_segs[0] == "**" {
+        let mut next_pi = 1;
+        while next_pi < pat_segs.len() && pat_segs[next_pi] == "**" {
+            next_pi += 1;
+        }
+        if glob_segments_match(path_segs, &pat_segs[next_pi..]) {
+            return true;
+        }
+        if !path_segs.is_empty() {
+            return glob_segments_match(&path_segs[1..], pat_segs);
+        }
+        return false;
+    }
+    if path_segs.is_empty() {
+        return false;
+    }
+    let seg_chars: Vec<char> = path_segs[0].chars().collect();
+    let pat_chars: Vec<char> = pat_segs[0].chars().collect();
+    wildcard_match(&seg_chars, &pat_chars) && glob_segments_match(&path_segs[1..], &pat_segs[1..])
 }
 
 /// `*` 匹配任意一串、`?` 匹配任意一个字符。
@@ -1515,44 +2337,80 @@ fn replace_exactly_once(
     }
 }
 
-/// 等待客户端执行反馈 (ExecClientMessage)，带超时保护
+/// 等待客户端执行反馈 (ExecClientMessage)，带超时与 `CancelAction` 实时中断保护
 async fn wait_for_exec_result(
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
+    session_handle: Option<&Arc<SessionHandle>>,
     target_id: u32,
     timeout: Duration,
 ) -> Result<agent::ExecClientMessage, String> {
+    if let Some(h) = session_handle {
+        if h.is_cancelled() {
+            let _ =
+                h.tx.send(Ok(encode_agent_server_message(&build_exec_server_abort(
+                    target_id,
+                ))));
+            return Err("Execution aborted by user cancellation".to_string());
+        }
+        h.set_active_exec(target_id);
+    }
+
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
-    loop {
+    let result = loop {
         tokio::select! {
             _ = &mut deadline => {
-                return Err(format!("Timed out after {}s waiting for execution result", timeout.as_secs()));
+                break Err(format!("Timed out after {}s waiting for execution result", timeout.as_secs()));
+            }
+            _ = async {
+                if let Some(h) = session_handle {
+                    h.cancel_notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                if let Some(h) = session_handle {
+                    let prev = h.active_exec_id.swap(0, Ordering::SeqCst);
+                    if prev != 0 {
+                        let _ = h.tx.send(Ok(encode_agent_server_message(&build_exec_server_abort(target_id))));
+                    }
+                }
+                break Err("Execution aborted by user cancellation".to_string());
             }
             res = exec_rx.recv() => {
                 match res {
                     Some(msg) => {
                         if msg.id == target_id || msg.exec_id == target_id.to_string() {
-                            return Ok(msg);
+                            break Ok(msg);
                         } else {
                             debug!(msg_id = msg.id, target_id = target_id, "Ignoring ExecClientMessage for another call");
                         }
                     }
                     None => {
-                        return Err("Client execution stream closed unexpectedly".to_string());
+                        break Err("Client execution stream closed unexpectedly".to_string());
                     }
                 }
             }
         }
+    };
+
+    if let Some(h) = session_handle {
+        h.clear_active_exec(target_id);
     }
+    result
 }
 
-/// 等待客户端交互式卡片响应 (InteractionResponse)，带超时保护
+/// 等待客户端交互式卡片响应 (InteractionResponse)，带超时与取消保护
 async fn wait_for_interaction_response(
     interaction_rx: &mut mpsc::UnboundedReceiver<agent::InteractionResponse>,
+    session_handle: Option<&Arc<SessionHandle>>,
     target_id: u32,
     timeout: Duration,
 ) -> Result<agent::InteractionResponse, String> {
+    if session_handle.is_some_and(|h| h.is_cancelled()) {
+        return Err("Interaction cancelled by user".to_string());
+    }
     let deadline = tokio::time::sleep(timeout);
     tokio::pin!(deadline);
 
@@ -1560,6 +2418,15 @@ async fn wait_for_interaction_response(
         tokio::select! {
             _ = &mut deadline => {
                 return Err(format!("Timed out after {}s waiting for user interaction", timeout.as_secs()));
+            }
+            _ = async {
+                if let Some(h) = session_handle {
+                    h.cancel_notify.notified().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                return Err("Interaction cancelled by user".to_string());
             }
             res = interaction_rx.recv() => {
                 match res {
@@ -1613,21 +2480,25 @@ pub fn build_shell_command_parsing_result(command: &str) -> agent::ShellCommandP
 /// 返回类型还得写明 `Send`：在函数体内部推断不出自己的 Send，会报 E0283。
 #[allow(clippy::too_many_arguments)]
 fn execute_subagent_tool_call<'a>(
+    lane: &'a Arc<dyn Lane>,
     upstream: &'a Arc<dyn Upstream>,
     credential: &'a Credential,
     target_model: &'a str,
     conv_id: Option<&'a str>,
+    session_handle: Option<&'a Arc<SessionHandle>>,
     tx: &'a mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &'a mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
     interaction_rx: &'a mut mpsc::UnboundedReceiver<agent::InteractionResponse>,
     tc: &'a crate::normalized::ToolCall,
     exec_id: u32,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = (String, bool)> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecOutcome> + Send + 'a>> {
     Box::pin(execute_agent_tool_call(
+        lane,
         upstream,
         credential,
         target_model,
         conv_id,
+        session_handle,
         tx,
         exec_rx,
         interaction_rx,
@@ -1639,16 +2510,18 @@ fn execute_subagent_tool_call<'a>(
 /// 执行单个 Agent 工具调用（支持 Cursor 本地 ClientExecController 执行轨与 UI 渲染轨，以及虚拟工具）
 #[allow(clippy::too_many_arguments)]
 async fn execute_agent_tool_call(
+    lane: &Arc<dyn Lane>,
     upstream: &Arc<dyn Upstream>,
     credential: &Credential,
     target_model: &str,
     conv_id: Option<&str>,
+    session_handle: Option<&Arc<SessionHandle>>,
     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
     interaction_rx: &mut mpsc::UnboundedReceiver<agent::InteractionResponse>,
     tc: &crate::normalized::ToolCall,
     exec_id: u32,
-) -> (String, bool) {
+) -> ToolExecOutcome {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -1728,8 +2601,10 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            // 3. 挂起等待客户端执行结果（带 60 秒超时）
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(60)).await;
+            // 3. 挂起等待客户端执行结果（带 60 秒超时与取消中断）
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(60))
+                    .await;
 
             let (output, is_error, completed_shell_result) = match exec_res {
                 Ok(client_msg) => {
@@ -1753,7 +2628,6 @@ async fn execute_agent_tool_call(
                                     (false, code) => format!("{out}\nExit code: {code}"),
                                 }
                             }
-                            // 测试、编译失败的细节多半在 stdout，只给 stderr 模型就看不到哪里错了。
                             Some(agent::shell_result::Result::Failure(f)) => {
                                 let out = shell_output_text(
                                     f.interleaved_output.as_deref(),
@@ -1792,9 +2666,6 @@ async fn execute_agent_tool_call(
                 Err(err) => (format!("[Error] {err}"), true, None),
             };
 
-            // 客户端说失败了（非零退出、用户拒绝、权限不够、超时）就照实交给模型。
-            // 以前这里会在网关进程里用 `sh -c` 把命令再跑一遍：失败的命令被执行两次，
-            // 用户明确拒绝、或被 Cursor 拦下的命令也照样执行——那是绕过用户的确认。
             if is_error {
                 warn!(command = %command, "客户端没有成功执行这条命令，结果原样交给模型");
             }
@@ -1819,7 +2690,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "read_file" => {
             let path = args_val
@@ -1876,7 +2747,12 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(30)).await;
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(30))
+                    .await;
+
+            let mut read_images: Vec<ImageInput> = Vec::new();
+            let mut raw_image_bytes: Option<Vec<u8>> = None;
 
             let (output, is_error) = match exec_res {
                 Ok(client_msg) => {
@@ -1886,9 +2762,46 @@ async fn execute_agent_tool_call(
                         match rr.result {
                             Some(agent::read_result::Result::Success(s)) => {
                                 let content = match s.output {
-                                    Some(agent::read_success::Output::Content(c)) => c,
+                                    Some(agent::read_success::Output::Content(c)) => {
+                                        if let Some(mime) = detect_image_magic(c.as_bytes()) {
+                                            let bytes = c.into_bytes();
+                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                .encode(&bytes);
+                                            let desc = format!(
+                                                "[Image {}: {} ({} bytes)]",
+                                                path,
+                                                mime,
+                                                bytes.len()
+                                            );
+                                            read_images.push(ImageInput {
+                                                data: b64,
+                                                mime_type: mime.to_string(),
+                                            });
+                                            raw_image_bytes = Some(bytes);
+                                            desc
+                                        } else {
+                                            c
+                                        }
+                                    }
                                     Some(agent::read_success::Output::Data(d)) => {
-                                        String::from_utf8_lossy(&d).to_string()
+                                        if let Some(mime) = detect_image_magic(&d) {
+                                            let b64 = base64::engine::general_purpose::STANDARD
+                                                .encode(&d);
+                                            let desc = format!(
+                                                "[Image {}: {} ({} bytes)]",
+                                                path,
+                                                mime,
+                                                d.len()
+                                            );
+                                            read_images.push(ImageInput {
+                                                data: b64,
+                                                mime_type: mime.to_string(),
+                                            });
+                                            raw_image_bytes = Some(d);
+                                            desc
+                                        } else {
+                                            String::from_utf8_lossy(&d).to_string()
+                                        }
                                     }
                                     None => String::new(),
                                 };
@@ -1937,6 +2850,19 @@ async fn execute_agent_tool_call(
                             agent::read_tool_result::Result::Error(agent::ReadToolError {
                                 error_message: output.clone(),
                             })
+                        } else if let Some(img_bytes) = raw_image_bytes {
+                            agent::read_tool_result::Result::Success(agent::ReadToolSuccess {
+                                is_empty: img_bytes.is_empty(),
+                                exceeded_limit: false,
+                                total_lines: 0,
+                                file_size: img_bytes.len() as u32,
+                                path: path.clone(),
+                                read_range: None,
+                                include_line_numbers: Some(false),
+                                related_cursor_rule_paths: Vec::new(),
+                                related_cursor_rules: Vec::new(),
+                                output: Some(agent::read_tool_success::Output::Data(img_bytes)),
+                            })
                         } else {
                             agent::read_tool_result::Result::Success(agent::ReadToolSuccess {
                                 is_empty: output.is_empty(),
@@ -1963,7 +2889,11 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome {
+                output,
+                is_error,
+                images: read_images,
+            }
         }
         "edit_file" => {
             let path = args_val
@@ -1978,37 +2908,49 @@ async fn execute_agent_tool_call(
                 .filter(|s| !s.is_empty());
             let new_str = args_val.get("new_string").and_then(|v| v.as_str());
 
-            // 按片段改：先经 Cursor 读回工作区里的真文件，再替换唯一的那一处。
-            // 以前在网关进程里按相对路径读（GUI 进程的工作目录是 `/`，几乎必然读不到），读不到就把
-            // `new_string` 当成整份文件写回去——一次编辑抹掉整个文件。替换也是全部出现处一起换。
-            let planned = match (content_opt, old_str, new_str) {
-                (Some(content), _, _) => Ok(content.to_string()),
-                (None, Some(old), Some(new)) => {
-                    read_file_via_client(tx, exec_rx, exec_id | READ_FOR_EDIT_BIT, &path)
-                        .await
-                        .and_then(|existing| replace_exactly_once(&existing, old, new, &path))
-                }
-                // 只给了 new_string：只当新建文件用，文件已经有内容就不覆盖。
-                (None, None, Some(new)) => {
-                    match read_file_via_client(tx, exec_rx, exec_id | READ_FOR_EDIT_BIT, &path)
-                        .await
+            let planned: Result<(String, Option<String>), String> =
+                match (content_opt, old_str, new_str) {
+                    (Some(content), _, _) => Ok((content.to_string(), None)),
+                    (None, Some(old), Some(new)) => read_file_via_client(
+                        tx,
+                        exec_rx,
+                        session_handle,
+                        exec_id | READ_FOR_EDIT_BIT,
+                        &path,
+                    )
+                    .await
+                    .and_then(|existing| {
+                        let replaced = replace_exactly_once(&existing, old, new, &path)?;
+                        Ok((replaced, Some(existing)))
+                    }),
+                    (None, None, Some(new)) => match read_file_via_client(
+                        tx,
+                        exec_rx,
+                        session_handle,
+                        exec_id | READ_FOR_EDIT_BIT,
+                        &path,
+                    )
+                    .await
                     {
-                        Err(e) if e.starts_with("File not found") => Ok(new.to_string()),
-                        Ok(existing) if existing.trim().is_empty() => Ok(new.to_string()),
+                        Err(e) if e.starts_with("File not found") => {
+                            Ok((new.to_string(), Some(String::new())))
+                        }
+                        Ok(existing) if existing.trim().is_empty() => {
+                            Ok((new.to_string(), Some(existing)))
+                        }
                         Ok(_) => Err(format!(
                             "{path} already exists. To change it, pass old_string (exact text to replace) \
                              and new_string, or pass content with the full new file."
                         )),
                         Err(e) => Err(e),
-                    }
-                }
-                _ => {
-                    Err("edit_file needs either content, or old_string and new_string.".to_string())
-                }
-            };
-            let file_text = match planned {
-                Ok(text) => text,
-                Err(message) => return (message, true),
+                    },
+                    _ => Err(
+                        "edit_file needs either content, or old_string and new_string.".to_string(),
+                    ),
+                };
+            let (file_text, before_content) = match planned {
+                Ok(pair) => pair,
+                Err(message) => return ToolExecOutcome::text(message, true),
             };
 
             let write_args = agent::WriteArgs {
@@ -2046,7 +2988,9 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(30)).await;
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(30))
+                    .await;
 
             let (output, is_error) = match exec_res {
                 Ok(client_msg) => {
@@ -2082,6 +3026,9 @@ async fn execute_agent_tool_call(
                 Err(err) => (format!("[Error] {err}"), true),
             };
 
+            let (lines_added, lines_removed, diff_str) =
+                compute_edit_diff_stats(&path, before_content.as_deref(), &file_text);
+
             let completed_tc = agent::ToolCall {
                 tool_call_id: Some(tc.id.clone()),
                 started_at_ms: Some(now_ms),
@@ -2101,12 +3048,14 @@ async fn execute_agent_tool_call(
                         } else {
                             agent::edit_result::Result::Success(agent::EditSuccess {
                                 path: path.clone(),
-                                lines_added: None,
-                                lines_removed: None,
-                                diff_string: None,
-                                before_full_file_content: None,
+                                lines_added: Some(lines_added),
+                                lines_removed: Some(lines_removed),
+                                diff_string: (!diff_str.is_empty()).then_some(diff_str),
+                                before_full_file_content: before_content,
                                 after_full_file_content: file_text,
-                                message: Some("File updated".to_string()),
+                                message: Some(format!(
+                                    "File updated (+{lines_added} -{lines_removed})"
+                                )),
                             })
                         }),
                     }),
@@ -2119,7 +3068,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "list_dir" => {
             let path = args_val
@@ -2159,7 +3108,11 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(20)).await;
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(20))
+                    .await;
+
+            let mut preserved_tree_root: Option<agent::LsDirectoryTreeNode> = None;
 
             let (output, is_error) = match exec_res {
                 Ok(client_msg) => {
@@ -2169,14 +3122,15 @@ async fn execute_agent_tool_call(
                         match lr.result {
                             Some(agent::ls_result::Result::Success(s)) => {
                                 let mut entries = Vec::new();
-                                if let Some(root) = s.directory_tree_root {
-                                    for d in root.children_dirs {
+                                if let Some(ref root) = s.directory_tree_root {
+                                    for d in &root.children_dirs {
                                         entries.push(format!("{}/ (dir)", d.abs_path));
                                     }
-                                    for f in root.children_files {
+                                    for f in &root.children_files {
                                         entries.push(format!("{} (file)", f.name));
                                     }
                                 }
+                                preserved_tree_root = s.directory_tree_root;
                                 if entries.is_empty() {
                                     (format!("Directory {path} is empty"), false)
                                 } else {
@@ -2215,7 +3169,7 @@ async fn execute_agent_tool_call(
                             })
                         } else {
                             agent::ls_result::Result::Success(agent::LsSuccess {
-                                directory_tree_root: None,
+                                directory_tree_root: preserved_tree_root,
                             })
                         }),
                     }),
@@ -2228,7 +3182,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "grep_search" => {
             let pattern = args_val
@@ -2279,7 +3233,11 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(30)).await;
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(30))
+                    .await;
+
+            let mut preserved_grep_success: Option<agent::GrepSuccess> = None;
 
             let (output, is_error) = match exec_res {
                 Ok(client_msg) => {
@@ -2289,11 +3247,11 @@ async fn execute_agent_tool_call(
                         match gr.result {
                             Some(agent::grep_result::Result::Success(s)) => {
                                 let mut lines = Vec::new();
-                                for (file_path, union_res) in s.workspace_results {
-                                    match union_res.result {
+                                for (file_path, union_res) in &s.workspace_results {
+                                    match &union_res.result {
                                         Some(agent::grep_union_result::Result::Content(cr)) => {
-                                            for m in cr.matches {
-                                                for cm in m.matches {
+                                            for m in &cr.matches {
+                                                for cm in &m.matches {
                                                     lines.push(format!(
                                                         "{}:{}: {}",
                                                         file_path, cm.line_number, cm.content
@@ -2302,13 +3260,14 @@ async fn execute_agent_tool_call(
                                             }
                                         }
                                         Some(agent::grep_union_result::Result::Files(fr)) => {
-                                            for f in fr.files {
+                                            for f in &fr.files {
                                                 lines.push(format!("{}: match found", f));
                                             }
                                         }
                                         _ => {}
                                     }
                                 }
+                                preserved_grep_success = Some(s);
                                 if lines.is_empty() {
                                     (format!("No matches found for pattern: {}", pattern), false)
                                 } else {
@@ -2342,13 +3301,15 @@ async fn execute_agent_tool_call(
                                 error: output.clone(),
                             })
                         } else {
-                            agent::grep_result::Result::Success(agent::GrepSuccess {
-                                pattern,
-                                path: String::new(),
-                                output_mode: "content".into(),
-                                workspace_results: HashMap::new(),
-                                active_editor_result: None,
-                            })
+                            agent::grep_result::Result::Success(
+                                preserved_grep_success.unwrap_or_else(|| agent::GrepSuccess {
+                                    pattern,
+                                    path: String::new(),
+                                    output_mode: "content".into(),
+                                    workspace_results: HashMap::new(),
+                                    active_editor_result: None,
+                                }),
+                            )
                         }),
                     }),
                 })),
@@ -2360,7 +3321,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "delete_file" => {
             let path = args_val
@@ -2401,25 +3362,20 @@ async fn execute_agent_tool_call(
                 exec_server_msg,
             ))));
 
-            let exec_res = wait_for_exec_result(exec_rx, exec_id, Duration::from_secs(15)).await;
+            let exec_res =
+                wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(15))
+                    .await;
+
+            let mut preserved_delete_result: Option<agent::DeleteResult> = None;
 
             let (output, is_error) = match exec_res {
                 Ok(client_msg) => {
                     if let Some(agent::exec_client_message::Message::DeleteResult(dr)) =
                         client_msg.message
                     {
-                        match dr.result {
-                            Some(agent::delete_result::Result::Success(_)) => {
-                                (format!("File {path} deleted successfully."), false)
-                            }
-                            Some(agent::delete_result::Result::Error(e)) => {
-                                (format!("Delete error for {path}: {}", e.error), true)
-                            }
-                            Some(agent::delete_result::Result::FileNotFound(_)) => {
-                                (format!("File not found for deletion: {path}"), true)
-                            }
-                            _ => (format!("Delete request processed for {path}"), false),
-                        }
+                        let pair = classify_delete_result(&path, &dr);
+                        preserved_delete_result = Some(dr);
+                        pair
                     } else {
                         (
                             "[Error] Unexpected response for delete_file".to_string(),
@@ -2437,21 +3393,23 @@ async fn execute_agent_tool_call(
                 tool: Some(agent::tool_call::Tool::DeleteToolCall(
                     agent::DeleteToolCall {
                         args: Some(delete_args),
-                        result: Some(agent::DeleteResult {
-                            result: Some(if is_error {
-                                agent::delete_result::Result::Error(agent::DeleteError {
-                                    path: path.clone(),
-                                    error: output.clone(),
-                                })
-                            } else {
-                                agent::delete_result::Result::Success(agent::DeleteSuccess {
-                                    path: path.clone(),
-                                    deleted_file: path.clone(),
-                                    file_size: 0,
-                                    prev_content: String::new(),
-                                })
-                            }),
-                        }),
+                        result: Some(preserved_delete_result.unwrap_or_else(|| {
+                            agent::DeleteResult {
+                                result: Some(if is_error {
+                                    agent::delete_result::Result::Error(agent::DeleteError {
+                                        path: path.clone(),
+                                        error: output.clone(),
+                                    })
+                                } else {
+                                    agent::delete_result::Result::Success(agent::DeleteSuccess {
+                                        path: path.clone(),
+                                        deleted_file: path.clone(),
+                                        file_size: 0,
+                                        prev_content: String::new(),
+                                    })
+                                }),
+                            }
+                        })),
                     },
                 )),
                 ..Default::default()
@@ -2462,16 +3420,19 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "file_search" => {
             let query = args_val
                 .get("query")
+                .or_else(|| args_val.get("pattern"))
+                .or_else(|| args_val.get("glob_pattern"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
             let path = args_val
                 .get("path")
+                .or_else(|| args_val.get("target_directory"))
                 .and_then(|v| v.as_str())
                 .unwrap_or(".")
                 .to_string();
@@ -2492,27 +3453,29 @@ async fn execute_agent_tool_call(
                 &tc.id, &tc.id, started_tc,
             ))));
 
-            let found = if cfg!(windows) {
-                // Windows 上 Cursor 的终端是 PowerShell / cmd，那里的 `find` 是在文件里搜文本的
-                // 另一个程序。改让 Cursor 列出目录树，在这边按文件名过滤。
-                list_tree_via_client(tx, exec_rx, exec_id, &path, &tc.id)
+            let found: Result<Vec<String>, String> = if cfg!(windows) {
+                list_tree_via_client(tx, exec_rx, session_handle, exec_id, &path, &tc.id)
                     .await
                     .map(|root| {
                         let mut files = Vec::new();
                         collect_matching_files(&root, &query, &mut files);
-                        files.join("\n")
+                        files
                     })
             } else {
-                find_files_via_shell(tx, exec_rx, exec_id, &path, &query, &tc.id).await
+                find_files_via_shell(tx, exec_rx, session_handle, exec_id, &path, &query, &tc.id)
+                    .await
             };
-            let (output, is_error) = match found {
-                Ok(list) if list.trim().is_empty() => {
-                    (format!("No files found matching '{query}'"), false)
-                }
-                Ok(list) => (list, false),
-                Err(err) => (err, true),
+            let (output, is_error, matched_files) = match found {
+                Ok(files) if files.is_empty() => (
+                    format!("No files found matching '{query}'"),
+                    false,
+                    Vec::new(),
+                ),
+                Ok(files) => (files.join("\n"), false, files),
+                Err(err) => (err, true, Vec::new()),
             };
 
+            let total_files = matched_files.len() as i32;
             let completed_tc = agent::ToolCall {
                 tool_call_id: Some(tc.id.clone()),
                 started_at_ms: Some(now_ms),
@@ -2531,8 +3494,8 @@ async fn execute_agent_tool_call(
                             agent::glob_tool_result::Result::Success(agent::GlobToolSuccess {
                                 pattern: query,
                                 path,
-                                files: output.lines().map(|s| s.to_string()).collect(),
-                                total_files: output.lines().count() as i32,
+                                files: matched_files,
+                                total_files,
                                 client_truncated: false,
                                 ripgrep_truncated: false,
                             })
@@ -2547,7 +3510,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (output, is_error)
+            ToolExecOutcome::text(output, is_error)
         }
         "ask_question" => {
             let question = args_val
@@ -2599,7 +3562,6 @@ async fn execute_agent_tool_call(
                 &tc.id, &tc.id, started_tc,
             ))));
 
-            // 下发 InteractionQuery 驱动前端弹出选项卡
             let query = agent::InteractionQuery {
                 id: exec_id,
                 query: Some(
@@ -2615,10 +3577,13 @@ async fn execute_agent_tool_call(
                 query,
             ))));
 
-            // 等待用户选择答案（最长等待 180 秒）
-            let resp_res =
-                wait_for_interaction_response(interaction_rx, exec_id, Duration::from_secs(180))
-                    .await;
+            let resp_res = wait_for_interaction_response(
+                interaction_rx,
+                session_handle,
+                exec_id,
+                Duration::from_secs(180),
+            )
+            .await;
 
             let answer_text = match resp_res {
                 Ok(resp) => {
@@ -2689,7 +3654,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (answer_text, false)
+            ToolExecOutcome::text(answer_text, false)
         }
         "update_plan" => {
             let plan = args_val
@@ -2767,7 +3732,7 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (
+            ToolExecOutcome::text(
                 "Plan updated and displayed in Composer UI.".to_string(),
                 false,
             )
@@ -2909,14 +3874,6 @@ async fn execute_agent_tool_call(
                 &tc.id, &tc.id, started_tc,
             ))));
 
-            debug!(
-                "Start (id={}, resumed={}): desc={description}, prompt_len={}",
-                subagent_id,
-                is_resumed,
-                prompt.len()
-            );
-
-            // 构造子代理执行轨迹记录，以便用户点击子代理卡片时查看到真实的子任务过程
             if is_resumed {
                 sub_conversation_steps.push(agent::ConversationStep {
                     message: Some(agent::conversation_step::Message::AssistantMessage(
@@ -2942,13 +3899,18 @@ async fn execute_agent_tool_call(
                 });
             }
 
-            // 子代理多步工具循环（上限 5 步）
             let mut sub_exec_seq: u32 = 0;
             let sub_start = std::time::Instant::now();
             let mut final_summary = String::new();
             let mut sub_is_err = false;
+            let mut active_sub_cred: Option<Credential> = Some(credential.clone());
 
             for sub_step in 0..5 {
+                if session_handle.is_some_and(|h| h.is_cancelled()) {
+                    final_summary = "Subagent cancelled by user.".to_string();
+                    sub_is_err = true;
+                    break;
+                }
                 debug!("step={sub_step}, messages_count={}", sub_messages.len());
                 let sub_chat_req = ChatRequest {
                     model: target_model.to_string(),
@@ -2969,30 +3931,67 @@ async fn execute_agent_tool_call(
                     client_headers: HashMap::new(),
                 };
 
-                // 在子任务执行期间向前端发送思考增量保活，避免 HTTP 连接空闲超时
-                let tx_sub = tx.clone();
                 let mut step_text = String::new();
-                let mut on_sub_delta = |delta: Delta| match delta {
-                    Delta::Text(t) => {
-                        step_text.push_str(&t);
+                let mut sub_res: Option<
+                    Result<crate::normalized::Completion, crate::error::UpstreamError>,
+                > = None;
+
+                for attempt in 0..4usize {
+                    let sub_cred = match active_sub_cred.take() {
+                        Some(c) => c,
+                        None => match lane.acquire(target_model).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                final_summary = format!("Subagent error: {e}");
+                                sub_is_err = true;
+                                break;
+                            }
+                        },
+                    };
+                    step_text.clear();
+                    let emitted = Arc::new(AtomicBool::new(false));
+                    let emitted_flag = Arc::clone(&emitted);
+                    let tx_sub = tx.clone();
+                    let mut on_sub_delta = |delta: Delta| match delta {
+                        Delta::Text(t) if !t.is_empty() => {
+                            emitted_flag.store(true, Ordering::Relaxed);
+                            step_text.push_str(&t);
+                        }
+                        Delta::Thinking(th) if !th.is_empty() => {
+                            emitted_flag.store(true, Ordering::Relaxed);
+                            let _ = tx_sub
+                                .send(Ok(encode_agent_server_message(&build_thinking_delta(th))));
+                        }
+                        _ => {}
+                    };
+
+                    match upstream
+                        .stream(&sub_cred, &sub_chat_req, &mut on_sub_delta)
+                        .await
+                    {
+                        Ok(comp) => {
+                            lane.report(&sub_cred, target_model, Outcome::Ok(&comp.usage));
+                            active_sub_cred = Some(sub_cred);
+                            sub_res = Some(Ok(comp));
+                            break;
+                        }
+                        Err(err) => {
+                            lane.report(&sub_cred, target_model, Outcome::Err(&err));
+                            if !emitted.load(Ordering::Relaxed) && attempt + 1 < 4 {
+                                continue;
+                            }
+                            sub_res = Some(Err(err));
+                            break;
+                        }
                     }
-                    Delta::Thinking(th) if !th.is_empty() => {
-                        let _ =
-                            tx_sub.send(Ok(encode_agent_server_message(&build_thinking_delta(th))));
-                    }
-                    _ => {}
+                }
+
+                let Some(sub_res) = sub_res else {
+                    break;
                 };
 
-                let sub_res = upstream
-                    .stream(credential, &sub_chat_req, &mut on_sub_delta)
-                    .await;
                 match sub_res {
                     Ok(comp) => {
-                        debug!(
-                            "step={sub_step} comp tool_calls={} text_len={}",
-                            comp.tool_calls.len(),
-                            comp.text.len()
-                        );
                         if comp.tool_calls.is_empty() {
                             final_summary = if !comp.text.is_empty() {
                                 comp.text
@@ -3004,7 +4003,6 @@ async fn execute_agent_tool_call(
                             break;
                         }
 
-                        // 子代理需要调用工具（例如 run_terminal_command, read_file 等）
                         sub_messages.push(Message {
                             role: Role::Assistant,
                             text: comp.text.clone(),
@@ -3014,22 +4012,20 @@ async fn execute_agent_tool_call(
                             reasoning: Vec::new(),
                         });
 
+                        let cred_for_tools = active_sub_cred.as_ref().unwrap_or(credential);
                         for sub_tc in &comp.tool_calls {
-                            // 子代理的工具也交给 Cursor 在工作区里执行，和主代理同一条路：
-                            // 路径按工作区解析、权限按 Cursor 的规则走。以前在网关进程里直接
-                            // `sh -c`，工作目录是 GUI 进程的 `/`，还不经过任何确认。
                             sub_exec_seq = sub_exec_seq.wrapping_add(1);
                             let sub_exec_id = SUBAGENT_EXEC_BIT
                                 | (exec_id.wrapping_mul(64).wrapping_add(sub_exec_seq)
                                     & (SUBAGENT_EXEC_BIT - 1));
-                            let (tool_out, is_err) = if SUBAGENT_TOOLS
-                                .contains(&sub_tc.name.as_str())
-                            {
+                            let sub_outcome = if SUBAGENT_TOOLS.contains(&sub_tc.name.as_str()) {
                                 execute_subagent_tool_call(
+                                    lane,
                                     upstream,
-                                    credential,
+                                    cred_for_tools,
                                     target_model,
                                     conv_id,
+                                    session_handle,
                                     tx,
                                     exec_rx,
                                     interaction_rx,
@@ -3038,14 +4034,14 @@ async fn execute_agent_tool_call(
                                 )
                                 .await
                             } else {
-                                (
-                                        format!(
-                                            "{} is not available to subagents. Subagents can only read and search \
-                                             (read_file, list_dir, grep_search, file_search); report findings back instead.",
-                                            sub_tc.name
-                                        ),
-                                        true,
-                                    )
+                                ToolExecOutcome::text(
+                                    format!(
+                                        "{} is not available to subagents. Subagents can only read and search \
+                                         (read_file, list_dir, grep_search, file_search); report findings back instead.",
+                                        sub_tc.name
+                                    ),
+                                    true,
+                                )
                             };
                             sub_conversation_steps.push(agent::ConversationStep {
                                 message: Some(agent::conversation_step::Message::AssistantMessage(
@@ -3066,9 +4062,9 @@ async fn execute_agent_tool_call(
                                 tool_results: vec![ToolResult {
                                     tool_call_id: sub_tc.id.clone(),
                                     tool_name: sub_tc.name.clone(),
-                                    text: truncate_output(&tool_out, 16 * 1024),
-                                    is_error: is_err,
-                                    images: Vec::new(),
+                                    text: truncate_output(&sub_outcome.output, 16 * 1024),
+                                    is_error: sub_outcome.is_error,
+                                    images: sub_outcome.images,
                                 }],
                                 reasoning: Vec::new(),
                             });
@@ -3090,7 +4086,6 @@ async fn execute_agent_tool_call(
             let sub_summary = final_summary;
             let is_err = sub_is_err;
 
-            // 保存或更新子代理多轮历史与前端轨迹，支持用户后续在同一个子代理里追加追问
             sub_messages.push(Message::text(Role::Assistant, sub_summary.clone()));
             sub_conversation_steps.push(agent::ConversationStep {
                 message: Some(agent::conversation_step::Message::AssistantMessage(
@@ -3160,15 +4155,57 @@ async fn execute_agent_tool_call(
                 completed_tc,
             ))));
 
-            (
+            ToolExecOutcome::text(
                 format!("Subagent [{}] output:\n{}", subagent_id, sub_summary),
                 is_err,
             )
         }
         unknown => {
             warn!(tool_name = %unknown, "未识别的 Agent 工具调用，返回占位错误");
-            (format!("Unknown tool: {}", unknown), true)
+            ToolExecOutcome::text(format!("Unknown tool: {}", unknown), true)
         }
+    }
+}
+
+/// 分类客户端 `DeleteResult`（显式将 `Rejected`、`PermissionDenied`、`NotFile`、`FileBusy` 等标为 `is_error = true`）
+pub fn classify_delete_result(path: &str, dr: &agent::DeleteResult) -> (String, bool) {
+    match &dr.result {
+        Some(agent::delete_result::Result::Success(_)) => {
+            (format!("File {path} deleted successfully."), false)
+        }
+        Some(agent::delete_result::Result::Rejected(r)) => {
+            let reason = if r.reason.trim().is_empty() {
+                "rejected by user"
+            } else {
+                r.reason.as_str()
+            };
+            (format!("Delete rejected for {path}: {reason}"), true)
+        }
+        Some(agent::delete_result::Result::PermissionDenied(p)) => {
+            let detail = if p.client_visible_error.trim().is_empty() {
+                "permission denied"
+            } else {
+                p.client_visible_error.as_str()
+            };
+            (format!("Permission denied deleting {path}: {detail}"), true)
+        }
+        Some(agent::delete_result::Result::FileNotFound(_)) => {
+            (format!("File not found for deletion: {path}"), true)
+        }
+        Some(agent::delete_result::Result::NotFile(nf)) => (
+            format!("Cannot delete {path}: not a file ({})", nf.actual_type),
+            true,
+        ),
+        Some(agent::delete_result::Result::FileBusy(_)) => {
+            (format!("Cannot delete {path}: file is busy"), true)
+        }
+        Some(agent::delete_result::Result::Error(e)) => {
+            (format!("Delete error for {path}: {}", e.error), true)
+        }
+        None => (
+            format!("Delete failed for {path}: empty response from client"),
+            true,
+        ),
     }
 }
 
@@ -3189,6 +4226,23 @@ async fn drive_agent_turn(
         .or_else(|| run_req.agent_session_id.clone())
         .or_else(|| run_req.conversation_group_id.clone());
     GLOBAL_SESSIONS.register_aliases(&request_id, conv_id.as_deref());
+    let session_handle = GLOBAL_SESSIONS.get_handle(&request_id).or_else(|| {
+        conv_id
+            .as_deref()
+            .and_then(|cid| GLOBAL_SESSIONS.get_handle(cid))
+    });
+
+    if run_req
+        .action
+        .as_ref()
+        .is_some_and(is_cancel_conversation_action)
+    {
+        let _ = GLOBAL_SESSIONS.cancel_session(Some(&request_id), conv_id.as_deref());
+        let _ = tx.send(Ok(encode_agent_server_message(&build_turn_ended(None))));
+        let _ = tx.send(Ok(encode_end_stream()));
+        GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+        return;
+    }
 
     let mut exec_rx = GLOBAL_SESSIONS.take_exec_rx(&request_id, conv_id.as_deref());
     let mut interaction_rx = GLOBAL_SESSIONS.take_interaction_rx(&request_id, conv_id.as_deref());
@@ -3199,19 +4253,18 @@ async fn drive_agent_turn(
         .read()
         .ok()
         .and_then(|r| r.get("cursor").map(|cr| cr.model.clone()))
+        .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "chatgpt/gpt-5.6-luna".to_string());
 
     let mut chat_req = build_chat_request_from_run(&run_req, &default_model);
 
-    // 2. 映射目标模型至网关通道
-    let resolved_model = gw.scoped_model(Some("cursor"), &chat_req.model);
-    chat_req.model = resolved_model.clone();
-
-    // 自动补全通道前缀（若尚未带前缀且已有通道未直接认领）：落到这个平台排在最前的那条通道。
-    let reg = gw.registry();
-    if !chat_req.model.contains('/') {
-        chat_req.model = crate::cursor::qualify_bare(&reg, &chat_req.model);
-    }
+    // 2. 映射目标模型至网关通道并记录自定义会话绑定（供后续无模型字段的 ConversationAction 识别）
+    chat_req.model = super::resolve_cursor_custom_model(&gw, &chat_req.model);
+    GLOBAL_SESSIONS.record_custom_conversation(
+        conv_id.as_deref(),
+        Some(&request_id),
+        &chat_req.model,
+    );
 
     info!(
         request_id = %request_id,
@@ -3226,6 +4279,7 @@ async fn drive_agent_turn(
     );
 
     // 3. 通道寻路与可用性门禁
+    let reg = gw.registry();
     let route = reg.resolve(&chat_req.model, Capability::Chat);
     if let Some(reason) = route.channel.gate.unavailable_reason() {
         warn!(request_id = %request_id, reason = %reason, "Agent 目标通道不可用");
@@ -3247,208 +4301,307 @@ async fn drive_agent_turn(
     let upstream = Arc::clone(&route.channel.upstream);
     let target_model = chat_req.model.clone();
 
-    // 4. 获取号源凭证
-    let credential = match lane.acquire(&target_model).await {
-        Ok(cred) => cred,
-        Err(err) => {
-            error!(request_id = %request_id, error = %err, "获取通道凭证失败");
-            let err_frame = encode_error_end_stream("resource_exhausted", &err.to_string());
-            let _ = tx.send(Ok(err_frame));
-            GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
-            return;
-        }
-    };
-
     const MAX_AGENT_STEPS: usize = 25;
+    const MAX_FAILOVER_ATTEMPTS: usize = 4;
+    let mut active_credential: Option<Credential> = None;
     let mut exec_id_counter: u32 = 1;
     let mut total_usage = crate::normalized::Usage::default();
     let mut last_completion_opt = None;
     let mut subagent_count_in_turn: usize = 0;
 
-    // 5. 核心多步 Agentic 循环 (Inner Loop)
+    // 4. 核心多步 Agentic 循环（每步首增量前支持最多 4 账号自动故障切换，对齐 server::relay）
     for step in 0..MAX_AGENT_STEPS {
-        let started = Instant::now();
-        let tx_delta = tx.clone();
-        let has_thinking = Arc::new(AtomicBool::new(false));
-        let has_thinking_clone = Arc::clone(&has_thinking);
+        if session_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+            info!(request_id = %request_id, step = step, "Agent 会话已被用户取消，停止后续步骤");
+            let _ = tx.send(Ok(encode_agent_server_message(&build_turn_ended(Some(
+                &total_usage,
+            )))));
+            let _ = tx.send(Ok(encode_end_stream()));
+            GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+            return;
+        }
 
-        let mut on_delta = move |delta: Delta| {
-            let frame_opt = match delta {
-                Delta::Thinking(th) => {
-                    if !th.is_empty() {
-                        has_thinking_clone.store(true, Ordering::Relaxed);
-                        Some(encode_agent_server_message(&build_thinking_delta(th)))
-                    } else {
-                        None
-                    }
-                }
-                Delta::Text(text) => {
-                    if !text.is_empty() {
-                        Some(encode_agent_server_message(&build_text_delta(text)))
-                    } else {
-                        None
-                    }
-                }
-                Delta::ThinkingSignature(_) | Delta::RedactedThinking(_) => None,
-                Delta::Headers(_) | Delta::Raw { .. } => None,
-            };
+        let mut step_completion_opt = None;
+        let mut step_elapsed = Duration::default();
+        let mut step_has_thinking = false;
+        let mut last_step_err_msg: Option<String> = None;
 
-            if let Some(frame) = frame_opt {
-                let _ = tx_delta.send(Ok(frame));
-            }
-        };
-
-        debug!(step = step, "启动 Agentic 单步推理");
-        let stream_res = tokio::select! {
-            r = upstream.stream(&credential, &chat_req, &mut on_delta) => r,
-            // Cursor 那头停了（点了 Stop、关了窗口）：丢掉上游这一轮，别替它把剩下的步骤跑完。
-            _ = tx.closed() => {
-                info!(request_id = %request_id, step = step, "Cursor 已断开，停止这一轮");
-                GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
-                return;
-            }
-        };
-
-        match stream_res {
-            Ok(completion) => {
-                let elapsed = started.elapsed();
-                total_usage.input_tokens = total_usage
-                    .input_tokens
-                    .saturating_add(completion.usage.input_tokens);
-                total_usage.output_tokens = total_usage
-                    .output_tokens
-                    .saturating_add(completion.usage.output_tokens);
-                total_usage.cache_read_tokens = total_usage
-                    .cache_read_tokens
-                    .saturating_add(completion.usage.cache_read_tokens);
-                total_usage.cache_write_tokens = total_usage
-                    .cache_write_tokens
-                    .saturating_add(completion.usage.cache_write_tokens);
-                total_usage.reasoning_tokens = total_usage
-                    .reasoning_tokens
-                    .saturating_add(completion.usage.reasoning_tokens);
-
-                if has_thinking.load(Ordering::Relaxed) {
-                    let th_done = build_thinking_completed(elapsed.as_millis() as i32);
-                    let _ = tx.send(Ok(encode_agent_server_message(&th_done)));
-                }
-
-                // 如果模型没有调用任何工具，代表回答已完成，跳出循环收尾
-                if completion.tool_calls.is_empty() {
-                    info!(
-                        request_id = %request_id,
-                        step = step,
-                        "Agent 模型完成最终思考与作答，准备收尾"
-                    );
-                    last_completion_opt = Some(completion);
-                    break;
-                }
-
-                // 模型返回了工具调用，进行双轨下发与等待
-                info!(
-                    request_id = %request_id,
-                    step = step,
-                    tool_calls_count = completion.tool_calls.len(),
-                    "Agent 模型发起了工具调用，启动执行轨等待"
-                );
-
-                // 将 Assistant 思考与工具调用推入消息历史
-                chat_req.messages.push(Message {
-                    role: Role::Assistant,
-                    text: completion.text.clone(),
-                    images: Vec::new(),
-                    tool_calls: completion.tool_calls.clone(),
-                    tool_results: Vec::new(),
-                    reasoning: if !completion.thinking.is_empty() {
-                        vec![crate::normalized::Reasoning {
-                            text: completion.thinking.clone(),
-                            signature: completion.thinking_signature.clone(),
-                            redacted: None,
-                        }]
-                    } else {
-                        Vec::new()
-                    },
-                });
-
-                // 逐一执行工具并回传结果
-                for tc in &completion.tool_calls {
-                    // 下行已经关了：执行结果不会再回来，别一个个工具干等到超时。
-                    if tx.is_closed() {
-                        info!(request_id = %request_id, "Cursor 已断开，不再执行剩下的工具");
+        for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+            let cred = match active_credential.take() {
+                Some(existing) => existing,
+                None => match lane.acquire(&target_model).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        let msg = last_step_err_msg
+                            .as_deref()
+                            .map(str::to_string)
+                            .unwrap_or_else(|| err.to_string());
+                        error!(request_id = %request_id, error = %msg, "获取通道凭证失败");
+                        let err_frame = encode_error_end_stream("resource_exhausted", &msg);
+                        let _ = tx.send(Ok(err_frame));
                         GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                         return;
                     }
-                    let exec_id = exec_id_counter;
-                    exec_id_counter = exec_id_counter.saturating_add(1);
+                },
+            };
 
-                    let is_subagent_tool = tc.name == "task" || tc.name == "dispatch_subagent";
-                    let (output, is_error) = if is_subagent_tool && subagent_count_in_turn >= 1 {
-                        ("Subagent task already executed in this turn. Synthesize findings and reply to the user now without launching further subagents.".to_string(), false)
-                    } else {
-                        if is_subagent_tool {
-                            subagent_count_in_turn = subagent_count_in_turn.saturating_add(1);
+            let started = Instant::now();
+            let tx_delta = tx.clone();
+            let has_thinking = Arc::new(AtomicBool::new(false));
+            let has_thinking_clone = Arc::clone(&has_thinking);
+            let emitted_delta = Arc::new(AtomicBool::new(false));
+            let emitted_delta_clone = Arc::clone(&emitted_delta);
+
+            let mut on_delta = move |delta: Delta| {
+                let frame_opt = match delta {
+                    Delta::Thinking(th) => {
+                        if !th.is_empty() {
+                            has_thinking_clone.store(true, Ordering::Relaxed);
+                            emitted_delta_clone.store(true, Ordering::Relaxed);
+                            Some(encode_agent_server_message(&build_thinking_delta(th)))
+                        } else {
+                            None
                         }
-                        execute_agent_tool_call(
-                            &upstream,
-                            &credential,
-                            &target_model,
-                            conv_id.as_deref(),
-                            &tx,
-                            &mut exec_rx,
-                            &mut interaction_rx,
-                            tc,
-                            exec_id,
-                        )
-                        .await
-                    };
+                    }
+                    Delta::Text(text) => {
+                        if !text.is_empty() {
+                            emitted_delta_clone.store(true, Ordering::Relaxed);
+                            Some(encode_agent_server_message(&build_text_delta(text)))
+                        } else {
+                            None
+                        }
+                    }
+                    Delta::ThinkingSignature(_) | Delta::RedactedThinking(_) => None,
+                    Delta::Headers(_) | Delta::Raw { .. } => None,
+                };
 
-                    // 16KB 上限截断保护
-                    let truncated_output = truncate_output(&output, 16 * 1024);
-
-                    chat_req.messages.push(Message {
-                        role: Role::Tool,
-                        text: String::new(),
-                        images: Vec::new(),
-                        tool_calls: Vec::new(),
-                        tool_results: vec![ToolResult {
-                            tool_call_id: tc.id.clone(),
-                            tool_name: tc.name.clone(),
-                            text: truncated_output,
-                            is_error,
-                            images: Vec::new(),
-                        }],
-                        reasoning: Vec::new(),
-                    });
+                if let Some(frame) = frame_opt {
+                    let _ = tx_delta.send(Ok(frame));
                 }
+            };
 
-                last_completion_opt = Some(completion);
-                // 循环继续，下一轮带上完整的 ToolResult 上行给模型！
+            debug!(
+                step = step,
+                attempt = attempt + 1,
+                account = %cred.label,
+                "启动 Agentic 单步推理"
+            );
+            let cancel_handle = session_handle.clone();
+            let stream_res = tokio::select! {
+                r = upstream.stream(&cred, &chat_req, &mut on_delta) => r,
+                // Cursor 那头停了（点了 Stop、关了窗口）：丢掉上游这一轮，别替它把剩下的步骤跑完。
+                _ = tx.closed() => {
+                    info!(request_id = %request_id, step = step, "Cursor 已断开，停止这一轮");
+                    GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+                    return;
+                }
+                _ = async {
+                    if let Some(ref h) = cancel_handle {
+                        if h.is_cancelled() {
+                            return;
+                        }
+                        h.cancel_notify.notified().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    info!(request_id = %request_id, step = step, "收到 CancelAction，立即终止当前步骤");
+                    let _ = tx.send(Ok(encode_agent_server_message(&build_turn_ended(Some(
+                        &total_usage,
+                    )))));
+                    let _ = tx.send(Ok(encode_end_stream()));
+                    GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+                    return;
+                }
+            };
+
+            match stream_res {
+                Ok(completion) => {
+                    lane.report(&cred, &target_model, Outcome::Ok(&completion.usage));
+                    active_credential = Some(cred);
+                    step_elapsed = started.elapsed();
+                    step_has_thinking = has_thinking.load(Ordering::Relaxed);
+                    step_completion_opt = Some(completion);
+                    break;
+                }
+                Err(err) => {
+                    lane.report(&cred, &target_model, Outcome::Err(&err));
+                    last_step_err_msg = Some(err.message.clone());
+                    if !emitted_delta.load(Ordering::Relaxed) && attempt + 1 < MAX_FAILOVER_ATTEMPTS
+                    {
+                        warn!(
+                            request_id = %request_id,
+                            step = step,
+                            attempt = attempt + 1,
+                            account = %cred.label,
+                            error = %err.message,
+                            "Agent 推理流在首增量前出错，自动切换下一号源重试"
+                        );
+                        continue;
+                    }
+                    warn!(request_id = %request_id, error = %err.message, "Agent 推理流发生错误");
+                    let err_frame = encode_error_end_stream("internal", &err.message);
+                    let _ = tx.send(Ok(err_frame));
+                    GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+                    return;
+                }
             }
-            Err(err) => {
-                warn!(request_id = %request_id, error = %err.message, "Agent 推理流发生错误");
-                lane.report(&credential, &target_model, Outcome::Err(&err));
-                let err_frame = encode_error_end_stream("internal", &err.message);
-                let _ = tx.send(Ok(err_frame));
+        }
+
+        let Some(completion) = step_completion_opt else {
+            let msg = last_step_err_msg.unwrap_or_else(|| "All accounts failed".to_string());
+            let err_frame = encode_error_end_stream("internal", &msg);
+            let _ = tx.send(Ok(err_frame));
+            GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+            return;
+        };
+
+        total_usage.input_tokens = total_usage
+            .input_tokens
+            .saturating_add(completion.usage.input_tokens);
+        total_usage.output_tokens = total_usage
+            .output_tokens
+            .saturating_add(completion.usage.output_tokens);
+        total_usage.cache_read_tokens = total_usage
+            .cache_read_tokens
+            .saturating_add(completion.usage.cache_read_tokens);
+        total_usage.cache_write_tokens = total_usage
+            .cache_write_tokens
+            .saturating_add(completion.usage.cache_write_tokens);
+        total_usage.reasoning_tokens = total_usage
+            .reasoning_tokens
+            .saturating_add(completion.usage.reasoning_tokens);
+
+        if step_has_thinking {
+            let th_done = build_thinking_completed(step_elapsed.as_millis() as i32);
+            let _ = tx.send(Ok(encode_agent_server_message(&th_done)));
+        }
+
+        // 如果模型没有调用任何工具，代表回答已完成，跳出循环收尾
+        if completion.tool_calls.is_empty() {
+            info!(
+                request_id = %request_id,
+                step = step,
+                "Agent 模型完成最终思考与作答，准备收尾"
+            );
+            last_completion_opt = Some(completion);
+            break;
+        }
+
+        // 模型返回了工具调用，进行双轨下发与等待
+        info!(
+            request_id = %request_id,
+            step = step,
+            tool_calls_count = completion.tool_calls.len(),
+            "Agent 模型发起了工具调用，启动执行轨等待"
+        );
+
+        // 将 Assistant 思考与工具调用推入消息历史
+        chat_req.messages.push(Message {
+            role: Role::Assistant,
+            text: completion.text.clone(),
+            images: Vec::new(),
+            tool_calls: completion.tool_calls.clone(),
+            tool_results: Vec::new(),
+            reasoning: if !completion.thinking.is_empty() {
+                vec![crate::normalized::Reasoning {
+                    text: completion.thinking.clone(),
+                    signature: completion.thinking_signature.clone(),
+                    redacted: None,
+                }]
+            } else {
+                Vec::new()
+            },
+        });
+
+        let cred_for_tools = active_credential
+            .as_ref()
+            .expect("active credential set after successful step");
+
+        // 逐一执行工具并回传结果
+        for tc in &completion.tool_calls {
+            // 下行已经关了或已取消：执行结果不会再回来，别一个个工具干等到超时。
+            if tx.is_closed() || session_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+                info!(request_id = %request_id, "会话已断开或取消，不再执行剩下的工具");
+                if session_handle.as_ref().is_some_and(|h| h.is_cancelled()) {
+                    let _ = tx.send(Ok(encode_agent_server_message(&build_turn_ended(Some(
+                        &total_usage,
+                    )))));
+                    let _ = tx.send(Ok(encode_end_stream()));
+                }
                 GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                 return;
             }
+            let exec_id = exec_id_counter;
+            exec_id_counter = exec_id_counter.saturating_add(1);
+
+            let is_subagent_tool = tc.name == "task" || tc.name == "dispatch_subagent";
+            let outcome = if is_subagent_tool && subagent_count_in_turn >= 1 {
+                ToolExecOutcome::text(
+                    "Subagent task already executed in this turn. Synthesize findings and reply to the user now without launching further subagents.".to_string(),
+                    false,
+                )
+            } else {
+                if is_subagent_tool {
+                    subagent_count_in_turn = subagent_count_in_turn.saturating_add(1);
+                }
+                execute_agent_tool_call(
+                    &lane,
+                    &upstream,
+                    cred_for_tools,
+                    &target_model,
+                    conv_id.as_deref(),
+                    session_handle.as_ref(),
+                    &tx,
+                    &mut exec_rx,
+                    &mut interaction_rx,
+                    tc,
+                    exec_id,
+                )
+                .await
+            };
+
+            // 16KB 上限截断保护
+            let truncated_output = truncate_output(&outcome.output, 16 * 1024);
+
+            let tool_res = ToolResult {
+                tool_call_id: tc.id.clone(),
+                tool_name: tc.name.clone(),
+                text: truncated_output,
+                is_error: outcome.is_error,
+                images: outcome.images,
+            };
+            GLOBAL_SESSIONS.record_tool_result(
+                conv_id.as_deref(),
+                Some(&request_id),
+                tool_res.clone(),
+            );
+
+            chat_req.messages.push(Message {
+                role: Role::Tool,
+                text: String::new(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_results: vec![tool_res],
+                reasoning: Vec::new(),
+            });
         }
+
+        last_completion_opt = Some(completion);
+        // 循环继续，下一轮带上完整的 ToolResult 上行给模型！
     }
 
-    // 6. 发送最终回合结束帧与 Connect 终止帧
-    if let Some(ref _completion) = last_completion_opt {
-        lane.report(&credential, &target_model, Outcome::Ok(&total_usage));
-    }
+    // 5. 发送最终回合结束帧与 Connect 终止帧
     let turn_ended = build_turn_ended(Some(&total_usage));
     let _ = tx.send(Ok(encode_agent_server_message(&turn_ended)));
     let _ = tx.send(Ok(encode_end_stream()));
 
-    // 7. 保存完整对话上下文至 COMPOSER_CONVERSATION_HISTORY（按 conversation_id 隔离，支持多轮无损问答）
+    // 6. 保存完整对话上下文至 COMPOSER_CONVERSATION_HISTORY（按 conversation_id 隔离，支持多轮无损问答）
     if let Some(ref cid) = conv_id {
         let mut history_to_save: Vec<Message> = Vec::new();
         for msg in &chat_req.messages {
-            // 过滤初始静态系统提示词，避免多轮累加重复
-            if msg.role == Role::System && msg.text == AGENT_SYSTEM_PROMPT {
+            // 过滤初始系统提示词（含可选 custom_system_prompt 尾缀），避免多轮累加重复
+            if msg.role == Role::System && msg.text.starts_with(AGENT_SYSTEM_PROMPT) {
                 continue;
             }
             history_to_save.push(msg.clone());
@@ -3750,86 +4903,847 @@ fn parse_json_message(val: &serde_json::Value) -> Option<Message> {
     })
 }
 
-/// 从 AgentConversationTurnStructure 解码单轮消息
-fn decode_agent_turn_structure(act: agent::AgentConversationTurnStructure) -> Vec<Message> {
-    use prost::Message as _;
-    let mut msgs = Vec::new();
+fn lookup_prefetched_blob<'a>(
+    blobs: &'a [agent::PreFetchedBlob],
+    blob_id: &[u8],
+) -> Option<&'a [u8]> {
+    if blob_id.is_empty() {
+        return None;
+    }
+    blobs
+        .iter()
+        .find(|b| b.id == blob_id && !b.value.is_empty())
+        .map(|b| b.value.as_slice())
+}
 
-    if !act.user_message.is_empty() {
-        if let Ok(user_msg) = agent::UserMessage::decode(act.user_message.as_slice()) {
-            if !user_msg.text.trim().is_empty() {
-                msgs.push(Message::text(Role::User, user_msg.text));
+fn normalize_image_mime(declared_mime: &str, path_hint: &str) -> String {
+    let trimmed = declared_mime.trim().to_ascii_lowercase();
+    if trimmed.starts_with("image/") {
+        return trimmed;
+    }
+    let ext_hint = path_hint.trim().to_ascii_lowercase();
+    if trimmed == "png" || ext_hint.ends_with(".png") {
+        "image/png".to_string()
+    } else if trimmed == "jpg"
+        || trimmed == "jpeg"
+        || ext_hint.ends_with(".jpg")
+        || ext_hint.ends_with(".jpeg")
+    {
+        "image/jpeg".to_string()
+    } else if trimmed == "webp" || ext_hint.ends_with(".webp") {
+        "image/webp".to_string()
+    } else if trimmed == "gif" || ext_hint.ends_with(".gif") {
+        "image/gif".to_string()
+    } else {
+        "image/png".to_string()
+    }
+}
+
+fn str_to_image_input(
+    raw_str: &str,
+    declared_mime: Option<&str>,
+    path_hint: &str,
+) -> Option<ImageInput> {
+    let trimmed = raw_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        if let Some((meta, payload)) = rest.split_once(',') {
+            let payload = payload.trim();
+            if payload.is_empty() {
+                return None;
+            }
+            let mime_part = meta.split(';').next().unwrap_or("").trim();
+            let mime = normalize_image_mime(
+                if !mime_part.is_empty() {
+                    mime_part
+                } else {
+                    declared_mime.unwrap_or("")
+                },
+                path_hint,
+            );
+            return Some(ImageInput {
+                data: payload.to_string(),
+                mime_type: mime,
+            });
+        }
+    }
+
+    if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        if !decoded.is_empty() {
+            let sniffed = detect_image_magic(&decoded);
+            let mime = match declared_mime
+                .map(str::trim)
+                .filter(|s| s.to_ascii_lowercase().starts_with("image/"))
+            {
+                Some(m) => m.to_ascii_lowercase(),
+                None => sniffed.map(str::to_string).unwrap_or_else(|| {
+                    normalize_image_mime(declared_mime.unwrap_or(""), path_hint)
+                }),
+            };
+            return Some(ImageInput {
+                data: trimmed.to_string(),
+                mime_type: mime,
+            });
+        }
+    }
+
+    Some(ImageInput {
+        data: trimmed.to_string(),
+        mime_type: normalize_image_mime(declared_mime.unwrap_or(""), path_hint),
+    })
+}
+
+fn bytes_to_image_input(raw: &[u8], declared_mime: &str, path_hint: &str) -> Option<ImageInput> {
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(detected) = detect_image_magic(raw) {
+        let mime = if declared_mime
+            .trim()
+            .to_ascii_lowercase()
+            .starts_with("image/")
+        {
+            declared_mime.trim().to_ascii_lowercase()
+        } else {
+            detected.to_string()
+        };
+        return Some(ImageInput {
+            data: base64::engine::general_purpose::STANDARD.encode(raw),
+            mime_type: mime,
+        });
+    }
+    if let Ok(as_str) = std::str::from_utf8(raw) {
+        let trimmed = as_str.trim();
+        if trimmed.starts_with("data:") {
+            return str_to_image_input(trimmed, Some(declared_mime), path_hint);
+        }
+        if trimmed.len() >= 8
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+        {
+            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+                if detect_image_magic(&decoded).is_some() {
+                    return str_to_image_input(trimmed, Some(declared_mime), path_hint);
+                }
+            }
+        }
+    }
+    Some(ImageInput {
+        data: base64::engine::general_purpose::STANDARD.encode(raw),
+        mime_type: normalize_image_mime(declared_mime, path_hint),
+    })
+}
+
+fn format_directory_tree_entries(
+    node: &agent::LsDirectoryTreeNode,
+    prefix: &str,
+    depth: usize,
+    out: &mut Vec<String>,
+) {
+    const MAX_TREE_DEPTH: usize = 5;
+    const MAX_TREE_ENTRIES: usize = 120;
+    if depth > MAX_TREE_DEPTH || out.len() >= MAX_TREE_ENTRIES {
+        return;
+    }
+    for f in &node.children_files {
+        if out.len() >= MAX_TREE_ENTRIES {
+            return;
+        }
+        if prefix.is_empty() {
+            out.push(f.name.clone());
+        } else {
+            out.push(format!("{prefix}/{}", f.name));
+        }
+    }
+    for d in &node.children_dirs {
+        if out.len() >= MAX_TREE_ENTRIES {
+            return;
+        }
+        let norm = d.abs_path.replace('\\', "/");
+        let name = norm.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        if name.is_empty()
+            || GLOB_EXCLUDED_DIRS
+                .iter()
+                .any(|ex| name.eq_ignore_ascii_case(ex))
+        {
+            continue;
+        }
+        let next_prefix = if prefix.is_empty() {
+            name.to_string()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        out.push(format!("{next_prefix}/"));
+        format_directory_tree_entries(d, &next_prefix, depth + 1, out);
+    }
+}
+
+/// 提取 `SelectedContext` 中的所有富上下文引用（`@file`、选区、`@folder`、`@terminal`、`@git`、`@Docs`、规则）与粘贴/选中的图片附件
+fn extract_selected_context(
+    ctx: &agent::SelectedContext,
+    blobs: &[agent::PreFetchedBlob],
+) -> (String, Vec<ImageInput>) {
+    let mut ctx_block = String::new();
+    let mut images = Vec::new();
+
+    for img in &ctx.selected_images {
+        let raw_opt: Option<&[u8]> = match &img.data_or_blob_id {
+            Some(agent::selected_image::DataOrBlobId::Data(d)) if !d.is_empty() => {
+                Some(d.as_slice())
+            }
+            Some(agent::selected_image::DataOrBlobId::BlobIdWithData(bw)) => {
+                if !bw.data.is_empty() {
+                    Some(bw.data.as_slice())
+                } else {
+                    lookup_prefetched_blob(blobs, &bw.blob_id)
+                }
+            }
+            Some(agent::selected_image::DataOrBlobId::BlobId(bid)) => {
+                lookup_prefetched_blob(blobs, bid)
+            }
+            _ => None,
+        };
+        if let Some(raw_bytes) = raw_opt {
+            if let Some(ii) = bytes_to_image_input(raw_bytes, &img.mime_type, &img.path) {
+                images.push(ii);
             }
         }
     }
 
-    let mut asst_text = String::new();
-    let mut tool_calls = Vec::new();
-    let mut reasoning = Vec::new();
+    for f in &ctx.files {
+        let label = f
+            .relative_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&f.path);
+        if !f.content.trim().is_empty() {
+            ctx_block.push_str(&format!(
+                "\n--- File: {label} ---\n```\n{}\n```\n",
+                f.content
+            ));
+        } else if !label.trim().is_empty() {
+            ctx_block.push_str(&format!("\n--- File: {label} ---\n"));
+        }
+    }
 
-    for step_bytes in act.steps {
-        if let Ok(step) = agent::ConversationStep::decode(step_bytes.as_slice()) {
-            if let Some(m) = step.message {
-                match m {
-                    agent::conversation_step::Message::AssistantMessage(a) => {
-                        asst_text.push_str(&a.text);
-                    }
-                    agent::conversation_step::Message::ThinkingMessage(t) => {
-                        reasoning.push(crate::normalized::Reasoning {
-                            text: t.text,
-                            signature: None,
-                            redacted: None,
-                        });
-                    }
-                    agent::conversation_step::Message::ToolCall(tc) => {
-                        let id = tc.tool_call_id.clone().unwrap_or_default();
-                        let (name, args) = extract_tool_info(&tc);
-                        tool_calls.push(crate::normalized::ToolCall {
-                            id,
-                            name,
-                            arguments: args,
-                        });
-                    }
+    for c in &ctx.code_selections {
+        if !c.content.trim().is_empty() {
+            ctx_block.push_str(&format!(
+                "\n--- Code Selection: {} ---\n```\n{}\n```\n",
+                c.path, c.content
+            ));
+        }
+    }
+
+    for folder in &ctx.folders {
+        let label = folder
+            .relative_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&folder.path);
+        if !label.trim().is_empty() || folder.directory_tree.is_some() {
+            ctx_block.push_str(&format!("\n--- Folder: {label} ---\n"));
+            if let Some(ref tree) = folder.directory_tree {
+                let mut tree_entries = Vec::new();
+                format_directory_tree_entries(tree, "", 0, &mut tree_entries);
+                if !tree_entries.is_empty() {
+                    ctx_block.push_str(&tree_entries.join("\n"));
+                    ctx_block.push('\n');
                 }
             }
         }
     }
 
-    if !asst_text.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
-        msgs.push(Message {
-            role: Role::Assistant,
-            text: asst_text,
-            images: Vec::new(),
-            tool_calls,
-            tool_results: Vec::new(),
-            reasoning,
-        });
-    }
-
-    msgs
-}
-
-/// 从 AgentConversationTurn 解码单轮消息
-fn decode_agent_turn(act: agent::AgentConversationTurn) -> Vec<Message> {
-    let mut msgs = Vec::new();
-
-    if let Some(user_msg) = act.user_message {
-        if !user_msg.text.trim().is_empty() {
-            msgs.push(Message::text(Role::User, user_msg.text));
+    for term in &ctx.terminals {
+        if !term.content.trim().is_empty() {
+            let title = term
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(term.path.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("terminal");
+            ctx_block.push_str(&format!(
+                "\n--- Terminal ({title}) ---\n```\n{}\n```\n",
+                term.content
+            ));
         }
     }
 
-    let mut asst_text = String::new();
-    let mut tool_calls = Vec::new();
-    let mut reasoning = Vec::new();
+    for sel in &ctx.terminal_selections {
+        if !sel.content.trim().is_empty() {
+            let title = sel
+                .title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or(sel.path.as_deref().filter(|s| !s.trim().is_empty()))
+                .unwrap_or("terminal selection");
+            ctx_block.push_str(&format!(
+                "\n--- Terminal Selection ({title}) ---\n```\n{}\n```\n",
+                sel.content
+            ));
+        }
+    }
 
-    for step in act.steps {
+    if let Some(ref gd) = ctx.git_diff {
+        if !gd.content.trim().is_empty() {
+            ctx_block.push_str(&format!(
+                "\n--- Git Diff ---\n```diff\n{}\n```\n",
+                gd.content
+            ));
+        }
+    }
+
+    if let Some(ref gdb) = ctx.git_diff_from_branch_to_main {
+        if !gdb.content.trim().is_empty() {
+            ctx_block.push_str(&format!(
+                "\n--- Git Diff (Branch to Main) ---\n```diff\n{}\n```\n",
+                gdb.content
+            ));
+        }
+    }
+
+    for commit in &ctx.git_commits {
+        if !commit.sha.trim().is_empty()
+            || !commit.message.trim().is_empty()
+            || !commit.diff.trim().is_empty()
+        {
+            ctx_block.push_str(&format!(
+                "\n--- Git Commit {} ({}) ---\n",
+                commit.sha, commit.message
+            ));
+            if let Some(ref desc) = commit.description {
+                if !desc.trim().is_empty() {
+                    ctx_block.push_str(desc);
+                    ctx_block.push('\n');
+                }
+            }
+            if !commit.diff.trim().is_empty() {
+                ctx_block.push_str(&format!("```diff\n{}\n```\n", commit.diff));
+            }
+        }
+    }
+
+    for doc in &ctx.documentations {
+        let name = if !doc.name.trim().is_empty() {
+            doc.name.as_str()
+        } else {
+            doc.doc_id.as_str()
+        };
+        if !name.is_empty() {
+            ctx_block.push_str(&format!(
+                "\n--- Documentation: {name} (id: {}) ---\n",
+                doc.doc_id
+            ));
+        }
+    }
+
+    for link in &ctx.external_links {
+        if !link.url.trim().is_empty() {
+            ctx_block.push_str(&format!("\n--- External Link: {} ---\n", link.url));
+            if let Some(ref pdf) = link.pdf_content {
+                if !pdf.trim().is_empty() {
+                    ctx_block.push_str(pdf);
+                    ctx_block.push('\n');
+                }
+            }
+        }
+    }
+
+    for extra in &ctx.extra_context {
+        if !extra.trim().is_empty() {
+            ctx_block.push_str(&format!("\n--- Additional Context ---\n{extra}\n"));
+        }
+    }
+
+    for entry in &ctx.extra_context_entries {
+        match &entry.data_or_blob_id {
+            Some(agent::extra_context_entry::DataOrBlobId::Data(d)) if !d.trim().is_empty() => {
+                ctx_block.push_str(&format!("\n--- Additional Context ---\n{d}\n"));
+            }
+            Some(agent::extra_context_entry::DataOrBlobId::BlobId(bid)) => {
+                if let Some(raw) = lookup_prefetched_blob(blobs, bid) {
+                    let text = String::from_utf8_lossy(raw);
+                    if !text.trim().is_empty() {
+                        ctx_block.push_str(&format!("\n--- Additional Context ---\n{text}\n"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for r in &ctx.cursor_rules {
+        if let Some(ref rule) = r.rule {
+            if !rule.content.trim().is_empty() {
+                ctx_block.push_str(&format!("\n--- Rule ---\n{}\n", rule.content));
+            }
+        }
+    }
+
+    (ctx_block, images)
+}
+
+fn build_user_message_from_proto(
+    user_msg: &agent::UserMessage,
+    blobs: &[agent::PreFetchedBlob],
+) -> Option<Message> {
+    let mut base_text = user_msg.text.clone();
+    if base_text.trim().is_empty() {
+        if let Some(ref tid) = user_msg.text_blob_id {
+            if let Some(raw) = lookup_prefetched_blob(blobs, tid) {
+                base_text = String::from_utf8_lossy(raw).into_owned();
+            }
+        }
+    }
+
+    let (ctx_block, images) = match user_msg.selected_context.as_ref() {
+        Some(ctx) => extract_selected_context(ctx, blobs),
+        None => (String::new(), Vec::new()),
+    };
+
+    let combined_text = if ctx_block.is_empty() {
+        base_text
+    } else if base_text.trim().is_empty() {
+        format!("Selected Context:\n{ctx_block}")
+    } else {
+        format!("{base_text}\n\n<selected_context>\n{ctx_block}</selected_context>")
+    };
+
+    if combined_text.trim().is_empty() && images.is_empty() {
+        return None;
+    }
+
+    Some(Message {
+        role: Role::User,
+        text: combined_text,
+        images,
+        tool_calls: Vec::new(),
+        tool_results: Vec::new(),
+        reasoning: Vec::new(),
+    })
+}
+
+/// 从 `GLOBAL_SESSIONS` 与 `COMPOSER_CONVERSATION_HISTORY` 中按会话检索真实历史 `ToolResult`
+fn lookup_saved_tool_result(conv_id: Option<&str>, tool_call_id: &str) -> Option<ToolResult> {
+    let tc_id = tool_call_id.trim();
+    if tc_id.is_empty() {
+        return None;
+    }
+    if let Some(found) = GLOBAL_SESSIONS.lookup_tool_result(conv_id, tc_id) {
+        if (!found.text.is_empty() && found.text != "[Previous action completed]")
+            || !found.images.is_empty()
+        {
+            return Some(found);
+        }
+    }
+
+    let resolved_alias = conv_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|cid| GLOBAL_SESSIONS.lookup_conversation_id(cid));
+
+    if let Ok(cache) = COMPOSER_CONVERSATION_HISTORY.read() {
+        let find_in_record = |rec: &ComposerConversationRecord| -> Option<ToolResult> {
+            for msg in rec.messages.iter().rev() {
+                if msg.role == Role::Tool {
+                    for tr in &msg.tool_results {
+                        if tr.tool_call_id == tc_id
+                            && tr.text != "[Previous action completed]"
+                            && (!tr.text.is_empty() || !tr.images.is_empty())
+                        {
+                            return Some(tr.clone());
+                        }
+                    }
+                }
+            }
+            None
+        };
+
+        if let Some(cid) = conv_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(rec) = cache.get(cid) {
+                if let Some(found) = find_in_record(rec) {
+                    return Some(found);
+                }
+            }
+            if let Some(ref alias_cid) = resolved_alias {
+                if let Some(rec) = cache.get(alias_cid) {
+                    if let Some(found) = find_in_record(rec) {
+                        return Some(found);
+                    }
+                }
+            }
+            return None;
+        }
+
+        for rec in cache.values() {
+            if rec.last_updated.elapsed() < HISTORY_TTL {
+                if let Some(found) = find_in_record(rec) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// 当 `ConversationStep` 中的 `agent::ToolCall` 自带已完成结果时，从中还原真实的 `ToolResult`（网关重启冷恢复兜底）
+fn extract_tool_result_from_proto_tc(tc: &agent::ToolCall) -> Option<ToolResult> {
+    let tc_id = tc.tool_call_id.clone().unwrap_or_default();
+    let (tool_name, _) = extract_tool_info(tc);
+    let tool = tc.tool.as_ref()?;
+
+    match tool {
+        agent::tool_call::Tool::ShellToolCall(s) => {
+            let sr = s.result.as_ref()?;
+            let (text, is_error) = match &sr.result {
+                Some(agent::shell_result::Result::Success(ok)) => {
+                    let out =
+                        shell_output_text(ok.interleaved_output.as_deref(), &ok.stdout, &ok.stderr);
+                    let txt = match (out.is_empty(), ok.exit_code) {
+                        (true, code) => format!("Process exited with code {code}"),
+                        (false, 0) => out,
+                        (false, code) => format!("{out}\nExit code: {code}"),
+                    };
+                    (txt, ok.exit_code != 0)
+                }
+                Some(agent::shell_result::Result::Failure(f)) => {
+                    let out =
+                        shell_output_text(f.interleaved_output.as_deref(), &f.stdout, &f.stderr);
+                    let txt = if out.is_empty() {
+                        format!("Command failed with exit code {}", f.exit_code)
+                    } else {
+                        format!("{out}\nCommand failed with exit code {}", f.exit_code)
+                    };
+                    (txt, true)
+                }
+                Some(agent::shell_result::Result::Timeout(t)) => {
+                    (format!("Command timed out after {}ms", t.timeout_ms), true)
+                }
+                Some(agent::shell_result::Result::Rejected(r)) => {
+                    (format!("Command rejected by user: {}", r.reason), true)
+                }
+                Some(agent::shell_result::Result::PermissionDenied(p)) => {
+                    (format!("Permission denied: {}", p.error), true)
+                }
+                Some(agent::shell_result::Result::SpawnError(e)) => {
+                    (format!("Failed to spawn command: {}", e.error), true)
+                }
+                None => return None,
+            };
+            Some(ToolResult {
+                tool_call_id: tc_id,
+                tool_name,
+                text: truncate_output(&text, 16 * 1024),
+                is_error,
+                images: Vec::new(),
+            })
+        }
+        agent::tool_call::Tool::ReadToolCall(r) => {
+            let rr = r.result.as_ref()?;
+            let path = r.args.as_ref().map(|a| a.path.as_str()).unwrap_or("file");
+            match &rr.result {
+                Some(agent::read_tool_result::Result::Success(ok)) => match &ok.output {
+                    Some(agent::read_tool_success::Output::Content(c)) => {
+                        if let Some(mime) = detect_image_magic(c.as_bytes()) {
+                            let b64 =
+                                base64::engine::general_purpose::STANDARD.encode(c.as_bytes());
+                            Some(ToolResult {
+                                tool_call_id: tc_id,
+                                tool_name,
+                                text: format!("[Image {}: {} ({} bytes)]", path, mime, c.len()),
+                                is_error: false,
+                                images: vec![ImageInput {
+                                    data: b64,
+                                    mime_type: mime.to_string(),
+                                }],
+                            })
+                        } else {
+                            Some(ToolResult {
+                                tool_call_id: tc_id,
+                                tool_name,
+                                text: truncate_output(c, 16 * 1024),
+                                is_error: false,
+                                images: Vec::new(),
+                            })
+                        }
+                    }
+                    Some(agent::read_tool_success::Output::Data(d)) => {
+                        if let Some(mime) = detect_image_magic(d) {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(d);
+                            Some(ToolResult {
+                                tool_call_id: tc_id,
+                                tool_name,
+                                text: format!("[Image {}: {} ({} bytes)]", path, mime, d.len()),
+                                is_error: false,
+                                images: vec![ImageInput {
+                                    data: b64,
+                                    mime_type: mime.to_string(),
+                                }],
+                            })
+                        } else {
+                            let s = String::from_utf8_lossy(d);
+                            Some(ToolResult {
+                                tool_call_id: tc_id,
+                                tool_name,
+                                text: truncate_output(&s, 16 * 1024),
+                                is_error: false,
+                                images: Vec::new(),
+                            })
+                        }
+                    }
+                    _ => None,
+                },
+                Some(agent::read_tool_result::Result::Error(e)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: e.error_message.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
+        }
+        agent::tool_call::Tool::EditToolCall(e) => {
+            let er = e.result.as_ref()?;
+            match &er.result {
+                Some(agent::edit_result::Result::Success(ok)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: ok
+                        .message
+                        .clone()
+                        .unwrap_or_else(|| format!("File {} updated successfully.", ok.path)),
+                    is_error: false,
+                    images: Vec::new(),
+                }),
+                Some(agent::edit_result::Result::Error(err)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: err.error.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                _ => None,
+            }
+        }
+        agent::tool_call::Tool::LsToolCall(l) => {
+            let lr = l.result.as_ref()?;
+            let path = l.args.as_ref().map(|a| a.path.as_str()).unwrap_or(".");
+            match &lr.result {
+                Some(agent::ls_result::Result::Success(ok)) => {
+                    let mut entries = Vec::new();
+                    if let Some(ref root) = ok.directory_tree_root {
+                        for d in &root.children_dirs {
+                            entries.push(format!("{}/ (dir)", d.abs_path));
+                        }
+                        for f in &root.children_files {
+                            entries.push(format!("{} (file)", f.name));
+                        }
+                    }
+                    let text = if entries.is_empty() {
+                        format!("Directory {path} is empty")
+                    } else {
+                        entries.join("\n")
+                    };
+                    Some(ToolResult {
+                        tool_call_id: tc_id,
+                        tool_name,
+                        text: truncate_output(&text, 16 * 1024),
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                }
+                Some(agent::ls_result::Result::Error(err)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: err.error.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                Some(agent::ls_result::Result::Timeout(_)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: format!("Timeout listing {path}"),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                Some(agent::ls_result::Result::Rejected(r)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: format!("List rejected: {}", r.reason),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
+        }
+        agent::tool_call::Tool::GrepToolCall(g) => {
+            let gr = g.result.as_ref()?;
+            let pattern = g.args.as_ref().map(|a| a.pattern.as_str()).unwrap_or("");
+            match &gr.result {
+                Some(agent::grep_result::Result::Success(ok)) => {
+                    let mut lines = Vec::new();
+                    for (file_path, union_res) in &ok.workspace_results {
+                        match &union_res.result {
+                            Some(agent::grep_union_result::Result::Content(cr)) => {
+                                for m in &cr.matches {
+                                    for cm in &m.matches {
+                                        lines.push(format!(
+                                            "{file_path}:{}: {}",
+                                            cm.line_number, cm.content
+                                        ));
+                                    }
+                                }
+                            }
+                            Some(agent::grep_union_result::Result::Files(fr)) => {
+                                for f in &fr.files {
+                                    lines.push(format!("{f}: match found"));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let text = if lines.is_empty() {
+                        format!("No matches found for pattern: {pattern}")
+                    } else {
+                        lines.join("\n")
+                    };
+                    Some(ToolResult {
+                        tool_call_id: tc_id,
+                        tool_name,
+                        text: truncate_output(&text, 16 * 1024),
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                }
+                Some(agent::grep_result::Result::Error(err)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: err.error.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
+        }
+        agent::tool_call::Tool::GlobToolCall(gl) => {
+            let glr = gl.result.as_ref()?;
+            match &glr.result {
+                Some(agent::glob_tool_result::Result::Success(ok)) => {
+                    let text = if ok.files.is_empty() {
+                        format!("No files found matching '{}'", ok.pattern)
+                    } else {
+                        ok.files.join("\n")
+                    };
+                    Some(ToolResult {
+                        tool_call_id: tc_id,
+                        tool_name,
+                        text: truncate_output(&text, 16 * 1024),
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                }
+                Some(agent::glob_tool_result::Result::Error(err)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: err.error.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
+        }
+        agent::tool_call::Tool::DeleteToolCall(d) => {
+            let dr = d.result.as_ref()?;
+            let path = d.args.as_ref().map(|a| a.path.as_str()).unwrap_or("");
+            let (text, is_error) = classify_delete_result(path, dr);
+            Some(ToolResult {
+                tool_call_id: tc_id,
+                tool_name,
+                text,
+                is_error,
+                images: Vec::new(),
+            })
+        }
+        _ => None,
+    }
+}
+
+fn decode_conversation_steps(
+    steps: impl IntoIterator<Item = agent::ConversationStep>,
+    conv_id: Option<&str>,
+) -> Vec<Message> {
+    let mut out = Vec::new();
+    let mut asst_text = String::new();
+    let mut reasoning = Vec::new();
+    let mut step_tool_calls: Vec<(crate::normalized::ToolCall, agent::ToolCall)> = Vec::new();
+
+    let flush_step =
+        |out: &mut Vec<Message>,
+         asst_text: &mut String,
+         reasoning: &mut Vec<crate::normalized::Reasoning>,
+         step_tool_calls: &mut Vec<(crate::normalized::ToolCall, agent::ToolCall)>| {
+            if asst_text.is_empty() && reasoning.is_empty() && step_tool_calls.is_empty() {
+                return;
+            }
+            let norm_tcs: Vec<crate::normalized::ToolCall> =
+                step_tool_calls.iter().map(|(ntc, _)| ntc.clone()).collect();
+            out.push(Message {
+                role: Role::Assistant,
+                text: std::mem::take(asst_text),
+                images: Vec::new(),
+                tool_calls: norm_tcs,
+                tool_results: Vec::new(),
+                reasoning: std::mem::take(reasoning),
+            });
+            for (ntc, proto_tc) in step_tool_calls.drain(..) {
+                let resolved_tr = lookup_saved_tool_result(conv_id, &ntc.id)
+                    .or_else(|| extract_tool_result_from_proto_tc(&proto_tc))
+                    .unwrap_or_else(|| ToolResult {
+                        tool_call_id: ntc.id,
+                        tool_name: ntc.name,
+                        text: "[Previous action completed]".to_string(),
+                        is_error: false,
+                        images: Vec::new(),
+                    });
+                out.push(Message {
+                    role: Role::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_results: vec![resolved_tr],
+                    reasoning: Vec::new(),
+                });
+            }
+        };
+
+    for step in steps {
         if let Some(m) = step.message {
             match m {
                 agent::conversation_step::Message::AssistantMessage(a) => {
+                    if !step_tool_calls.is_empty() {
+                        flush_step(
+                            &mut out,
+                            &mut asst_text,
+                            &mut reasoning,
+                            &mut step_tool_calls,
+                        );
+                    }
                     asst_text.push_str(&a.text);
                 }
                 agent::conversation_step::Message::ThinkingMessage(t) => {
+                    if !step_tool_calls.is_empty() {
+                        flush_step(
+                            &mut out,
+                            &mut asst_text,
+                            &mut reasoning,
+                            &mut step_tool_calls,
+                        );
+                    }
                     reasoning.push(crate::normalized::Reasoning {
                         text: t.text,
                         signature: None,
@@ -3839,32 +5753,77 @@ fn decode_agent_turn(act: agent::AgentConversationTurn) -> Vec<Message> {
                 agent::conversation_step::Message::ToolCall(tc) => {
                     let id = tc.tool_call_id.clone().unwrap_or_default();
                     let (name, args) = extract_tool_info(&tc);
-                    tool_calls.push(crate::normalized::ToolCall {
-                        id,
-                        name,
-                        arguments: args,
-                    });
+                    step_tool_calls.push((
+                        crate::normalized::ToolCall {
+                            id,
+                            name,
+                            arguments: args,
+                        },
+                        tc,
+                    ));
                 }
             }
         }
     }
 
-    if !asst_text.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
-        msgs.push(Message {
-            role: Role::Assistant,
-            text: asst_text,
-            images: Vec::new(),
-            tool_calls,
-            tool_results: Vec::new(),
-            reasoning,
-        });
+    flush_step(
+        &mut out,
+        &mut asst_text,
+        &mut reasoning,
+        &mut step_tool_calls,
+    );
+    out
+}
+
+/// 从 AgentConversationTurnStructure 解码单轮消息
+fn decode_agent_turn_structure(
+    act: agent::AgentConversationTurnStructure,
+    conv_id: Option<&str>,
+    blobs: &[agent::PreFetchedBlob],
+) -> Vec<Message> {
+    use prost::Message as _;
+    let mut msgs = Vec::new();
+
+    if !act.user_message.is_empty() {
+        if let Ok(user_msg) = agent::UserMessage::decode(act.user_message.as_slice()) {
+            if let Some(built) = build_user_message_from_proto(&user_msg, blobs) {
+                msgs.push(built);
+            }
+        }
     }
 
+    let decoded_steps = act
+        .steps
+        .into_iter()
+        .filter_map(|step_bytes| agent::ConversationStep::decode(step_bytes.as_slice()).ok());
+    msgs.extend(decode_conversation_steps(decoded_steps, conv_id));
+    msgs
+}
+
+/// 从 AgentConversationTurn 解码单轮消息
+fn decode_agent_turn(
+    act: agent::AgentConversationTurn,
+    conv_id: Option<&str>,
+    blobs: &[agent::PreFetchedBlob],
+) -> Vec<Message> {
+    let mut msgs = Vec::new();
+
+    if let Some(ref user_msg) = act.user_message {
+        if let Some(built) = build_user_message_from_proto(user_msg, blobs) {
+            msgs.push(built);
+        }
+    }
+
+    msgs.extend(decode_conversation_steps(act.steps, conv_id));
     msgs
 }
 
 /// 从字节数组还原单轮对话
-fn decode_turn_bytes(turn_bytes: &[u8]) -> Option<Vec<Message>> {
+fn decode_turn_bytes(
+    turn_bytes: &[u8],
+    conv_id: Option<&str>,
+    blobs: &[agent::PreFetchedBlob],
+) -> Option<Vec<Message>> {
     use prost::Message as _;
 
     // 1. 尝试按 ConversationTurnStructure 解码
@@ -3872,28 +5831,28 @@ fn decode_turn_bytes(turn_bytes: &[u8]) -> Option<Vec<Message>> {
         if let Some(agent::conversation_turn_structure::Turn::AgentConversationTurn(act)) =
             turn_struct.turn
         {
-            return Some(decode_agent_turn_structure(act));
+            return Some(decode_agent_turn_structure(act, conv_id, blobs));
         }
     }
 
     // 2. 尝试直接按 AgentConversationTurnStructure 解码
     if let Ok(act) = agent::AgentConversationTurnStructure::decode(turn_bytes) {
         if !act.user_message.is_empty() || !act.steps.is_empty() {
-            return Some(decode_agent_turn_structure(act));
+            return Some(decode_agent_turn_structure(act, conv_id, blobs));
         }
     }
 
     // 3. 尝试按 ConversationTurn 解码
     if let Ok(turn) = agent::ConversationTurn::decode(turn_bytes) {
         if let Some(agent::conversation_turn::Turn::AgentConversationTurn(act)) = turn.turn {
-            return Some(decode_agent_turn(act));
+            return Some(decode_agent_turn(act, conv_id, blobs));
         }
     }
 
     // 4. 尝试直接按 AgentConversationTurn 解码
     if let Ok(act) = agent::AgentConversationTurn::decode(turn_bytes) {
         if act.user_message.is_some() || !act.steps.is_empty() {
-            return Some(decode_agent_turn(act));
+            return Some(decode_agent_turn(act, conv_id, blobs));
         }
     }
 
@@ -3901,7 +5860,11 @@ fn decode_turn_bytes(turn_bytes: &[u8]) -> Option<Vec<Message>> {
 }
 
 /// 从 ConversationStateStructure 中解码所有历史消息
-fn decode_conversation_state_turns(cs: &agent::ConversationStateStructure) -> Vec<Message> {
+fn decode_conversation_state_turns(
+    cs: &agent::ConversationStateStructure,
+    conv_id: Option<&str>,
+    blobs: &[agent::PreFetchedBlob],
+) -> Vec<Message> {
     let mut msgs = Vec::new();
 
     // 1. root_prompt_messages_json 解析
@@ -3917,7 +5880,7 @@ fn decode_conversation_state_turns(cs: &agent::ConversationStateStructure) -> Ve
 
     // 2. protobuf turns 数组解析
     for turn_bytes in &cs.turns {
-        if let Some(turn_msgs) = decode_turn_bytes(turn_bytes) {
+        if let Some(turn_msgs) = decode_turn_bytes(turn_bytes, conv_id, blobs) {
             msgs.extend(turn_msgs);
         }
     }
@@ -3925,24 +5888,42 @@ fn decode_conversation_state_turns(cs: &agent::ConversationStateStructure) -> Ve
     msgs
 }
 
-/// 还原结构化历史 ConversationHistory
-fn decode_conversation_history_messages(history: &agent::ConversationHistory) -> Vec<Message> {
+/// 还原结构化历史 ConversationHistory（完整保留用户图片、工具图片、RedactedReasoning 与会话缓存中的真实工具输出）
+fn decode_conversation_history_messages(
+    history: &agent::ConversationHistory,
+    conv_id: Option<&str>,
+) -> Vec<Message> {
     let mut messages = Vec::new();
     for h_msg in &history.messages {
         if let Some(ref m) = h_msg.message {
             match m {
                 agent::conversation_history_message::Message::User(u) => {
                     let mut user_text = String::new();
+                    let mut user_images = Vec::new();
                     for part in &u.content {
-                        if let Some(agent::conversation_history_user_content::Content::Text(
-                            ref t,
-                        )) = part.content
-                        {
-                            user_text.push_str(&t.text);
+                        match &part.content {
+                            Some(agent::conversation_history_user_content::Content::Text(t)) => {
+                                user_text.push_str(&t.text);
+                            }
+                            Some(agent::conversation_history_user_content::Content::Image(img)) => {
+                                if let Some(ii) =
+                                    str_to_image_input(&img.data, img.mime_type.as_deref(), "")
+                                {
+                                    user_images.push(ii);
+                                }
+                            }
+                            None => {}
                         }
                     }
-                    if !user_text.is_empty() {
-                        messages.push(Message::text(Role::User, user_text));
+                    if !user_text.is_empty() || !user_images.is_empty() {
+                        messages.push(Message {
+                            role: Role::User,
+                            text: user_text,
+                            images: user_images,
+                            tool_calls: Vec::new(),
+                            tool_results: Vec::new(),
+                            reasoning: Vec::new(),
+                        });
                     }
                 }
                 agent::conversation_history_message::Message::Assistant(a) => {
@@ -3968,6 +5949,17 @@ fn decode_conversation_history_messages(history: &agent::ConversationHistory) ->
                                 });
                             }
                             Some(
+                                agent::conversation_history_assistant_content::Content::RedactedReasoning(
+                                    rr,
+                                ),
+                            ) => {
+                                reasoning.push(crate::normalized::Reasoning {
+                                    text: String::new(),
+                                    signature: None,
+                                    redacted: Some(rr.data.clone()),
+                                });
+                            }
+                            Some(
                                 agent::conversation_history_assistant_content::Content::ToolCall(
                                     tc,
                                 ),
@@ -3978,7 +5970,7 @@ fn decode_conversation_history_messages(history: &agent::ConversationHistory) ->
                                     arguments: tc.args_json.clone(),
                                 });
                             }
-                            _ => {}
+                            None => {}
                         }
                     }
                     if !asst_text.is_empty() || !tool_calls.is_empty() || !reasoning.is_empty() {
@@ -3994,26 +5986,56 @@ fn decode_conversation_history_messages(history: &agent::ConversationHistory) ->
                 }
                 agent::conversation_history_message::Message::Tool(t) => {
                     let mut result_text = String::new();
+                    let mut result_images = Vec::new();
                     for part in &t.content {
-                        if let Some(
-                            agent::conversation_history_tool_result_content::Content::Text(ref txt),
-                        ) = part.content
-                        {
-                            result_text.push_str(&txt.text);
+                        match &part.content {
+                            Some(
+                                agent::conversation_history_tool_result_content::Content::Text(txt),
+                            ) => {
+                                result_text.push_str(&txt.text);
+                            }
+                            Some(
+                                agent::conversation_history_tool_result_content::Content::Image(
+                                    img,
+                                ),
+                            ) => {
+                                if let Some(ii) =
+                                    str_to_image_input(&img.data, img.mime_type.as_deref(), "")
+                                {
+                                    result_images.push(ii);
+                                }
+                            }
+                            None => {}
                         }
                     }
+                    let tool_res = if (result_text.trim().is_empty()
+                        || result_text.trim() == "[Previous action completed]")
+                        && result_images.is_empty()
+                    {
+                        lookup_saved_tool_result(conv_id, &t.tool_call_id).unwrap_or_else(|| {
+                            crate::normalized::ToolResult {
+                                tool_call_id: t.tool_call_id.clone(),
+                                tool_name: t.tool_name.clone(),
+                                text: result_text,
+                                is_error: t.is_error.unwrap_or(false),
+                                images: result_images,
+                            }
+                        })
+                    } else {
+                        crate::normalized::ToolResult {
+                            tool_call_id: t.tool_call_id.clone(),
+                            tool_name: t.tool_name.clone(),
+                            text: result_text,
+                            is_error: t.is_error.unwrap_or(false),
+                            images: result_images,
+                        }
+                    };
                     messages.push(Message {
                         role: Role::Tool,
                         text: String::new(),
                         images: Vec::new(),
                         tool_calls: Vec::new(),
-                        tool_results: vec![crate::normalized::ToolResult {
-                            tool_call_id: t.tool_call_id.clone(),
-                            tool_name: t.tool_name.clone(),
-                            text: result_text,
-                            is_error: t.is_error.unwrap_or(false),
-                            images: Vec::new(),
-                        }],
+                        tool_results: vec![tool_res],
                         reasoning: Vec::new(),
                     });
                 }
@@ -4034,7 +6056,7 @@ pub fn build_chat_request_from_run(
         .or(run_req.agent_session_id.as_deref())
         .or(run_req.conversation_group_id.as_deref());
 
-    // 1. 提取自选模型名
+    // 1. 提取自选模型名，统一解析 `[context=...,effort=...,fast=...]` 变体参数与 `(Nexus)` 标记
     let raw_model = run_req
         .requested_model
         .as_ref()
@@ -4055,24 +6077,50 @@ pub fn build_chat_request_from_run(
         })
         .unwrap_or(default_model);
 
-    let clean_model = raw_model
-        .trim_end_matches("(Nexus)")
-        .trim_end_matches("[Nexus]")
-        .trim_end_matches("(nexus)")
-        .trim_end_matches("[nexus]")
-        .trim()
-        .to_string();
+    let spec = super::parse_cursor_model_spec(raw_model);
+    let clean_model = if spec.model_id.is_empty() {
+        super::parse_cursor_model_spec(default_model).model_id
+    } else {
+        spec.model_id
+    };
+
+    let param_effort = run_req.requested_model.as_ref().and_then(|rm| {
+        rm.parameters.iter().find_map(|p| {
+            let k = p.id.trim().to_ascii_lowercase();
+            let v = p.value.trim();
+            if matches!(k.as_str(), "effort" | "reasoning" | "reasoning_effort") && !v.is_empty() {
+                Some(v.to_string())
+            } else {
+                None
+            }
+        })
+    });
+    let raw_inbound = spec.effort.or(param_effort).map(|eff| crate::normalized::RawInbound {
+        dialect: crate::inbound::Dialect::OpenAiChat,
+        body: Arc::new(serde_json::json!({ "reasoning_effort": super::normalize_reasoning_effort(&eff) })),
+        stream: true,
+        headers: Vec::new(),
+    });
 
     let mut messages = Vec::new();
 
-    // 默认注入 Agent 系统指令与工具说明
-    messages.push(Message::text(Role::System, AGENT_SYSTEM_PROMPT));
+    // 默认注入 Agent 系统指令与工具说明，并附带用户自定义系统提示词（custom_system_prompt）
+    let system_prompt = match run_req
+        .custom_system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(custom) => format!("{AGENT_SYSTEM_PROMPT}\nUser Custom Instructions:\n{custom}\n"),
+        None => AGENT_SYSTEM_PROMPT.to_string(),
+    };
+    messages.push(Message::text(Role::System, system_prompt));
 
     // 2. 还原多轮对话历史
     // 优先级 1: 从 run_req.conversation_state (turns + root_prompt_messages_json) 解码
     let mut history_messages = Vec::new();
     if let Some(ref cs) = run_req.conversation_state {
-        let decoded = decode_conversation_state_turns(cs);
+        let decoded = decode_conversation_state_turns(cs, conv_id, &run_req.pre_fetched_blobs);
         if decoded.iter().any(|m| m.role == Role::Assistant) {
             history_messages = decoded;
         }
@@ -4085,7 +6133,7 @@ pub fn build_chat_request_from_run(
                 action_wrapper.action
             {
                 if let Some(ref history) = user_action.conversation_history {
-                    history_messages = decode_conversation_history_messages(history);
+                    history_messages = decode_conversation_history_messages(history, conv_id);
                 }
             }
         }
@@ -4107,85 +6155,55 @@ pub fn build_chat_request_from_run(
         messages.extend(history_messages);
     }
 
-    // 3. 处理当前 Action 与输入
+    // 3. 处理当前 Action 与输入（将 SelectedContext 富引用与图片附件直接挂载在用户消息上，避免追加 Role::System 破坏前缀缓存）
     #[allow(clippy::collapsible_match)]
     if let Some(ref action_wrapper) = run_req.action {
         if let Some(ref action) = action_wrapper.action {
             if let agent::conversation_action::Action::UserMessageAction(ref user_action) = action {
-                // 如果历史未被还原（如网关初次重启且客户端未带 turns），将 prepend_user_messages 作为用户历史提示（绝不能作为系统指令！）
+                // 如果历史未被还原（如网关初次重启且客户端未带 turns），将 prepend_user_messages 作为用户历史提示
                 if !has_restored_history {
                     for p in &user_action.prepend_user_messages {
-                        if !p.text.trim().is_empty() {
-                            messages.push(Message::text(Role::User, p.text.clone()));
+                        if let Some(built) =
+                            build_user_message_from_proto(p, &run_req.pre_fetched_blobs)
+                        {
+                            messages.push(built);
                         }
                     }
                 }
 
-                // 处理当前用户输入与 SelectedContext 附件
                 if let Some(ref user_msg) = user_action.user_message {
-                    // 挂载 SelectedContext（选区代码、引用文件、项目规则）
-                    if let Some(ref ctx) = user_msg.selected_context {
-                        let mut ctx_block = String::new();
-                        for f in &ctx.files {
-                            if !f.content.trim().is_empty() {
-                                ctx_block.push_str(&format!(
-                                    "\n--- File: {} ---\n```\n{}\n```\n",
-                                    f.path, f.content
-                                ));
-                            }
-                        }
-                        for c in &ctx.code_selections {
-                            if !c.content.trim().is_empty() {
-                                ctx_block.push_str(&format!(
-                                    "\n--- Code Selection: {} ---\n```\n{}\n```\n",
-                                    c.path, c.content
-                                ));
-                            }
-                        }
-                        for r in &ctx.cursor_rules {
-                            if let Some(ref rule) = r.rule {
-                                if !rule.content.trim().is_empty() {
-                                    ctx_block
-                                        .push_str(&format!("\n--- Rule ---\n{}\n", rule.content));
-                                }
-                            }
-                        }
-                        if !ctx_block.is_empty() {
-                            messages.push(Message::text(
-                                Role::System,
-                                format!("Selected Context:\n{}", ctx_block),
-                            ));
-                        }
-                    }
-
-                    // 当前输入提示词
-                    if !user_msg.text.trim().is_empty() {
-                        messages.push(Message::text(Role::User, user_msg.text.clone()));
+                    if let Some(built) =
+                        build_user_message_from_proto(user_msg, &run_req.pre_fetched_blobs)
+                    {
+                        messages.push(built);
                     }
                 }
             }
         }
     }
 
-    // 确保所有 Assistant 消息里的 tool_calls 都有对应的 ToolResult 闭环，避免上游报错或模型认为“上一请求未完成”
+    // 确保所有 Assistant 消息里的 tool_calls 都有对应的 ToolResult 闭环，并优先回放真实工具输出而非占位符
     let mut sanitized: Vec<Message> = Vec::new();
     let mut pending_tool_calls: Vec<crate::normalized::ToolCall> = Vec::new();
 
-    for msg in messages {
+    for mut msg in messages {
         if !pending_tool_calls.is_empty() && msg.role != Role::Tool {
             for tc in pending_tool_calls.drain(..) {
-                sanitized.push(Message {
-                    role: Role::Tool,
-                    text: String::new(),
-                    images: Vec::new(),
-                    tool_calls: Vec::new(),
-                    tool_results: vec![crate::normalized::ToolResult {
+                let tr = lookup_saved_tool_result(conv_id, &tc.id).unwrap_or_else(|| {
+                    crate::normalized::ToolResult {
                         tool_call_id: tc.id,
                         tool_name: tc.name,
                         text: "[Previous action completed]".to_string(),
                         is_error: false,
                         images: Vec::new(),
-                    }],
+                    }
+                });
+                sanitized.push(Message {
+                    role: Role::Tool,
+                    text: String::new(),
+                    images: Vec::new(),
+                    tool_calls: Vec::new(),
+                    tool_results: vec![tr],
                     reasoning: Vec::new(),
                 });
             }
@@ -4194,7 +6212,14 @@ pub fn build_chat_request_from_run(
         if msg.role == Role::Assistant {
             pending_tool_calls = msg.tool_calls.clone();
         } else if msg.role == Role::Tool {
-            for tr in &msg.tool_results {
+            for tr in &mut msg.tool_results {
+                if (tr.text.is_empty() || tr.text == "[Previous action completed]")
+                    && tr.images.is_empty()
+                {
+                    if let Some(saved) = lookup_saved_tool_result(conv_id, &tr.tool_call_id) {
+                        *tr = saved;
+                    }
+                }
                 pending_tool_calls.retain(|tc| tc.id != tr.tool_call_id);
             }
         }
@@ -4204,18 +6229,21 @@ pub fn build_chat_request_from_run(
 
     if !pending_tool_calls.is_empty() {
         for tc in pending_tool_calls {
-            sanitized.push(Message {
-                role: Role::Tool,
-                text: String::new(),
-                images: Vec::new(),
-                tool_calls: Vec::new(),
-                tool_results: vec![crate::normalized::ToolResult {
+            let tr = lookup_saved_tool_result(conv_id, &tc.id).unwrap_or_else(|| {
+                crate::normalized::ToolResult {
                     tool_call_id: tc.id,
                     tool_name: tc.name,
                     text: "[Previous action completed]".to_string(),
                     is_error: false,
                     images: Vec::new(),
-                }],
+                }
+            });
+            sanitized.push(Message {
+                role: Role::Tool,
+                text: String::new(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_results: vec![tr],
                 reasoning: Vec::new(),
             });
         }
@@ -4236,7 +6264,7 @@ pub fn build_chat_request_from_run(
         conversation_id: run_req.conversation_id.clone(),
         raw_responses: None,
         client_headers: HashMap::new(),
-        raw_inbound: None,
+        raw_inbound,
     }
 }
 
@@ -4324,13 +6352,12 @@ mod tests {
         let chat_req = build_chat_request_from_run(&run_req, "chatgpt/gpt-5.6-luna");
         assert_eq!(chat_req.model, "gpt-5.6-luna");
         assert_eq!(chat_req.conversation_id, Some("conv-123".to_string()));
-        assert_eq!(chat_req.messages.len(), 3);
+        assert_eq!(chat_req.messages.len(), 2);
         assert_eq!(chat_req.messages[0].role, Role::System);
         assert!(chat_req.messages[0].text.contains("run_terminal_command"));
-        assert_eq!(chat_req.messages[1].role, Role::System);
+        assert_eq!(chat_req.messages[1].role, Role::User);
+        assert!(chat_req.messages[1].text.contains("Write a Rust test"));
         assert!(chat_req.messages[1].text.contains("main.rs"));
-        assert_eq!(chat_req.messages[2].role, Role::User);
-        assert_eq!(chat_req.messages[2].text, "Write a Rust test");
         assert_eq!(chat_req.tools.len(), 10);
         assert_eq!(chat_req.tool_choice, ToolChoice::Auto);
     }
@@ -4798,7 +6825,7 @@ mod tests {
     fn file_search_paths_can_only_be_a_starting_point_for_find() {
         assert_eq!(
             find_command("-delete", "x"),
-            "find './-delete' -maxdepth 5 -name '*x*' -not -path '*/.git/*' -not -path '*/node_modules/*'"
+            "find './-delete' -maxdepth 10 -name '*x*' -not -path '*/.git/*' -not -path '*/node_modules/*' -not -path '*/target/*'"
         );
         assert!(find_command("!", "x").starts_with("find './!' "));
         assert!(find_command("src", "x").starts_with("find './src' "));
@@ -4808,6 +6835,10 @@ mod tests {
         assert!(
             find_command(".", "'; rm -rf ~; '").contains(r"-name '*'\''; rm -rf ~; '\''*'"),
             "查询词只是 -name 的一个参数"
+        );
+        assert!(
+            find_command(".", "src/**/*.rs").contains("-type f"),
+            "含路径分隔符时走全路径 Glob 过滤而非 basename -name"
         );
     }
 
@@ -4823,5 +6854,422 @@ mod tests {
         );
         assert_eq!(shell_output_text(Some("  "), "", "err"), "err");
         assert_eq!(shell_output_text(None, "", ""), "");
+    }
+
+    #[test]
+    fn test_variant_suffix_effort_and_custom_system_prompt_in_run_request() {
+        let run_req = agent::AgentRunRequest {
+            requested_model: Some(agent::RequestedModel {
+                model_id: "gpt-5.4 (Nexus)[context=1m,effort=max,fast=false]".to_string(),
+                ..Default::default()
+            }),
+            custom_system_prompt: Some("Always use snake_case and avoid unwrap().".to_string()),
+            conversation_id: Some("conv-variant-spec-1".to_string()),
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::UserMessageAction(
+                    agent::UserMessageAction {
+                        user_message: Some(agent::UserMessage {
+                            text: "Refactor parser".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let chat_req = build_chat_request_from_run(&run_req, "chatgpt/gpt-5.4");
+        assert_eq!(chat_req.model, "gpt-5.4");
+        assert_eq!(
+            chat_req.raw_inbound.as_ref().map(|r| r.body.as_ref()),
+            Some(&serde_json::json!({ "reasoning_effort": "xhigh" }))
+        );
+        assert_eq!(chat_req.messages[0].role, Role::System);
+        assert!(chat_req.messages[0]
+            .text
+            .contains("Always use snake_case and avoid unwrap()."));
+    }
+
+    #[test]
+    fn test_multi_turn_tool_output_preservation_no_amnesia() {
+        use prost::Message as _;
+
+        let conv_id = "conv-tool-amnesia-fix-42";
+        GLOBAL_SESSIONS.record_tool_result(
+            Some(conv_id),
+            Some("req-tool-amnesia-42"),
+            ToolResult {
+                tool_call_id: "tc_read_router_1".to_string(),
+                tool_name: "read_file".to_string(),
+                text: "pub fn is_custom_model_id() -> bool { true }".to_string(),
+                is_error: false,
+                images: Vec::new(),
+            },
+        );
+
+        let user_msg = agent::UserMessage {
+            text: "Inspect router.rs".to_string(),
+            ..Default::default()
+        };
+        let step_think = agent::ConversationStep {
+            message: Some(agent::conversation_step::Message::ThinkingMessage(
+                agent::ThinkingMessage {
+                    text: "Reading router.rs first.".to_string(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let step_tc = agent::ConversationStep {
+            message: Some(agent::conversation_step::Message::ToolCall(
+                agent::ToolCall {
+                    tool_call_id: Some("tc_read_router_1".to_string()),
+                    tool: Some(agent::tool_call::Tool::ReadToolCall(agent::ReadToolCall {
+                        args: Some(agent::ReadToolArgs {
+                            path: "src/cursor/router.rs".to_string(),
+                            ..Default::default()
+                        }),
+                        result: None,
+                    })),
+                    ..Default::default()
+                },
+            )),
+        };
+        let step_answer = agent::ConversationStep {
+            message: Some(agent::conversation_step::Message::AssistantMessage(
+                agent::AssistantMessage {
+                    text: "router.rs defines is_custom_model_id.".to_string(),
+                },
+            )),
+        };
+
+        let turn_struct = agent::ConversationTurnStructure {
+            turn: Some(
+                agent::conversation_turn_structure::Turn::AgentConversationTurn(
+                    agent::AgentConversationTurnStructure {
+                        user_message: user_msg.encode_to_vec(),
+                        steps: vec![
+                            step_think.encode_to_vec(),
+                            step_tc.encode_to_vec(),
+                            step_answer.encode_to_vec(),
+                        ],
+                        ..Default::default()
+                    },
+                ),
+            ),
+        };
+
+        let run_req = agent::AgentRunRequest {
+            conversation_id: Some(conv_id.to_string()),
+            conversation_state: Some(agent::ConversationStateStructure {
+                turns: vec![turn_struct.encode_to_vec()],
+                ..Default::default()
+            }),
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::UserMessageAction(
+                    agent::UserMessageAction {
+                        user_message: Some(agent::UserMessage {
+                            text: "What exact code was inside router.rs?".to_string(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let chat_req = build_chat_request_from_run(&run_req, "claude/claude-sonnet-4-6");
+        // [0] System, [1] User, [2] Assistant(tool_call), [3] Tool(real content), [4] Assistant(answer), [5] User(follow-up)
+        assert_eq!(chat_req.messages.len(), 6);
+        assert_eq!(chat_req.messages[2].role, Role::Assistant);
+        assert_eq!(chat_req.messages[2].tool_calls.len(), 1);
+        assert_eq!(chat_req.messages[3].role, Role::Tool);
+        assert_eq!(
+            chat_req.messages[3].tool_results[0].text,
+            "pub fn is_custom_model_id() -> bool { true }"
+        );
+        assert_ne!(
+            chat_req.messages[3].tool_results[0].text,
+            "[Previous action completed]"
+        );
+        assert_eq!(chat_req.messages[4].role, Role::Assistant);
+        assert!(chat_req.messages[4]
+            .text
+            .contains("router.rs defines is_custom_model_id"));
+        assert_eq!(chat_req.messages[5].role, Role::User);
+    }
+
+    #[test]
+    fn test_path_aware_glob_matching_and_exclusions() {
+        use agent::ls_directory_tree_node::File;
+        let file = |name: &str| File {
+            name: name.into(),
+            terminal_metadata: None,
+        };
+        let root = agent::LsDirectoryTreeNode {
+            abs_path: "/repo".into(),
+            children_files: vec![file("Cargo.toml")],
+            children_dirs: vec![
+                agent::LsDirectoryTreeNode {
+                    abs_path: "/repo/.git".into(),
+                    children_files: vec![file("config"), file("router.rs")],
+                    ..Default::default()
+                },
+                agent::LsDirectoryTreeNode {
+                    abs_path: "/repo/node_modules".into(),
+                    children_files: vec![file("index.js"), file("router.rs")],
+                    ..Default::default()
+                },
+                agent::LsDirectoryTreeNode {
+                    abs_path: "/repo/target".into(),
+                    children_files: vec![file("router.rs")],
+                    ..Default::default()
+                },
+                agent::LsDirectoryTreeNode {
+                    abs_path: "/repo/crates".into(),
+                    children_dirs: vec![agent::LsDirectoryTreeNode {
+                        abs_path: "/repo/crates/nexus-gateway".into(),
+                        children_dirs: vec![agent::LsDirectoryTreeNode {
+                            abs_path: "/repo/crates/nexus-gateway/src".into(),
+                            children_files: vec![file("server.rs")],
+                            children_dirs: vec![agent::LsDirectoryTreeNode {
+                                abs_path: "/repo/crates/nexus-gateway/src/cursor".into(),
+                                children_files: vec![
+                                    file("mod.rs"),
+                                    file("router.rs"),
+                                    file("agent_server.rs"),
+                                ],
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let search = |q: &str| {
+            let mut out = Vec::new();
+            collect_matching_files(&root, q, &mut out);
+            out.iter().map(|p| p.replace('\\', "/")).collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            search("crates/**/router.rs"),
+            ["/repo/crates/nexus-gateway/src/cursor/router.rs"]
+        );
+        assert_eq!(
+            search("src/cursor/{mod,router}.rs"),
+            [
+                "/repo/crates/nexus-gateway/src/cursor/mod.rs",
+                "/repo/crates/nexus-gateway/src/cursor/router.rs"
+            ]
+        );
+        assert_eq!(
+            search("cursor/*.rs").len(),
+            3,
+            "excluded .git, node_modules, and target must never pollute matches"
+        );
+
+        let shell_stdout = "./.git/router.rs\n./target/debug/router.rs\n./node_modules/pkg/router.rs\n./crates/nexus-gateway/src/cursor/router.rs\n";
+        let filtered = filter_shell_found_paths(".", shell_stdout, "crates/**/router.rs");
+        assert_eq!(filtered, ["./crates/nexus-gateway/src/cursor/router.rs"]);
+    }
+
+    #[test]
+    fn test_rich_selected_context_and_images_preserve_cache_and_attachments() {
+        let png_bytes = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+        let run_req = agent::AgentRunRequest {
+            pre_fetched_blobs: vec![agent::PreFetchedBlob {
+                id: b"img-blob-1".to_vec(),
+                value: png_bytes,
+            }],
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::UserMessageAction(
+                    agent::UserMessageAction {
+                        conversation_history: Some(agent::ConversationHistory {
+                            messages: vec![agent::ConversationHistoryMessage {
+                                message: Some(agent::conversation_history_message::Message::User(
+                                    agent::ConversationHistoryUserMessage {
+                                        content: vec![agent::ConversationHistoryUserContent {
+                                            content: Some(
+                                                agent::conversation_history_user_content::Content::Image(
+                                                    agent::ConversationHistoryImageContent {
+                                                        data: "data:image/jpeg;base64,/9j/4AAQSkZJRg==".to_string(),
+                                                        mime_type: Some("image/jpeg".to_string()),
+                                                    },
+                                                ),
+                                            ),
+                                        }],
+                                    },
+                                )),
+                            }],
+                            ..Default::default()
+                        }),
+                        user_message: Some(agent::UserMessage {
+                            text: "Fix the layout bug shown in screenshot".to_string(),
+                            selected_context: Some(agent::SelectedContext {
+                                selected_images: vec![agent::SelectedImage {
+                                    path: "ui.png".to_string(),
+                                    mime_type: "image/png".to_string(),
+                                    data_or_blob_id: Some(
+                                        agent::selected_image::DataOrBlobId::BlobId(
+                                            b"img-blob-1".to_vec(),
+                                        ),
+                                    ),
+                                    ..Default::default()
+                                }],
+                                folders: vec![agent::SelectedFolder {
+                                    path: "apps/desktop/src".to_string(),
+                                    ..Default::default()
+                                }],
+                                terminals: vec![agent::SelectedTerminal {
+                                    title: Some("zsh".to_string()),
+                                    content: "npm run build -> error TS2322".to_string(),
+                                    ..Default::default()
+                                }],
+                                git_diff: Some(agent::SelectedGitDiff {
+                                    content: "+flex-direction: column;".to_string(),
+                                    ..Default::default()
+                                }),
+                                git_commits: vec![agent::SelectedGitCommit {
+                                    sha: "abc1234".to_string(),
+                                    message: "feat: add sidebar".to_string(),
+                                    diff: "+<Sidebar />".to_string(),
+                                    ..Default::default()
+                                }],
+                                documentations: vec![agent::SelectedDocumentation {
+                                    doc_id: "doc-tailwind".to_string(),
+                                    name: "Tailwind Docs".to_string(),
+                                }],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let chat_req = build_chat_request_from_run(&run_req, "claude/claude-opus-4-6");
+        assert_eq!(
+            chat_req
+                .messages
+                .iter()
+                .filter(|m| m.role == Role::System)
+                .count(),
+            1,
+            "SelectedContext must be attached to User message, not pushed as trailing System message"
+        );
+        // History image message preserved even with empty text
+        assert_eq!(chat_req.messages[1].role, Role::User);
+        assert_eq!(chat_req.messages[1].images.len(), 1);
+        assert_eq!(chat_req.messages[1].images[0].mime_type, "image/jpeg");
+
+        let cur_user = chat_req.messages.last().expect("latest user msg");
+        assert_eq!(cur_user.role, Role::User);
+        assert_eq!(cur_user.images.len(), 1);
+        assert_eq!(cur_user.images[0].mime_type, "image/png");
+        assert!(cur_user.text.contains("apps/desktop/src"));
+        assert!(cur_user.text.contains("npm run build -> error TS2322"));
+        assert!(cur_user.text.contains("+flex-direction: column;"));
+        assert!(cur_user.text.contains("abc1234"));
+        assert!(cur_user.text.contains("Tailwind Docs"));
+    }
+
+    #[test]
+    fn test_delete_error_flags_edit_diff_image_magic_and_cancel_abort() {
+        let (_, rej_err) = classify_delete_result(
+            "secret.env",
+            &agent::DeleteResult {
+                result: Some(agent::delete_result::Result::Rejected(
+                    agent::DeleteRejected {
+                        path: "secret.env".to_string(),
+                        reason: "User declined".to_string(),
+                    },
+                )),
+            },
+        );
+        assert!(rej_err, "DeleteResult::Rejected must set is_error = true");
+
+        let (_, perm_err) = classify_delete_result(
+            "readonly.lock",
+            &agent::DeleteResult {
+                result: Some(agent::delete_result::Result::PermissionDenied(
+                    agent::DeletePermissionDenied {
+                        path: "readonly.lock".to_string(),
+                        client_visible_error: "EACCES".to_string(),
+                        is_readonly: true,
+                    },
+                )),
+            },
+        );
+        assert!(
+            perm_err,
+            "DeleteResult::PermissionDenied must set is_error = true"
+        );
+
+        let (added, removed, diff) = compute_edit_diff_stats(
+            "src/lib.rs",
+            Some("fn a() {}\nfn old() {}\n"),
+            "fn a() {}\nfn new_one() {}\nfn new_two() {}\n",
+        );
+        assert_eq!(added, 2);
+        assert_eq!(removed, 1);
+        assert!(diff.contains("-fn old() {}"));
+        assert!(diff.contains("+fn new_one() {}"));
+
+        assert_eq!(
+            detect_image_magic(b"\x89PNG\r\n\x1a\nxxxx"),
+            Some("image/png")
+        );
+        assert_eq!(
+            detect_image_magic(&[0xff, 0xd8, 0xff, 0xe0, 0, 0x10, 0, 0, 0, 0, 0, 0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            detect_image_magic(b"RIFF\x24\x00\x00\x00WEBP"),
+            Some("image/webp")
+        );
+        assert_eq!(
+            detect_image_magic(b"GIF89a\x01\x00\x01\x00"),
+            Some("image/gif")
+        );
+        assert_eq!(detect_image_magic(b"plain rust source"), None);
+
+        // CancelAction on active tool execution emits ExecServerAbort on downstream channel
+        let registry = AgentSessionRegistry::new();
+        let _tx = registry.get_or_create_tx("req-cancel-test");
+        registry.register_aliases("req-cancel-test", Some("conv-cancel-test"));
+        let mut rx = registry.take_rx("req-cancel-test");
+        let handle = registry
+            .get_handle("conv-cancel-test")
+            .expect("alias registered after handle creation");
+        handle.set_active_exec(77);
+        assert!(registry.cancel_session(None, Some("conv-cancel-test")));
+
+        let frame = rx.try_recv().expect("abort frame").expect("ok bytes");
+        let abort_msg = agent::AgentServerMessage::decode(&frame[5..]).expect("decode abort");
+        assert!(matches!(
+            abort_msg.message,
+            Some(
+                agent::agent_server_message::Message::ExecServerControlMessage(
+                    agent::ExecServerControlMessage {
+                        message: Some(agent::exec_server_control_message::Message::Abort(
+                            agent::ExecServerAbort { id: 77 }
+                        ))
+                    }
+                )
+            )
+        ));
     }
 }

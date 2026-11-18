@@ -11,6 +11,7 @@
 //! 这种地址，从这里进来的请求按那个客户端自己的路由选模型（见 [`crate::routes`]）。
 
 use crate::channel::{qualify, Capability, Channel, ChannelRegistry, Channels};
+use crate::channel_store::ChannelStore;
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::images::{self, GeneratedImage, ImageRequest};
 use crate::inbound::{
@@ -18,32 +19,98 @@ use crate::inbound::{
 };
 use crate::inference::STATIC_MODELS;
 use crate::lane::{Credential, Lane, Outcome};
-use crate::ledger::{Ledger, RequestRecord};
+use crate::ledger::{BillingMeta, Ledger, RequestRecord};
 use crate::media::{self, MediaJobs};
 use crate::normalized::{estimate_tokens, ChatRequest, Completion, Delta, RawInbound, Usage};
+use crate::pricing;
 use crate::reqlog::{LogEntry, RequestLog};
 use crate::routes::{self, ClientRoutes};
+use crate::sub_keys::{AuthError, AuthPrincipal, KeyRing, SubKeyStore};
 use crate::upstream::Upstream;
 use axum::body::{Body, Bytes};
 use axum::extract::{DefaultBodyLimit, Request, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use tokio::sync::mpsc;
+
+const MAX_CACHED_RESPONSE_TURNS: usize = 256;
+const RESPONSE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+#[derive(Clone)]
+struct CachedResponseTurn {
+    principal_id: String,
+    response_id: String,
+    items: Vec<Value>,
+    saved_at: std::time::Instant,
+}
+
+/// `/v1/responses` 的进程内有状态 `previous_response_id` 缓存（按鉴权身份隔离、最多 256 条、30 分钟 TTL）。
+#[derive(Default)]
+pub struct ResponseTurnCache {
+    entries: Mutex<VecDeque<CachedResponseTurn>>,
+}
+
+impl ResponseTurnCache {
+    pub fn get(&self, principal_id: &str, response_id: &str) -> Option<Vec<Value>> {
+        let rid = response_id.trim();
+        if rid.is_empty() {
+            return None;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.entries.lock().expect("response turn cache");
+        guard.retain(|e| now.duration_since(e.saved_at) <= RESPONSE_CACHE_TTL);
+        let pos = guard
+            .iter()
+            .position(|e| e.principal_id == principal_id && e.response_id == rid)?;
+        let mut entry = guard.remove(pos)?;
+        let items = entry.items.clone();
+        entry.saved_at = now;
+        guard.push_back(entry);
+        Some(items)
+    }
+
+    pub fn put(&self, principal_id: String, response_id: String, items: Vec<Value>) {
+        let rid = response_id.trim().to_string();
+        if rid.is_empty() {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut guard = self.entries.lock().expect("response turn cache");
+        guard.retain(|e| {
+            now.duration_since(e.saved_at) <= RESPONSE_CACHE_TTL
+                && !(e.principal_id == principal_id && e.response_id == rid)
+        });
+        while guard.len() >= MAX_CACHED_RESPONSE_TURNS {
+            guard.pop_front();
+        }
+        guard.push_back(CachedResponseTurn {
+            principal_id,
+            response_id: rid,
+            items,
+            saved_at: now,
+        });
+    }
+}
 
 pub struct Gateway {
     /// 全部通道。选路见 [`ChannelRegistry::resolve`]：前缀强制，裸名走用户默认通道。
     /// 用户建 / 删通道时整张换掉（见 [`Channels`]）：每个请求开头拿一份快照，跑完为止都用它。
     pub channels: Channels,
-    /// 可选的本地口令。Cursor local mode 的配置表单要求填一个 key；设了就校验
-    /// （`Authorization: Bearer` 或 `x-api-key` 任一），没设就不管——只监听回环，
-    /// 风险面是本机其他进程。
+    /// 可选的本地口令（兼容单测直接构造；`GatewayService` 走 `keyring` 实时热更新主口令与子密钥）。
     pub api_key: Option<String>,
+    /// 内存鉴权环：主口令 + 子密钥（`nxk-…`）+ 三段式 Nexus Cursor JWT。与 `GatewayService` 共享同一把锁。
+    pub keyring: Arc<RwLock<KeyRing>>,
+    /// 子密钥存储：用于在请求收尾时把扣减的 `used_micros` 同步持久化。
+    pub sub_keys: Option<Arc<SubKeyStore>>,
+    /// 用户通道存储：用于读取每条通道的 `multiplier_bps` 倍率。
+    pub channel_store: Option<Arc<ChannelStore>>,
     /// 请求账本。`None` = 不记（测试、examples）。
     pub ledger: Option<Arc<Ledger>>,
     /// 异步媒体任务（生视频）的登记簿：`request_id → 通道 / 账号`，状态轮询要回到创建它的号。
@@ -57,6 +124,10 @@ pub struct Gateway {
     pub mesh: Option<Arc<nexus_mesh::MeshService>>,
     /// 本机监听端口（供 `GetServerConfig` 回包把 `agentUrlConfig` 改写为 `http://localhost:<port>`）。
     pub bound_port: Option<u16>,
+    /// 可选的公网反代地址（如 `https://gw.example.com`），与 `GatewayService` 共享锁。
+    pub public_url: Arc<RwLock<Option<String>>>,
+    /// `/v1/responses` 的 `previous_response_id` 会话轮次缓存。
+    pub response_cache: Arc<ResponseTurnCache>,
 }
 
 impl Gateway {
@@ -65,17 +136,44 @@ impl Gateway {
         Self {
             channels: ChannelRegistry::new(crate::channel::cursor_channel(lane, upstream)).into(),
             api_key: None,
+            keyring: Arc::default(),
+            sub_keys: None,
+            channel_store: None,
             ledger: None,
             media_jobs: None,
             routes: Arc::default(),
             log: None,
             mesh: None,
             bound_port: None,
+            public_url: Arc::default(),
+            response_cache: Arc::default(),
         }
     }
 
     pub fn local_cursor_url(&self) -> Option<String> {
         self.bound_port.map(|p| format!("http://localhost:{p}"))
+    }
+
+    /// 对外可达地址：优先取配置好的 `public_url`（剥除末尾 `/`），未设则回退本机 `http://localhost:<port>`。
+    pub fn effective_public_url(&self) -> Option<String> {
+        if let Some(url) = self
+            .public_url
+            .read()
+            .expect("public url")
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url.trim_end_matches('/').to_string());
+        }
+        self.local_cursor_url()
+    }
+
+    pub fn channel_multiplier_bps(&self, channel_id: &str) -> u32 {
+        self.channel_store
+            .as_ref()
+            .map(|s| s.multiplier_bps(channel_id))
+            .unwrap_or(pricing::DEFAULT_MULTIPLIER_BPS)
     }
 
     /// 此刻的通道表。一个请求从头到尾用同一份：中途用户删了通道，在途的这一发照旧跑完。
@@ -93,6 +191,25 @@ impl Gateway {
             Some(route) => routes::resolve(route, client, model, &self.registry()),
             None => model.to_string(),
         }
+    }
+
+    /// 带子密钥 `client_routes` 覆盖优先级的模型选路。
+    pub fn scoped_model_for(
+        &self,
+        principal: &AuthPrincipal,
+        client: Option<&str>,
+        model: &str,
+    ) -> String {
+        if let Some(c) = client {
+            if let Some(route) = principal
+                .sub_key()
+                .and_then(|sk| sk.client_routes.as_ref())
+                .and_then(|r| r.get(c))
+            {
+                return routes::resolve(route, c, model, &self.registry());
+            }
+        }
+        self.scoped_model(client, model)
     }
 
     /// 连通道都没进就结束了的请求：口令不对、请求体坏了。记一行，排障时最想看到的就是它。
@@ -191,8 +308,8 @@ pub fn pick_passthrough_headers(headers: &HeaderMap) -> Vec<(String, String)> {
 
 /// 流式请求在回响应头之前最多等这么久，看是开始出字还是一个字没出就失败了：前者开流，
 /// 后者能用真实 HTTP 状态回（限流 / 请求问题）。ChatGPT 通道顺带要把会话状态印 / 额度头挂到
-/// 客户端响应上，也只能在首字节之前。上游一般一两秒内有结果；超过就不等了，照常开流。
-const FIRST_BYTE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
+/// 客户端响应上，也只能在首字节之前。带深度思考的模型首字更慢，放宽到 25 秒。
+const FIRST_BYTE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(25);
 
 fn dialect_name(d: Dialect) -> &'static str {
     match d {
@@ -202,13 +319,152 @@ fn dialect_name(d: Dialect) -> &'static str {
     }
 }
 
-/// 一次请求收尾：先告诉 lane（它据此接力 / 冷却），再记账、记明细。顺序无关紧要，
-/// 但都得做——账本漏一条只是数字不准，lane 漏一次是号会被用穿。
+/// 在途流式增量跟踪：若客户端在中途断开 SSE（`disconnect.closed()`），凭这里攒下的已吐出字数
+/// 与实际命中的通道 / 账号补记消费 token 与费用，堵住「流到 99% 按取消白嫖配额」的漏洞。
+#[derive(Default)]
+struct StreamProgress {
+    inner: Mutex<StreamProgressState>,
+}
+
+#[derive(Default)]
+struct StreamProgressState {
+    started: Option<std::time::Instant>,
+    ttft_ms: Option<u64>,
+    attempt: u8,
+    channel_id: Option<&'static str>,
+    account: Option<String>,
+    routed_model: Option<String>,
+    emitted: bool,
+    emitted_text: String,
+    settled: bool,
+}
+
+impl StreamProgress {
+    fn begin_attempt(
+        &self,
+        channel_id: &'static str,
+        account: &str,
+        started: std::time::Instant,
+        attempt: u8,
+    ) {
+        let mut s = self.inner.lock().expect("stream progress");
+        s.started = Some(started);
+        s.ttft_ms = None;
+        s.attempt = attempt;
+        s.channel_id = Some(channel_id);
+        s.account = Some(account.to_string());
+        s.routed_model = None;
+        s.emitted = false;
+        s.emitted_text.clear();
+        s.settled = false;
+    }
+
+    fn observe_delta(&self, d: &Delta) {
+        let reaches = reaches_the_client(d);
+        let mut s = self.inner.lock().expect("stream progress");
+        if reaches && !s.emitted {
+            s.emitted = true;
+            if let Some(st) = s.started {
+                s.ttft_ms = Some(st.elapsed().as_millis() as u64);
+            }
+        }
+        const MAX_TRACKED_BYTES: usize = 512 * 1024;
+        match d {
+            Delta::Text(t) | Delta::Thinking(t) | Delta::RedactedThinking(t) => {
+                if s.emitted_text.len() < MAX_TRACKED_BYTES {
+                    s.emitted_text.push_str(t);
+                }
+            }
+            Delta::Raw { data, .. } => {
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if s.routed_model.is_none() {
+                        if let Some(m) = v
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .or_else(|| v.pointer("/response/model").and_then(Value::as_str))
+                            .filter(|m| !m.is_empty())
+                        {
+                            s.routed_model = Some(m.to_string());
+                        }
+                    }
+                    if s.emitted_text.len() < MAX_TRACKED_BYTES {
+                        for ptr in [
+                            "/delta/text",
+                            "/delta/thinking",
+                            "/choices/0/delta/content",
+                            "/choices/0/delta/reasoning_content",
+                        ] {
+                            if let Some(txt) = v.pointer(ptr).and_then(Value::as_str) {
+                                s.emitted_text.push_str(txt);
+                            }
+                        }
+                        if let Some(txt) = v.get("delta").and_then(Value::as_str) {
+                            s.emitted_text.push_str(txt);
+                        }
+                    }
+                }
+            }
+            Delta::Headers(_) | Delta::ThinkingSignature(_) => {}
+        }
+    }
+
+    fn mark_settled(&self) {
+        self.inner.lock().expect("stream progress").settled = true;
+    }
+}
+
+fn estimate_request_input_tokens(req: &ChatRequest) -> u32 {
+    let mut text = String::new();
+    for m in &req.messages {
+        text.push_str(&m.text);
+        text.push('\n');
+        for tc in &m.tool_calls {
+            text.push_str(&tc.name);
+            text.push_str(&tc.arguments);
+        }
+        for tr in &m.tool_results {
+            text.push_str(&tr.text);
+        }
+    }
+    for t in &req.tools {
+        text.push_str(&t.name);
+        text.push_str(&t.description);
+        text.push_str(&t.parameters.to_string());
+    }
+    estimate_tokens(&text).max(1)
+}
+
+fn compute_and_charge_billing(
+    gw: &Gateway,
+    channel_id: &str,
+    principal: &AuthPrincipal,
+    base_cost_micros: i64,
+) -> (i64, i64) {
+    let channel_bps = gw.channel_multiplier_bps(channel_id);
+    let (key_bps, per_req) = match principal.sub_key() {
+        Some(sk) => (sk.multiplier_bps, sk.per_request_micros),
+        None => (pricing::DEFAULT_MULTIPLIER_BPS, None),
+    };
+    let billed_micros =
+        pricing::apply_multipliers(base_cost_micros, channel_bps, key_bps, per_req);
+    if let Some(sk) = principal.sub_key() {
+        if billed_micros > 0 {
+            sk.add_used_micros(billed_micros);
+            if let Some(store) = &gw.sub_keys {
+                store.record_charge(&sk.id, billed_micros);
+            }
+        }
+    }
+    (base_cost_micros, billed_micros)
+}
+
+/// 一次请求收尾：先告诉 lane（它据此接力 / 冷却），再算价、扣子密钥额度、记账、记明细。
 fn settle(
     gw: &Gateway,
     channel: &Channel,
     credential: &Credential,
     ctx: &Ctx,
+    principal: &AuthPrincipal,
     result: &Result<Completion, UpstreamError>,
     started: std::time::Instant,
     attempt: u8,
@@ -243,36 +499,147 @@ fn settle(
         }
         log.push(entry);
     }
+
+    let (base_cost_micros, billed_micros) = match result {
+        Ok(c) => {
+            let uncached = u64::from(c.usage.uncached_input());
+            let priced_model = c.routed_model.as_deref().unwrap_or(model);
+            let base = pricing::chat_cost_micros(
+                priced_model,
+                uncached,
+                u64::from(c.usage.output_tokens),
+                u64::from(c.usage.cache_read_tokens),
+                u64::from(c.usage.cache_write_tokens),
+            );
+            compute_and_charge_billing(gw, channel.id, principal, base)
+        }
+        Err(_) => (0, 0),
+    };
+
     let Some(ledger) = &gw.ledger else { return };
+    let sk_meta = principal.sub_key();
+    let billing = BillingMeta {
+        sub_key_id: sk_meta.map(|s| s.id.as_str()),
+        sub_key_label: sk_meta.map(|s| s.label.as_str()),
+        client: ctx.client,
+        base_cost_micros,
+        billed_micros,
+    };
     match result {
-        Ok(c) => ledger.record(RequestRecord {
-            channel: channel.id,
-            account: &credential.label,
-            model,
-            routed: c.routed_model.as_deref(),
-            dialect: dialect_name(ctx.dialect),
-            ok: true,
-            status: 200,
-            kind: None,
-            usage: c.usage,
-            usage_measured: c.usage_measured,
-            ttft_ms: c.ttft_ms,
-            duration_ms: if c.turn_ms > 0 { c.turn_ms } else { elapsed },
-        }),
-        Err(e) => ledger.record(RequestRecord {
-            channel: channel.id,
-            account: &credential.label,
-            model,
-            routed: None,
-            dialect: dialect_name(ctx.dialect),
-            ok: false,
-            status: e.status,
-            kind: Some(e.kind.as_str()),
-            usage: Default::default(),
-            usage_measured: false,
-            ttft_ms: None,
-            duration_ms: elapsed,
-        }),
+        Ok(c) => ledger.record_billed(
+            RequestRecord {
+                channel: channel.id,
+                account: &credential.label,
+                model,
+                routed: c.routed_model.as_deref(),
+                dialect: dialect_name(ctx.dialect),
+                ok: true,
+                status: 200,
+                kind: None,
+                usage: c.usage,
+                usage_measured: c.usage_measured,
+                ttft_ms: c.ttft_ms,
+                duration_ms: if c.turn_ms > 0 { c.turn_ms } else { elapsed },
+            },
+            billing,
+        ),
+        Err(e) => ledger.record_billed(
+            RequestRecord {
+                channel: channel.id,
+                account: &credential.label,
+                model,
+                routed: None,
+                dialect: dialect_name(ctx.dialect),
+                ok: false,
+                status: e.status,
+                kind: Some(e.kind.as_str()),
+                usage: Default::default(),
+                usage_measured: false,
+                ttft_ms: None,
+                duration_ms: elapsed,
+            },
+            billing,
+        ),
+    }
+}
+
+/// 客户端中途掐断了已经出字的 SSE 流：按已发出的字数估算消耗并正常扣账、入账本。
+fn settle_aborted_stream(
+    gw: &Gateway,
+    ctx: &Ctx,
+    principal: &AuthPrincipal,
+    request: &ChatRequest,
+    progress: &StreamProgress,
+) {
+    let snap = {
+        let mut s = progress.inner.lock().expect("stream progress");
+        if s.settled || !s.emitted {
+            return;
+        }
+        s.settled = true;
+        (
+            s.channel_id.unwrap_or(crate::channel::CURSOR),
+            s.account.clone().unwrap_or_else(|| "unknown".into()),
+            s.routed_model.clone(),
+            s.started
+                .map(|st| st.elapsed().as_millis() as u64)
+                .unwrap_or(0),
+            s.ttft_ms,
+            s.attempt.max(1),
+            std::mem::take(&mut s.emitted_text),
+        )
+    };
+    let (channel_id, account, routed_model, elapsed, ttft_ms, attempt, emitted_text) = snap;
+    let est_in = estimate_request_input_tokens(request);
+    let est_out = estimate_tokens(&emitted_text).max(1);
+    let usage = Usage {
+        input_tokens: est_in,
+        output_tokens: est_out,
+        ..Default::default()
+    };
+    let priced_model = routed_model.as_deref().unwrap_or(ctx.model_label.as_str());
+    let base = pricing::chat_cost_micros(priced_model, u64::from(est_in), u64::from(est_out), 0, 0);
+    let (base_cost_micros, billed_micros) =
+        compute_and_charge_billing(gw, channel_id, principal, base);
+
+    if let Some(log) = &gw.log {
+        let mut entry = log_entry(ctx, Some(channel_id), Some(&account), attempt);
+        entry.ok = false;
+        entry.status = 499;
+        entry.kind = Some("cancelled".to_string());
+        entry.error = Some("client disconnected mid-stream".to_string());
+        entry.routed = routed_model.clone();
+        entry.input_tokens = est_in;
+        entry.output_tokens = est_out;
+        entry.ttft_ms = ttft_ms;
+        entry.duration_ms = elapsed;
+        log.push(entry);
+    }
+    if let Some(ledger) = &gw.ledger {
+        let sk_meta = principal.sub_key();
+        ledger.record_billed(
+            RequestRecord {
+                channel: channel_id,
+                account: &account,
+                model: ctx.model_label.as_str(),
+                routed: routed_model.as_deref(),
+                dialect: dialect_name(ctx.dialect),
+                ok: false,
+                status: 499,
+                kind: Some("cancelled"),
+                usage,
+                usage_measured: false,
+                ttft_ms,
+                duration_ms: elapsed,
+            },
+            BillingMeta {
+                sub_key_id: sk_meta.map(|s| s.id.as_str()),
+                sub_key_label: sk_meta.map(|s| s.label.as_str()),
+                client: ctx.client,
+                base_cost_micros,
+                billed_micros,
+            },
+        );
     }
 }
 
@@ -307,6 +674,84 @@ fn log_unserved(gw: &Gateway, ctx: &Ctx, channel: &str, e: &UpstreamError) {
 /// 两张 20 MB 的 data URL 也过得去。
 pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+const CORS_ALLOW_METHODS: &str = "GET, POST, PUT, DELETE, OPTIONS";
+const CORS_ALLOW_HEADERS: &str = "authorization, x-api-key, content-type, accept, \
+anthropic-version, anthropic-beta, anthropic-dangerous-direct-browser-access, \
+openai-beta, openai-organization, openai-project, x-stainless-arch, x-stainless-lang, \
+x-stainless-os, x-stainless-package-version, x-stainless-runtime, \
+x-stainless-runtime-version, x-client-request-id, user-agent";
+
+fn is_cursor_native_path(path: &str) -> bool {
+    path == "/cursor"
+        || path.starts_with("/cursor/")
+        || path.starts_with("/aiserver.v1.")
+        || path.starts_with("/agent.v1.")
+        || path.starts_with("/auth/")
+        || path.starts_with("/oauth/")
+}
+
+/// 经过 Nginx / Caddy / Cloudflare 等反向代理转发的流量绝不能享受本机免密回环豁免。
+pub fn is_reverse_proxied(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-forwarded-for")
+        || headers.contains_key("x-forwarded-host")
+        || headers.contains_key("x-real-ip")
+        || headers.contains_key("cf-connecting-ip")
+}
+
+fn attach_cors_headers(
+    res: &mut Response,
+    req_origin: Option<&HeaderValue>,
+    extra_req_headers: Option<&str>,
+) {
+    let origin_val = req_origin
+        .cloned()
+        .unwrap_or_else(|| HeaderValue::from_static("*"));
+    let headers_val = match extra_req_headers.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(extra) => HeaderValue::from_str(&format!("{CORS_ALLOW_HEADERS}, {extra}"))
+            .unwrap_or_else(|_| HeaderValue::from_static(CORS_ALLOW_HEADERS)),
+        None => HeaderValue::from_static(CORS_ALLOW_HEADERS),
+    };
+    let h = res.headers_mut();
+    h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val);
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
+        HeaderValue::from_static(CORS_ALLOW_METHODS),
+    );
+    h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers_val);
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        HeaderValue::from_static("*"),
+    );
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_MAX_AGE,
+        HeaderValue::from_static("86400"),
+    );
+    h.insert(axum::http::header::VARY, HeaderValue::from_static("Origin"));
+}
+
+/// 标准方言路由与 `/healthz` 的浏览器 CORS 预检（204）与响应头注入。
+/// `/cursor/*` 保留它自己的严格 `vscode-file://vscode-app` 源站校验，不走这里。
+async fn gateway_cors(req: Request, next: Next) -> Response {
+    if is_cursor_native_path(req.uri().path()) {
+        return next.run(req).await;
+    }
+    let origin = req.headers().get(axum::http::header::ORIGIN).cloned();
+    let req_headers = req
+        .headers()
+        .get(axum::http::header::ACCESS_CONTROL_REQUEST_HEADERS)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    if req.method() == Method::OPTIONS {
+        let mut res = StatusCode::NO_CONTENT.into_response();
+        attach_cors_headers(&mut res, origin.as_ref(), req_headers.as_deref());
+        return res;
+    }
+    let mut res = next.run(req).await;
+    attach_cors_headers(&mut res, origin.as_ref(), req_headers.as_deref());
+    res
+}
+
 fn v1_routes(gw: Shared, scope: Scope) -> Router {
     Router::new()
         .route("/chat/completions", post(chat_completions))
@@ -321,6 +766,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/videos/{request_id}", get(video_status))
         .route("/videos/{request_id}/content", get(video_content))
         .route("/models", get(models))
+        .route("/models/{*model_id}", get(model_retrieve))
         // 客户端把 /v1 写进 Base URL 后再拼一次的形态。
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/messages", post(messages))
@@ -334,6 +780,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/videos/{request_id}", get(video_status))
         .route("/v1/videos/{request_id}/content", get(video_content))
         .route("/v1/models", get(models))
+        .route("/v1/models/{*model_id}", get(model_retrieve))
         .layer(Extension(scope))
         .with_state(gw)
 }
@@ -342,47 +789,87 @@ pub fn router(gw: Shared) -> Router {
     router_for_bind(gw, true)
 }
 
+fn verify_cursor_route_auth(
+    gw: &Gateway,
+    req: &mut Request,
+    loopback_only: bool,
+) -> Result<(), Response> {
+    if req.method() == Method::OPTIONS {
+        return Ok(());
+    }
+    let headers = req.headers();
+    let force_auth = !loopback_only || is_reverse_proxied(headers);
+    let carries_nexus = KeyRing::carries_nexus_credential(headers);
+    if !force_auth && !carries_nexus {
+        return Ok(());
+    }
+    match authenticate_principal(gw, headers, force_auth) {
+        Ok(principal) => {
+            if let Some(sk) = principal.sub_key() {
+                if let Err(err) = sk.check_quota() {
+                    let status =
+                        StatusCode::from_u16(err.status()).unwrap_or(StatusCode::PAYMENT_REQUIRED);
+                    return Err((status, err.message()).into_response());
+                }
+                if !sk.allows_channel(crate::channel::CURSOR) {
+                    return Err((
+                        StatusCode::FORBIDDEN,
+                        "sub-key is not allowed to access cursor channel",
+                    )
+                        .into_response());
+                }
+            }
+            req.extensions_mut().insert(principal);
+            Ok(())
+        }
+        Err(err) => {
+            let status = StatusCode::from_u16(err.status()).unwrap_or(StatusCode::UNAUTHORIZED);
+            Err((status, err.message()).into_response())
+        }
+    }
+}
+
 /// 按监听范围装配路由。
 ///
-/// 本机回环监听（`loopback_only = true`）时，保留零补丁 `--test-backend-url` 所需的免网关口令
-/// `/cursor/*` 与 Connect-RPC 根路径回退（Cursor IDE 发来的是它自己的 JWT）；
-/// 一旦网关监听到非回环地址（如服务器 `0.0.0.0` 或内网网卡），Cursor 专属路由也强制校验网关
-/// `api_key`，阻断外部未授权调用借 `/cursor/mock/*` 消耗号池额度。
+/// - 纯本机直连回环（`loopback_only = true` 且无 `X-Forwarded-*` / `X-Real-IP` / `CF-Connecting-IP` 头）时，
+///   保留零补丁 `--test-backend-url` 免网关口令模式（若带了 `nx-` / `nxk-` 或 Nexus Cursor JWT 仍走 `KeyRing` 鉴权与配额）；
+/// - 一旦监听非回环地址，**或请求带反向代理转发头**，强制执行 `KeyRing` 鉴权（同时接受 `nx-…`、`nxk-…` 与三段式 Nexus Cursor JWT）。
 pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
     let v1 = v1_routes(gw.clone(), Scope(None));
-    let mut cursor = crate::cursor::cursor_routes(gw.clone());
-    let mut cursor_direct = crate::cursor::cursor_direct_fallback(gw.clone());
-    if !loopback_only {
-        let gw_cursor = gw.clone();
-        cursor = cursor.layer(middleware::from_fn(move |req: Request, next: Next| {
+    let gw_cursor = gw.clone();
+    let cursor = crate::cursor::cursor_routes(gw.clone()).layer(middleware::from_fn(
+        move |mut req: Request, next: Next| {
             let gw = gw_cursor.clone();
             async move {
-                if !authorized(&gw, req.headers()) {
-                    return StatusCode::UNAUTHORIZED.into_response();
+                if let Err(res) = verify_cursor_route_auth(&gw, &mut req, loopback_only) {
+                    return res;
                 }
                 next.run(req).await
             }
-        }));
-        let gw_fallback = gw.clone();
-        cursor_direct =
-            cursor_direct.layer(middleware::from_fn(move |req: Request, next: Next| {
-                let gw = gw_fallback.clone();
-                async move {
-                    let p = req.uri().path();
-                    let headers = req.headers();
-                    let looks_cursor = p.starts_with("/aiserver.v1.")
-                        || p.starts_with("/agent.v1.")
-                        || p.starts_with("/auth/")
-                        || p.starts_with("/oauth/")
-                        || headers.contains_key("connect-protocol-version")
-                        || headers.keys().any(|k| k.as_str().starts_with("x-cursor-"));
-                    if looks_cursor && !authorized(&gw, headers) {
-                        return StatusCode::UNAUTHORIZED.into_response();
+        },
+    ));
+    let gw_fallback = gw.clone();
+    let cursor_direct = crate::cursor::cursor_direct_fallback(gw.clone()).layer(
+        middleware::from_fn(move |mut req: Request, next: Next| {
+            let gw = gw_fallback.clone();
+            async move {
+                let p = req.uri().path();
+                let headers = req.headers();
+                let looks_cursor = p.starts_with("/aiserver.v1.")
+                    || p.starts_with("/agent.v1.")
+                    || p.starts_with("/auth/")
+                    || p.starts_with("/oauth/")
+                    || headers.contains_key("connect-protocol-version")
+                    || headers.keys().any(|k| k.as_str().starts_with("x-cursor-"));
+                if looks_cursor {
+                    if let Err(res) = verify_cursor_route_auth(&gw, &mut req, loopback_only) {
+                        return res;
                     }
-                    next.run(req).await
                 }
-            }));
-    }
+                next.run(req).await
+            }
+        }),
+    );
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/cursor", cursor)
@@ -400,9 +887,10 @@ pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
     // 零补丁 `--test-backend-url=http://localhost:<port>` 模式下，Cursor 会直接请求根路径下的
     // `/aiserver.v1.*`、`/agent.v1.*`、`/auth/*`：在 fallback 里识别并交给双轨路由器（非 Connect 请求仍原样回 404）。
     app.fallback_service(cursor_direct)
-        // 后挂的 layer 在最外：先写入上限，再在回程把 Axum 那句英文 413 换成方言 JSON。
+        // 后挂的 layer 在最外：CORS 在最外层先拦截 OPTIONS 并给所有响应补头，内层做体积上限与错误 JSON 化。
         .layer(middleware::from_fn(rewrite_payload_too_large))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .layer(middleware::from_fn(gateway_cors))
 }
 
 fn dialect_for_path(path: &str) -> Dialect {
@@ -487,20 +975,91 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn authorized(gw: &Gateway, headers: &HeaderMap) -> bool {
-    let Some(want) = gw.api_key.as_deref() else {
-        return true;
+fn authenticate_principal(
+    gw: &Gateway,
+    headers: &HeaderMap,
+    force_auth: bool,
+) -> Result<AuthPrincipal, AuthError> {
+    let ring = gw.keyring.read().expect("keyring");
+    ring.authenticate(headers, gw.api_key.as_deref(), force_auth)
+}
+
+fn authenticate_billable(
+    gw: &Gateway,
+    headers: &HeaderMap,
+) -> Result<AuthPrincipal, AuthError> {
+    let principal = authenticate_principal(gw, headers, is_reverse_proxied(headers))?;
+    if let Some(sk) = principal.sub_key() {
+        sk.enforce_budget(crate::ledger::now_ms())?;
+    }
+    Ok(principal)
+}
+
+/// 智能裸模型回退：若默认通道仍是已停用对话的 `"cursor"`，且调用方传的是**裸模型名**（未显式写 `cursor/`），
+/// 先看 `reg.extras()` 里有没有就绪通道认领（`claims_bare` / `owns`）这个裸名，有就走它而不是撞 503 墓碑。
+fn resolve_for_capability<'a>(
+    reg: &'a ChannelRegistry,
+    target: &str,
+    requested: &str,
+    cap: Capability,
+) -> (&'a Channel, String, bool) {
+    let resolved = reg.resolve(target, cap);
+    let explicit_cursor = requested
+        .trim()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("cursor/"))
+        || target
+            .trim()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case("cursor/"));
+    if resolved.channel.id == crate::channel::CURSOR
+        && resolved.channel.gate.unavailable_reason().is_some()
+        && !explicit_cursor
+        && !resolved.base_model.trim().is_empty()
+    {
+        for ch in reg.extras() {
+            if ch.id != crate::channel::MESH
+                && ch.gate.unavailable_reason().is_none()
+                && ch.gate.ready()
+                && (ch.gate.claims_bare(&resolved.base_model)
+                    || ch.gate.owns(cap, &resolved.base_model))
+            {
+                return (ch, resolved.base_model, true);
+            }
+        }
+    }
+    (resolved.channel, resolved.base_model, false)
+}
+
+fn normalize_responses_input_items(v: Option<&Value>) -> Vec<Value> {
+    match v {
+        Some(Value::String(s)) => vec![json!({
+            "type": "message",
+            "role": "user",
+            "content": s,
+        })],
+        Some(Value::Array(arr)) => arr.clone(),
+        Some(obj @ Value::Object(_)) => vec![obj.clone()],
+        _ => Vec::new(),
+    }
+}
+
+fn extract_completed_response(v: &Value) -> Option<(String, Vec<Value>)> {
+    let resp = if v.get("type").and_then(Value::as_str) == Some("response.completed") {
+        v.get("response")?
+    } else if v.get("object").and_then(Value::as_str) == Some("response")
+        || v.get("output").is_some()
+    {
+        v
+    } else {
+        return None;
     };
-    let want_bytes = want.as_bytes();
-    let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim);
-    let bearer = header("authorization")
-        .and_then(|s| {
-            s.strip_prefix("Bearer ")
-                .or_else(|| s.strip_prefix("bearer "))
-        })
-        .map(str::trim);
-    bearer.is_some_and(|b| constant_time_eq(b.as_bytes(), want_bytes))
-        || header("x-api-key").is_some_and(|k| constant_time_eq(k.as_bytes(), want_bytes))
+    let id = resp.get("id")?.as_str()?.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let output = resp.get("output")?.as_array()?.clone();
+    Some((id.to_string(), output))
 }
 
 fn err_json(dialect: Dialect, status: u16, message: &str) -> Response {
@@ -592,17 +1151,24 @@ async fn handle(
     body: Bytes,
 ) -> Response {
     let client = scope.0;
-    if !authorized(&gw, &headers) {
-        gw.reject(
-            client,
-            dialect,
-            "",
-            401,
-            "口令不对：客户端配置里的 key 和网关现在的口令不一致（换过口令的话要重新接入）",
-        );
-        return err_json(dialect, 401, "invalid api key");
-    }
-    let body: Value = match serde_json::from_slice(&body) {
+    let principal = match authenticate_billable(&gw, &headers) {
+        Ok(p) => p,
+        Err(err) => {
+            gw.reject(
+                client,
+                dialect,
+                "",
+                err.status(),
+                if err.status() == 401 {
+                    "口令不对：客户端配置里的 key 和网关现在的口令不一致（换过口令的话要重新接入）"
+                } else {
+                    err.message()
+                },
+            );
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let mut body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
             let message = format!("invalid JSON body: {e}");
@@ -610,6 +1176,39 @@ async fn handle(
             return err_json(dialect, 400, &message);
         }
     };
+
+    let principal_id = principal.partition_id();
+    let mut responses_turn_input: Vec<Value> = Vec::new();
+    if dialect == Dialect::OpenAiResponses {
+        if let Some(prev_id) = body
+            .get("previous_response_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        {
+            if let Some(cached_items) = gw.response_cache.get(&principal_id, &prev_id) {
+                let delta_items = normalize_responses_input_items(body.get("input"));
+                let already_full = !cached_items.is_empty()
+                    && delta_items.len() > cached_items.len()
+                    && delta_items[..cached_items.len()] == cached_items[..];
+                let spliced = if already_full {
+                    delta_items
+                } else {
+                    let mut combined = Vec::with_capacity(cached_items.len() + delta_items.len());
+                    combined.extend(cached_items);
+                    combined.extend(delta_items);
+                    combined
+                };
+                if let Some(map) = body.as_object_mut() {
+                    map.insert("input".to_string(), Value::Array(spliced));
+                    map.remove("previous_response_id");
+                }
+            }
+        }
+        responses_turn_input = normalize_responses_input_items(body.get("input"));
+    }
+
     let conversation = headers
         .get("x-conversation-id")
         .and_then(|v| v.to_str().ok());
@@ -622,17 +1221,28 @@ async fn handle(
         }
     };
     let requested = parsed.request.model.clone();
-    let target = gw.scoped_model(client, &requested);
+    let target = gw.scoped_model_for(&principal, client, &requested);
     let reg = gw.registry();
-    let resolved = reg.resolve(&target, Capability::Chat);
-    let model_label = if target.trim().is_empty() {
-        qualify(resolved.channel.id, &resolved.base_model)
+    let (resolved_channel, resolved_base_model, did_fallback) =
+        resolve_for_capability(&reg, &target, &requested, Capability::Chat);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(resolved_channel.id) {
+            let msg = format!(
+                "sub-key is not allowed to access channel '{}'",
+                resolved_channel.id
+            );
+            gw.reject(client, dialect, &requested, 403, &msg);
+            return err_json(dialect, 403, &msg);
+        }
+    }
+    let model_label = if target.trim().is_empty() || did_fallback {
+        qualify(resolved_channel.id, &resolved_base_model)
     } else {
         target
     };
-    parsed.request.model = resolved.base_model.clone();
+    parsed.request.model = resolved_base_model.clone();
     parsed.request.client_headers = pick_client_headers(&headers);
-    let passthrough_route = resolved.channel.passthrough;
+    let passthrough_route = resolved_channel.passthrough;
     let body = Arc::new(body);
     // Responses 透传通道（ChatGPT / Grok）会用到原始体。
     if dialect == Dialect::OpenAiResponses && passthrough_route {
@@ -667,7 +1277,7 @@ async fn handle(
                 relayed = h;
             }
         };
-        let result = relay(&gw, &ctx, &request, &mut sink).await;
+        let result = relay(&gw, &ctx, &principal, &request, None, &mut sink).await;
         return match result {
             Ok(c) => {
                 let body = match &c.raw_response {
@@ -676,6 +1286,13 @@ async fn handle(
                     Some(raw) => raw.clone(),
                     None => ser.final_json(&c),
                 };
+                if dialect == Dialect::OpenAiResponses {
+                    if let Some((resp_id, out_items)) = extract_completed_response(&body) {
+                        let mut acc = responses_turn_input;
+                        acc.extend(out_items);
+                        gw.response_cache.put(principal_id, resp_id, acc);
+                    }
+                }
                 let mut res = (StatusCode::OK, Json(body)).into_response();
                 attach_headers(&mut res, &relayed);
                 res
@@ -695,13 +1312,14 @@ async fn handle(
         let _ = tx.send(Ok(Bytes::from(SseFrame::comment("keepalive"))));
         // 客户端断开（Claude Code / Codex 里按 Esc、或连接被掐）时，axum 丢弃 `rx`，这个克隆的
         // `closed()` 随之完成。拿它和 relay 赛跑：一断开就丢掉 relay future，在途的上游连接随之
-        // 关闭，不再空转一整轮、白耗订阅额度。
+        // 关闭，并由 `StreamProgress` 补结已发出的增量 token 与费用。
         let disconnect = tx.clone();
         let push = |tx: &mpsc::UnboundedSender<_>, frames: Vec<SseFrame>| {
             for f in frames {
                 let _ = tx.send(Ok(Bytes::from(f.to_wire())));
             }
         };
+        let progress = Arc::new(StreamProgress::default());
         let mut early_tx = Some(early_tx);
         // 上游最近一次给的响应头（会话状态印、额度）。换号重来时以真正出字的那个号为准。
         let mut upstream_headers: Vec<(String, String)> = Vec::new();
@@ -710,6 +1328,7 @@ async fn handle(
         // 上游自己的终结事件（completed / failed / message_stop / [DONE]）已经原样发出去了：
         // 之后再出错也不能再补一个终结事件，客户端只认第一个。
         let mut raw_terminal = false;
+        let mut raw_completed: Option<(String, Vec<Value>)> = None;
         let mut on_delta = |d: Delta| {
             let frames = match d {
                 Delta::Headers(h) => {
@@ -724,6 +1343,11 @@ async fn handle(
                     raw_mode = true;
                     if is_terminal_raw_event(&event, &data) {
                         raw_terminal = true;
+                    }
+                    if dialect == Dialect::OpenAiResponses && event == "response.completed" {
+                        if let Ok(v) = serde_json::from_str::<Value>(&data) {
+                            raw_completed = extract_completed_response(&v);
+                        }
                     }
                     // OpenAI Chat 的帧没有 event 行，原样就是只有 data。
                     vec![if event.is_empty() {
@@ -741,9 +1365,12 @@ async fn handle(
             push(&tx, frames);
         };
         let result = tokio::select! {
-            r = relay(&gw, &ctx, &request, &mut on_delta) => r,
-            // 客户端已经走了：丢弃 relay（连同上游连接），收尾帧也没人收，直接退出。
-            _ = disconnect.closed() => return,
+            r = relay(&gw, &ctx, &principal, &request, Some(&progress), &mut on_delta) => r,
+            // 客户端已经走了：丢弃 relay（连同上游连接），按已吐出增量补结账本与子密钥额度后退出。
+            _ = disconnect.closed() => {
+                settle_aborted_stream(&gw, &ctx, &principal, &request, &progress);
+                return;
+            }
         };
         if let Some(signal) = early_tx.take() {
             // 一个字都还没出。
@@ -766,6 +1393,22 @@ async fn handle(
             Err(e) if raw_mode => raw_error_frames(dialect, e),
             Err(e) => ser.error(&e.message, e.status),
         };
+        if dialect == Dialect::OpenAiResponses && result.is_ok() {
+            let completed = raw_completed.or_else(|| {
+                frames.iter().rev().find_map(|f| {
+                    let wire = f.to_wire();
+                    wire.lines()
+                        .filter_map(|l| l.strip_prefix("data: "))
+                        .find_map(|d| serde_json::from_str::<Value>(d).ok())
+                        .and_then(|v| extract_completed_response(&v))
+                })
+            });
+            if let Some((resp_id, out_items)) = completed {
+                let mut acc = responses_turn_input;
+                acc.extend(out_items);
+                gw.response_cache.put(principal_id, resp_id, acc);
+            }
+        }
         push(&tx, frames);
         // tx 在这里 drop，流随之结束。
     });
@@ -894,14 +1537,16 @@ const MAX_ACCOUNT_ATTEMPTS: usize = 4;
 async fn relay(
     gw: &Gateway,
     ctx: &Ctx,
+    principal: &AuthPrincipal,
     request: &crate::normalized::ChatRequest,
+    progress: Option<&Arc<StreamProgress>>,
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> Result<Completion, UpstreamError> {
     let model = ctx.model_label.as_str();
     let mut last: Option<UpstreamError> = None;
     let mut tried: Vec<String> = Vec::new();
     let reg = gw.registry();
-    let route = reg.resolve(model, Capability::Chat).channel;
+    let (route, _, _) = resolve_for_capability(&reg, model, &ctx.requested, Capability::Chat);
     if let Some(reason) = route.gate.unavailable_reason() {
         let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
         log_unserved(gw, ctx, route.id, &error);
@@ -923,15 +1568,33 @@ async fn relay(
         }
         tried.push(credential.label.clone());
         let started = std::time::Instant::now();
+        if let Some(p) = progress {
+            p.begin_attempt(route.id, &credential.label, started, attempt as u8);
+        }
         let mut emitted = false;
         let mut sink = |d: Delta| {
             if reaches_the_client(&d) {
                 emitted = true;
             }
+            if let Some(p) = progress {
+                p.observe_delta(&d);
+            }
             on_delta(d);
         };
         let result = route.upstream.stream(&credential, request, &mut sink).await;
-        settle(gw, route, &credential, ctx, &result, started, attempt as u8);
+        if let Some(p) = progress {
+            p.mark_settled();
+        }
+        settle(
+            gw,
+            route,
+            &credential,
+            ctx,
+            principal,
+            &result,
+            started,
+            attempt as u8,
+        );
         match result {
             Err(e)
                 if !emitted
@@ -972,8 +1635,11 @@ fn settle_media<T>(
     gw: &Gateway,
     channel: &Channel,
     credential: &Credential,
+    principal: &AuthPrincipal,
+    client: Option<&'static str>,
     model: &str,
     dialect: &'static str,
+    base_on_ok: i64,
     result: &Result<T, UpstreamError>,
     started: std::time::Instant,
 ) {
@@ -982,42 +1648,53 @@ fn settle_media<T>(
         Ok(_) => channel.lane.report(credential, model, Outcome::Ok(&none)),
         Err(e) => channel.lane.report(credential, model, Outcome::Err(e)),
     }
+    let (base_cost_micros, billed_micros) = match result {
+        Ok(_) => compute_and_charge_billing(gw, channel.id, principal, base_on_ok),
+        Err(_) => (0, 0),
+    };
     let Some(ledger) = &gw.ledger else { return };
     let elapsed = started.elapsed().as_millis() as u64;
     let (ok, status, kind) = match result {
         Ok(_) => (true, 200, None),
         Err(e) => (false, e.status, Some(e.kind.as_str())),
     };
-    ledger.record(RequestRecord {
-        channel: channel.id,
-        account: &credential.label,
-        model,
-        routed: None,
-        dialect,
-        ok,
-        status,
-        kind,
-        usage: none,
-        usage_measured: false,
-        ttft_ms: None,
-        duration_ms: elapsed,
-    });
+    let sk_meta = principal.sub_key();
+    ledger.record_billed(
+        RequestRecord {
+            channel: channel.id,
+            account: &credential.label,
+            model,
+            routed: None,
+            dialect,
+            ok,
+            status,
+            kind,
+            usage: none,
+            usage_measured: false,
+            ttft_ms: None,
+            duration_ms: elapsed,
+        },
+        BillingMeta {
+            sub_key_id: sk_meta.map(|s| s.id.as_str()),
+            sub_key_label: sk_meta.map(|s| s.label.as_str()),
+            client,
+            base_cost_micros,
+            billed_micros,
+        },
+    );
 }
 
-/// OpenAI 的 `POST /v1/images/generations`。背后四条路：Cursor 的 `RunGenerateImage`
-/// （`cursor-image`）、ChatGPT 订阅号的 `image_generation` 工具（`gpt-image-*`）、
-/// Grok 的 Imagine，以及 Antigravity / Gemini 网页那两条 Google 的路。
-///
-/// 协议一次一张，`n` 张就串行 `n` 次，**每张各自取号、各自记账**：一张出完再取下一张的号。
-/// 已经出来的图不因为后面一张失败而作废——一张要等十几秒，扔掉等于让用户白等；
-/// `data` 的长度就是实际拿到的张数。一张都没有才回错误。
-/// 客户端要的 `size` 有的链路给不了（Cursor 固定 1024×1024、Gemini 网页自己定），
-/// 如实忽略并在响应头里说明，别回显一个没兑现的值。
-async fn image_generations(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
+async fn image_generations(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if !authorized(&gw, &headers) {
-        return err_json(dialect, 401, "invalid api key");
-    }
+    let principal = match authenticate_billable(&gw, &headers) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
     let body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
@@ -1026,16 +1703,19 @@ async fn image_generations(State(gw): State<Shared>, headers: HeaderMap, body: B
         Ok(r) => r,
         Err(m) => return err_json(dialect, 400, &m),
     };
-    run_images(&gw, req, Vec::new(), None).await
+    run_images(&gw, &principal, scope.0, req, Vec::new(), None).await
 }
 
-/// OpenAI 的 `POST /v1/images/edits`：参考图 + 提示词 → 一张新图。只有 ChatGPT 的 gpt-image 会做；
-/// Cursor 那条路会明确拒掉。SDK 发的是 multipart（图片是文件），也接受 JSON（`image` 是 data URL）。
-async fn image_edits(State(gw): State<Shared>, req: axum::extract::Request) -> Response {
+async fn image_edits(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    req: axum::extract::Request,
+) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if !authorized(&gw, req.headers()) {
-        return err_json(dialect, 401, "invalid api key");
-    }
+    let principal = match authenticate_billable(&gw, req.headers()) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
     let content_type = req
         .headers()
         .get("content-type")
@@ -1061,16 +1741,21 @@ async fn image_edits(State(gw): State<Shared>, req: axum::extract::Request) -> R
         Ok(e) => e,
         Err(m) => return err_json(dialect, 400, &m),
     };
-    run_images(&gw, edit.base, edit.references, edit.mask).await
+    run_images(
+        &gw,
+        &principal,
+        scope.0,
+        edit.base,
+        edit.references,
+        edit.mask,
+    )
+    .await
 }
 
-/// 出图的公共尾巴：选路 → 一张一张取号、出图、记账 → 拼 OpenAI 响应。
-///
-/// `references` 非空就是编辑。协议一次一张，`n` 张就串行 `n` 次，每张各自取号、各自记账：
-/// 中途某个号没权限 / 被限流，lane 会自然接力到下一个。已经出来的图不因为后面一张失败而作废；
-/// 一张都没有才回错误。
 async fn run_images(
     gw: &Gateway,
+    principal: &AuthPrincipal,
+    client: Option<&'static str>,
     req: images::GenerationRequest,
     references: Vec<String>,
     mask: Option<String>,
@@ -1078,6 +1763,18 @@ async fn run_images(
     let dialect = Dialect::OpenAiChat;
     let reg = gw.registry();
     let resolved = reg.resolve(&req.model, Capability::Image);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(resolved.channel.id) {
+            return err_json(
+                dialect,
+                403,
+                &format!(
+                    "sub-key is not allowed to access channel '{}'",
+                    resolved.channel.id
+                ),
+            );
+        }
+    }
     let model_label = if req.model.trim().is_empty() {
         crate::channel::qualify(resolved.channel.id, &resolved.base_model)
     } else {
@@ -1094,14 +1791,11 @@ async fn run_images(
         mask,
     };
     let route = reg.resolve(&model_label, Capability::Image).channel;
+    let per_image_base = pricing::image_cost_micros(&model_label, 1, one.size.as_deref());
 
     let mut out: Vec<GeneratedImage> = Vec::with_capacity(req.n as usize);
     let mut last_err: Option<UpstreamError> = None;
     'pictures: for _ in 0..req.n {
-        // 怪号的错误换号重来，和聊天、生视频同一套（`blames_account`）。
-        // 出图尤其需要：号池里免费号常常占大多数，而它们没有 Bot 权限、一律出不了图。
-        // 不换号的话，一次出图能不能成全看 lane 随手给了哪个号——用户看到的就是「时好时坏」。
-        // 同一个号不试两遍（lane 会把试过的号冷却掉，`tried` 只防它还没来得及生效）。
         let mut tried: Vec<String> = Vec::new();
         for _ in 0..MAX_ACCOUNT_ATTEMPTS {
             let started = std::time::Instant::now();
@@ -1121,8 +1815,11 @@ async fn run_images(
                 gw,
                 route,
                 &credential,
+                principal,
+                client,
                 &model_label,
                 "images",
+                per_image_base,
                 &result,
                 started,
             );
@@ -1131,16 +1828,13 @@ async fn run_images(
                     out.push(img);
                     continue 'pictures;
                 }
-                // 换号有戏：记下来，下一轮取号时 lane 已经把这个号冷却掉了。
                 Err(e) if e.kind.blames_account() => last_err = Some(e),
-                // 请求本身的问题（提示词被内容策略拒）换号必然重现，别拿一池号去撞。
                 Err(e) => {
                     last_err = Some(e);
                     break 'pictures;
                 }
             }
         }
-        // 这一张把号试完了都没出来：后面几张不必再试一遍同一池号。
         break 'pictures;
     }
 
@@ -1149,8 +1843,6 @@ async fn run_images(
         return err_json(dialect, e.status, &e.message);
     }
     let mut res = Json(images::generations_body(&out)).into_response();
-    // 认 `size` 的：讲 Responses 的两家（gpt-image、xAI Imagine），和把它换成画幅的 Antigravity。
-    // Cursor、Gemini 网页收不下这个参数，如实说「已忽略」。
     let honors_size = route.passthrough || route.platform == crate::channel::ANTIGRAVITY;
     if let (Some(size), false) = (&req.size, honors_size) {
         if let Ok(v) = size.parse::<axum::http::HeaderValue>() {
@@ -1167,9 +1859,8 @@ async fn run_images(
 
 /// Anthropic 的 `count_tokens`。
 ///
-/// 落到 Claude 订阅通道时，按即将发出去的请求体问 `api.anthropic.com`：
-/// 本地估算和上游分词器不一致时，Claude Code 的上下文预算会算错。
-/// 别的通道没有这个口，仍在本地估算。
+/// 落到 Claude 订阅通道或 Google Antigravity 通道时，拿剥除自定义通道前缀后的 `base_model`
+/// 问真实上游分词器；其余通道在本地按文本 + 图片 / PDF 字节数估算。
 async fn count_tokens(
     State(gw): State<Shared>,
     Extension(scope): Extension<Scope>,
@@ -1177,40 +1868,56 @@ async fn count_tokens(
     body: Bytes,
 ) -> Response {
     let dialect = Dialect::AnthropicMessages;
-    if !authorized(&gw, &headers) {
-        return err_json(dialect, 401, "invalid api key");
-    }
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
     let body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
     };
-    if let Err(e) = parse_request(dialect, &body, None) {
-        return err_json(dialect, e.status(), &e.to_string());
-    }
+    let parsed = match parse_request(dialect, &body, None) {
+        Ok(p) => p,
+        Err(e) => return err_json(dialect, e.status(), &e.to_string()),
+    };
     let asked = body.get("model").and_then(Value::as_str).unwrap_or("");
-    let target = gw.scoped_model(scope.0, asked);
+    let target = gw.scoped_model_for(&principal, scope.0, asked);
     let reg = gw.registry();
-    let resolved = reg.resolve(&target, Capability::Chat);
-    if resolved.channel.platform == crate::channel::CLAUDE {
-        let model_label = if target.trim().is_empty() {
-            qualify(resolved.channel.id, &resolved.base_model)
-        } else {
-            target
-        };
-        return count_on_claude(resolved.channel, &model_label, body, &headers).await;
+    let (channel, base_model, _) = resolve_for_capability(&reg, &target, asked, Capability::Chat);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(channel.id) {
+            return err_json(
+                dialect,
+                403,
+                &format!("sub-key is not allowed to access channel '{}'", channel.id),
+            );
+        }
+    }
+    if matches!(
+        channel.platform,
+        crate::channel::CLAUDE | crate::channel::ANTIGRAVITY
+    ) {
+        let model_label = qualify(channel.id, &base_model);
+        return count_on_claude(
+            channel,
+            &model_label,
+            &base_model,
+            parsed.request,
+            body,
+            &headers,
+        )
+        .await;
     }
     Json(json!({ "input_tokens": estimate_tokens(&count_source(&body)) })).into_response()
 }
 
-/// `count_tokens` 问 `api.anthropic.com` 本身，问不到就回本地估算。
-///
-/// 它只是给客户端估上下文用的：Claude Code 调得很勤，回一个错误会打断它的上下文管理，
-/// 一个近似值则不会。也不回报 lane——计数成功不代表这个号能出推理（会清掉限流冷却），
-/// 计数失败也不该罚一个推理正常的号。
+/// `count_tokens` 问上游（`ClaudeUpstream` / `AntigravityUpstream`），问不到就回本地估算。
 async fn count_on_claude(
     channel: &Channel,
     model_label: &str,
-    body: Value,
+    base_model: &str,
+    mut request: ChatRequest,
+    mut body: Value,
     headers: &HeaderMap,
 ) -> Response {
     let estimate = estimate_tokens(&count_source(&body));
@@ -1222,16 +1929,17 @@ async fn count_on_claude(
             return fallback();
         }
     };
-    let request = ChatRequest {
-        model: model_label.to_string(),
-        raw_inbound: Some(RawInbound {
-            dialect: Dialect::AnthropicMessages,
-            body: Arc::new(body),
-            stream: false,
-            headers: pick_passthrough_headers(headers),
-        }),
-        ..ChatRequest::default()
-    };
+    if let Some(map) = body.as_object_mut() {
+        map.insert("model".to_string(), Value::String(base_model.to_string()));
+    }
+    request.model = base_model.to_string();
+    request.client_headers = pick_client_headers(headers);
+    request.raw_inbound = Some(RawInbound {
+        dialect: Dialect::AnthropicMessages,
+        body: Arc::new(body),
+        stream: false,
+        headers: pick_passthrough_headers(headers),
+    });
     match channel.upstream.count_tokens(&credential, &request).await {
         Ok(n) => Json(json!({ "input_tokens": n })).into_response(),
         Err(e) => {
@@ -1244,11 +1952,12 @@ async fn count_on_claude(
     }
 }
 
-/// 本地估算要扫到 system、工具说明和消息正文。解析层会把 system 收成一条消息，
-/// 但块上的非文本内容（schema）只有从原文里走一遍才不会漏。
+/// 本地估算要扫到 system、工具说明、消息正文，并把内联 base64 图片与 PDF 文档字节数折成近似 token。
 fn count_source(body: &Value) -> String {
     let mut out = String::new();
-    fn walk(out: &mut String, v: &Value) {
+    let mut extra_tokens: usize = 0;
+
+    fn walk(out: &mut String, extra_tokens: &mut usize, v: &Value) {
         match v {
             Value::String(s) => {
                 out.push_str(s);
@@ -1256,10 +1965,34 @@ fn count_source(body: &Value) -> String {
             }
             Value::Array(items) => {
                 for item in items {
-                    walk(out, item);
+                    walk(out, extra_tokens, item);
                 }
             }
             Value::Object(map) => {
+                let block_type = map.get("type").and_then(Value::as_str).unwrap_or("");
+                if block_type == "image" || block_type == "document" {
+                    if let Some(data) = v.pointer("/source/data").and_then(Value::as_str) {
+                        let decoded_bytes = data.len() * 3 / 4;
+                        let is_pdf = block_type == "document"
+                            || v.pointer("/source/media_type")
+                                .and_then(Value::as_str)
+                                .is_some_and(|m| m.eq_ignore_ascii_case("application/pdf"));
+                        let est = if is_pdf {
+                            (decoded_bytes / 32).clamp(128, 100_000)
+                        } else {
+                            (decoded_bytes / 750).clamp(85, 3_200)
+                        };
+                        *extra_tokens = extra_tokens.saturating_add(est);
+                    }
+                } else if block_type == "image_url" {
+                    if let Some(url) = v.pointer("/image_url/url").and_then(Value::as_str) {
+                        if let Some((_, b64)) = url.split_once(";base64,") {
+                            let decoded_bytes = b64.len() * 3 / 4;
+                            *extra_tokens =
+                                extra_tokens.saturating_add((decoded_bytes / 750).clamp(85, 3_200));
+                        }
+                    }
+                }
                 for key in [
                     "text",
                     "thinking",
@@ -1273,34 +2006,36 @@ fn count_source(body: &Value) -> String {
                     "parameters",
                 ] {
                     if let Some(child) = map.get(key) {
-                        walk(out, child);
+                        walk(out, extra_tokens, child);
                     }
                 }
             }
             _ => {}
         }
     }
-    walk(&mut out, body);
+    walk(&mut out, &mut extra_tokens, body);
+    // `estimate_tokens` 对 ASCII 约 4 字节折 1 token：用等量占位补足图片/PDF 字节的 token 预算，避免拷进原 base64。
+    if extra_tokens > 0 {
+        out.reserve(extra_tokens.saturating_mul(4));
+        for _ in 0..extra_tokens {
+            out.push_str("tok ");
+        }
+    }
     out
 }
 
-async fn models(
-    State(gw): State<Shared>,
-    Extension(scope): Extension<Scope>,
-    headers: HeaderMap,
-) -> Response {
-    if !authorized(&gw, &headers) {
-        return err_json(Dialect::OpenAiChat, 401, "invalid api key");
-    }
+fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) -> (Vec<Value>, u64) {
     let created = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let mut data: Vec<Value> = Vec::new();
     let reg = gw.registry();
-    let cursor_chat_ready = reg
-        .get(crate::channel::CURSOR)
-        .is_some_and(|channel| channel.gate.ready());
+    let allows = |ch_id: &str| principal.sub_key().is_none_or(|sk| sk.allows_channel(ch_id));
+    let cursor_chat_ready = allows(crate::channel::CURSOR)
+        && reg
+            .get(crate::channel::CURSOR)
+            .is_some_and(|channel| channel.gate.ready());
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut push_id = |id: String, vendor: &str| {
         if !seen.insert(id.to_ascii_lowercase()) {
@@ -1315,28 +2050,34 @@ async fn models(
             "display_name": id,
         }));
     };
-    // 客户端作用域：先列这个客户端路由所在那条通道的裸名——在这个口里裸名就是走那条通道，
-    // 客户端的模型选择器里看到的应该是它能直接用的名字。
     if let Some(client) = scope.0 {
-        let home = gw
-            .routes
-            .read()
-            .expect("client routes")
-            .get(client)
-            .map(|r| r.model.clone());
+        let home = principal
+            .sub_key()
+            .and_then(|sk| sk.client_routes.as_ref())
+            .and_then(|r| r.get(client))
+            .map(|r| r.model.clone())
+            .or_else(|| {
+                gw.routes
+                    .read()
+                    .expect("client routes")
+                    .get(client)
+                    .map(|r| r.model.clone())
+            });
         if let Some(home) = home.filter(|m| !m.trim().is_empty()) {
             let ch = reg.resolve(&home, Capability::Chat).channel;
-            let ids: Vec<String> = if ch.id == crate::channel::CURSOR {
-                if cursor_chat_ready {
-                    STATIC_MODELS.iter().map(|s| s.to_string()).collect()
+            if allows(ch.id) {
+                let ids: Vec<String> = if ch.id == crate::channel::CURSOR {
+                    if cursor_chat_ready {
+                        STATIC_MODELS.iter().map(|s| s.to_string()).collect()
+                    } else {
+                        Vec::new()
+                    }
                 } else {
-                    Vec::new()
+                    ch.gate.models(Capability::Chat)
+                };
+                for id in ids {
+                    push_id(id, ch.vendor);
                 }
-            } else {
-                ch.gate.models(Capability::Chat)
-            };
-            for id in ids {
-                push_id(id, ch.vendor);
             }
         }
     }
@@ -1345,12 +2086,15 @@ async fn models(
             push_id(qualify(crate::channel::CURSOR, id), "cursor");
         }
     }
-    // 生图走 AiService/RunGenerateImage，不是已停用的 InferenceService/Stream；保留目录。
-    for (id, _) in crate::models::IMAGE_MODELS {
-        push_id(qualify(crate::channel::CURSOR, id), "cursor");
+    if allows(crate::channel::CURSOR) {
+        for (id, _) in crate::models::IMAGE_MODELS {
+            push_id(qualify(crate::channel::CURSOR, id), "cursor");
+        }
     }
-    // 订阅通道有号才报。同名并列：`cursor/gpt-5.6-sol` 和 `chatgpt/gpt-5.6-sol` 都在。
     for ch in reg.extras() {
+        if !allows(ch.id) {
+            continue;
+        }
         if ch.gate.ready() {
             for id in ch.gate.models(Capability::Chat) {
                 push_id(qualify(ch.id, &id), ch.vendor);
@@ -1365,10 +2109,19 @@ async fn models(
             }
         }
     }
-    // OpenAI 客户端认 `data`。ChatGPT 桌面端 / Codex 的模型管理器认顶层 `models`
-    // （`codex_protocol::openai_models::ModelsResponse`），缺了这个字段连接直接失败，
-    // 对话还没发出去。两条都给，互不覆盖。
-    // Anthropic SDK 的分页字段：一页给完，`has_more` 恒为 false。
+    (data, created)
+}
+
+async fn models(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
+    };
+    let (data, _) = collect_models_data(&gw, scope, &principal);
     let first_id = data.first().and_then(|m| m.get("id")).cloned();
     let last_id = data.last().and_then(|m| m.get("id")).cloned();
     let count = data.len() as i64;
@@ -1391,15 +2144,72 @@ async fn models(
     .into_response()
 }
 
+/// `GET /v1/models/{*model_id}`：供官方 OpenAI Python / JS SDK `client.models.retrieve(id)` 查询单个模型。
+async fn model_retrieve(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    axum::extract::Path(model_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let principal = match authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        Ok(p) => p,
+        Err(err) => return err_json(Dialect::OpenAiChat, err.status(), err.message()),
+    };
+    let wanted = model_id.trim_start_matches('/').trim();
+    if wanted.is_empty() {
+        return err_json(Dialect::OpenAiChat, 404, "model not found");
+    }
+    let (data, created) = collect_models_data(&gw, scope, &principal);
+    if let Some(found) = data
+        .into_iter()
+        .find(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(wanted)))
+    {
+        return Json(found).into_response();
+    }
+    if !wanted.contains('/') {
+        let target = gw.scoped_model_for(&principal, scope.0, wanted);
+        let reg = gw.registry();
+        let (ch, base_model, _) = resolve_for_capability(&reg, &target, wanted, Capability::Chat);
+        if principal.sub_key().is_none_or(|sk| sk.allows_channel(ch.id)) {
+            let qualified = qualify(ch.id, &base_model);
+            let (fresh_data, _) = collect_models_data(&gw, scope, &principal);
+            if fresh_data
+                .iter()
+                .any(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&qualified)))
+            {
+                return Json(json!({
+                    "id": wanted,
+                    "object": "model",
+                    "type": "model",
+                    "created": created,
+                    "owned_by": ch.vendor,
+                    "display_name": wanted,
+                }))
+                .into_response();
+            }
+        }
+    }
+    err_json(
+        Dialect::OpenAiChat,
+        404,
+        &format!("The model '{wanted}' does not exist"),
+    )
+}
+
 /// Codex `/models` 目录里一条模型。字段按 ChatGPT.app 里那份 `ModelInfo` 的必填项给齐，
-/// 没给的可选字段用 serde 默认。`slug` 用 `通道/模型`，客户端原样送回来才能路由。
+/// 声明完整的 `low / medium / high / xhigh` 四档推理深度与 `freeform` 补丁工具能力。
 fn codex_catalog_model(slug: &str, display_name: &str, priority: i64) -> Value {
     json!({
         "slug": slug,
         "display_name": display_name,
         "description": null,
         "default_reasoning_level": "medium",
-        "supported_reasoning_levels": [{ "effort": "medium", "description": "Medium" }],
+        "supported_reasoning_levels": [
+            { "effort": "low", "description": "Low" },
+            { "effort": "medium", "description": "Medium" },
+            { "effort": "high", "description": "High" },
+            { "effort": "xhigh", "description": "Extra high" },
+        ],
         "shell_type": "unified_exec",
         "visibility": "list",
         "supported_in_api": true,
@@ -1408,7 +2218,7 @@ fn codex_catalog_model(slug: &str, display_name: &str, priority: i64) -> Value {
         "upgrade": null,
         "support_verbosity": false,
         "default_verbosity": null,
-        "apply_patch_tool_type": null,
+        "apply_patch_tool_type": "freeform",
         "truncation_policy": { "mode": "tokens", "limit": 200_000 },
         "experimental_supported_tools": [],
     })
@@ -1416,26 +2226,45 @@ fn codex_catalog_model(slug: &str, display_name: &str, priority: i64) -> Value {
 
 // ---------- 生视频（异步任务）----------
 
-/// `POST /v1/videos/generations`：文生视频 / 图生视频 / 参考图生视频。上游是异步的：这里只拿到
-/// `request_id`，把「哪条通道、哪个号」记进登记簿，之后的状态轮询回到同一个号——任务是账号
-/// 维度的，换号去查会得到 404。
-async fn video_generations(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    start_video(gw, headers, body, media::VideoOp::Generate).await
+async fn video_generations(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    start_video(gw, scope.0, headers, body, media::VideoOp::Generate).await
 }
 
-async fn video_edits(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    start_video(gw, headers, body, media::VideoOp::Edit).await
+async fn video_edits(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    start_video(gw, scope.0, headers, body, media::VideoOp::Edit).await
 }
 
-async fn video_extensions(State(gw): State<Shared>, headers: HeaderMap, body: Bytes) -> Response {
-    start_video(gw, headers, body, media::VideoOp::Extend).await
+async fn video_extensions(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    start_video(gw, scope.0, headers, body, media::VideoOp::Extend).await
 }
 
-async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::VideoOp) -> Response {
+async fn start_video(
+    gw: Shared,
+    client: Option<&'static str>,
+    headers: HeaderMap,
+    body: Bytes,
+    op: media::VideoOp,
+) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if !authorized(&gw, &headers) {
-        return err_json(dialect, 401, "invalid api key");
-    }
+    let principal = match authenticate_billable(&gw, &headers) {
+        Ok(p) => p,
+        Err(err) => return err_json(dialect, err.status(), err.message()),
+    };
     let body: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return err_json(dialect, 400, &format!("invalid JSON body: {e}")),
@@ -1446,6 +2275,18 @@ async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::Vid
     };
     let reg = gw.registry();
     let resolved = reg.resolve(&req.model, Capability::Video);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(resolved.channel.id) {
+            return err_json(
+                dialect,
+                403,
+                &format!(
+                    "sub-key is not allowed to access channel '{}'",
+                    resolved.channel.id
+                ),
+            );
+        }
+    }
     let model_label = if req.model.trim().is_empty() {
         let base = if resolved.base_model.is_empty() {
             media::DEFAULT_VIDEO_MODEL.to_string()
@@ -1457,6 +2298,9 @@ async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::Vid
         req.model.clone()
     };
     let route = resolved.channel;
+    let est_secs = req.duration.unwrap_or(5);
+    let video_base = pricing::video_cost_micros(&model_label, est_secs, req.resolution.as_deref());
+
     let mut last: Option<UpstreamError> = None;
     let mut tried: Vec<String> = Vec::new();
     for _ in 0..MAX_ACCOUNT_ATTEMPTS {
@@ -1474,8 +2318,11 @@ async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::Vid
             &gw,
             route,
             &credential,
+            &principal,
+            client,
             &model_label,
             "videos",
+            video_base,
             &result,
             started,
         );
@@ -1512,32 +2359,21 @@ async fn start_video(gw: Shared, headers: HeaderMap, body: Bytes, op: media::Vid
     err_json(dialect, e.status, &e.message)
 }
 
-/// `GET /v1/videos/{request_id}`：查状态。回到创建任务的那个号；登记簿里没有它（重启前的
-/// 进程没落库、或根本不是这里发起的）就按默认媒体通道用当前号试一次。
+/// `GET /v1/videos/{request_id}`：查状态。只做只读轮询，**不写账本**，避免高频状态轮询刷爆请求计数。
 async fn video_status(
     State(gw): State<Shared>,
     axum::extract::Path(request_id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if !authorized(&gw, &headers) {
-        return err_json(dialect, 401, "invalid api key");
+    if let Err(err) = authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
     let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
         return err_json(dialect, 404, "video request not found");
     };
-    let started = std::time::Instant::now();
     let result = route.upstream.video_status(&credential, &request_id).await;
-    settle_media(
-        &gw,
-        route,
-        &credential,
-        "video-status",
-        "videos",
-        &result,
-        started,
-    );
     match result {
         Ok(status) => {
             if let Some(jobs) = &gw.media_jobs {
@@ -1549,16 +2385,15 @@ async fn video_status(
     }
 }
 
-/// `GET /v1/videos/{request_id}/content`：把成片字节代下载回来。上游给的是带签名的临时 URL，
-/// 客户端拿不到它也无所谓——从这里拉一样是那份字节。
+/// `GET /v1/videos/{request_id}/content`：把成片字节代下载回来。
 async fn video_content(
     State(gw): State<Shared>,
     axum::extract::Path(request_id): axum::extract::Path<String>,
     headers: HeaderMap,
 ) -> Response {
     let dialect = Dialect::OpenAiChat;
-    if !authorized(&gw, &headers) {
-        return err_json(dialect, 401, "invalid api key");
+    if let Err(err) = authenticate_principal(&gw, &headers, is_reverse_proxied(&headers)) {
+        return err_json(dialect, err.status(), err.message());
     }
     let reg = gw.registry();
     let Some((route, credential)) = video_owner(&gw, &reg, &request_id).await else {
@@ -1837,12 +2672,17 @@ mod tests {
                 })
                 .into(),
             api_key: None,
+            keyring: Arc::default(),
+            sub_keys: None,
+            channel_store: None,
             ledger: None,
             media_jobs: Some(jobs.clone()),
             routes: Arc::default(),
             log: None,
             mesh: None,
             bound_port: None,
+            public_url: Arc::default(),
+            response_cache: Arc::default(),
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3053,10 +3893,17 @@ mod tests {
             assert_eq!(codex.len(), body["data"].as_array().unwrap().len());
             assert!(codex.iter().any(|m| m["slug"] == "cursor/auto"));
             assert!(codex.iter().all(|m| {
+                let levels = m["supported_reasoning_levels"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|x| x["effort"].as_str())
+                    .collect::<Vec<_>>();
                 m["visibility"] == "list"
                     && m["shell_type"] == "unified_exec"
                     && m["truncation_policy"]["mode"] == "tokens"
-                    && m["supported_reasoning_levels"][0]["effort"] == "medium"
+                    && m["apply_patch_tool_type"] == "freeform"
+                    && levels == ["low", "medium", "high", "xhigh"]
             }));
         }
         let res = http()
@@ -3251,7 +4098,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unavailable_default_blocks_bare_provider_claim_before_any_side_effect() {
+    async fn bare_models_fall_back_over_tombstoned_cursor_while_explicit_cursor_and_unclaimed_models_503() {
         let cursor_lane = Arc::new(ScriptedLane::new(&["cursor@x"]));
         let cursor_upstream = Arc::new(PerAccountUpstream {
             scripts: [(
@@ -3265,7 +4112,7 @@ mod tests {
             .collect(),
             seen: Mutex::new(vec![]),
         });
-        let provider_lane = Arc::new(ScriptedLane::new(&["provider@x"]));
+        let provider_lane = Arc::new(ScriptedLane::new(&["provider@x", "provider@x"]));
         let provider_upstream = Arc::new(PerAccountUpstream {
             scripts: [(
                 "provider@x",
@@ -3298,21 +4145,35 @@ mod tests {
             .with(provider)
             .into(),
             api_key: None,
+            keyring: Arc::default(),
+            sub_keys: None,
+            channel_store: None,
             ledger: None,
             media_jobs: None,
             routes: Arc::default(),
             log: None,
             mesh: None,
             bound_port: None,
+            public_url: Arc::default(),
+            response_cache: Arc::default(),
         });
         let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(serve(listener, router(gw), std::future::pending()));
         let base = format!("http://{addr}");
 
+        // 显式写 `cursor/m` 或没人认领的裸名 `unclaimed`：仍撞 503 墓碑，不产生任何取号副作用。
         let response = http()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }] }))
+            .json(&json!({ "model": "cursor/m", "messages": [{ "role": "user", "content": "x" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 503);
+
+        let response = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({ "model": "unclaimed", "messages": [{ "role": "user", "content": "x" }] }))
             .send()
             .await
             .unwrap();
@@ -3320,7 +4181,7 @@ mod tests {
 
         let response = http()
             .post(format!("{base}/v1/messages"))
-            .json(&json!({ "model": "m", "stream": true, "max_tokens": 5,
+            .json(&json!({ "model": "cursor/m", "stream": true, "max_tokens": 5,
                            "messages": [{ "role": "user", "content": "x" }] }))
             .send()
             .await
@@ -3333,10 +4194,20 @@ mod tests {
         assert_eq!(*cursor_lane.queue.lock().unwrap(), ["cursor@x"]);
         assert!(cursor_lane.reports.lock().unwrap().is_empty());
         assert!(cursor_upstream.seen.lock().unwrap().is_empty());
-        assert_eq!(*provider_lane.queue.lock().unwrap(), ["provider@x"]);
-        assert!(provider_lane.reports.lock().unwrap().is_empty());
         assert!(provider_upstream.seen.lock().unwrap().is_empty());
 
+        // 裸名 `m` 被就绪的 provider 认领：智能跨过已停用的默认 cursor 通道，直接由 provider 服务！
+        let bare_ok = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .json(&json!({ "model": "m", "messages": [{ "role": "user", "content": "x" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bare_ok.status(), 200);
+        let bare_body: Value = bare_ok.json().await.unwrap();
+        assert_eq!(bare_body["choices"][0]["message"]["content"], "PONG");
+
+        // 显式 provider 前缀同样放行。
         let response = http()
             .post(format!("{base}/v1/chat/completions"))
             .json(
@@ -3345,14 +4216,9 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), 200, "显式 provider 前缀仍应放行");
-        let body: Value = response.json().await.unwrap();
-        assert_eq!(body["choices"][0]["message"]["content"], "PONG");
-        assert!(provider_lane.queue.lock().unwrap().is_empty());
-        assert_eq!(provider_lane.reports.lock().unwrap().len(), 1);
-        assert_eq!(*provider_upstream.seen.lock().unwrap(), ["provider@x"]);
+        assert_eq!(response.status(), 200);
+        assert_eq!(provider_lane.reports.lock().unwrap().len(), 2);
         assert_eq!(*cursor_lane.queue.lock().unwrap(), ["cursor@x"]);
-        assert!(cursor_lane.reports.lock().unwrap().is_empty());
         assert!(cursor_upstream.seen.lock().unwrap().is_empty());
     }
 
@@ -3568,5 +4434,361 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 402);
         assert_eq!(*up.seen.lock().unwrap(), ["a@x"], "同一个号只试一次");
+    }
+
+    #[tokio::test]
+    async fn cors_preflight_and_headers_work_across_gateway_routes() {
+        let (base, _) = spawn(
+            FakeUpstream::chat(vec![], Ok(completion("ok", vec![]))),
+            Some("nx-secret"),
+        )
+        .await;
+        for path in [
+            "/v1/chat/completions",
+            "/openai/v1/models",
+            "/anthropic/v1/messages",
+            "/client/claude/v1/messages",
+            "/healthz",
+        ] {
+            let res = http()
+                .request(reqwest::Method::OPTIONS, format!("{base}{path}"))
+                .header("origin", "https://webui.example.com")
+                .header("access-control-request-method", "POST")
+                .header(
+                    "access-control-request-headers",
+                    "authorization, anthropic-dangerous-direct-browser-access, x-stainless-os",
+                )
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(res.status(), 204, "{path}");
+            assert_eq!(
+                res.headers()["access-control-allow-origin"],
+                "https://webui.example.com"
+            );
+            let allowed = res.headers()["access-control-allow-headers"]
+                .to_str()
+                .unwrap();
+            assert!(allowed.contains("anthropic-dangerous-direct-browser-access"));
+            assert!(allowed.contains("x-stainless-os"));
+            assert!(allowed.contains("x-api-key"));
+        }
+    }
+
+    #[tokio::test]
+    async fn models_retrieve_supports_qualified_urlencoded_bare_and_404() {
+        let (base, _) = spawn(
+            FakeUpstream::chat(vec![], Ok(completion("ok", vec![]))),
+            None,
+        )
+        .await;
+        for path in [
+            "/v1/models/cursor/auto",
+            "/v1/models/cursor%2Fauto",
+            "/v1/models/auto",
+            "/openai/v1/models/cursor/auto",
+        ] {
+            let res = http().get(format!("{base}{path}")).send().await.unwrap();
+            assert_eq!(res.status(), 200, "{path}");
+            let body: Value = res.json().await.unwrap();
+            assert_eq!(body["object"], "model");
+            assert_eq!(body["owned_by"], "cursor");
+        }
+        let missing = http()
+            .get(format!("{base}/v1/models/nonexistent-model-999"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), 404);
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_headers_block_loopback_bypass_and_accept_sub_keys_and_cursor_jwts() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use nexus_store::MemorySecrets;
+
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn nexus_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let sk_store = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets,
+            Some("nx-master-live".into()),
+        ));
+        let created = sk_store
+            .create(SubKeyInput {
+                label: "Proxy Friend".into(),
+                ..Default::default()
+            })
+            .unwrap();
+        let sub_jwt = sk_store
+            .mint_cursor_jwt(Some(&created.sub_key.id), "nx-master-live")
+            .unwrap();
+
+        let upstream = Arc::new(FakeUpstream::chat(vec![], Ok(completion("ok", vec![]))));
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store.clone()),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok".into(),
+                    identity: DeviceIdentity::derived("tok"),
+                })),
+                upstream,
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // 虽监听 127.0.0.1，一旦带 X-Forwarded-For / CF-Connecting-IP，未鉴权访问 /cursor/* 必须 401！
+        for hdr in [
+            "x-forwarded-for",
+            "x-forwarded-host",
+            "x-real-ip",
+            "cf-connecting-ip",
+        ] {
+            let unauth = http()
+                .post(format!(
+                    "{base}/cursor/mock/aiserver.v1.InferenceService/Stream"
+                ))
+                .header(hdr, "203.0.113.9")
+                .header("connect-protocol-version", "1")
+                .body(Vec::new())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(unauth.status(), 401, "header={hdr}");
+        }
+
+        // 带三段式 Nexus Cursor JWT（或 nxk- 子密钥）即可通过鉴权进入路由。
+        let authed_v1 = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .header("x-forwarded-for", "203.0.113.9")
+            .bearer_auth(&sub_jwt)
+            .json(&json!({ "model": "auto", "messages": [{ "role": "user", "content": "hi" }] }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(authed_v1.status(), 200);
+    }
+
+    #[tokio::test]
+    async fn previous_response_id_splices_cached_turns_and_isolates_principals() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use nexus_store::MemorySecrets;
+
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn nexus_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let sk_store = Arc::new(SubKeyStore::load(
+            db,
+            secrets,
+            Some("nx-master".into()),
+        ));
+        let key_a = sk_store
+            .create(SubKeyInput {
+                label: "Alice".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .key;
+        let key_b = sk_store
+            .create(SubKeyInput {
+                label: "Bob".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .key;
+
+        let upstream = Arc::new(FakeUpstream::chat(
+            vec![Delta::Text("first answer".into())],
+            Ok(completion("first answer", vec![])),
+        ));
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok".into(),
+                    identity: DeviceIdentity::derived("tok"),
+                })),
+                upstream.clone(),
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        // 第 1 轮：Alice 发 "remember apple"，拿到 response.id
+        let r1: Value = http()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth(&key_a)
+            .json(&json!({ "model": "m", "input": "remember apple" }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let resp_id = r1["id"].as_str().unwrap().to_string();
+        assert!(!resp_id.is_empty());
+
+        // Bob 试图偷用 Alice 的 previous_response_id：按 principal_id 隔离，命中不到历史，直接 400！
+        let bob_try = http()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth(&key_b)
+            .json(&json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bob_try.status(), 400);
+
+        // 第 2 轮：Alice 只发增量 turn + previous_response_id，上游收到的 messages 自动拼齐了前序 user + assistant + 新 user！
+        let r2 = http()
+            .post(format!("{base}/v1/responses"))
+            .bearer_auth(&key_a)
+            .json(&json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), 200);
+        let seen = upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[1].messages.len(), 3);
+        assert_eq!(seen[1].messages[0].text, "remember apple");
+        assert_eq!(seen[1].messages[1].text, "first answer");
+        assert_eq!(seen[1].messages[2].text, "what fruit?");
+    }
+
+    #[tokio::test]
+    async fn aborted_mid_flight_sse_stream_still_settles_ledger_and_sub_key_usage() {
+        use crate::sub_keys::{SubKeyInput, SubKeyStore};
+        use nexus_store::MemorySecrets;
+
+        /// 先吐一段正文，然后挂起等待，模拟客户端半途按 Esc 断开连接。
+        struct SlowTailUpstream;
+
+        impl Upstream for SlowTailUpstream {
+            fn stream<'a>(
+                &'a self,
+                _credential: &'a Credential,
+                _request: &'a ChatRequest,
+                on_delta: DeltaSink<'a>,
+            ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
+                Box::pin(async move {
+                    on_delta(Delta::Text(
+                        "Here is a substantial streamed chunk before the client disconnects."
+                            .into(),
+                    ));
+                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                    Ok(completion("unreachable", vec![]))
+                })
+            }
+        }
+
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn nexus_store::SecretStore> =
+            Arc::new(MemorySecrets::durable_for_tests());
+        let ledger = Arc::new(Ledger::new(db.clone()));
+        let sk_store = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets,
+            Some("nx-master".into()),
+        ));
+        let created = sk_store
+            .create(SubKeyInput {
+                label: "Escaper".into(),
+                multiplier_bps: Some(20_000), // 2.0x
+                ..Default::default()
+            })
+            .unwrap();
+
+        let gw = Arc::new(Gateway {
+            keyring: sk_store.keyring(),
+            sub_keys: Some(sk_store.clone()),
+            ledger: Some(ledger.clone()),
+            ..Gateway::single(
+                Arc::new(StaticLane::new(Credential {
+                    label: "c@x".into(),
+                    access_token: "tok".into(),
+                    identity: DeviceIdentity::derived("tok"),
+                })),
+                Arc::new(SlowTailUpstream),
+            )
+        });
+        let listener = bind("127.0.0.1:0".parse().unwrap()).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, router(gw), std::future::pending()));
+        let base = format!("http://{addr}");
+
+        let mut res = http()
+            .post(format!("{base}/v1/chat/completions"))
+            .bearer_auth(&created.key)
+            .json(&json!({
+                "model": "claude-opus-5",
+                "stream": true,
+                "messages": [{ "role": "user", "content": "write a long essay please" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        // 读到带正文的第一段数据帧后立刻 drop 响应连接，模拟中途断开。
+        let mut saw_content = false;
+        while let Some(chunk) = res.chunk().await.unwrap() {
+            let s = String::from_utf8_lossy(&chunk);
+            if s.contains("substantial") {
+                saw_content = true;
+                break;
+            }
+        }
+        assert!(saw_content);
+        drop(res);
+
+        // 等待服务端感知 TCP 断开并完成 `settle_aborted_stream`。
+        for _ in 0..40 {
+            if sk_store.get(&created.sub_key.id).unwrap().used_micros > 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+
+        let updated_key = sk_store.get(&created.sub_key.id).unwrap();
+        assert!(
+            updated_key.used_micros > 0,
+            "中途断流也必须扣减子密钥已用额度"
+        );
+        let stmt = sk_store
+            .statement(&created.sub_key.id, None, Some(&ledger))
+            .unwrap();
+        assert_eq!(stmt.calls, 1);
+        assert!(stmt.output_tokens >= 1);
+        assert_eq!(stmt.billed_micros, updated_key.used_micros);
+    }
+
+    #[test]
+    fn count_source_accounts_for_inline_images_and_pdfs() {
+        let text_only = json!({
+            "model": "claude-sonnet-5",
+            "messages": [{ "role": "user", "content": [{ "type": "text", "text": "hi" }] }]
+        });
+        let with_pdf = json!({
+            "model": "claude-sonnet-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "text", "text": "hi" },
+                    { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "A".repeat(64_000) } }
+                ]
+            }]
+        });
+        let t_plain = estimate_tokens(&count_source(&text_only));
+        let t_pdf = estimate_tokens(&count_source(&with_pdf));
+        assert!(t_pdf > t_plain + 1_000, "plain={t_plain}, pdf={t_pdf}");
     }
 }

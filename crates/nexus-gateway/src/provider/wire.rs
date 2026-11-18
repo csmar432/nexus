@@ -71,10 +71,10 @@ pub fn dialect_of(format: ApiFormat) -> Dialect {
 
 /// 这次会不会原样转发（给账本和界面说清楚走的是哪条路）。
 pub fn is_passthrough(target: &Target, request: &ChatRequest) -> bool {
-    request
-        .raw_inbound
-        .as_ref()
-        .is_some_and(|raw| raw.dialect == dialect_of(target.format))
+    request.raw_inbound.as_ref().is_some_and(|raw| {
+        raw.dialect == dialect_of(target.format)
+            && (raw.body.get("messages").is_some() || raw.body.get("input").is_some())
+    })
 }
 
 pub async fn execute(
@@ -83,7 +83,10 @@ pub async fn execute(
     on_delta: &mut (dyn FnMut(Delta) + Send),
 ) -> Result<Completion, UpstreamError> {
     match &request.raw_inbound {
-        Some(raw) if raw.dialect == dialect_of(target.format) => {
+        Some(raw)
+            if raw.dialect == dialect_of(target.format)
+                && (raw.body.get("messages").is_some() || raw.body.get("input").is_some()) =>
+        {
             passthrough(target, raw, on_delta).await
         }
         _ => translate(target, request, on_delta).await,

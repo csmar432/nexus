@@ -66,6 +66,24 @@ pub fn is_official_model_name(name: &str) -> bool {
     OFFICIAL_MODELS.contains(&m.as_str())
 }
 
+/// 检查网关 `routes["cursor"]` 是否处于原生直通或远端 Mesh Cursor 出借模式（而非异构自定义模型转译模式）。
+pub fn is_cursor_route_direct_or_mesh(gw: &Gateway) -> bool {
+    if super::native_relay::resolve_mesh_cursor_peer(gw).is_some() {
+        return true;
+    }
+    if let Ok(routes) = gw.routes.read() {
+        routes
+            .get("cursor")
+            .map(|cr| {
+                let m = cr.model.trim();
+                m.is_empty() || m.starts_with("cursor:mesh:") || m.eq_ignore_ascii_case("cursor")
+            })
+            .unwrap_or(true)
+    } else {
+        true
+    }
+}
+
 /// 判断给定的模型标识是否属于 Nexus 注入 / 自定义模型。
 pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
     let trimmed = raw.trim();
@@ -73,24 +91,18 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
         return false;
     }
 
-    // 1. 显式带有 Nexus 标识（如 "(Nexus)" 或 "[Nexus]"），100% 判定为 Nexus 接入模型
-    if trimmed.ends_with("(Nexus)")
-        || trimmed.ends_with("[Nexus]")
-        || trimmed.to_ascii_lowercase().ends_with("(nexus)")
-        || trimmed.to_ascii_lowercase().ends_with("[nexus]")
-    {
+    // 1. 先剥离 `[context=...,effort=...,fast=...]` 变体参数，再识别并剥离 `(Nexus)` / `[Nexus]` 标识
+    let spec = super::parse_cursor_model_spec(trimmed);
+    if spec.has_nexus_tag {
         return true;
     }
 
-    let clean = trimmed
-        .trim_end_matches("(Nexus)")
-        .trim_end_matches("[Nexus]")
-        .trim_end_matches("(nexus)")
-        .trim_end_matches("[nexus]")
-        .trim();
+    let clean = spec.model_id.as_str();
+    if clean.is_empty() {
+        return false;
+    }
 
-    // 2. 带有异构通道前缀，如 chatgpt/..., claude-work/..., kiro/..., mesh/... 且网关认这个前缀
-    //    （用户建的通道、平台别名，或还没建通道的平台的墓碑——那种由网关明确拒绝，不交回 Cursor）
+    // 2. 带有异构通道前缀，如 chatgpt/..., claude-work/..., kiro/..., antigravity/..., mesh/... 且网关认这个前缀
     let reg = gw.registry();
     if let Some((channel, _)) = clean.split_once('/') {
         if reg.claims_prefix(channel) || channel.starts_with("node_") {
@@ -101,20 +113,8 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
     // 3. 检查 Cursor 客户端接入模式：
     // 当配置为 Direct Gateway 模式（如 cursor:mesh:<node_id> 或本地 Cursor 号池）时：
     // 未加 (Nexus) 标识且无通道前缀的，明确 100% 判定为 Cursor 官方原生模型，
-    // 始终透明走 Direct 号池或 Mesh 出借节点，绝不被本地其它异构通道（如 Antigravity / Kiro 别名）截胡！
-    let is_direct_or_mesh = if let Ok(routes) = gw.routes.read() {
-        routes
-            .get("cursor")
-            .map(|cr| {
-                let m = cr.model.trim();
-                m.is_empty() || m.starts_with("cursor:mesh:") || m == "cursor"
-            })
-            .unwrap_or(true)
-    } else {
-        true
-    };
-
-    if is_direct_or_mesh {
+    // 始终透明走 Direct 号池或 Mesh 出借节点，绝不被本地其它异构通道截胡！
+    if is_cursor_route_direct_or_mesh(gw) {
         return false;
     }
 
@@ -140,6 +140,19 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
                 {
                     return true;
                 }
+                // 若 routes["cursor"].model 指定了目标异构通道（如 antigravity/...），且该通道认领 clean，归属该通道
+                if let Some((target_ch, _)) = configured.split_once('/') {
+                    if target_ch != crate::channel::CURSOR {
+                        if let Some(ch) = reg.get(target_ch) {
+                            if ch.gate.ready()
+                                && (ch.gate.claims_bare(clean)
+                                    || ch.gate.owns(crate::channel::Capability::Chat, clean))
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
             }
 
             for alias in &cursor_route.aliases {
@@ -162,18 +175,19 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
         }
     }
 
-    // 5. 官方白名单模型：未加 (Nexus) 或异构通道前缀时，始终直通官方
-    if is_official_model_name(clean) {
-        return false;
-    }
-
-    // 6. 被网关就绪通道认领（如 MeshGate 认领的 kiro-claude-* 或其它对等节点共享模型）
+    // 5. 自定义转译模式激活时，先检查就绪异构通道认领（避免 antigravity/gemini-2.5-pro 等与官方同名模型被截胡回官方）
     for ch in reg.extras() {
-        if ch.gate.ready()
+        if ch.id != crate::channel::CURSOR
+            && ch.gate.ready()
             && (ch.gate.claims_bare(clean) || ch.gate.owns(crate::channel::Capability::Chat, clean))
         {
             return true;
         }
+    }
+
+    // 6. 官方白名单模型：在未被自选路由及就绪异构通道认领时，直通官方底座
+    if is_official_model_name(clean) {
+        return false;
     }
 
     false
@@ -190,16 +204,189 @@ pub fn is_custom_model_request(gw: &Gateway, req: &InferenceStreamRequest) -> bo
     is_custom_model_id(gw, raw)
 }
 
-/// 判断 AgentRunRequest 是否请求了自定义接入模型。
-pub fn is_custom_agent_run_request(gw: &Gateway, req: &agent::AgentRunRequest) -> bool {
-    let raw = req
-        .requested_model
+fn extract_raw_model_from_run_req(req: &agent::AgentRunRequest) -> &str {
+    req.requested_model
         .as_ref()
         .map(|m| m.model_id.as_str())
-        .or_else(|| req.model_details.as_ref().map(|m| m.model_id.as_str()))
-        .or(req.dev_raw_model_slug.as_deref())
-        .unwrap_or("");
-    is_custom_model_id(gw, raw)
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            req.model_details
+                .as_ref()
+                .map(|m| m.model_id.as_str())
+                .filter(|s| !s.trim().is_empty())
+        })
+        .or_else(|| {
+            req.dev_raw_model_slug
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        })
+        .unwrap_or("")
+}
+
+/// 判断 AgentRunRequest（含无 `requested_model` 的后续 `ConversationAction`）是否属于自定义模型会话。
+pub fn is_custom_agent_run_request(gw: &Gateway, req: &agent::AgentRunRequest) -> bool {
+    let raw = extract_raw_model_from_run_req(req);
+    if !raw.is_empty() {
+        return is_custom_model_id(gw, raw);
+    }
+
+    // ConversationAction（如续写、总结、取消、执行计划）往往不带 requested_model：
+    // 优先按 conversation_id / session_id 查会话注册表与内存历史池，再检查网关是否配置了自定义模型路由
+    for cid_opt in [
+        req.conversation_id.as_deref(),
+        req.agent_session_id.as_deref(),
+        req.conversation_group_id.as_deref(),
+    ] {
+        if let Some(cid) = cid_opt.map(str::trim).filter(|s| !s.is_empty()) {
+            if agent_server::GLOBAL_SESSIONS
+                .lookup_custom_model(cid)
+                .is_some()
+            {
+                return true;
+            }
+            if agent_server::COMPOSER_CONVERSATION_HISTORY
+                .read()
+                .ok()
+                .is_some_and(|h| h.contains_key(cid))
+            {
+                return true;
+            }
+        }
+    }
+
+    if req.action.is_some() && !is_cursor_route_direct_or_mesh(gw) {
+        return true;
+    }
+
+    false
+}
+
+/// 结合请求头与会话注册表解析 `AgentRunRequest` 是否走自定义模型引擎，并自动补全缺失的 `conversation_id` 与模型名。
+pub fn resolve_custom_agent_run_routing(
+    gw: &Gateway,
+    req: &mut agent::AgentRunRequest,
+    headers: &HeaderMap,
+    request_id_hint: Option<&str>,
+) -> bool {
+    let header_req_id = request_id_hint
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            headers
+                .get("x-request-id")
+                .or_else(|| headers.get("x-cursor-request-id"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+
+    let header_conv_id = headers
+        .get("x-cursor-conversation-id")
+        .or_else(|| headers.get("x-conversation-id"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if req
+        .conversation_id
+        .as_deref()
+        .unwrap_or("")
+        .trim()
+        .is_empty()
+    {
+        if let Some(ref hcid) = header_conv_id {
+            req.conversation_id = Some(hcid.clone());
+        } else if let Some(rid) = header_req_id {
+            if let Some(mapped_cid) = agent_server::GLOBAL_SESSIONS.lookup_conversation_id(rid) {
+                req.conversation_id = Some(mapped_cid);
+            }
+        }
+    }
+
+    let conv_id = req
+        .conversation_id
+        .clone()
+        .or_else(|| req.agent_session_id.clone())
+        .or_else(|| req.conversation_group_id.clone());
+
+    let raw = extract_raw_model_from_run_req(req).to_string();
+    if !raw.is_empty() {
+        let is_custom = is_custom_model_id(gw, &raw);
+        if is_custom {
+            agent_server::GLOBAL_SESSIONS.record_custom_conversation(
+                conv_id.as_deref(),
+                header_req_id,
+                &raw,
+            );
+        }
+        return is_custom;
+    }
+
+    // 未携带模型字段（如 ConversationAction）：按 conversation_id / request_id 查找已记录的自定义会话模型
+    let saved_model = conv_id
+        .as_deref()
+        .and_then(|cid| agent_server::GLOBAL_SESSIONS.lookup_custom_model(cid))
+        .or_else(|| {
+            header_req_id.and_then(|rid| agent_server::GLOBAL_SESSIONS.lookup_custom_model(rid))
+        });
+
+    if let Some(model_name) = saved_model {
+        if !model_name.is_empty() {
+            req.dev_raw_model_slug = Some(model_name.clone());
+        }
+        agent_server::GLOBAL_SESSIONS.record_custom_conversation(
+            conv_id.as_deref(),
+            header_req_id,
+            &model_name,
+        );
+        return true;
+    }
+
+    if let Some(ref cid) = conv_id {
+        if agent_server::COMPOSER_CONVERSATION_HISTORY
+            .read()
+            .ok()
+            .is_some_and(|h| h.contains_key(cid))
+        {
+            return true;
+        }
+    }
+
+    if !is_cursor_route_direct_or_mesh(gw) {
+        if let Ok(routes) = gw.routes.read() {
+            if let Some(cr) = routes.get("cursor") {
+                let m = cr.model.trim();
+                if !m.is_empty() {
+                    req.dev_raw_model_slug = Some(m.to_string());
+                    agent_server::GLOBAL_SESSIONS.record_custom_conversation(
+                        conv_id.as_deref(),
+                        header_req_id,
+                        m,
+                    );
+                }
+            }
+        }
+        return true;
+    }
+
+    false
+}
+
+/// 判断子路径是否属于需要网关本地即时响应的 Agent 一元辅助元数据 RPC。
+pub fn is_agent_unary_metadata_subpath(subpath: &str) -> bool {
+    let lower_sub = subpath.to_ascii_lowercase();
+    lower_sub.contains("agent.v1.agentservice/updateconversationmetadata")
+        || lower_sub.contains("agent.v1.agentservice/nameagent")
+        || lower_sub.contains("agent.v1.agentservice/createtranscriptoverview")
+        || lower_sub.contains("agent.v1.agentservice/getallowedmodelintents")
+        || lower_sub.contains("agent.v1.agentservice/getdefaultmodelforcli")
+        || lower_sub.contains("agent.v1.agentservice/getpromptcontextusage")
+        || lower_sub.contains("getdefaultmodelnudgedata")
+        || lower_sub.contains("checkprivacymode")
+        || lower_sub.contains("getprivacymode")
+        || lower_sub.contains("getteams")
+        || lower_sub.contains("realtimevoice")
 }
 
 /// 处理来自 Cursor IDE 的双轨智能请求分流。
@@ -231,19 +418,7 @@ pub async fn handle_cursor_route(
     );
 
     // 1. 一元辅助元数据（立即响应，无需拉取或阻塞 body，规避官方 502 / 未授权重试导致 Composer 规划卡死）
-    let lower_sub = subpath.to_ascii_lowercase();
-    if lower_sub.contains("agent.v1.agentservice/updateconversationmetadata")
-        || lower_sub.contains("agent.v1.agentservice/nameagent")
-        || lower_sub.contains("agent.v1.agentservice/createtranscriptoverview")
-        || lower_sub.contains("agent.v1.agentservice/getallowedmodelintents")
-        || lower_sub.contains("agent.v1.agentservice/getdefaultmodelforcli")
-        || lower_sub.contains("agent.v1.agentservice/getpromptcontextusage")
-        || lower_sub.contains("getdefaultmodelnudgedata")
-        || lower_sub.contains("checkprivacymode")
-        || lower_sub.contains("getprivacymode")
-        || lower_sub.contains("getteams")
-        || lower_sub.contains("realtimevoice")
-    {
+    if is_agent_unary_metadata_subpath(&subpath) {
         return agent_server::handle_agent_unary_metadata(&subpath, &headers);
     }
 
@@ -261,8 +436,7 @@ pub async fn handle_cursor_route(
     // 3. Connect-RPC 双向流式 Agent 运行流 (AgentService/Run)
     // 注意：双向流式客户端在接收到服务端首个响应前不会发送 EOF，绝不能在入口通过 to_bytes 阻塞等待整个 body！
     if subpath.contains("agent.v1.AgentService/Run") {
-        return handle_agent_service_run_stream(gw, headers, req.into_body(), &path_and_query)
-            .await;
+        return handle_agent_service_run_stream(State(gw), headers, req).await;
     }
 
     // 其他非双向长流端点，安全读取完整 body
@@ -312,21 +486,38 @@ pub async fn handle_cursor_route(
     }
 }
 
-/// 处理 Connect-RPC 双向流式 `agent.v1.AgentService/Run` 请求。
+/// 处理 Connect-RPC 双向流式 `agent.v1.AgentService/Run` 请求（同时支持 `/route/...`、`/mock/...` 及根路径回退）。
 /// 客户端建立双向流后，会先推入首个包含 AgentClientMessage (RunRequest / ConversationAction) 的 Envelope。
 /// 服务端异步读取首包以判断模型归属：
-/// - 自定义模型 (Nexus 注入)：由 agent_server 实时接管并流式下发 AgentServerMessage 响应；
-/// - 官方底座模型：拼装已读数据并透明反向代理流至 Cursor 官方 api2.cursor.sh。
-async fn handle_agent_service_run_stream(
-    gw: Arc<Gateway>,
+/// - 自定义模型 (Nexus 注入 / `/mock` 显式路由 / 已记录自定义会话)：由 `agent_server` 实时接管；
+/// - 官方底座模型：拼装已读数据并透明反向代理流至 Cursor 官方。
+pub async fn handle_agent_service_run_stream(
+    State(gw): State<Arc<Gateway>>,
     headers: HeaderMap,
-    req_body: axum::body::Body,
-    path_and_query: &str,
+    req: Request,
 ) -> Response {
     use futures_util::TryStreamExt;
     use tokio_stream::StreamExt;
 
-    let mut stream = req_body.into_data_stream();
+    let raw_path = req.uri().path().to_string();
+    let force_mock = raw_path.starts_with("/cursor/mock/") || raw_path.starts_with("/mock/");
+    let stripped = raw_path
+        .strip_prefix("/cursor/route")
+        .or_else(|| raw_path.strip_prefix("/route"))
+        .or_else(|| raw_path.strip_prefix("/cursor/mock"))
+        .or_else(|| raw_path.strip_prefix("/mock"))
+        .unwrap_or(&raw_path);
+    let subpath = if stripped.is_empty() || !stripped.starts_with('/') {
+        format!("/{stripped}")
+    } else {
+        stripped.to_string()
+    };
+    let path_and_query = match req.uri().query() {
+        Some(q) => format!("{subpath}?{q}"),
+        None => subpath,
+    };
+
+    let mut stream = req.into_body().into_data_stream();
     let mut buffered = Vec::new();
     let mut decoder = EnvelopeDecoder::default();
     let mut run_request = None;
@@ -428,11 +619,14 @@ async fn handle_agent_service_run_stream(
         }
     }
 
-    if let Some(run_req) = run_request {
-        let is_custom = is_custom_agent_run_request(&gw, &run_req);
+    if let Some(mut run_req) = run_request {
+        let is_custom =
+            force_mock || resolve_custom_agent_run_routing(&gw, &mut run_req, &headers, None);
         info!(
             requested_model = ?run_req.requested_model.as_ref().map(|m| &m.model_id),
             dev_slug = ?run_req.dev_raw_model_slug,
+            conversation_id = ?run_req.conversation_id,
+            force_mock = force_mock,
             is_custom = is_custom,
             "AgentRunRequest 模型路由判定"
         );
@@ -456,7 +650,7 @@ async fn handle_agent_service_run_stream(
     let rest = stream.map_err(std::io::Error::other);
     let full_stream = initial.chain(rest);
 
-    native_relay::handle_native_relay_stream(State(gw), headers, full_stream, path_and_query).await
+    native_relay::handle_native_relay_stream(State(gw), headers, full_stream, &path_and_query).await
 }
 
 #[cfg(test)]
@@ -555,18 +749,99 @@ mod tests {
         };
         assert!(is_custom_model_request(&gw, &custom_req_with_builtin_flag));
 
-        // Explicit (Nexus) suffix always routes to custom
-        let nexus_tagged_req = InferenceStreamRequest {
-            requested_model: Some(InferenceRequestedModel {
-                model_id: "gpt-5.6-luna (Nexus)".to_string(),
-                built_in_model: true,
-                max_mode: false,
-                parameters: vec![],
-                is_variant_string_representation: false,
+        // Explicit (Nexus) suffix — including with trailing variant `[context=...,effort=...,fast=...]` — always routes to custom
+        for variant_id in [
+            "gpt-5.6-luna (Nexus)",
+            "gpt-5.6-luna (Nexus)[context=200k,effort=high,fast=false]",
+            "claude-sonnet-4-6[context=1m,effort=max,fast=true] (Nexus)",
+        ] {
+            let nexus_tagged_req = InferenceStreamRequest {
+                requested_model: Some(InferenceRequestedModel {
+                    model_id: variant_id.to_string(),
+                    built_in_model: true,
+                    max_mode: false,
+                    parameters: vec![],
+                    is_variant_string_representation: true,
+                }),
+                ..Default::default()
+            };
+            assert!(
+                is_custom_model_request(&gw, &nexus_tagged_req),
+                "expected {variant_id} to be recognized as custom Nexus model"
+            );
+        }
+
+        // Official collision regression: when routes["cursor"] = "antigravity/gemini-2.5-pro",
+        // bare "gemini-2.5-pro" and variant "gemini-2.5-pro[context=200k,effort=high,fast=false]" stay custom!
+        gw.routes.write().unwrap().insert(
+            "cursor".to_string(),
+            crate::routes::ClientRoute {
+                model: "antigravity/gemini-2.5-pro".to_string(),
+                opus: None,
+                haiku: None,
+                fable: None,
+                context1m: false,
+                aliases: vec![],
+            },
+        );
+        assert!(is_custom_model_id(&gw, "gemini-2.5-pro"));
+        assert!(is_custom_model_id(
+            &gw,
+            "gemini-2.5-pro[context=200k,effort=high,fast=false]"
+        ));
+        assert_eq!(
+            crate::cursor::resolve_cursor_custom_model(&gw, "gemini-2.5-pro"),
+            "antigravity/gemini-2.5-pro"
+        );
+
+        // ConversationAction follow-up (no requested_model) stays sticky to custom conversation in GLOBAL_SESSIONS
+        let mut init_run = agent::AgentRunRequest {
+            conversation_id: Some("conv-sticky-router-test".into()),
+            requested_model: Some(agent::RequestedModel {
+                model_id: "chatgpt/gpt-5.6-luna (Nexus)[context=200k,effort=max,fast=false]".into(),
+                ..Default::default()
             }),
             ..Default::default()
         };
-        assert!(is_custom_model_request(&gw, &nexus_tagged_req));
+        let empty_headers = HeaderMap::new();
+        assert!(resolve_custom_agent_run_routing(
+            &gw,
+            &mut init_run,
+            &empty_headers,
+            Some("req-router-1")
+        ));
+
+        // Even if routes["cursor"] is cleared back to direct mode, an active custom conversation stays in agent_server
+        gw.routes.write().unwrap().clear();
+        let mut followup_action = agent::AgentRunRequest {
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::SummarizeAction(
+                    agent::SummarizeAction::default(),
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut h = HeaderMap::new();
+        h.insert(
+            "x-cursor-conversation-id",
+            axum::http::HeaderValue::from_static("conv-sticky-router-test"),
+        );
+        assert!(resolve_custom_agent_run_routing(
+            &gw,
+            &mut followup_action,
+            &h,
+            None
+        ));
+        assert_eq!(
+            followup_action.conversation_id.as_deref(),
+            Some("conv-sticky-router-test")
+        );
+        assert!(followup_action
+            .dev_raw_model_slug
+            .as_deref()
+            .unwrap_or("")
+            .contains("gpt-5.6-luna"));
     }
 
     #[test]

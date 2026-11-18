@@ -8,7 +8,7 @@
 //! 进 `SecretStore`，界面上显式点「显示」才给看——它不算上游凭证，但也没必要常驻在界面上。
 
 use crate::channel::{self, Capability, Channel, ChannelId, ChannelRegistry, Channels};
-use crate::channel_store::{ChannelStore, StoredChannel};
+use crate::channel_store::{default_multiplier_bps, ChannelStore, StoredChannel};
 use crate::inference::StreamConfig;
 use crate::lane::{
     ChannelMembers, CursorLoginSource, Lane, LaneSnapshot, LoginReader, Member, PlatformAccount,
@@ -21,6 +21,9 @@ use crate::provider::{self, ProviderLane};
 use crate::reqlog::{LogEntry, RequestLog};
 use crate::routes::{self, ClientRoute, ClientRoutes};
 use crate::server::{self, Gateway};
+use crate::sub_keys::{
+    KeyRing, SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyStore, SubKeyView,
+};
 use crate::subscriptions::{self, MemberGate};
 use crate::upstream::CursorUpstream;
 use nexus_accounts::AccountsService;
@@ -48,6 +51,7 @@ pub const SETTING_AUTOSTART: &str = "gateway.autostart";
 pub const SETTING_FORCE_MODEL: &str = "gateway.force_model";
 pub const SETTING_DEFAULT_CHANNEL: &str = "gateway.default_channel";
 pub const SETTING_PROXY_URL: &str = "gateway.proxy_url";
+pub const SETTING_PUBLIC_URL: &str = "gateway.public_url";
 /// 按客户端的路由（`routes::ClientRoutes` 的 JSON）。
 pub const SETTING_CLIENT_ROUTES: &str = "gateway.client_routes";
 const SECRET_API_KEY: &str = "gateway/api_key";
@@ -122,6 +126,9 @@ pub struct GatewaySettings {
     /// 改了立刻对所有通道生效，不用重启网关。
     #[serde(default)]
     pub proxy_url: Option<String>,
+    /// 可选的对外公网 / 反向代理基地址（如 `https://gw.example.com`）。留空则只用本机监听地址。
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
 
 impl Default for GatewaySettings {
@@ -133,6 +140,7 @@ impl Default for GatewaySettings {
             force_model: None,
             default_channel: channel::CURSOR.to_string(),
             proxy_url: None,
+            public_url: None,
         }
     }
 }
@@ -149,7 +157,12 @@ pub struct SettingsPatch {
     pub default_channel: Option<String>,
     /// `Some("")` / `Some("  ")` = 清空回直连；`None` = 不动。
     pub proxy_url: Option<String>,
+    /// `Some("")` / `Some("  ")` = 清空公网地址；`None` = 不动。
+    #[serde(default)]
+    pub public_url: Option<String>,
 }
+
+pub type GatewaySettingsPatch = SettingsPatch;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,6 +181,9 @@ pub struct ChannelSnapshot {
     pub platform: &'static str,
     pub label: &'static str,
     pub vendor: &'static str,
+    /// 通道计费倍率基点（`10_000 = 1.0x`）。
+    #[serde(default = "default_multiplier_bps")]
+    pub multiplier_bps: u32,
     /// 用户挑进这条通道的号（按加进来的顺序）。`lane` 说的是它们此刻的状态。
     pub members: Vec<Member>,
     /// 有没有号能接聊天。
@@ -180,6 +196,8 @@ pub struct ChannelSnapshot {
     pub video_models: Vec<String>,
     pub prefixes: Vec<&'static str>,
 }
+
+pub type ChannelView = ChannelSnapshot;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -211,7 +229,7 @@ struct Running {
 }
 
 /// 新建一条通道。
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChannelInput {
     pub platform: String,
@@ -224,6 +242,21 @@ pub struct ChannelInput {
     /// 挑进来的号（平台账号表里的主键；供应商是供应商 id）。可以一个都不挑，之后再加。
     #[serde(default)]
     pub members: Vec<String>,
+    /// 通道计费倍率基点（`10_000 = 1.0x`）。
+    #[serde(default = "default_multiplier_bps")]
+    pub multiplier_bps: u32,
+}
+
+impl Default for ChannelInput {
+    fn default() -> Self {
+        Self {
+            platform: String::new(),
+            id: None,
+            label: None,
+            members: Vec::new(),
+            multiplier_bps: default_multiplier_bps(),
+        }
+    }
 }
 
 /// 改一条通道。前缀建好之后不能改：客户端配置里写的就是它。
@@ -235,6 +268,9 @@ pub struct ChannelPatch {
     /// 整份换掉成员。`None` = 不动。
     #[serde(default)]
     pub members: Option<Vec<String>>,
+    /// 改通道计费倍率基点。`None` = 不动。
+    #[serde(default)]
+    pub multiplier_bps: Option<u32>,
 }
 
 /// 建通道、往通道里挑号时列的一个号。
@@ -343,9 +379,10 @@ pub struct GatewayService {
     lane: Arc<RelayLane>,
     /// 用户建的通道（平台 + 前缀 + 挑进来的号）。
     store: Arc<ChannelStore>,
-    /// 每条用户建的通道自己的号队，按通道 id 记，和 Cursor 的互不混。跨启停、跨换表保留：
-    /// 「当前号 / 冷却」不因为用户又建了一条通道就丢掉。值里带着平台和成员表，同名通道删了
-    /// 重建（可能换了平台）时据此认出是另一条、换一个新号队。
+    /// 分发子密钥存储与 `KeyRing` 内存鉴权环（与在途 `Gateway` 共用同一把锁）。
+    sub_keys: Arc<SubKeyStore>,
+    keyring: Arc<RwLock<KeyRing>>,
+    /// 每条用户建的通道自己的号队，按通道 id 记，和 Cursor 的互不混。
     lanes: Mutex<HashMap<String, LaneSlot>>,
     running: Mutex<Option<Running>>,
     /// 请求账本。跨启停同一份——它记的是历史，不是运行态。
@@ -354,22 +391,32 @@ pub struct GatewayService {
     media_jobs: Arc<MediaJobs>,
     /// 用户指定的默认通道。跟正在听的 `ChannelRegistry` 共用这一把锁。
     default_channel: Arc<RwLock<String>>,
+    /// 可选的对外公网地址。跟正在听的 `Gateway` 共用这一把锁。
+    public_url: Arc<RwLock<Option<String>>>,
     /// 按客户端的路由。跟正在听的网关共用这一把锁，改了不用重启。
     routes: Arc<RwLock<ClientRoutes>>,
     /// 最近请求的明细（只在内存里）。跨启停同一份。
     log: Arc<RequestLog>,
     /// 通道表：状态快照、模型目录、正在听的网关、Mesh 出借共用这一张，第一次要时才装。
-    ///
-    /// 界面每隔几秒就要一次状态，而装一遍通道会给每条通道的上游各建一个 HTTP 客户端，
-    /// 建客户端要把系统根证书库读一遍。通道里装的全是共享的 `Arc`（号队、门禁、账号服务），
-    /// 状态都是现查的，所以缓存这张表不会让读到的东西变旧；只有建 / 改 / 删通道和起网关
-    /// 才整张重装一次（见 [`GatewayService::rebuild`]）。
     channels: Arc<OnceLock<Channels>>,
     /// 装 Cursor 通道用的配置：起网关时按当前设置更新。
     cursor_cfg: RwLock<StreamConfig>,
 }
 
 impl GatewayService {
+    /// 把出站代理同步给网关自己与全部 8 个上游账号/平台服务。
+    fn propagate_proxy(&self, proxy: Option<String>) {
+        let _ = crate::outbound::set_outbound_proxy(proxy.clone());
+        let _ = self.chatgpt.set_proxy(proxy.clone());
+        let _ = self.grok.set_proxy(proxy.clone());
+        let _ = self.kiro.set_proxy(proxy.clone());
+        let _ = self.antigravity.set_proxy(proxy.clone());
+        let _ = self.qoder.set_proxy(proxy.clone());
+        let _ = self.accounts.set_proxy(proxy.clone());
+        let _ = self.claude.set_proxy(proxy.clone());
+        let _ = nexus_gemini_web::set_outbound_proxy(proxy);
+    }
+
     /// 当前的通道表。见 `channels` 字段。
     fn view(&self) -> Arc<ChannelRegistry> {
         self.slot().load()
@@ -380,8 +427,9 @@ impl GatewayService {
             .get_or_init(|| Channels::new(self.build_registry()))
     }
 
-    /// 通道变了（建 / 改名 / 删 / 起网关换了配置）：整张重装。还没装过就等第一次要时再装。
+    /// 通道变了（建 / 改名 / 删 / 起网关换了配置）：整张重装，并同步当前代理设置。
     fn rebuild(&self) {
+        self.propagate_proxy(self.settings().proxy_url);
         if let Some(slot) = self.channels.get() {
             slot.store(self.build_registry());
         }
@@ -598,11 +646,21 @@ impl GatewayService {
                 identity: crate::identity::DeviceIdentity::derived("mesh-peer"),
             }));
         let settings = read_settings(&db);
-        let _ = crate::outbound::set_outbound_proxy(settings.proxy_url.clone());
         let roster = Arc::new(Roster::load(db.clone()));
         let (cursor_login, lane) = build_lane(cursor, accounts.clone(), roster.clone());
         let cursor_accounts = accounts;
         let store = Arc::new(ChannelStore::load(db.clone()));
+        let initial_master = secrets
+            .get(&SecretRef::from_raw(SECRET_API_KEY))
+            .ok()
+            .flatten()
+            .map(|s| s.expose().to_string());
+        let sub_keys = Arc::new(SubKeyStore::load(
+            db.clone(),
+            secrets.clone(),
+            initial_master,
+        ));
+        let keyring = sub_keys.keyring();
         let ledger = Arc::new(Ledger::new(db.clone()));
         if let Err(err) = ledger.prune() {
             tracing::warn!(%err, "裁剪网关请求账本失败");
@@ -610,6 +668,7 @@ impl GatewayService {
         let media_jobs = Arc::new(MediaJobs::new(db.clone()));
         media_jobs.prune();
         let default_channel = Arc::new(RwLock::new(settings.default_channel.clone()));
+        let public_url = Arc::new(RwLock::new(settings.public_url.clone()));
         let routes = Arc::new(RwLock::new(read_routes(&db)));
         // 通道表在第一次要时才装（见 `channels` 字段）；Mesh 钩子和服务层拿的是同一个槽。
         let channels: Arc<OnceLock<Channels>> = Arc::new(OnceLock::new());
@@ -874,7 +933,7 @@ impl GatewayService {
         mesh.set_invoke_hook(Some(mesh_invoke_hook));
         mesh.set_bidi_hook(Some(mesh_bidi_hook));
 
-        Self {
+        let svc = Self {
             db,
             secrets,
             chatgpt,
@@ -892,16 +951,21 @@ impl GatewayService {
             accounts: cursor_accounts,
             lane,
             store,
+            sub_keys,
+            keyring,
             lanes: Mutex::new(HashMap::new()),
             running: Mutex::new(None),
             ledger,
             media_jobs,
             default_channel,
+            public_url,
             routes,
             log: Arc::new(RequestLog::new()),
             channels,
             cursor_cfg: RwLock::new(StreamConfig::default()),
-        }
+        };
+        svc.propagate_proxy(settings.proxy_url);
+        svc
     }
 
     // ---------- 通道表 ----------
@@ -1097,6 +1161,7 @@ impl GatewayService {
                     platform: ch.platform,
                     label: ch.label,
                     vendor: ch.vendor,
+                    multiplier_bps: stored.multiplier_bps,
                     members: stored.members.list(),
                     ready: ch.gate.ready(),
                     media_ready: ch.gate.media_ready()
@@ -1261,7 +1326,8 @@ impl GatewayService {
         let adopt_default = taken.is_empty()
             && current != channel::MESH
             && (current == channel::CURSOR || self.store.get(&current).is_none());
-        self.store.create(&id, info.id, &label, members)?;
+        self.store
+            .create_with_multiplier(&id, info.id, &label, members, input.multiplier_bps)?;
         if adopt_default {
             self.write_default_channel(&id)?;
         }
@@ -1269,7 +1335,7 @@ impl GatewayService {
         self.status()
     }
 
-    /// 改名、换成员。前缀不能改：客户端配置里写的就是它。
+    /// 改名、换成员、改计费倍率。前缀不能改：客户端配置里写的就是它。
     pub fn update_channel(&self, id: &str, patch: ChannelPatch) -> Result<GatewayStatus> {
         let id = id.trim().to_ascii_lowercase();
         let ch = self
@@ -1282,6 +1348,9 @@ impl GatewayService {
                 self.store.rename(&id, label)?;
                 relabel = true;
             }
+        }
+        if let Some(bps) = patch.multiplier_bps {
+            self.store.set_multiplier(&id, bps)?;
         }
         if let Some(ids) = patch.members.as_deref() {
             let before: Vec<Member> = ch.members.list();
@@ -1640,6 +1709,9 @@ impl GatewayService {
                         m.calls += row.calls;
                         m.errors += row.errors;
                         m.tokens += row.tokens;
+                        m.cache_write_tokens += row.cache_write_tokens;
+                        m.base_cost_micros += row.base_cost_micros;
+                        m.billed_micros += row.billed_micros;
                     }
                     None => merged.push(row),
                 }
@@ -1713,6 +1785,12 @@ impl GatewayService {
             proxy_changed = s.proxy_url != next_proxy;
             s.proxy_url = next_proxy;
         }
+        let mut public_url_changed = false;
+        if let Some(raw_pub) = patch.public_url {
+            let next_pub = normalize_public_url(Some(&raw_pub)).map_err(AppError::invalid)?;
+            public_url_changed = s.public_url != next_pub;
+            s.public_url = next_pub;
+        }
         settings::set(&self.db, SETTING_PORT, &s.port)?;
         settings::set(&self.db, SETTING_BIND_HOST, &s.bind_host)?;
         settings::set(&self.db, SETTING_AUTOSTART, &s.autostart)?;
@@ -1726,10 +1804,23 @@ impl GatewayService {
             SETTING_PROXY_URL,
             &s.proxy_url.clone().unwrap_or_default(),
         )?;
+        settings::set(
+            &self.db,
+            SETTING_PUBLIC_URL,
+            &s.public_url.clone().unwrap_or_default(),
+        )?;
         self.write_default_channel(&s.default_channel)?;
+        if public_url_changed {
+            *self.public_url.write().expect("public url") = s.public_url.clone();
+            if let Ok(mut running) = self.running.lock() {
+                if let Some(r) = running.as_mut() {
+                    r.settings.public_url = s.public_url.clone();
+                }
+            }
+        }
         if proxy_changed {
-            crate::outbound::set_outbound_proxy(s.proxy_url.clone());
-            // 重装通道表以让各通道上游持有绑定了新代理的客户端，且同步给 running.settings 免得界面误报「需重启」。
+            // 同步给全部 8 个上游服务与通道表，且同步给 running.settings 免得界面误报「需重启」。
+            self.propagate_proxy(s.proxy_url.clone());
             self.rebuild();
             if let Ok(mut running) = self.running.lock() {
                 if let Some(r) = running.as_mut() {
@@ -1756,14 +1847,17 @@ impl GatewayService {
         self.lane.clone()
     }
 
-    /// 取本地口令；没有就生成一把存起来。
+    /// 取本地口令；没有就生成一把存起来，并同步进 `KeyRing`。
     pub fn api_key(&self) -> Result<String> {
         let key = SecretRef::from_raw(SECRET_API_KEY);
         if let Some(existing) = self.secrets.get(&key)? {
-            return Ok(existing.expose().to_string());
+            let val = existing.expose().to_string();
+            self.sub_keys.set_master_key(Some(val.clone()));
+            return Ok(val);
         }
         let fresh = format!("nx-{}", uuid::Uuid::new_v4().simple());
         self.secrets.set(&key, &Secret::new(fresh.clone()))?;
+        self.sub_keys.set_master_key(Some(fresh.clone()));
         Ok(fresh)
     }
 
@@ -1781,12 +1875,48 @@ impl GatewayService {
         }
     }
 
-    /// 换一把新口令。已配置旧口令的客户端会立刻 401，界面要提醒。
+    /// 换一把新口令，并**立即刷新内存 `KeyRing`**：正在监听的网关无需重启，旧主口令与旧 `nx_master` JWT 当场失效，新口令立刻生效。
     pub fn rotate_api_key(&self) -> Result<String> {
         let key = SecretRef::from_raw(SECRET_API_KEY);
         let fresh = format!("nx-{}", uuid::Uuid::new_v4().simple());
         self.secrets.set(&key, &Secret::new(fresh.clone()))?;
+        self.sub_keys.set_master_key(Some(fresh.clone()));
         Ok(fresh)
+    }
+
+    // ---------- 分发子密钥（Sub-Keys）与三段式 Nexus Cursor JWT ----------
+
+    pub fn sub_keys_list(&self) -> Result<Vec<SubKeyView>> {
+        self.sub_keys.list()
+    }
+
+    pub fn sub_key_create(&self, input: SubKeyInput) -> Result<SubKeyCreated> {
+        self.sub_keys.create(input)
+    }
+
+    pub fn sub_key_update(&self, id: &str, patch: SubKeyPatch) -> Result<SubKeyView> {
+        self.sub_keys.update(id, patch)
+    }
+
+    pub fn sub_key_delete(&self, id: &str) -> Result<()> {
+        self.sub_keys.delete(id)
+    }
+
+    pub fn sub_key_reveal(&self, id: &str) -> Result<String> {
+        self.sub_keys.reveal(id)
+    }
+
+    pub fn sub_key_settle_reset(&self, id: &str) -> Result<SubKeyView> {
+        self.sub_keys.settle_reset(id, Some(&self.ledger))
+    }
+
+    pub fn sub_key_statement(&self, id: &str, cny_rate: Option<f64>) -> Result<SubKeyStatement> {
+        self.sub_keys.statement(id, cny_rate, Some(&self.ledger))
+    }
+
+    pub fn mint_cursor_jwt(&self, sub_key_id: Option<&str>) -> Result<String> {
+        let master = self.api_key()?;
+        self.sub_keys.mint_cursor_jwt(sub_key_id, &master)
     }
 
     pub fn is_running(&self) -> bool {
@@ -1798,8 +1928,9 @@ impl GatewayService {
             return self.status();
         }
         let mut settings = self.settings();
-        crate::outbound::set_outbound_proxy(settings.proxy_url.clone());
-        let api_key = self.api_key()?;
+        self.propagate_proxy(settings.proxy_url.clone());
+        *self.public_url.write().expect("public url") = settings.public_url.clone();
+        let _api_key = self.api_key()?;
         let cfg = StreamConfig {
             client_type: CLIENT_TYPE.into(),
             force_model: settings.force_model.clone(),
@@ -1812,8 +1943,6 @@ impl GatewayService {
             .map_err(AppError::invalid)?
             .parse()
             .map_err(|e| AppError::invalid(format!("监听地址解析失败：{e}")))?;
-        // 端口被占就往后找一个空的。找到的那个写回设置：下次开还是它，客户端里抄过的地址
-        // 才不会失效。
         let (listener, bound) = bind_near(bind_ip, settings.port).await?;
         if bound.port() != settings.port && settings.port != 0 {
             tracing::warn!(
@@ -1827,17 +1956,20 @@ impl GatewayService {
 
         let gw = Arc::new(Gateway {
             channels: self.slot().clone(),
-            api_key: Some(api_key),
+            api_key: None,
+            keyring: self.keyring.clone(),
+            sub_keys: Some(self.sub_keys.clone()),
+            channel_store: Some(self.store.clone()),
             ledger: Some(self.ledger.clone()),
             media_jobs: Some(self.media_jobs.clone()),
             routes: self.routes.clone(),
             log: Some(self.log.clone()),
             mesh: Some(self.mesh.clone()),
             bound_port: Some(bound.port()),
+            public_url: self.public_url.clone(),
+            response_cache: Arc::default(),
         });
 
-        // 绑 `127.0.0.1` 时同时尝试绑定 IPv6 回环 `[::1]:port`（`--test-backend-url=http://localhost:<port>`
-        // 在部分系统的 Node / Electron 里会优先解析到 `::1`，占住则跳过不报错）。
         let v6_listener = if bound.port() > 0
             && bound.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
         {
@@ -1851,7 +1983,22 @@ impl GatewayService {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let app_router = server::router_for_bind(gw, loopback_only);
         let v6_router = app_router.clone();
+        let maint_ledger = self.ledger.clone();
+        let maint_jobs = self.media_jobs.clone();
         let task = tokio::spawn(async move {
+            let maint = tokio::spawn(async move {
+                let mut ticker =
+                    tokio::time::interval(std::time::Duration::from_secs(12 * 3_600));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticker.tick().await;
+                loop {
+                    ticker.tick().await;
+                    if let Err(err) = maint_ledger.prune() {
+                        tracing::warn!(%err, "后台定时裁剪网关账本失败");
+                    }
+                    maint_jobs.prune();
+                }
+            });
             if let Some(v6) = v6_listener {
                 let (v6_stop_tx, v6_stop_rx) = oneshot::channel::<()>();
                 let v6_task = tokio::spawn(async move {
@@ -1876,6 +2023,7 @@ impl GatewayService {
             {
                 tracing::error!(%err, "网关服务异常退出");
             }
+            maint.abort();
         });
 
         tracing::info!(%bound, "网关已开");
@@ -2019,11 +2167,40 @@ async fn bind_near(
     .with_hint("关掉占着这些端口的程序，确认监听 IP 属于本机网卡，或在网关设置里换一个端口。"))
 }
 
+pub fn normalize_public_url(raw: Option<&str>) -> std::result::Result<Option<String>, String> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let s = s.trim_end_matches('/');
+    if s.chars().count() > 500 || s.contains(char::is_whitespace) || s.contains('?') || s.contains('#') {
+        return Err("公网地址不要带空格、查询参数或片段。".to_string());
+    }
+    let Some((scheme, rest)) = s.split_once("://") else {
+        return Err("公网地址要以 http:// 或 https:// 开头。".to_string());
+    };
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return Err("公网地址只支持 http:// 或 https://。".to_string());
+    }
+    let (hostport, path) = match rest.split_once('/') {
+        Some((h, p)) => (h, format!("/{p}")),
+        None => (rest, String::new()),
+    };
+    if hostport.is_empty() || hostport.contains('@') {
+        return Err("公网地址主机名不合法。".to_string());
+    }
+    Ok(Some(format!(
+        "{scheme}://{}{path}",
+        hostport.to_ascii_lowercase()
+    )))
+}
+
 fn read_settings(db: &Db) -> GatewaySettings {
     let d = GatewaySettings::default();
     let host_raw: String = settings::get_or(db, SETTING_BIND_HOST, d.bind_host.clone());
     let force_raw: String = settings::get_or(db, SETTING_FORCE_MODEL, String::new());
     let proxy_raw: String = settings::get_or(db, SETTING_PROXY_URL, String::new());
+    let pub_raw: String = settings::get_or(db, SETTING_PUBLIC_URL, String::new());
     GatewaySettings {
         port: settings::get_or(db, SETTING_PORT, d.port),
         bind_host: normalize_bind_host(&host_raw).unwrap_or(d.bind_host),
@@ -2036,8 +2213,6 @@ fn read_settings(db: &Db) -> GatewaySettings {
                 Some(t)
             }
         },
-        // 原样读：用户建的通道 id 不在任何固定的表里。指着一条不存在的通道也照读，选路时会落到
-        // 「默认通道已经不在了」的墓碑上，而不是悄悄换成别的通道。
         default_channel: {
             let raw: String = settings::get_or(db, SETTING_DEFAULT_CHANNEL, d.default_channel);
             let id = raw.trim().to_ascii_lowercase();
@@ -2050,6 +2225,7 @@ fn read_settings(db: &Db) -> GatewaySettings {
         proxy_url: crate::outbound::normalize_proxy_url(Some(&proxy_raw))
             .ok()
             .flatten(),
+        public_url: normalize_public_url(Some(&pub_raw)).ok().flatten(),
     }
 }
 
@@ -2188,6 +2364,7 @@ mod tests {
             id: id.map(str::to_string),
             label: None,
             members: members.iter().map(|m| m.to_string()).collect(),
+            ..Default::default()
         })
         .unwrap();
     }
@@ -2333,6 +2510,7 @@ mod tests {
             ChannelPatch {
                 label: Some("A 组".into()),
                 members: Some(vec![b.clone()]),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -2787,6 +2965,111 @@ mod tests {
             401,
             "非回环监听时根路径 Connect 回退未带网关口令必须 401"
         );
+
+        svc.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rotate_api_key_immediately_invalidates_old_key_on_running_gateway_and_sub_keys_work() {
+        let p = parts();
+        let svc = build(&p);
+        settings::set(&svc.db, SETTING_PORT, &0u16).unwrap();
+
+        let st = svc.start().await.unwrap();
+        let base = st.running.unwrap().base_url;
+        let old_key = svc.api_key().unwrap();
+        let old_master_jwt = svc.mint_cursor_jwt(None).unwrap();
+
+        let created = svc
+            .sub_key_create(SubKeyInput {
+                label: "Live User".into(),
+                multiplier_bps: Some(12_000),
+                ..Default::default()
+            })
+            .unwrap();
+        let sub_jwt = svc.mint_cursor_jwt(Some(&created.sub_key.id)).unwrap();
+        assert_eq!(svc.sub_key_reveal(&created.sub_key.id).unwrap(), created.key);
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&old_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&old_master_jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // 在线轮换主口令（不重启网关）：旧主口令与旧 master JWT 立即 401，新主口令与子密钥 JWT 均 200！
+        let new_key = svc.rotate_api_key().unwrap();
+        assert_ne!(old_key, new_key);
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&old_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "旧主口令必须立即作废，无需重启网关"
+        );
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&old_master_jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401,
+            "旧 master Cursor JWT 随主口令轮换一并作废"
+        );
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&new_key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&created.key)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            http.get(format!("{base}/v1/models"))
+                .bearer_auth(&sub_jwt)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+
+        // public_url 在线修改不需要重启。
+        let updated = svc
+            .update_settings(SettingsPatch {
+                public_url: Some(" https://GW.Example.com/ ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.public_url.as_deref(), Some("https://gw.example.com"));
+        assert!(!svc.status().unwrap().restart_needed);
 
         svc.stop().await.unwrap();
     }

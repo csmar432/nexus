@@ -187,7 +187,7 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
 }
 
 pub fn list(db: &Db) -> Result<Vec<KeyProvider>> {
-    db.with(|c| {
+    db.read(|c| {
         let mut stmt = c.prepare(
             "SELECT id, name, website, base_url, api_format, auth_field, models_json, key_tail, created_at, updated_at
              FROM key_providers ORDER BY created_at, name COLLATE NOCASE",
@@ -202,7 +202,7 @@ pub fn list(db: &Db) -> Result<Vec<KeyProvider>> {
 
 pub fn get(db: &Db, id: &str) -> Result<KeyProvider> {
     let id = id.trim();
-    let raw = db.with(|c| {
+    let raw = db.read(|c| {
         c.query_row(
             "SELECT id, name, website, base_url, api_format, auth_field, models_json, key_tail, created_at, updated_at
              FROM key_providers WHERE id = ?1",

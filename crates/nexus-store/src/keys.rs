@@ -313,6 +313,11 @@ pub fn key_provider_secret(id: &str) -> SecretRef {
     SecretRef(format!("keyprov/{id}/api_key"))
 }
 
+/// 一把网关分发子密钥（`nxk-…` 明文）。
+pub fn sub_key_secret(id: &str) -> SecretRef {
+    SecretRef(format!("subkey/{id}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

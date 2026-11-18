@@ -39,6 +39,8 @@ pub struct TryUsage {
 
 /// 首字前最多等这么久：网关自己对上游有心跳与超时，这里只兜「网关本身没响应」。
 const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(60);
+/// 距离上一次收到非注释 `data:` 事件最多允许的静默时长：防止无限 `: keepalive` 把游乐场永久挂死。
+const STREAM_DATA_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// OpenAI Chat 形状的一条消息。游乐场把整段历史按这个形状发上去。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -160,24 +162,48 @@ pub async fn run_messages(
         )));
     }
 
-    let mut res = res;
+    consume_sse_response(res, STREAM_DATA_IDLE_TIMEOUT, &mut on_event).await
+}
+
+async fn consume_sse_response(
+    mut res: reqwest::Response,
+    idle_timeout: Duration,
+    on_event: &mut impl FnMut(TryEvent),
+) -> Result<(), AppError> {
     let mut buf: Vec<u8> = Vec::new();
     let mut routed: Option<String> = None;
+    let mut last_data_at = tokio::time::Instant::now();
+
     // `chunk()` 不需要 reqwest 的 stream 特性；inference 那边读上游也是这么读的。
-    while let Some(chunk) = res
-        .chunk()
-        .await
-        .map_err(|e| AppError::network(format!("读网关响应中断：{e}")))?
-    {
+    loop {
+        let Some(remaining) = idle_timeout.checked_sub(last_data_at.elapsed()) else {
+            return Err(AppError::network(format!(
+                "网关流式响应超过 {} 秒没有新数据。",
+                idle_timeout.as_secs().max(1)
+            )));
+        };
+        let next_chunk = tokio::time::timeout(remaining, res.chunk())
+            .await
+            .map_err(|_| {
+                AppError::network(format!(
+                    "网关流式响应超过 {} 秒没有新数据。",
+                    idle_timeout.as_secs().max(1)
+                ))
+            })?
+            .map_err(|e| AppError::network(format!("读网关响应中断：{e}")))?;
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         buf.extend_from_slice(&chunk);
-        // SSE 帧以空行分隔；一帧里可能有多行 data:。
-        while let Some(pos) = find_frame_end(&buf) {
-            let frame: Vec<u8> = buf.drain(..pos + 2).collect();
+        // SSE 帧以空行（`\n\n` 或 `\r\n\r\n`）分隔；一帧里可能有多行 `data:`。
+        while let Some((pos, delim_len)) = find_frame_boundary(&buf) {
+            let frame: Vec<u8> = buf.drain(..pos + delim_len).collect();
             let frame = String::from_utf8_lossy(&frame);
             for line in frame.lines() {
-                let Some(data) = line.strip_prefix("data:") else {
+                let Some(data) = line.trim_start().strip_prefix("data:") else {
                     continue;
                 };
+                last_data_at = tokio::time::Instant::now();
                 let data = data.trim();
                 if data == "[DONE]" {
                     return Ok(());
@@ -201,8 +227,23 @@ pub async fn run_messages(
     Ok(())
 }
 
+fn find_frame_boundary(buf: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i + 1 < buf.len() {
+        if buf[i] == b'\n' && buf[i + 1] == b'\n' {
+            return Some((i, 2));
+        }
+        if i + 3 < buf.len() && &buf[i..i + 4] == b"\r\n\r\n" {
+            return Some((i, 4));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(test)]
 fn find_frame_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(2).position(|w| w == b"\n\n")
+    find_frame_boundary(buf).map(|(pos, _)| pos)
 }
 
 #[cfg(test)]
@@ -459,6 +500,72 @@ mod tests {
     #[test]
     fn frame_boundary_is_the_blank_line() {
         assert_eq!(find_frame_end(b"data: a\n\ndata: b"), Some(7));
+        assert_eq!(find_frame_boundary(b"data: a\r\n\r\ndata: b"), Some((7, 4)));
         assert_eq!(find_frame_end(b"data: a\n"), None);
+        assert_eq!(find_frame_end(b"data: a\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn crlf_frames_work_and_infinite_keepalive_comments_trigger_idle_timeout() {
+        use axum::body::{Body, Bytes};
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/crlf",
+                get(|| async {
+                    let payload = concat!(
+                        ": keepalive\r\n\r\n",
+                        "data: {\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\r\n\r\n",
+                        "data: [DONE]\r\n\r\n",
+                    );
+                    ([("content-type", "text/event-stream")], payload)
+                }),
+            )
+            .route(
+                "/infinite-keepalive",
+                get(|| async {
+                    let stream = futures_util::stream::unfold((), |()| async {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        Some((Ok::<_, std::convert::Infallible>(Bytes::from_static(b": keepalive\n")), ()))
+                    });
+                    axum::response::Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from_stream(stream))
+                        .unwrap()
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = http_client(&format!("http://{addr}")).unwrap();
+        let res = client
+            .get(format!("http://{addr}/crlf"))
+            .send()
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        consume_sse_response(res, Duration::from_secs(2), &mut |ev| events.push(ev))
+            .await
+            .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                TryEvent::Routed { model: "m".into() },
+                TryEvent::Delta { text: "OK".into() },
+            ]
+        );
+
+        let hang_res = client
+            .get(format!("http://{addr}/infinite-keepalive"))
+            .send()
+            .await
+            .unwrap();
+        let err = consume_sse_response(hang_res, Duration::from_millis(70), &mut |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("没有新数据"), "{}", err.message);
     }
 }
