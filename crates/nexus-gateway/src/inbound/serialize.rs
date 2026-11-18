@@ -159,7 +159,12 @@ fn openai_error_body(status: u16, message: &str) -> Value {
 
 /// 透传的 Responses 流半路出错时补的终结事件。Codex 只认 `response.failed`：裸 `error` 事件它直接
 /// 跳过，接着报「流在 response.completed 之前断了」并盲目重试，真正的原因一个字都显示不出来。
+/// 上游的 401 / 403 统一折成 502，避免客户端误判成本机网关鉴权失效。
 pub fn responses_failed_event(status: u16, message: &str) -> Value {
+    let status = match status {
+        401 | 403 => 502,
+        s => s,
+    };
     json!({
         "type": "response.failed",
         "response": {
@@ -949,27 +954,18 @@ impl Serializer {
     /// 我们写的原因一个字都到不了用户眼前。所以把原因当正文吐一遍（每个客户端都会渲染的
     /// 地方），再补齐终结事件。
     pub fn error(&mut self, message: &str, status: u16) -> Vec<SseFrame> {
+        // 走到流式 error 时客户端对网关自身的鉴权早已通过；401 / 403 一定是上游凭据失效，
+        // 与 server::told_to_client 对齐折成 502，防止 Claude Code 被 authentication_error 骗去 /login。
+        let status = match status {
+            401 | 403 => 502,
+            s => s,
+        };
         let mut out = self.open();
-        let note = format!("\n\n[网关错误] {message}");
         match self.dialect {
             Dialect::AnthropicMessages => {
                 self.close_thinking(&mut out);
-                if !self.text_block_open {
-                    out.push(SseFrame::json(
-                        Some("content_block_start"),
-                        &json!({ "type": "content_block_start", "index": self.block_index,
-                                 "content_block": { "type": "text", "text": "" } }),
-                    ));
-                    self.text_block_open = true;
-                }
-                out.push(SseFrame::json(
-                    Some("content_block_delta"),
-                    &json!({ "type": "content_block_delta", "index": self.block_index,
-                             "delta": { "type": "text_delta", "text": note } }),
-                ));
                 self.close_text(&mut out);
-                // 类型照官方的写（overloaded_error / rate_limit_error …）：Claude Code 靠它决定
-                // 要不要退避重试。`code` 是额外带的 HTTP 状态，排障用，SDK 不看。
+                // 绝不把错误文本拼进 text_delta 冒充模型发言：只发干净的官方 error 帧。
                 out.push(SseFrame::json(
                     Some("error"),
                     &json!({ "type": "error", "error": {
@@ -979,26 +975,11 @@ impl Serializer {
                     } }),
                 ));
                 out.push(SseFrame::json(
-                    Some("message_delta"),
-                    &json!({ "type": "message_delta",
-                             "delta": { "stop_reason": "end_turn", "stop_sequence": null },
-                             "usage": anthropic_usage(&Usage::default()) }),
-                ));
-                out.push(SseFrame::json(
                     Some("message_stop"),
                     &json!({ "type": "message_stop" }),
                 ));
             }
             Dialect::OpenAiChat => {
-                out.extend(self.text(&note));
-                out.push(SseFrame::json(
-                    None,
-                    &self.chunk(
-                        json!({}),
-                        Some("stop"),
-                        Some(openai_usage(&Usage::default())),
-                    ),
-                ));
                 out.push(SseFrame::json(
                     None,
                     &json!({ "type": "error", "error": openai_error_body(status, message) }),
@@ -1007,9 +988,7 @@ impl Serializer {
             }
             Dialect::OpenAiResponses => {
                 // 把已经开着的 item 收干净再报错。留着不关，客户端会等一个永远不来的
-                // output_item.done，错误原因反而显示不出来。这里不走「把原因当正文吐
-                // 一遍」那套——Responses 的错误落在 response.failed.error 上，客户端
-                // （codex-cli）就是读这个字段的。
+                // output_item.done，错误原因反而显示不出来。Responses 的错误落在 response.failed.error 上。
                 self.resp_close_reasoning(&mut out);
                 self.resp_close_text(&mut out);
                 let seq = self.next_seq();
@@ -1328,26 +1307,18 @@ mod tests {
     }
 
     #[test]
-    fn error_mid_stream_is_rendered_as_text_and_terminated_properly() {
+    fn error_mid_stream_closes_open_blocks_cleanly_without_text_injection() {
         let mut s = Serializer::new(Dialect::AnthropicMessages, "m", &[]);
         let _ = s.text("partial");
         let all = s.error("upstream down", 502);
         assert_eq!(
             events(&all),
-            vec![
-                "content_block_delta",
-                "content_block_stop",
-                "error",
-                "message_delta",
-                "message_stop"
-            ]
+            vec!["content_block_stop", "error", "message_stop"]
         );
-        assert!(parse(&all[0])["delta"]["text"]
-            .as_str()
-            .unwrap()
-            .contains("[网关错误] upstream down"));
-        assert_eq!(parse(&all[2])["error"]["code"], 502);
-        assert_eq!(parse(&all[3])["delta"]["stop_reason"], "end_turn");
+        assert!(all.iter().all(|f| !f.data.contains("网关错误")));
+        assert_eq!(parse(&all[1])["error"]["code"], 502);
+        assert_eq!(parse(&all[1])["error"]["type"], "api_error");
+        assert_eq!(parse(&all[1])["error"]["message"], "upstream down");
 
         let mut o = Serializer::new(Dialect::OpenAiChat, "m", &[]);
         let all = o.error("boom", 500);
@@ -1356,17 +1327,35 @@ mod tests {
             "assistant",
             "还没开流就先开"
         );
-        assert!(parse(&all[1])["choices"][0]["delta"]["content"]
-            .as_str()
-            .unwrap()
-            .contains("boom"));
-        assert_eq!(
-            parse(&all[2])["choices"][0]["finish_reason"],
-            "stop",
-            "绝不写 error"
-        );
-        assert_eq!(parse(&all[3])["type"], "error");
-        assert_eq!(all[4].data, "[DONE]");
+        assert!(all.iter().all(|f| !f.data.contains("网关错误")));
+        assert_eq!(parse(&all[1])["type"], "error");
+        assert_eq!(parse(&all[1])["error"]["message"], "boom");
+        assert_eq!(all[2].data, "[DONE]");
+    }
+
+    #[test]
+    fn in_stream_upstream_auth_errors_map_to_502_api_error_not_authentication_error() {
+        for status in [401u16, 403u16] {
+            let mut a = Serializer::new(Dialect::AnthropicMessages, "m", &[]);
+            let frames = a.error("token expired", status);
+            let err = frames
+                .iter()
+                .find(|f| f.event.as_deref() == Some("error"))
+                .map(parse)
+                .unwrap();
+            assert_eq!(err["error"]["type"], "api_error");
+            assert_eq!(err["error"]["code"], 502);
+
+            let mut o = Serializer::new(Dialect::OpenAiChat, "m", &[]);
+            let chat_frames = o.error("token expired", status);
+            let chat_err = parse(&chat_frames[1]);
+            assert_eq!(chat_err["error"]["type"], "server_error");
+            assert_eq!(chat_err["error"]["code"], "server_error");
+
+            let resp_failed = responses_failed_event(status, "token expired");
+            assert_eq!(resp_failed["response"]["error"]["type"], "server_error");
+            assert_eq!(resp_failed["response"]["error"]["code"], "server_error");
+        }
     }
 
     #[test]
@@ -1397,8 +1386,10 @@ mod tests {
     fn error_before_any_output_still_opens_the_anthropic_stream_first() {
         let mut s = Serializer::new(Dialect::AnthropicMessages, "m", &[]);
         let all = s.error("nope", 429);
-        assert_eq!(events(&all)[..2], ["message_start", "ping"]);
-        assert!(events(&all).contains(&"message_stop".to_string()));
+        assert_eq!(
+            events(&all),
+            vec!["message_start", "ping", "error", "message_stop"]
+        );
     }
 
     #[test]

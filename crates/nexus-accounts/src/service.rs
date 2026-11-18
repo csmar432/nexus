@@ -15,9 +15,29 @@ use crate::usage::{self, AccountUsage, UsageEventsReport};
 use nexus_core::{AccountId, AppError, ErrorCode, Result};
 use nexus_store::keys::AccountSecret;
 use nexus_store::{Db, SecretStore};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
+
+static OUTBOUND_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+
+fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
+    proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) fn current_outbound_proxy() -> Option<String> {
+    OUTBOUND_PROXY
+        .get()
+        .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+fn set_global_outbound_proxy(proxy_url: Option<String>) {
+    let slot = OUTBOUND_PROXY.get_or_init(|| RwLock::new(None));
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = proxy_url;
+}
 
 /// 批量刷号时，两个号之间的间隔。
 ///
@@ -38,7 +58,10 @@ impl Drop for RunGuard<'_> {
 
 pub struct AccountsService {
     pub repo: Accounts,
-    http: reqwest::Client,
+    default_http: reqwest::Client,
+    http: RwLock<reqwest::Client>,
+    proxy_url: RwLock<Option<String>>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 批量刷的单飞闸。前端的 busy 标记是组件局部的（切个 tab 再回来就重置了），
     /// 拦不住第二次点击；两批同时跑等于把请求量翻倍，正是最该避免的那种突发。
     refreshing: AtomicBool,
@@ -46,22 +69,92 @@ pub struct AccountsService {
 
 impl AccountsService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
+        let http = usage::http_client();
         Self {
             repo: Accounts::new(db, secrets),
-            http: usage::http_client(),
+            default_http: http.clone(),
+            http: RwLock::new(http),
+            proxy_url: RwLock::new(None),
+            refresh_locks: Mutex::new(HashMap::new()),
             refreshing: AtomicBool::new(false),
         }
     }
 
-    /// 拿一把能用的会话：**先看手上那把还有效没有**，没有才去换。
+    /// 同步网关配置的出站代理（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = normalize_proxy(proxy_url);
+        set_global_outbound_proxy(clean.clone());
+        {
+            let current = self.proxy_url.read().unwrap_or_else(|e| e.into_inner());
+            if *current == clean {
+                return;
+            }
+        }
+        let next = usage::http_client_with_proxy(clean.as_deref());
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = next;
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    /// 返回当前生效的（含可选出站代理的）HTTP 客户端克隆。
+    pub fn client(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn current_proxy(&self) -> Option<String> {
+        self.proxy_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn refresh_lock(&self, id: &AccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    /// 拿一把能用的会话：**先看手上那把还有效没有**，没有才按账号单飞加锁去换。
     ///
-    /// 原先每次都无条件换一次 token，于是查一次用量固定是 7 个请求。access token 本身
-    /// 有效期不短，存都存了却不用，等于白发一半的请求。
+    /// Cursor WorkOS `refresh_token` 单次轮换，并发刷新会把第二个请求打成 401 作废。
+    /// 进锁后再查一次：等锁期间别的任务可能已经刷好并落库了，直接复用。
     pub async fn session(&self, id: &AccountId) -> Result<RefreshedSession> {
         if let Some(reused) = self.reusable_session(id)? {
             return Ok(reused);
         }
-        self.exchange(id).await
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+        if let Some(reused) = self.reusable_session(id)? {
+            return Ok(reused);
+        }
+        self.exchange_locked(id).await
+    }
+
+    /// 使缓存的短期 access token 失效（仅对带 `refresh_token` 的号清理，绝不误删仅会话号唯一的 token）。
+    pub fn invalidate_cached(&self, id: &AccountId) -> Result<()> {
+        let account = self.repo.get(id)?;
+        if account.has_refresh {
+            self.repo.clear_secret(id, AccountSecret::Access)?;
+        }
+        Ok(())
+    }
+
+    /// 强制单飞刷新这个号的会话。若等锁期间已有别的任务刚轮换出新的有效 access，直接返回新票。
+    pub async fn force_refresh(&self, id: &AccountId) -> Result<RefreshedSession> {
+        let before = self
+            .repo
+            .secret(id, AccountSecret::Access)?
+            .map(|s| s.expose().to_string());
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+        if let Some(current) = self.reusable_session(id)? {
+            if before.as_deref() != Some(current.access_token.expose()) {
+                return Ok(current);
+            }
+        }
+        self.exchange_locked(id).await
     }
 
     /// 手上那把会话还能不能直接用。没 access、或 access 过期就当没有，交给调用方去换。
@@ -94,8 +187,9 @@ impl AccountsService {
     /// 有 refresh 的号也没必要为铸一把 key 多轮换一次 refresh。
     pub async fn mint_api_key(&self, id: &AccountId) -> Result<token::MintedApiKeyInfo> {
         let session = self.session(id).await?;
+        let http = self.client();
         let minted = token::mint_user_api_key(
-            &self.http,
+            &http,
             session.access_token.expose(),
             token::DEFAULT_API_KEY_NAME,
         )
@@ -136,24 +230,43 @@ impl AccountsService {
             self.repo.record_failure(id, &err.message, true)?;
             return Err(err);
         }
-        let fresh = self.exchange(id).await?;
+        let fresh = self
+            .exchange_rejected(id, session.access_token.expose())
+            .await?;
         call(fresh.session_token.expose().to_string()).await
     }
 
-    /// 强制换一把新的，不复用。
+    /// 强制换一把新的，不复用（同账号下仍走单飞锁，防并发撞碎轮换 refresh_token）。
     ///
     /// 给「要把 token 交出去」的场合用 —— 典型是写进 Cursor 的登录态。复用的那把可能只剩
     /// 一分钟寿命，交出去等于让 Cursor 一启动就得先去续期，而那正是用户在切号的当口。
     /// 这类操作本来就不频繁，多发一个请求换一把足寿的 token 是划算的。
     pub async fn fresh_session(&self, id: &AccountId) -> Result<RefreshedSession> {
-        self.exchange(id).await
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+        self.exchange_locked(id).await
     }
 
-    /// 真去换一把新的 session token。
+    async fn exchange_rejected(
+        &self,
+        id: &AccountId,
+        rejected_access: &str,
+    ) -> Result<RefreshedSession> {
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+        if let Some(current) = self.reusable_session(id)? {
+            if current.access_token.expose() != rejected_access {
+                return Ok(current);
+            }
+        }
+        self.exchange_locked(id).await
+    }
+
+    /// 真去换一把新的 session token（调用方须已持有该账号的 `refresh_lock`）。
     ///
     /// 顺带把两件事落库：Cursor 轮换过的 refresh_token（不存回去，下次刷新就废了），
     /// 以及 `user_xxx`（拼 cookie 用，不算秘密）。
-    async fn exchange(&self, id: &AccountId) -> Result<RefreshedSession> {
+    async fn exchange_locked(&self, id: &AccountId) -> Result<RefreshedSession> {
         let account = self.repo.get(id)?;
         let Some(refresh) = self.repo.secret(id, AccountSecret::Refresh)? else {
             if account.has_access {
@@ -187,7 +300,8 @@ impl AccountsService {
             .with_hint("点「登录」走一次授权就能拿到。"));
         };
 
-        let session = match token::refresh_to_session(&self.http, refresh.expose()).await {
+        let http = self.client();
+        let session = match token::refresh_to_session(&http, refresh.expose()).await {
             Ok(s) => s,
             Err(err) => {
                 let fatal = err.code == ErrorCode::Unauthorized;
@@ -238,7 +352,9 @@ impl AccountsService {
                     .with_hint("到凭证页粘一份 user_xxx::eyJ… 形态的 session token。")
             })?;
 
-        let tokens = crate::convert::web_to_session(&user_id, jwt).await?;
+        let proxy = self.current_proxy();
+        let tokens =
+            crate::convert::web_to_session_with_proxy(&user_id, jwt, proxy.as_deref()).await?;
 
         // Access 马上会被桌面 session 盖掉。网站 JWT 另存一份，凭证页还能看见当初粘进来的那把。
         if token::jwt_type(jwt).as_deref() == Some("web") {
@@ -321,7 +437,7 @@ impl AccountsService {
     ) -> Result<AccountUsage> {
         let outcome = self
             .with_session(id, |token| {
-                let http = self.http.clone();
+                let http = self.client();
                 async move { usage::fetch(&http, &token, day_start_ms).await }
             })
             .await;
@@ -342,7 +458,8 @@ impl AccountsService {
         day_start_ms: Option<i64>,
     ) -> Result<AccountUsage> {
         let key = self.repo.require_secret(id, AccountSecret::ApiKey)?;
-        match usage::fetch_via_api_key(&self.http, key.expose(), day_start_ms).await {
+        let http = self.client();
+        match usage::fetch_via_api_key(&http, key.expose(), day_start_ms).await {
             Ok(u) => {
                 self.repo.record_usage(id, &u)?;
                 Ok(u)
@@ -363,7 +480,7 @@ impl AccountsService {
     pub async fn refresh_billing(&self, id: &AccountId) -> Result<AccountBilling> {
         let outcome = self
             .with_session(id, |token| {
-                let http = self.http.clone();
+                let http = self.client();
                 async move { billing::fetch(&http, &token).await }
             })
             .await;
@@ -399,7 +516,7 @@ impl AccountsService {
             let page_size = page_size.clamp(1, 100);
             let outcome = self
                 .with_session(id, |token| {
-                    let http = self.http.clone();
+                    let http = self.client();
                     async move {
                         usage::fetch_filtered_events(
                             &http, &token, page, page_size, start_ms, end_ms,
@@ -428,8 +545,9 @@ impl AccountsService {
             let key = self.repo.require_secret(id, AccountSecret::ApiKey)?;
             let page = page.max(1);
             let page_size = page_size.clamp(1, 100);
+            let http = self.client();
             return usage::fetch_filtered_events_via_api_key(
-                &self.http,
+                &http,
                 key.expose(),
                 page,
                 page_size,
@@ -467,7 +585,7 @@ impl AccountsService {
         limit_cents: Option<f64>,
     ) -> Result<()> {
         self.with_session(id, |token| {
-            let http = self.http.clone();
+            let http = self.client();
             async move { usage::set_on_demand(&http, &token, enabled, limit_cents).await }
         })
         .await
@@ -476,7 +594,7 @@ impl AccountsService {
     /// 打开 Fable 5 的数据保留策略同意。幂等，见 [`usage::set_data_retention_consent`]。
     pub async fn apply_data_retention(&self, id: &AccountId) -> Result<()> {
         self.with_session(id, |token| {
-            let http = self.http.clone();
+            let http = self.client();
             async move {
                 usage::set_data_retention_consent(
                     &http,
@@ -650,8 +768,9 @@ impl AccountsService {
     ) -> Result<Vec<crate::sessions::ActiveSession>> {
         let session = self.session(id).await?;
         let current = token::extract_session_id(session.access_token.expose());
+        let http = self.client();
         crate::sessions::list_active(
-            &self.http,
+            &http,
             session.access_token.expose(),
             current.as_deref(),
         )
@@ -668,8 +787,9 @@ impl AccountsService {
     ) -> Result<crate::sessions::KickOutcome> {
         let session = self.fresh_session(id).await?;
         let current = token::extract_session_id(session.access_token.expose());
+        let http = self.client();
         let (mut outcome, _) = crate::sessions::kick_others(
-            &self.http,
+            &http,
             session.access_token.expose(),
             current.as_deref(),
         )
@@ -677,10 +797,16 @@ impl AccountsService {
 
         // 验 refresh：全踢或踢错当前时，refresh 可能一起废。（`fresh_session` 走的是真交换，
         // 一定带 refresh；这里的兜底只是不让类型上的 Option 变成一个 unwrap。）
-        let Some(refresh) = session.refresh_token.as_ref() else {
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+        let Some(refresh) = self
+            .repo
+            .secret(id, AccountSecret::Refresh)?
+            .or_else(|| session.refresh_token.clone())
+        else {
             return Ok(outcome);
         };
-        let still = token::refresh_to_session(&self.http, refresh.expose()).await;
+        let still = token::refresh_to_session(&http, refresh.expose()).await;
         match still {
             Ok(next) => {
                 outcome.refresh_alive = true;
@@ -714,7 +840,7 @@ impl AccountsService {
     }
 
     pub fn http(&self) -> &reqwest::Client {
-        &self.http
+        &self.default_http
     }
 }
 
@@ -957,5 +1083,77 @@ mod tests {
             .unwrap()
             .is_empty());
         assert!(svc.begin_batch().is_ok());
+    }
+
+    #[tokio::test]
+    async fn session_and_force_refresh_coalesce_concurrent_waiters_under_per_account_lock() {
+        use base64::Engine;
+        let enc = |v: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v);
+        let mk_jwt = |exp: i64| {
+            let p = serde_json::json!({ "sub": "auth0|user_singleflight", "exp": exp });
+            format!(
+                "{}.{}.sig",
+                enc(br#"{"alg":"HS256"}"#),
+                enc(p.to_string().as_bytes())
+            )
+        };
+
+        let svc = Arc::new(service());
+        let stale_jwt = mk_jwt(1_600_000_000);
+        let fresh_jwt = mk_jwt((time::OffsetDateTime::now_utc() + time::Duration::hours(2)).unix_timestamp());
+
+        let acct = svc
+            .repo
+            .upsert(NewAccount {
+                email: "singleflight@example.com".into(),
+                refresh_token: Some("rt_rotating_1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        svc.repo
+            .put_secret(&acct.id, AccountSecret::Access, Some(&stale_jwt))
+            .unwrap();
+
+        // 模拟第 1 个任务已拿到该账号的刷新锁正在与 WorkOS 换票，另外 5 个并发请求同时进来：
+        let lock = svc.refresh_lock(&acct.id);
+        let guard = lock.lock().await;
+
+        let mut waiters = Vec::new();
+        for _ in 0..5 {
+            let s = Arc::clone(&svc);
+            let id = acct.id.clone();
+            waiters.push(tokio::spawn(async move { s.session(&id).await }));
+        }
+        let s_force = Arc::clone(&svc);
+        let id_force = acct.id.clone();
+        let force_waiter = tokio::spawn(async move { s_force.force_refresh(&id_force).await });
+        tokio::task::yield_now().await;
+
+        // 第 1 个任务把新 access 写回库并放锁；等待者醒来双检命中新票，绝不再打 refresh_to_session。
+        svc.repo
+            .put_secret(&acct.id, AccountSecret::Access, Some(&fresh_jwt))
+            .unwrap();
+        svc.repo
+            .set_workos_user_id(&acct.id, "user_singleflight")
+            .unwrap();
+        drop(guard);
+
+        for w in waiters {
+            let sess = w.await.unwrap().unwrap();
+            assert_eq!(sess.access_token.expose(), fresh_jwt);
+            assert!(sess.reused);
+        }
+        let forced = force_waiter.await.unwrap().unwrap();
+        assert_eq!(forced.access_token.expose(), fresh_jwt);
+
+        // invalidate_cached 只清有 refresh_token 账号的缓存 access，不清 refresh_token 本身。
+        svc.invalidate_cached(&acct.id).unwrap();
+        assert!(svc.repo.secret(&acct.id, AccountSecret::Access).unwrap().is_none());
+        assert!(svc.repo.secret(&acct.id, AccountSecret::Refresh).unwrap().is_some());
+
+        svc.set_proxy(Some(" http://127.0.0.1:7890 ".into()));
+        assert_eq!(svc.current_proxy().as_deref(), Some("http://127.0.0.1:7890"));
+        svc.set_proxy(None);
+        assert!(svc.current_proxy().is_none());
     }
 }

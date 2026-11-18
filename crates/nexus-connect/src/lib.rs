@@ -193,10 +193,7 @@ impl Layout {
     pub fn files(&self, tool: Tool) -> Vec<PathBuf> {
         match tool {
             Tool::ClaudeCode => vec![self.home.join(".claude").join("settings.json")],
-            Tool::Codex => vec![
-                self.home.join(".codex").join("config.toml"),
-                self.home.join(".codex").join("auth.json"),
-            ],
+            Tool::Codex => vec![self.home.join(".codex").join("config.toml")],
             Tool::OpenCode => vec![self
                 .home
                 .join(".config")
@@ -300,11 +297,11 @@ fn file_name(p: &Path) -> Option<&str> {
     p.file_name().and_then(|s| s.to_str())
 }
 
-/// dsh 的凭证文件：里面是别家的钥匙，dsh 的设置页之后也一直往里存。撤销时只删我们那一把，
-/// 不拿接入前的备份覆盖、也不删文件——接入之后用户在 dsh 里存的钥匙不能跟着「撤销」没了。
-/// 既然用不上备份，也就不备份：没必要把别家的钥匙多拷一份。
+/// dsh 的凭证文件与 Codex 的 `auth.json`：里面有别家的钥匙或原生 OAuth `tokens`，客户端运行中也会写它。
+/// 撤销时只删我们那一把，不拿接入前的备份覆盖、也不盲删整份文件。
 fn strip_only(tool: Tool, path: &Path) -> bool {
-    tool == Tool::Dsh && file_name(path) == Some(".credentials.yaml")
+    (tool == Tool::Dsh && file_name(path) == Some(".credentials.yaml"))
+        || (tool == Tool::Codex && file_name(path) == Some("auth.json"))
 }
 
 pub fn inspect(layout: &Layout, tool: Tool) -> Result<Inspection> {
@@ -347,7 +344,6 @@ pub fn apply(layout: &Layout, tool: Tool, target: &Target) -> Result<Applied> {
         let existing = fsx::read_opt(&path)?;
         let merged = match (tool, file_name(&path)) {
             (Tool::ClaudeCode, _) => claude::merge(existing.as_deref(), target)?,
-            (Tool::Codex, Some("auth.json")) => codex::merge_auth(existing.as_deref(), target)?,
             (Tool::Codex, _) => codex::merge_config(existing.as_deref(), target)?,
             (Tool::OpenCode, _) => opencode::merge(existing.as_deref(), target)?,
             (Tool::Grok, _) => grok::merge(existing.as_deref(), target)?,
@@ -420,11 +416,30 @@ pub fn revert(layout: &Layout, tool: Tool) -> Result<Reverted> {
                     }
                 }
             }
+            if tool == Tool::Codex
+                && !m
+                    .files
+                    .iter()
+                    .any(|f| file_name(Path::new(&f.path)) == Some("auth.json"))
+            {
+                strip_file(
+                    Tool::Codex,
+                    &layout.home.join(".codex").join("auth.json"),
+                    &mut out,
+                )?;
+            }
             fsx::remove_if_exists(&layout.manifest_path(tool))?;
         }
         None => {
             for path in layout.files(tool) {
                 strip_file(tool, &path, &mut out)?;
+            }
+            if tool == Tool::Codex {
+                strip_file(
+                    Tool::Codex,
+                    &layout.home.join(".codex").join("auth.json"),
+                    &mut out,
+                )?;
             }
         }
     }
@@ -521,12 +536,15 @@ mod tests {
         std::fs::write(&path, original).unwrap();
 
         let applied = apply(&l, Tool::Codex, &target("http://127.0.0.1:8787")).unwrap();
-        assert_eq!(applied.files.len(), 2);
+        assert_eq!(applied.files.len(), 1);
         let cfg = &applied.files[0];
         assert!(!cfg.created);
         let backup = cfg.backup.as_ref().expect("原文件要有备份");
         assert_eq!(std::fs::read_to_string(backup).unwrap(), original);
-        assert!(applied.files[1].created, "auth.json 之前没有");
+        assert!(
+            !l.home.join(".codex/auth.json").exists(),
+            "接入不该创建或污染 auth.json"
+        );
 
         let now = std::fs::read_to_string(&path).unwrap();
         assert!(now.starts_with("# mine"));
@@ -544,9 +562,38 @@ mod tests {
 
         let r = revert(&l, Tool::Codex).unwrap();
         assert_eq!(r.restored, vec![path.display().to_string()]);
-        assert_eq!(r.removed.len(), 1, "我们建的 auth.json 该被删掉");
+        assert!(r.removed.is_empty());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert!(!l.home.join(".codex/auth.json").exists());
+    }
+
+    #[test]
+    fn codex_apply_keeps_oauth_tokens_and_revert_cleans_legacy_nexus_key() {
+        let (_d, l) = layout();
+        let auth_path = l.home.join(".codex").join("auth.json");
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+        let oauth_only = r#"{"tokens":{"access_token":"chatgpt-jwt"}}"#;
+        std::fs::write(&auth_path, oauth_only).unwrap();
+
+        apply(&l, Tool::Codex, &target("http://127.0.0.1:8787")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&auth_path).unwrap(),
+            oauth_only,
+            "apply 不能往 auth.json 塞 OPENAI_API_KEY"
+        );
+
+        // 模拟旧版留下的 nx- 钥匙与 OAuth tokens 共存：revert 时只剔 nx- 钥匙，保留 tokens。
+        std::fs::write(
+            &auth_path,
+            r#"{"OPENAI_API_KEY":"nx-legacy","tokens":{"access_token":"chatgpt-jwt"}}"#,
+        )
+        .unwrap();
+        let r = revert(&l, Tool::Codex).unwrap();
+        assert_eq!(r.stripped, vec![auth_path.display().to_string()]);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&auth_path).unwrap()).unwrap();
+        assert!(v.get("OPENAI_API_KEY").is_none());
+        assert_eq!(v["tokens"]["access_token"], "chatgpt-jwt");
     }
 
     #[test]

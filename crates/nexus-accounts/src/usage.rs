@@ -1397,11 +1397,24 @@ fn parse_bot(usage: Option<&Value>, access: Option<&Value>) -> Option<BotQuota> 
 }
 
 pub(crate) fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
-        .timeout(TIMEOUT)
-        .user_agent(UA)
-        .build()
-        .expect("构造 HTTP 客户端失败")
+    http_client_with_proxy(None)
+}
+
+pub(crate) fn http_client_with_proxy(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder().timeout(TIMEOUT).user_agent(UA);
+    if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "Cursor 账号出站代理地址无效，忽略");
+            }
+        }
+    }
+    builder.build().expect("构造 HTTP 客户端失败")
 }
 
 #[cfg(test)]

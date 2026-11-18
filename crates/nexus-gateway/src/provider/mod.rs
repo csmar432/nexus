@@ -496,6 +496,33 @@ pub struct ProviderUpstream {
     db: Arc<Db>,
 }
 
+fn build_provider_target(
+    p: KeyProvider,
+    credential: &Credential,
+    request: &ChatRequest,
+) -> wire::Target {
+    let mut extra_headers = Vec::new();
+    if p.api_format == key_providers::ApiFormat::Anthropic
+        && nexus_claude::protocol::wants_one_million(&request.model)
+    {
+        extra_headers.push((
+            "anthropic-beta".into(),
+            "context-1m-2025-08-07".into(),
+        ));
+    }
+    wire::Target {
+        name: p.name,
+        base_url: p.base_url,
+        api_key: credential.access_token.clone(),
+        format: p.api_format,
+        auth: p.auth_field,
+        // 选路已经剥掉了通道前缀；这里只防一手直接拿全名来的调用方。
+        upstream_model: base_model(&request.model, &[]).to_string(),
+        extra_headers,
+        claude_oauth: None,
+    }
+}
+
 impl Upstream for ProviderUpstream {
     fn stream<'a>(
         &'a self,
@@ -507,6 +534,12 @@ impl Upstream for ProviderUpstream {
             let p = key_providers::find_by_name(&self.db, &credential.label)
                 .ok()
                 .flatten()
+                .or_else(|| {
+                    key_providers::list(&self.db).ok().and_then(|all| {
+                        all.into_iter()
+                            .find(|item| item.name.eq_ignore_ascii_case(&credential.label))
+                    })
+                })
                 .ok_or_else(|| {
                     UpstreamError::new(
                         UpstreamKind::Upstream,
@@ -514,17 +547,7 @@ impl Upstream for ProviderUpstream {
                         format!("供应商「{}」刚被删掉了", credential.label),
                     )
                 })?;
-            let target = wire::Target {
-                name: p.name,
-                base_url: p.base_url,
-                api_key: credential.access_token.clone(),
-                format: p.api_format,
-                auth: p.auth_field,
-                // 选路已经剥掉了通道前缀；这里只防一手直接拿全名来的调用方。
-                upstream_model: base_model(&request.model, &[]).to_string(),
-                extra_headers: Vec::new(),
-                claude_oauth: None,
-            };
+            let target = build_provider_target(p, credential, request);
             wire::execute(&target, request, on_delta).await
         })
     }
@@ -689,5 +712,42 @@ mod tests {
         assert!(!ch.gate.ready(), "门禁和号队看同一份成员");
         let e = lane.acquire("m").await.unwrap_err();
         assert!(e.message.contains("还没有供应商"), "{}", e.message);
+    }
+
+    #[test]
+    fn anthropic_provider_attaches_1m_context_beta_when_model_requests_1m() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(SqliteSecrets::new(db.clone()));
+        let p_anth = key_providers::save(
+            &db,
+            secrets.as_ref(),
+            KeyProviderInput {
+                id: None,
+                name: "Anth".into(),
+                website: None,
+                base_url: "https://api.anthropic.com".into(),
+                api_format: ApiFormat::Anthropic,
+                auth_field: AuthField::ApiKey,
+                models: vec!["claude-sonnet-4-6".into()],
+                enabled: None,
+                api_key: Some("sk-ant".into()),
+            },
+        )
+        .unwrap();
+        let cred = Credential {
+            label: "anth".into(),
+            access_token: "sk-ant".into(),
+            identity: DeviceIdentity::derived("anth"),
+        };
+        let req_1m = ChatRequest {
+            model: "provider/claude-sonnet-4-6[1m]".into(),
+            ..ChatRequest::default()
+        };
+        let target = build_provider_target(p_anth, &cred, &req_1m);
+        assert_eq!(target.upstream_model, "claude-sonnet-4-6");
+        assert_eq!(
+            target.extra_headers,
+            vec![("anthropic-beta".into(), "context-1m-2025-08-07".into())]
+        );
     }
 }

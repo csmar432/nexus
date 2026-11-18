@@ -65,7 +65,12 @@ impl ClaudeAccounts {
     }
 
     pub fn by_label(&self, label: &str) -> Result<Option<ClaudeAccount>> {
-        Ok(self.list()?.into_iter().find(|a| a.label == label))
+        let want = label.trim();
+        Ok(self.list()?.into_iter().find(|a| {
+            let candidate = a.label.trim();
+            candidate.eq_ignore_ascii_case(want)
+                || (!want.is_ascii() && candidate.to_lowercase() == want.to_lowercase())
+        }))
     }
 
     pub fn save_oauth(&self, saved: SavedOauth) -> Result<ClaudeAccount> {

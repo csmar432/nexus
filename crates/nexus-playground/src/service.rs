@@ -20,8 +20,9 @@ use nexus_core::{iso_from_system_time, now_iso, AppError, ErrorCode, Result};
 use nexus_gateway::playground::{self, ChatMessage, Content, ImageUrl, Part, TryEvent};
 use nexus_store::{Db, SqlExt};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Notify;
@@ -33,12 +34,87 @@ const TITLE_CHARS: usize = 40;
 /// 看不懂的 413，不如在这里就说清楚。
 const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
 
+/// 预取消队列：大附件还在经过 IPC 反序列化、请求尚未 `register()` 时，用户先点了「停止」，
+/// 把 `request_id` 暂存在有界环里；等 `register()` 进来立刻置为已取消，避免停止点击落空。
+const PRE_CANCELLED_CAP: usize = 64;
+const PRE_CANCELLED_TTL: Duration = Duration::from_secs(60);
+
 /// 一次进行中的请求。`state` 是它到目前为止攒下的东西，`active()` 拿它给切回来的页面补画面。
 struct Running {
     thread_id: String,
     kind: Kind,
+    cancelled: AtomicBool,
     cancel: Notify,
     state: Mutex<Acc>,
+}
+
+impl Running {
+    fn new(thread_id: &str, kind: Kind) -> Self {
+        Self {
+            thread_id: thread_id.to_string(),
+            kind,
+            cancelled: AtomicBool::new(false),
+            cancel: Notify::new(),
+            state: Mutex::new(Acc::default()),
+        }
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.cancel.notify_waiters();
+        self.cancel.notify_one();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.cancel.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[derive(Default)]
+struct RunRegistry {
+    active: HashMap<String, (Arc<Running>, Instant)>,
+    pre_cancelled: VecDeque<(String, Instant)>,
+}
+
+impl RunRegistry {
+    fn prune_expired(&mut self, now: Instant) {
+        self.pre_cancelled
+            .retain(|(_, at)| now.saturating_duration_since(*at) < PRE_CANCELLED_TTL);
+    }
+
+    fn record_pre_cancel(&mut self, request_id: &str, now: Instant) {
+        self.prune_expired(now);
+        self.pre_cancelled.retain(|(id, _)| id != request_id);
+        if self.pre_cancelled.len() >= PRE_CANCELLED_CAP {
+            self.pre_cancelled.pop_front();
+        }
+        self.pre_cancelled.push_back((request_id.to_string(), now));
+    }
+
+    fn take_pre_cancel(&mut self, request_id: &str, now: Instant) -> bool {
+        self.prune_expired(now);
+        if let Some(pos) = self
+            .pre_cancelled
+            .iter()
+            .position(|(id, _)| id == request_id)
+        {
+            self.pre_cancelled.remove(pos);
+            true
+        } else {
+            false
+        }
+    }
 }
 
 /// 流式过程中攒下来的东西。既是最终落库的原料，也是切页面回来时的快照。
@@ -103,7 +179,7 @@ pub struct ActiveRun {
 pub struct PlaygroundService {
     db: Arc<Db>,
     images_dir: PathBuf,
-    running: Mutex<HashMap<String, (Arc<Running>, Instant)>>,
+    running: Mutex<RunRegistry>,
 }
 
 impl std::fmt::Debug for PlaygroundService {
@@ -163,8 +239,12 @@ impl PlaygroundService {
         Self {
             db,
             images_dir: data_dir.join("playground").join("images"),
-            running: Mutex::new(HashMap::new()),
+            running: Mutex::new(RunRegistry::default()),
         }
+    }
+
+    pub fn set_outbound_proxy(&self, url: Option<String>) {
+        crate::set_outbound_proxy(url);
     }
 
     pub fn images_dir(&self) -> &Path {
@@ -371,17 +451,27 @@ impl PlaygroundService {
     // ── 进行中的请求 ───────────────────────────────────────────────────────
 
     fn register(&self, request_id: &str, thread_id: &str, kind: Kind) -> Result<Arc<Running>> {
-        let mut map = self.running.lock().expect("playground running lock");
-        if map.values().any(|(r, _)| r.thread_id == thread_id) {
+        self.register_at(request_id, thread_id, kind, Instant::now())
+    }
+
+    fn register_at(
+        &self,
+        request_id: &str,
+        thread_id: &str,
+        kind: Kind,
+        now: Instant,
+    ) -> Result<Arc<Running>> {
+        let mut reg = self.running.lock().expect("playground running lock");
+        reg.prune_expired(now);
+        if reg.active.values().any(|(r, _)| r.thread_id == thread_id) {
             return Err(busy());
         }
-        let run = Arc::new(Running {
-            thread_id: thread_id.to_string(),
-            kind,
-            cancel: Notify::new(),
-            state: Mutex::new(Acc::default()),
-        });
-        map.insert(request_id.to_string(), (run.clone(), Instant::now()));
+        let run = Arc::new(Running::new(thread_id, kind));
+        if reg.take_pre_cancel(request_id, now) {
+            run.cancel();
+        }
+        reg.active
+            .insert(request_id.to_string(), (run.clone(), now));
         Ok(run)
     }
 
@@ -389,25 +479,36 @@ impl PlaygroundService {
         self.running
             .lock()
             .expect("playground running lock")
+            .active
             .remove(request_id);
     }
 
-    /// 停掉一次进行中的请求。返回有没有这么一次。
+    /// 停掉一次进行中的请求；若请求尚未注册（例如大体积 base64 载荷仍在反序列化），
+    /// 则先将 `request_id` 记入有界预取消表并返回 `true`，等 `register` 时立即取消。
     pub fn stop(&self, request_id: &str) -> bool {
-        let map = self.running.lock().expect("playground running lock");
-        match map.get(request_id) {
-            Some((run, _)) => {
-                run.cancel.notify_one();
-                true
-            }
-            None => false,
+        self.stop_at(request_id, Instant::now())
+    }
+
+    fn stop_at(&self, request_id: &str, now: Instant) -> bool {
+        let request_id = request_id.trim();
+        if request_id.is_empty() {
+            return false;
         }
+        let mut reg = self.running.lock().expect("playground running lock");
+        reg.prune_expired(now);
+        if let Some((run, _)) = reg.active.get(request_id) {
+            run.cancel();
+            return true;
+        }
+        reg.record_pre_cancel(request_id, now);
+        true
     }
 
     /// 这个会话此刻有没有请求在跑。有就把攒到现在的半截回复一起给。
     pub fn active(&self, thread_id: &str) -> Option<ActiveRun> {
-        let map = self.running.lock().expect("playground running lock");
-        map.iter()
+        let reg = self.running.lock().expect("playground running lock");
+        reg.active
+            .iter()
             .find(|(_, (r, _))| r.thread_id == thread_id)
             .map(|(id, (r, at))| {
                 let s = r.state.lock().expect("playground acc lock");
@@ -486,7 +587,9 @@ impl PlaygroundService {
         };
 
         let started = Instant::now();
-        let outcome = {
+        let outcome = if run.is_cancelled() {
+            None
+        } else {
             let fut = playground::run_messages(
                 &endpoint.base_url,
                 &endpoint.api_key,
@@ -501,8 +604,9 @@ impl PlaygroundService {
                 },
             );
             tokio::select! {
+                biased;
+                _ = run.cancelled() => None,
                 r = fut => Some(r),
-                _ = run.cancel.notified() => None,
             }
         };
         self.unregister(request_id);
@@ -750,9 +854,14 @@ impl PlaygroundService {
         }
 
         let started = Instant::now();
-        let outcome = tokio::select! {
-            r = images::generate(&endpoint.base_url, &endpoint.api_key, &thread.model, &req) => Some(r),
-            _ = run.cancel.notified() => None,
+        let outcome = if run.is_cancelled() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = run.cancelled() => None,
+                r = images::generate(&endpoint.base_url, &endpoint.api_key, &thread.model, &req) => Some(r),
+            }
         };
         self.unregister(request_id);
         let duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -871,9 +980,14 @@ impl PlaygroundService {
         }
 
         let started = Instant::now();
-        let outcome = tokio::select! {
-            r = videos::generate(&endpoint.base_url, &endpoint.api_key, &thread.model, &req) => Some(r),
-            _ = run.cancel.notified() => None,
+        let outcome = if run.is_cancelled() {
+            None
+        } else {
+            tokio::select! {
+                biased;
+                _ = run.cancelled() => None,
+                r = videos::generate(&endpoint.base_url, &endpoint.api_key, &thread.model, &req) => Some(r),
+            }
         };
         self.unregister(request_id);
         let duration_ms = Some(started.elapsed().as_millis() as u64);
@@ -1182,10 +1296,128 @@ mod tests {
         assert_eq!(a.request_id, "r1");
         assert_eq!(a.text, "半截");
         assert!(s.stop("r1"));
-        assert!(!s.stop("nope"));
+        assert!(s.stop("r1"), "重复点停止幂等");
+        assert!(!s.stop("   "), "空 request_id 不记预取消");
         s.unregister("r1");
         assert!(s.active("t1").is_none());
         assert!(s.delete_thread("t2").is_err(), "有请求在跑的会话不让删");
+    }
+
+    #[test]
+    fn stop_before_register_marks_run_cancelled_and_enforces_cap_and_ttl() {
+        let (s, _d) = service();
+        let t0 = Instant::now();
+
+        // 1. 先 stop 再 register：立即处于已取消状态，且预取消记录一次性消费。
+        assert!(s.stop_at("early-req", t0));
+        let run = s
+            .register_at("early-req", "t-early", Kind::Chat, t0)
+            .unwrap();
+        assert!(run.is_cancelled());
+        s.unregister("early-req");
+        let run_again = s
+            .register_at("early-req", "t-early", Kind::Chat, t0)
+            .unwrap();
+        assert!(!run_again.is_cancelled(), "预取消令牌消费后不重放");
+        s.unregister("early-req");
+
+        // 2. 60s TTL 过期自动清理。
+        assert!(s.stop_at("expired-req", t0));
+        let after_ttl = t0 + PRE_CANCELLED_TTL + Duration::from_secs(1);
+        let run_expired = s
+            .register_at("expired-req", "t-exp", Kind::Chat, after_ttl)
+            .unwrap();
+        assert!(
+            !run_expired.is_cancelled(),
+            "超过 60 秒的预取消记录应过期淘汰"
+        );
+        s.unregister("expired-req");
+
+        // 3. 容量上限 64：塞入 70 个未注册 id，最早的 6 个被挤出，后 64 个仍生效。
+        let t1 = after_ttl + Duration::from_secs(1);
+        for i in 0..70 {
+            assert!(s.stop_at(&format!("cap-{i}"), t1));
+        }
+        for i in 0..6 {
+            let r = s
+                .register_at(&format!("cap-{i}"), &format!("th-{i}"), Kind::Image, t1)
+                .unwrap();
+            assert!(!r.is_cancelled(), "超出容量上限的旧条目 cap-{i} 应已被淘汰");
+            s.unregister(&format!("cap-{i}"));
+        }
+        for i in 6..70 {
+            let r = s
+                .register_at(&format!("cap-{i}"), &format!("th-{i}"), Kind::Image, t1)
+                .unwrap();
+            assert!(r.is_cancelled(), "容量内的条目 cap-{i} 应保持预取消");
+            s.unregister(&format!("cap-{i}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_chat_and_media_runs_abort_without_hitting_upstream() {
+        let (s, _d) = service();
+        let chat_thread = s
+            .create_thread(Kind::Chat, Source::Local, "auto", None)
+            .unwrap();
+        let img_thread = s
+            .create_thread(Kind::Image, Source::Local, "gpt-image-1", None)
+            .unwrap();
+        let vid_thread = s
+            .create_thread(Kind::Video, Source::Local, "veo-3", None)
+            .unwrap();
+        let ep = Endpoint {
+            base_url: "http://127.0.0.1:9".into(),
+            api_key: "k".into(),
+        };
+
+        assert!(s.stop("pre-chat"));
+        let mut events = Vec::new();
+        let m_chat = s
+            .chat("pre-chat", &chat_thread.id, Some("你好"), &[], &ep, |ev| {
+                events.push(ev)
+            })
+            .await
+            .unwrap();
+        assert_eq!(m_chat.error.as_deref(), Some("已停止。"));
+        assert!(matches!(
+            events.last(),
+            Some(TryEvent::Done {
+                finish: Some(f),
+                ..
+            }) if f == "cancelled"
+        ));
+
+        assert!(s.stop("pre-img"));
+        let m_img = s
+            .generate_image(
+                "pre-img",
+                &img_thread.id,
+                ImageRequest {
+                    prompt: "画只猫".into(),
+                    size: None,
+                    n: 1,
+                },
+                &ep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_img.error.as_deref(), Some("已停止。"));
+
+        assert!(s.stop("pre-vid"));
+        let m_vid = s
+            .generate_video(
+                "pre-vid",
+                &vid_thread.id,
+                VideoRequest {
+                    prompt: "海浪".into(),
+                    ..Default::default()
+                },
+                &ep,
+            )
+            .await
+            .unwrap();
+        assert_eq!(m_vid.error.as_deref(), Some("已停止。"));
     }
 
     #[tokio::test]

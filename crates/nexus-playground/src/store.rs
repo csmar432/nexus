@@ -11,6 +11,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 /// 列表第二行最多留这么多字符。
 const PREVIEW_CHARS: usize = 80;
+/// 会话列表单次最多返回的条数上限，避免超大历史一次性拉爆内存。
+pub const MAX_THREADS_LIMIT: usize = 500;
+/// 资产列表单次最多返回的条数上限，避免海量媒体记录一次性拉爆内存。
+pub const MAX_ASSETS_LIMIT: usize = 500;
 
 pub fn not_found() -> AppError {
     AppError::invalid("这个会话已经不存在了。").with_hint("刷新列表再试。")
@@ -32,21 +36,13 @@ fn thread_from_row(r: &Row<'_>) -> rusqlite::Result<Thread> {
 }
 
 pub fn list_threads(db: &Db, kind: Option<Kind>) -> Result<Vec<ThreadSummary>> {
+    list_threads_limited(db, kind, MAX_THREADS_LIMIT)
+}
+
+fn list_threads_limited(db: &Db, kind: Option<Kind>, limit: usize) -> Result<Vec<ThreadSummary>> {
+    let cap = limit as i64;
     db.with(|c| {
-        let mut stmt = c.prepare(
-            r#"
-SELECT t.id, t.kind, t.title, t.source, t.model, t.token_id, t.created_at, t.updated_at,
-       (SELECT COUNT(*) FROM playground_messages m WHERE m.thread_id = t.id) AS n,
-       (SELECT m.content FROM playground_messages m
-          WHERE m.thread_id = t.id AND m.content <> '' ORDER BY m.seq DESC LIMIT 1) AS preview,
-       (SELECT i.id FROM playground_images i
-          WHERE i.thread_id = t.id ORDER BY i.created_at DESC, i.rowid DESC LIMIT 1) AS cover
-FROM playground_threads t
-WHERE (?1 IS NULL OR t.kind = ?1)
-ORDER BY t.updated_at DESC
-"#,
-        )?;
-        let rows = stmt.query_map([kind.map(Kind::as_str)], |r| {
+        let map_row = |r: &Row<'_>| {
             let n: i64 = r.get("n")?;
             let preview: Option<String> = r.get("preview")?;
             Ok(ThreadSummary {
@@ -55,8 +51,62 @@ ORDER BY t.updated_at DESC
                 preview: preview.map(|p| crate::model::title_from(&p, PREVIEW_CHARS)),
                 cover_image_id: r.get("cover")?,
             })
-        })?;
-        rows.collect()
+        };
+        match kind {
+            Some(k) => {
+                let mut stmt = c.prepare(
+                    r#"
+WITH recent AS (
+    SELECT id, kind, title, source, model, token_id, created_at, updated_at, rowid AS sort_rowid
+    FROM playground_threads
+    WHERE kind = ?1
+    ORDER BY updated_at DESC, rowid DESC
+    LIMIT ?2
+)
+SELECT t.id, t.kind, t.title, t.source, t.model, t.token_id, t.created_at, t.updated_at,
+       (SELECT COUNT(*) FROM playground_messages m WHERE m.thread_id = t.id) AS n,
+       (SELECT SUBSTR(LTRIM(m.content, ' ' || char(9) || char(10) || char(13)), 1, 512)
+          FROM playground_messages m
+          WHERE m.thread_id = t.id AND m.content <> ''
+          ORDER BY m.seq DESC LIMIT 1) AS preview,
+       (SELECT i.id FROM playground_images i
+          WHERE i.thread_id = t.id
+          ORDER BY i.created_at DESC, i.rowid DESC LIMIT 1) AS cover
+FROM recent t
+ORDER BY t.updated_at DESC, t.sort_rowid DESC
+"#,
+                )?;
+                let out: rusqlite::Result<Vec<ThreadSummary>> =
+                    stmt.query_map(params![k.as_str(), cap], map_row)?.collect();
+                out
+            }
+            None => {
+                let mut stmt = c.prepare(
+                    r#"
+WITH recent AS (
+    SELECT id, kind, title, source, model, token_id, created_at, updated_at, rowid AS sort_rowid
+    FROM playground_threads
+    ORDER BY updated_at DESC, rowid DESC
+    LIMIT ?1
+)
+SELECT t.id, t.kind, t.title, t.source, t.model, t.token_id, t.created_at, t.updated_at,
+       (SELECT COUNT(*) FROM playground_messages m WHERE m.thread_id = t.id) AS n,
+       (SELECT SUBSTR(LTRIM(m.content, ' ' || char(9) || char(10) || char(13)), 1, 512)
+          FROM playground_messages m
+          WHERE m.thread_id = t.id AND m.content <> ''
+          ORDER BY m.seq DESC LIMIT 1) AS preview,
+       (SELECT i.id FROM playground_images i
+          WHERE i.thread_id = t.id
+          ORDER BY i.created_at DESC, i.rowid DESC LIMIT 1) AS cover
+FROM recent t
+ORDER BY t.updated_at DESC, t.sort_rowid DESC
+"#,
+                )?;
+                let out: rusqlite::Result<Vec<ThreadSummary>> =
+                    stmt.query_map(params![cap], map_row)?.collect();
+                out
+            }
+        }
     })
 }
 
@@ -348,23 +398,36 @@ pub fn insert_image_in(
     Ok(())
 }
 
-/// 全部图片，新的在前，带上会话标题、模型与出图的那句提示词。资产页用。
+/// 最近生成的图片/视频（最多 [`MAX_ASSETS_LIMIT`] 条），新的在前，带上会话标题、模型与出图的那句提示词。资产页用。
 pub fn list_assets(db: &Db) -> Result<Vec<Asset>> {
+    list_assets_limited(db, MAX_ASSETS_LIMIT)
+}
+
+fn list_assets_limited(db: &Db, limit: usize) -> Result<Vec<Asset>> {
+    let cap = limit as i64;
     db.with(|c| {
         let mut stmt = c.prepare(
             r#"
-SELECT i.id, i.message_id, i.mime, i.width, i.height, i.bytes, i.size, i.created_at,
-       i.thread_id, t.title AS thread_title, m.model,
+WITH recent_assets AS (
+    SELECT i.id, i.message_id, i.mime, i.width, i.height, i.bytes, i.size, i.created_at,
+           i.thread_id, i.rowid AS sort_rowid,
+           t.title AS thread_title, m.model, m.seq AS msg_seq
+    FROM playground_images i
+    JOIN playground_messages m ON m.id = i.message_id
+    JOIN playground_threads t ON t.id = i.thread_id
+    ORDER BY i.created_at DESC, i.rowid DESC
+    LIMIT ?1
+)
+SELECT a.id, a.message_id, a.mime, a.width, a.height, a.bytes, a.size, a.created_at,
+       a.thread_id, a.thread_title, a.model,
        (SELECT u.content FROM playground_messages u
-          WHERE u.thread_id = i.thread_id AND u.role = 'user' AND u.seq < m.seq
+          WHERE u.thread_id = a.thread_id AND u.role = 'user' AND u.seq < a.msg_seq
           ORDER BY u.seq DESC LIMIT 1) AS prompt
-FROM playground_images i
-JOIN playground_messages m ON m.id = i.message_id
-JOIN playground_threads t ON t.id = i.thread_id
-ORDER BY i.created_at DESC, i.rowid DESC
+FROM recent_assets a
+ORDER BY a.created_at DESC, a.sort_rowid DESC
 "#,
         )?;
-        let rows = stmt.query_map([], |r| {
+        let rows = stmt.query_map(params![cap], |r| {
             Ok(Asset {
                 image: image_from_row(r)?,
                 thread_id: r.get("thread_id")?,
@@ -373,7 +436,8 @@ ORDER BY i.created_at DESC, i.rowid DESC
                 prompt: r.get("prompt")?,
             })
         })?;
-        rows.collect()
+        let out: rusqlite::Result<Vec<Asset>> = rows.collect();
+        out
     })
 }
 
@@ -640,5 +704,91 @@ mod tests {
         let got = get_thread(&db, &t.id).unwrap();
         assert_eq!(got.title, "新名字");
         assert_eq!(got.updated_at, "2026-09-04T00:00:00Z");
+    }
+
+    #[test]
+    fn list_threads_and_list_assets_enforce_500_limit_and_preserve_kind_filter() {
+        let db = Db::open_in_memory().unwrap();
+        // 先插入 2 个较早的生图会话，再插入 505 个较新的对话会话（总计 507 > 500）。
+        db.tx(|tx| {
+            for idx in 0..2 {
+                let t = Thread {
+                    id: format!("img-th-{idx}"),
+                    kind: Kind::Image,
+                    title: format!("图片会话 {idx}"),
+                    source: Source::Local,
+                    model: "gpt-image-1".into(),
+                    token_id: None,
+                    created_at: format!("2026-09-01T00:00:{idx:02}Z"),
+                    updated_at: format!("2026-09-01T00:00:{idx:02}Z"),
+                };
+                insert_thread_in(tx, &t).sql()?;
+            }
+            for idx in 0..505 {
+                let ts = format!("2026-09-02T{:02}:{:02}:00Z", idx / 60, idx % 60);
+                let t = Thread {
+                    id: format!("chat-th-{idx:03}"),
+                    kind: Kind::Chat,
+                    title: format!("对话 {idx}"),
+                    source: Source::Local,
+                    model: "auto".into(),
+                    token_id: None,
+                    created_at: ts.clone(),
+                    updated_at: ts.clone(),
+                };
+                insert_thread_in(tx, &t).sql()?;
+                if idx == 504 {
+                    let huge = format!("\n\n   首行摘要内容\n{}", "长正文".repeat(2000));
+                    insert_message_in(tx, &message(&t.id, 1, Role::Assistant, &huge)).sql()?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let all = list_threads(&db, None).unwrap();
+        assert_eq!(all.len(), MAX_THREADS_LIMIT);
+        assert_eq!(all[0].thread.id, "chat-th-504");
+        assert_eq!(all[0].preview.as_deref(), Some("首行摘要内容"));
+        assert_eq!(all[MAX_THREADS_LIMIT - 1].thread.id, "chat-th-005");
+
+        // 按 kind 过滤必须在 LIMIT 之前生效：虽然那 2 个图片会话排在 505 条对话后面，仍能完整查出。
+        let images_only = list_threads(&db, Some(Kind::Image)).unwrap();
+        assert_eq!(images_only.len(), 2);
+        assert_eq!(images_only[0].thread.id, "img-th-1");
+        assert_eq!(images_only[1].thread.id, "img-th-0");
+
+        // 塞入 505 张资产图，验证 `list_assets` 上限 500 且最新在前、提示词关联正确。
+        db.tx(|tx| {
+            let u = message("img-th-1", 1, Role::User, "星际飞船");
+            let mut a = message("img-th-1", 2, Role::Assistant, "");
+            a.model = Some("gpt-image-1".into());
+            insert_message_in(tx, &u).sql()?;
+            insert_message_in(tx, &a).sql()?;
+            for idx in 0..505 {
+                let ts = format!("2026-09-03T{:02}:{:02}:00Z", idx / 60, idx % 60);
+                let img = ImageRef {
+                    id: format!("asset-{idx:03}"),
+                    message_id: a.id.clone(),
+                    mime: "image/png".into(),
+                    width: Some(512),
+                    height: Some(512),
+                    bytes: 100,
+                    size: None,
+                    created_at: ts,
+                };
+                insert_image_in(tx, &img, "img-th-1", &format!("asset-{idx:03}.png")).sql()?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let assets = list_assets(&db).unwrap();
+        assert_eq!(assets.len(), MAX_ASSETS_LIMIT);
+        assert_eq!(assets[0].image.id, "asset-504");
+        assert_eq!(assets[0].prompt.as_deref(), Some("星际飞船"));
+        assert_eq!(assets[0].model.as_deref(), Some("gpt-image-1"));
+        assert_eq!(assets[0].thread_title, "图片会话 1");
+        assert_eq!(assets[MAX_ASSETS_LIMIT - 1].image.id, "asset-005");
     }
 }

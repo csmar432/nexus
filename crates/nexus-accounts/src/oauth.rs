@@ -130,6 +130,9 @@ impl OauthSession {
         timeout: Duration,
         on_state: &(dyn Fn(OauthState) + Sync),
     ) -> Result<OauthTokens> {
+        let proxied = crate::service::current_outbound_proxy()
+            .map(|url| crate::usage::http_client_with_proxy(Some(&url)));
+        let http = proxied.as_ref().unwrap_or(http);
         let url = self.poll_url();
         let started = Instant::now();
         let mut last_status: Option<u16> = None;

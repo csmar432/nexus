@@ -80,21 +80,28 @@ pub fn merge_models(existing: Option<&str>, t: &Target) -> Result<String> {
     let model = t.model.trim();
     let mut root = parse(existing, MODELS)?;
     let ours = object(object(&mut root, "providers"), PROVIDER);
-    let kept = ours
+    let mut kept = ours
         .get("models")
         .and_then(Value::as_array)
         .and_then(|list| {
             list.iter()
                 .find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+                .and_then(Value::as_object)
                 .cloned()
         })
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({ "id": model }));
+        .unwrap_or_default();
+    kept.insert("id".into(), json!(model));
+    kept.entry("reasoning").or_insert_with(|| json!(true));
+    kept.entry("input")
+        .or_insert_with(|| json!(["text", "image"]));
+    kept.entry("contextWindow").or_insert_with(|| json!(200_000));
+    kept.entry("maxTokens").or_insert_with(|| json!(32_000));
+
     ours.entry("name").or_insert_with(|| json!("Nexus"));
     ours.insert("baseUrl".into(), json!(t.v1_url()));
     ours.insert("api".into(), json!(API));
     ours.insert("apiKey".into(), json!(literal(&t.api_key)));
-    ours.insert("models".into(), json!([kept]));
+    ours.insert("models".into(), json!([Value::Object(kept)]));
     Ok(pretty(root))
 }
 
@@ -150,5 +157,42 @@ pub fn inspect(models: Option<&str>, settings: Option<&str>) -> Seen {
         base_url: text(ours.and_then(|o| o.get("baseUrl"))),
         model: default.or_else(|| text(ours.and_then(|o| o.pointer("/models/0/id")))),
         api_key: text(ours.and_then(|o| o.get("apiKey"))).map(|k| unliteral(&k)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn target() -> Target {
+        Target::simple("http://127.0.0.1:8787/client/pi", "!nx-$key", "claude-sonnet-5")
+    }
+
+    #[test]
+    fn merge_enriches_model_capabilities_and_preserves_user_overrides() {
+        let out = merge_models(None, &target()).unwrap();
+        let v: Value = serde_json::from_str(&out).unwrap();
+        let m = &v["providers"]["nexus"]["models"][0];
+        assert_eq!(m["id"], "claude-sonnet-5");
+        assert_eq!(m["reasoning"], true);
+        assert_eq!(m["input"], json!(["text", "image"]));
+        assert_eq!(m["contextWindow"], 200_000);
+        assert_eq!(m["maxTokens"], 32_000);
+
+        let settings = merge_settings(None, &target()).unwrap();
+        let seen = inspect(Some(&out), Some(&settings));
+        assert_eq!(
+            seen.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/pi/v1")
+        );
+        assert_eq!(seen.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(seen.api_key.as_deref(), Some("!nx-$key"));
+
+        // 用户已手调过的 contextWindow 不会被覆盖。
+        let customized = r#"{"providers":{"nexus":{"models":[{"id":"claude-sonnet-5","contextWindow":1000000}]}}}"#;
+        let out2 = merge_models(Some(customized), &target()).unwrap();
+        let v2: Value = serde_json::from_str(&out2).unwrap();
+        assert_eq!(v2["providers"]["nexus"]["models"][0]["contextWindow"], 1_000_000);
+        assert_eq!(v2["providers"]["nexus"]["models"][0]["reasoning"], true);
     }
 }

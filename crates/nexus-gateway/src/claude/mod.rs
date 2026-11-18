@@ -98,6 +98,13 @@ fn outbound(
             .iter()
             .any(|b| b.eq_ignore_ascii_case(fingerprint::BETA_CONTEXT_1M));
     let mut req = request.clone();
+    if let Some(raw) = req.raw_inbound.as_mut() {
+        if raw.dialect == Dialect::AnthropicMessages {
+            let mut body = (*raw.body).clone();
+            wire::sanitize_anthropic_thinking_blocks(&mut body);
+            raw.body = Arc::new(body);
+        }
+    }
     let extra_headers = if oauth {
         if !native {
             if let Some(raw) = req.raw_inbound.as_mut() {
@@ -139,4 +146,62 @@ fn outbound(
         }),
     };
     Ok((target, req))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::identity::DeviceIdentity;
+    use crate::normalized::{placeholder_thinking_signature, RawInbound};
+    use serde_json::json;
+
+    struct DummyRouting;
+    impl ClaudeRouting for DummyRouting {
+        fn route(&self, label: &str) -> Option<(ClaudeAuthMode, String)> {
+            label
+                .eq_ignore_ascii_case("user@example.com")
+                .then(|| (ClaudeAuthMode::ApiKey, "acct-1".into()))
+        }
+    }
+
+    #[test]
+    fn outbound_sanitizes_placeholder_thinking_signatures_in_passthrough_body() {
+        let cred = Credential {
+            label: "user@example.com".into(),
+            access_token: "sk-ant-api03-test".into(),
+            identity: DeviceIdentity::derived("user@example.com"),
+        };
+        let req = ChatRequest {
+            model: "claude/claude-sonnet-4-6".into(),
+            raw_inbound: Some(RawInbound {
+                dialect: Dialect::AnthropicMessages,
+                body: Arc::new(json!({
+                    "model": "claude-sonnet-4-6",
+                    "messages": [
+                        { "role": "user", "content": "hi" },
+                        {
+                            "role": "assistant",
+                            "content": [
+                                {
+                                    "type": "thinking",
+                                    "thinking": "from chatgpt turn",
+                                    "signature": placeholder_thinking_signature("from chatgpt turn")
+                                },
+                                { "type": "text", "text": "hello" }
+                            ]
+                        }
+                    ]
+                })),
+                stream: true,
+                headers: Vec::new(),
+            }),
+            ..ChatRequest::default()
+        };
+        let (_target, cleaned) = outbound(&DummyRouting, &cred, &req).unwrap();
+        let body = &cleaned.raw_inbound.unwrap().body;
+        let blocks = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "hello");
+    }
 }

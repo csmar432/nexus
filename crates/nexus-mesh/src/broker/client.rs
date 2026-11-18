@@ -209,6 +209,12 @@ pub struct ResolvedRegistration {
     pub models: Vec<String>,
     pub expires_at: i64,
     pub reg_mac: String,
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub uses_remaining: Option<u32>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
 }
 
 const OUTDATED: &str =

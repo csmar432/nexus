@@ -13,13 +13,263 @@ pub enum Role {
     Tool,
 }
 
-/// 内联图片。只收 base64——Cursor 这条路把图塞进 protobuf，给链接的没法处理，
-/// 入站层要在更早的地方诚实拒绝，而不是静默丢图让模型对着空气作答。
+/// 内联或远程媒体（图片 / PDF 文档）。
+///
+/// - 内联字节：`data` 存纯 base64（不含 `data:` 前缀），`mime_type` 如 `image/png`、`application/pdf`。
+/// - 远程链接：`data` 存原始 `http://` / `https://` URL（`:` 不在 base64 字母表内，天然无歧义），
+///   由 [`ImageInput::as_remote_url`] 识别；原生支持 URL 的上游直接透传，只收字节的上游经
+///   [`ImageInput::fetch_remote_as_base64`] 安全拉取（SSRF 防护 + 10MB / 10s 上限）。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ImageInput {
-    /// base64，不含 data URL 前缀。
+    /// base64（不含 data URL 前缀），或 `http://` / `https://` 远程链接。
     pub data: String,
     pub mime_type: String,
+}
+
+impl ImageInput {
+    /// 远程媒体拉取体积上限（10 MiB）。
+    pub const REMOTE_URL_MAX_BYTES: usize = 10 * 1024 * 1024;
+
+    /// 若 `data` 存的是 `http://` 或 `https://` 远程链接，返回去掉首尾空白后的 URL。
+    pub fn as_remote_url(&self) -> Option<&str> {
+        let trimmed = self.data.trim();
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            Some(trimmed)
+        } else {
+            None
+        }
+    }
+
+    /// 是否为 PDF 文档（按 `mime_type` 或远程 URL 后缀识别）。
+    pub fn is_pdf(&self) -> bool {
+        if self.mime_type.trim().eq_ignore_ascii_case("application/pdf") {
+            return true;
+        }
+        self.as_remote_url().is_some_and(url_looks_like_pdf)
+    }
+
+    /// 图片缺省 MIME 兜底（空串回退 `image/png`）。
+    pub fn effective_image_mime(&self) -> &str {
+        let m = self.mime_type.trim();
+        if m.is_empty() {
+            "image/png"
+        } else {
+            m
+        }
+    }
+
+    /// 将远程 `http(s)://` 媒体拉取为内联 base64；已是内联 base64 时原样克隆返回。
+    ///
+    /// 安全约束：
+    /// - 阻断回环、RFC1918 私网、链路本地（`169.254.0.0/16` / `fe80::/10`）、CGNAT、ULA 等非公网地址；
+    /// - 总超时 10 秒，响应体上限 10 MiB；失败或超限返回 `None`，由上游静默跳过。
+    pub async fn fetch_remote_as_base64(&self) -> Option<ImageInput> {
+        let Some(raw_url) = self.as_remote_url() else {
+            return Some(self.clone());
+        };
+        let parsed = reqwest::Url::parse(raw_url).ok()?;
+        match parsed.scheme() {
+            "http" | "https" => {}
+            _ => return None,
+        }
+        if !validate_public_media_url(&parsed).await {
+            tracing::warn!(url = raw_url, "跳过非公网或不可解析的远程媒体链接");
+            return None;
+        }
+        let client = crate::outbound::media_http_client().ok()?;
+        let fetched = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut resp = client
+                .get(parsed.clone())
+                .timeout(std::time::Duration::from_secs(10))
+                .send()
+                .await
+                .ok()?;
+            if !resp.status().is_success() {
+                return None;
+            }
+            if !validate_public_media_url(resp.url()).await {
+                return None;
+            }
+            if resp
+                .content_length()
+                .is_some_and(|len| len > Self::REMOTE_URL_MAX_BYTES as u64)
+            {
+                return None;
+            }
+            let header_mime = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|ct| ct.split(';').next())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+
+            let mut bytes = Vec::new();
+            while let Some(chunk) = resp.chunk().await.ok()? {
+                if bytes.len().saturating_add(chunk.len()) > Self::REMOTE_URL_MAX_BYTES {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            if bytes.is_empty() {
+                return None;
+            }
+            let mime_type = header_mime
+                .filter(|m| m.starts_with("image/") || m == "application/pdf")
+                .or_else(|| {
+                    let existing = self.mime_type.trim();
+                    (!existing.is_empty()
+                        && (existing.starts_with("image/")
+                            || existing.eq_ignore_ascii_case("application/pdf")))
+                    .then(|| existing.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| infer_media_mime_from_url(resp.url().as_str()).to_string());
+            use base64::Engine;
+            Some(ImageInput {
+                data: base64::engine::general_purpose::STANDARD.encode(&bytes),
+                mime_type,
+            })
+        })
+        .await;
+        fetched.ok().flatten()
+    }
+}
+
+fn url_looks_like_pdf(raw_url: &str) -> bool {
+    let path = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_ascii_lowercase();
+    path.ends_with(".pdf")
+}
+
+fn infer_media_mime_from_url(raw_url: &str) -> &'static str {
+    let path = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_ascii_lowercase();
+    if path.ends_with(".pdf") {
+        "application/pdf"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".webp") {
+        "image/webp"
+    } else if path.ends_with(".gif") {
+        "image/gif"
+    } else {
+        "image/png"
+    }
+}
+
+/// 判断 IP 是否属于可安全访问的公网单播地址（阻断回环、RFC1918、链路本地、CGNAT、ULA 等 SSRF 目标）。
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let o = v4.octets();
+            if v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+            {
+                return false;
+            }
+            // 0.0.0.0/8 ("this" network)
+            if o[0] == 0 {
+                return false;
+            }
+            // 100.64.0.0/10 (Carrier-Grade NAT / Tailscale / Alibaba Cloud metadata)
+            if o[0] == 100 && (o[1] & 0b1100_0000) == 64 {
+                return false;
+            }
+            // 192.0.0.0/24 (IETF Protocol Assignments)
+            if o[0] == 192 && o[1] == 0 && o[2] == 0 {
+                return false;
+            }
+            // 198.18.0.0/15 (Benchmarking)
+            if o[0] == 198 && (o[1] == 18 || o[1] == 19) {
+                return false;
+            }
+            // 240.0.0.0/4 (Reserved for future use)
+            if o[0] >= 240 {
+                return false;
+            }
+            true
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_public_ip(std::net::IpAddr::V4(mapped));
+            }
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            let seg0 = v6.segments()[0];
+            // fc00::/7 Unique Local Address (ULA)
+            if (seg0 & 0xfe00) == 0xfc00 {
+                return false;
+            }
+            // fe80::/10 Link-Local unicast
+            if (seg0 & 0xffc0) == 0xfe80 {
+                return false;
+            }
+            // 2001:db8::/32 Documentation
+            if seg0 == 0x2001 && v6.segments()[1] == 0x0db8 {
+                return false;
+            }
+            true
+        }
+    }
+}
+
+fn is_forbidden_hostname(host: &str) -> bool {
+    let lower = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+        || lower == "metadata.google.internal"
+}
+
+async fn validate_public_media_url(url: &reqwest::Url) -> bool {
+    match url.scheme() {
+        "http" | "https" => {}
+        _ => return false,
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if is_forbidden_hostname(host) {
+        return false;
+    }
+    let clean_host = host.trim_matches(['[', ']']);
+    if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+        return is_public_ip(ip);
+    }
+    if crate::outbound::current_proxy().is_some() {
+        // 走外部代理时由代理解析公网域名，字面私网 IP 与内网后缀已在上方拦截。
+        return true;
+    }
+    let port = url.port_or_known_default().unwrap_or(443);
+    let Ok(addrs) = tokio::net::lookup_host((clean_host, port)).await else {
+        return false;
+    };
+    let mut count = 0usize;
+    for addr in addrs {
+        count += 1;
+        if !is_public_ip(addr.ip()) {
+            return false;
+        }
+    }
+    count > 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -93,9 +343,48 @@ pub fn placeholder_thinking_signature(text: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(digest)
 }
 
-/// 这个签名是不是 [`placeholder_thinking_signature`] 给这段正文造的。
+/// 这个签名是不是 [`placeholder_thinking_signature`] 给这段正文造的，或是 64 位十六进制 SHA-256 占位符。
 pub fn is_placeholder_signature(text: &str, signature: &str) -> bool {
-    !text.is_empty() && placeholder_thinking_signature(text) == signature
+    let sig = signature.trim();
+    if sig.is_empty() {
+        return false;
+    }
+    if !text.is_empty() && placeholder_thinking_signature(text) == sig {
+        return true;
+    }
+    if sig.len() == 64 && sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
+    }
+    false
+}
+
+/// 判断 `signature` 是否可能是 `api.anthropic.com` 原生签发的有效 `thinking` 签名。
+///
+/// 跨通道切换时（如第一轮跑在 ChatGPT / Grok / ZCode / Qoder 产生 SHA-256 占位签名，
+/// 或跑在 Antigravity / Vertex 产生 `CAQS...` / `0x08 0x04 0x12` 谷歌包装签名），
+/// 第二轮切到 Claude 官方或 Anthropic 供应商若原样带回 `type: "thinking"`，会直接触发
+/// HTTP 400 `Invalid signature in thinking block`。
+///
+/// Anthropic 官方签名是 protobuf 封装的加密令牌（首字节 tag `0x12`，解码长度 ≥ 36 字节）；
+/// 缺省、空串、32 字节 SHA-256 摘要、64 位 hex、Antigravity/Vertex/Gemini 签名均返回 `false`。
+pub fn is_valid_anthropic_signature(text: &str, signature: &str) -> bool {
+    use base64::Engine;
+    let sig = signature.trim();
+    if sig.is_empty()
+        || is_placeholder_signature(text, sig)
+        || sig == "skip_thought_signature_validator"
+        || sig.starts_with("gAAAA")
+        || sig.starts_with("CAQS")
+    {
+        return false;
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(sig)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(sig));
+    let Ok(bytes) = decoded else {
+        return false;
+    };
+    bytes.len() >= 36 && bytes[0] == 0x12
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -157,6 +446,359 @@ pub struct ChatRequest {
     /// 客户端的原始请求，三种方言都有。只有「上游恰好讲同一种方言」的后端会用它
     /// （API Key 供应商），见 [`RawInbound`]。
     pub raw_inbound: Option<RawInbound>,
+}
+
+impl ChatRequest {
+    fn inbound_body(&self) -> Option<&serde_json::Value> {
+        self.raw_inbound
+            .as_ref()
+            .map(|r| r.body.as_ref())
+            .or_else(|| self.raw_responses.as_deref())
+    }
+
+    /// 请求里是否包含远程 `http(s)://` 媒体链接（消息级图片/PDF 或工具结果图片）。
+    pub fn has_remote_media(&self) -> bool {
+        self.messages.iter().any(|m| {
+            m.images.iter().any(|i| i.as_remote_url().is_some())
+                || m.tool_results
+                    .iter()
+                    .any(|r| r.images.iter().any(|i| i.as_remote_url().is_some()))
+        })
+    }
+
+    /// 为只接受内联 base64 的上游（Antigravity / Kiro / ZCode / Qoder）预解析所有远程媒体链接。
+    /// 没有远程链接时无 I/O 直接克隆返回；拉取失败或被 SSRF 拦截的项自动跳过。
+    pub async fn resolve_remote_media(&self) -> ChatRequest {
+        if !self.has_remote_media() {
+            return self.clone();
+        }
+        let mut resolved = self.clone();
+        for msg in &mut resolved.messages {
+            if msg.images.iter().any(|i| i.as_remote_url().is_some()) {
+                let mut next = Vec::with_capacity(msg.images.len());
+                for img in &msg.images {
+                    if let Some(inlined) = img.fetch_remote_as_base64().await {
+                        next.push(inlined);
+                    }
+                }
+                msg.images = next;
+            }
+            for tr in &mut msg.tool_results {
+                if tr.images.iter().any(|i| i.as_remote_url().is_some()) {
+                    let mut next = Vec::with_capacity(tr.images.len());
+                    for img in &tr.images {
+                        if let Some(inlined) = img.fetch_remote_as_base64().await {
+                            next.push(inlined);
+                        }
+                    }
+                    tr.images = next;
+                }
+            }
+        }
+        resolved
+    }
+
+    /// 客户端是否显式关闭了思考（`thinking.type == "disabled"`、`reasoning_effort == "none"` 等）。
+    pub fn is_thinking_disabled(&self) -> bool {
+        let Some(body) = self.inbound_body() else {
+            return false;
+        };
+        if body.get("thinking") == Some(&serde_json::Value::Bool(false))
+            || body.get("enable_thinking") == Some(&serde_json::Value::Bool(false))
+        {
+            return true;
+        }
+        if let Some(thinking) = body.get("thinking").and_then(serde_json::Value::as_object) {
+            if let Some(kind) = thinking.get("type").and_then(serde_json::Value::as_str) {
+                if kind.eq_ignore_ascii_case("disabled") || kind.eq_ignore_ascii_case("none") {
+                    return true;
+                }
+            }
+            if thinking
+                .get("budget_tokens")
+                .and_then(serde_json::Value::as_u64)
+                == Some(0)
+                && thinking.get("type").and_then(serde_json::Value::as_str) != Some("adaptive")
+            {
+                return true;
+            }
+        }
+        for raw_eff in [
+            body.get("reasoning_effort")
+                .and_then(serde_json::Value::as_str),
+            body.get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if raw_eff.trim().eq_ignore_ascii_case("none")
+                || raw_eff.trim().eq_ignore_ascii_case("disabled")
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn explicit_effort_str(&self) -> Option<&str> {
+        let body = self.inbound_body()?;
+        body.get("reasoning_effort")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                body.get("reasoning")
+                    .and_then(|r| r.get("effort"))
+                    .and_then(serde_json::Value::as_str)
+            })
+            .or_else(|| {
+                body.get("output_config")
+                    .and_then(|o| o.get("effort"))
+                    .and_then(serde_json::Value::as_str)
+            })
+    }
+
+    /// 提取客户端请求的思考强度（`"low"` / `"medium"` / `"high"`）。
+    ///
+    /// 映射来源：
+    /// - OpenAI Chat `reasoning_effort`、Responses `reasoning.effort`、Anthropic `output_config.effort`
+    /// - Anthropic `thinking.budget_tokens`：`>= 24000 => "high"`，`>= 8000 => "medium"`，`> 0 => "low"`
+    /// - `thinking.type == "disabled"`（或 `effort == "none"`）时返回 `None`（配合 [`Self::is_thinking_disabled`]）。
+    pub fn requested_reasoning_effort(&self) -> Option<&'static str> {
+        if self.is_thinking_disabled() {
+            return None;
+        }
+        let body = self.inbound_body()?;
+        if let Some(eff) = self.explicit_effort_str() {
+            match eff.trim().to_ascii_lowercase().as_str() {
+                "minimal" | "low" => return Some("low"),
+                "medium" => return Some("medium"),
+                "high" | "xhigh" | "max" => return Some("high"),
+                _ => {}
+            }
+        }
+        if let Some(thinking) = body.get("thinking").and_then(serde_json::Value::as_object) {
+            if let Some(budget) = thinking
+                .get("budget_tokens")
+                .and_then(serde_json::Value::as_u64)
+            {
+                if budget >= 24_000 {
+                    return Some("high");
+                }
+                if budget >= 8_000 {
+                    return Some("medium");
+                }
+                if budget > 0 {
+                    return Some("low");
+                }
+            }
+            if let Some(kind) = thinking.get("type").and_then(serde_json::Value::as_str) {
+                if kind.eq_ignore_ascii_case("enabled") || kind.eq_ignore_ascii_case("adaptive") {
+                    return Some("medium");
+                }
+            }
+        }
+        if body.get("thinking") == Some(&serde_json::Value::Bool(true))
+            || body.get("enable_thinking") == Some(&serde_json::Value::Bool(true))
+        {
+            return Some("medium");
+        }
+        None
+    }
+
+    /// 提取客户端请求的思考 token 预算（Anthropic `thinking.budget_tokens`，或由 `effort` 折算）。
+    pub fn requested_thinking_budget(&self) -> Option<u32> {
+        if self.is_thinking_disabled() {
+            return None;
+        }
+        let body = self.inbound_body()?;
+        if let Some(thinking) = body.get("thinking").and_then(serde_json::Value::as_object) {
+            if let Some(budget) = thinking
+                .get("budget_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .filter(|&n| n > 0)
+            {
+                return Some(budget.min(u32::MAX as u64) as u32);
+            }
+        }
+        if let Some(eff) = self.explicit_effort_str() {
+            match eff.trim().to_ascii_lowercase().as_str() {
+                "xhigh" | "max" => return Some(32_000),
+                "high" => return Some(24_576),
+                "medium" => return Some(10_240),
+                "low" | "minimal" => return Some(4_096),
+                _ => {}
+            }
+        }
+        if let Some(thinking) = body.get("thinking").and_then(serde_json::Value::as_object) {
+            if let Some(kind) = thinking.get("type").and_then(serde_json::Value::as_str) {
+                if kind.eq_ignore_ascii_case("enabled") || kind.eq_ignore_ascii_case("adaptive") {
+                    return Some(10_240);
+                }
+            }
+        }
+        if body.get("thinking") == Some(&serde_json::Value::Bool(true))
+            || body.get("enable_thinking") == Some(&serde_json::Value::Bool(true))
+        {
+            return Some(10_240);
+        }
+        None
+    }
+
+    /// 提取客户端请求的结构化输出约束，归一化为 OpenAI Chat `response_format` 形态：
+    /// - `{"type": "json_object"}`
+    /// - `{"type": "json_schema", "json_schema": {"name": ..., "schema": ..., ...}}`
+    pub fn requested_response_format(&self) -> Option<serde_json::Value> {
+        let body = self.inbound_body()?;
+        if let Some(rf) = body
+            .get("response_format")
+            .and_then(serde_json::Value::as_object)
+        {
+            match rf.get("type").and_then(serde_json::Value::as_str) {
+                Some("json_object") => return Some(serde_json::json!({ "type": "json_object" })),
+                Some("json_schema") => {
+                    if rf.get("json_schema").is_some() {
+                        return Some(serde_json::Value::Object(rf.clone()));
+                    }
+                    if let Some(schema) = rf.get("schema") {
+                        let name = rf
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("response");
+                        let mut js = serde_json::json!({
+                            "name": name,
+                            "schema": schema,
+                        });
+                        if let Some(strict) = rf.get("strict").and_then(serde_json::Value::as_bool)
+                        {
+                            js["strict"] = serde_json::json!(strict);
+                        }
+                        return Some(serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": js,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(fmt) = body
+            .get("text")
+            .and_then(|t| t.get("format"))
+            .and_then(serde_json::Value::as_object)
+        {
+            match fmt.get("type").and_then(serde_json::Value::as_str) {
+                Some("json_object") => return Some(serde_json::json!({ "type": "json_object" })),
+                Some("json_schema") => {
+                    if let Some(schema) = fmt
+                        .get("schema")
+                        .or_else(|| fmt.get("json_schema").and_then(|j| j.get("schema")))
+                    {
+                        let name = fmt
+                            .get("name")
+                            .or_else(|| fmt.get("json_schema").and_then(|j| j.get("name")))
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("response");
+                        let mut js = serde_json::json!({
+                            "name": name,
+                            "schema": schema,
+                        });
+                        if let Some(strict) = fmt
+                            .get("strict")
+                            .or_else(|| fmt.get("json_schema").and_then(|j| j.get("strict")))
+                            .and_then(serde_json::Value::as_bool)
+                        {
+                            js["strict"] = serde_json::json!(strict);
+                        }
+                        if let Some(desc) = fmt
+                            .get("description")
+                            .and_then(serde_json::Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            js["description"] = serde_json::json!(desc);
+                        }
+                        return Some(serde_json::json!({
+                            "type": "json_schema",
+                            "json_schema": js,
+                        }));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(fmt) = body
+            .get("output_config")
+            .and_then(|o| o.get("format"))
+            .and_then(serde_json::Value::as_object)
+        {
+            if fmt.get("type").and_then(serde_json::Value::as_str) == Some("json_schema") {
+                if let Some(schema) = fmt.get("schema") {
+                    let name = fmt
+                        .get("name")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("response");
+                    return Some(serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": {
+                            "name": name,
+                            "schema": schema,
+                        }
+                    }));
+                }
+            }
+        }
+        None
+    }
+
+    /// 提取客户端请求的结构化输出约束，转为 OpenAI Responses `text.format` 形态。
+    pub fn requested_responses_text_format(&self) -> Option<serde_json::Value> {
+        let rf = self.requested_response_format()?;
+        match rf.get("type").and_then(serde_json::Value::as_str) {
+            Some("json_object") => Some(serde_json::json!({ "type": "json_object" })),
+            Some("json_schema") => {
+                let js = rf.get("json_schema")?.as_object()?;
+                let schema = js.get("schema")?;
+                let name = js
+                    .get("name")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("response");
+                let mut out = serde_json::json!({
+                    "type": "json_schema",
+                    "name": name,
+                    "schema": schema,
+                });
+                if let Some(strict) = js.get("strict").and_then(serde_json::Value::as_bool) {
+                    out["strict"] = serde_json::json!(strict);
+                }
+                if let Some(desc) = js
+                    .get("description")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    out["description"] = serde_json::json!(desc);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
+    /// 提取客户端请求的结构化输出约束，转为 Anthropic `output_config.format` 形态。
+    pub fn requested_anthropic_output_format(&self) -> Option<serde_json::Value> {
+        let rf = self.requested_response_format()?;
+        if rf.get("type").and_then(serde_json::Value::as_str) == Some("json_schema") {
+            let schema = rf.get("json_schema")?.get("schema")?;
+            return Some(serde_json::json!({
+                "type": "json_schema",
+                "schema": schema,
+            }));
+        }
+        None
+    }
 }
 
 /// 客户端的原始请求：方言、请求体、要不要流。
@@ -381,5 +1023,126 @@ mod tests {
         assert!(!is_placeholder_signature("hmm", "EqQBCkYIBxgCKkDreal"));
         assert_eq!(placeholder_thinking_signature(""), "");
         assert!(!is_placeholder_signature("", ""), "空正文不算占位");
+        let hex64 = "a".repeat(64);
+        assert!(is_placeholder_signature("any", &hex64));
+    }
+
+    #[test]
+    fn valid_anthropic_signature_rejects_placeholders_and_google_wrappers() {
+        use base64::Engine;
+        let real = base64::engine::general_purpose::STANDARD
+            .encode([&[0x12, 0x28][..], &[0xab; 40][..]].concat());
+        assert!(is_valid_anthropic_signature("thought", &real));
+
+        assert!(!is_valid_anthropic_signature("thought", ""));
+        assert!(!is_valid_anthropic_signature(
+            "thought",
+            &placeholder_thinking_signature("thought")
+        ));
+        assert!(!is_valid_anthropic_signature("thought", &"f".repeat(64)));
+        assert!(!is_valid_anthropic_signature(
+            "thought",
+            "skip_thought_signature_validator"
+        ));
+        let google_wrapped = base64::engine::general_purpose::STANDARD
+            .encode([&[0x08, 0x04, 0x12, 0x28][..], &[0xcd; 40][..]].concat());
+        assert!(!is_valid_anthropic_signature("thought", &google_wrapped));
+    }
+
+    #[test]
+    fn ssrf_filter_blocks_loopback_private_link_local_and_cgnat_ips() {
+        for blocked in [
+            "127.0.0.1",
+            "0.0.0.0",
+            "10.0.0.1",
+            "172.16.5.4",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "100.100.100.200",
+            "::1",
+            "::",
+            "fe80::1",
+            "fc00::1",
+            "fd12:3456::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: std::net::IpAddr = blocked.parse().unwrap();
+            assert!(!is_public_ip(ip), "{blocked} should be blocked");
+        }
+        for allowed in ["8.8.8.8", "1.1.1.1", "93.184.215.14", "2606:4700:4700::1111"] {
+            let ip: std::net::IpAddr = allowed.parse().unwrap();
+            assert!(is_public_ip(ip), "{allowed} should be allowed");
+        }
+    }
+
+    #[test]
+    fn request_helpers_extract_effort_budget_and_response_format() {
+        use crate::inbound::Dialect;
+        use serde_json::json;
+        use std::sync::Arc;
+
+        let mk = |dialect: Dialect, body: serde_json::Value| ChatRequest {
+            raw_inbound: Some(RawInbound {
+                dialect,
+                body: Arc::new(body),
+                stream: true,
+                headers: Vec::new(),
+            }),
+            ..Default::default()
+        };
+
+        let r_high = mk(
+            Dialect::AnthropicMessages,
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 30000 } }),
+        );
+        assert_eq!(r_high.requested_reasoning_effort(), Some("high"));
+        assert_eq!(r_high.requested_thinking_budget(), Some(30_000));
+
+        let r_med = mk(
+            Dialect::AnthropicMessages,
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 12000 } }),
+        );
+        assert_eq!(r_med.requested_reasoning_effort(), Some("medium"));
+
+        let r_low = mk(
+            Dialect::AnthropicMessages,
+            json!({ "thinking": { "type": "enabled", "budget_tokens": 2048 } }),
+        );
+        assert_eq!(r_low.requested_reasoning_effort(), Some("low"));
+
+        let r_off = mk(
+            Dialect::AnthropicMessages,
+            json!({ "thinking": { "type": "disabled" } }),
+        );
+        assert!(r_off.is_thinking_disabled());
+        assert_eq!(r_off.requested_reasoning_effort(), None);
+        assert_eq!(r_off.requested_thinking_budget(), None);
+
+        let r_schema = mk(
+            Dialect::OpenAiChat,
+            json!({
+                "reasoning_effort": "high",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "answer",
+                        "strict": true,
+                        "schema": { "type": "object", "properties": { "ok": { "type": "boolean" } } }
+                    }
+                }
+            }),
+        );
+        assert_eq!(r_schema.requested_reasoning_effort(), Some("high"));
+        assert_eq!(r_schema.requested_thinking_budget(), Some(24_576));
+        assert_eq!(
+            r_schema.requested_responses_text_format().unwrap()["name"],
+            "answer"
+        );
+        assert_eq!(
+            r_schema.requested_anthropic_output_format().unwrap()["type"],
+            "json_schema"
+        );
     }
 }

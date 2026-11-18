@@ -496,7 +496,9 @@ impl SubscriptionAccounts for ZcodeService {
 impl ZcodeRouting for ZcodeService {
     fn route(&self, label: &str) -> Option<ZcodeRoute> {
         let list = self.list().ok()?;
-        let hit = list.into_iter().find(|a| a.label() == label)?;
+        let hit = list
+            .into_iter()
+            .find(|a| a.label().eq_ignore_ascii_case(label))?;
         Some(ZcodeRoute {
             provider: hit.provider,
             plan: hit.plan,
@@ -594,11 +596,29 @@ impl SubscriptionAccounts for QoderService {
 
 impl QoderRouting for QoderService {
     fn identity(&self, label: &str) -> Option<nexus_qoder::QoderIdentity> {
-        QoderService::identity_of_label(self, label)
+        QoderService::identity_of_label(self, label).or_else(|| {
+            let hit = self
+                .list()
+                .ok()?
+                .into_iter()
+                .find(|a| a.label().eq_ignore_ascii_case(label))?;
+            QoderService::identity_of_label(self, &hit.label())
+        })
     }
 
     fn invalidate(&self, label: &str) {
         QoderService::invalidate_label(self, label);
+        if let Ok(list) = self.list() {
+            if let Some(hit) = list
+                .into_iter()
+                .find(|a| a.label().eq_ignore_ascii_case(label))
+            {
+                let canon = hit.label();
+                if canon != label {
+                    QoderService::invalidate_label(self, &canon);
+                }
+            }
+        }
     }
 }
 
@@ -702,7 +722,14 @@ impl SubscriptionAccounts for ClaudeService {
 
 impl ClaudeRouting for ClaudeService {
     fn route(&self, label: &str) -> Option<(nexus_claude::ClaudeAuthMode, String)> {
-        ClaudeService::route_of_label(self, label)
+        ClaudeService::route_of_label(self, label).or_else(|| {
+            let hit = self
+                .list()
+                .ok()?
+                .into_iter()
+                .find(|a| a.label.eq_ignore_ascii_case(label))?;
+            ClaudeService::route_of_label(self, &hit.label)
+        })
     }
 }
 

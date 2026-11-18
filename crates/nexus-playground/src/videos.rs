@@ -29,16 +29,27 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 /// 成片体积上限。15 秒 1080p 也就几十 MB。
 const MAX_VIDEO_BYTES: usize = 400 * 1024 * 1024;
 
+pub use crate::{is_loopback_url, outbound_proxy, set_outbound_proxy};
+
 pub async fn generate(
     base_url: &str,
     api_key: &str,
     model: &str,
     req: &VideoRequest,
 ) -> Result<FetchedVideo, AppError> {
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .build()
-        .map_err(|e| AppError::internal(format!("http 客户端初始化失败：{e}")))?;
+    generate_with_poll(base_url, api_key, model, req, POLL_INTERVAL).await
+}
+
+async fn generate_with_poll(
+    base_url: &str,
+    api_key: &str,
+    model: &str,
+    req: &VideoRequest,
+    poll_interval: Duration,
+) -> Result<FetchedVideo, AppError> {
+    // 本地网关走回环地址时必须 `.no_proxy()` 直连，防止 macOS / Windows 上开着 Clash / Surge 时
+    // 把 `127.0.0.1:8787` 劫持过去回 502；回退拉外部 CDN 成片时再单建支持代理的媒体客户端。
+    let gateway_client = crate::http_client_for_url(base_url, Duration::from_secs(5), None)?;
     let base = base_url.trim_end_matches('/');
 
     let mut body = serde_json::json!({ "model": model, "prompt": req.prompt });
@@ -57,7 +68,7 @@ pub async fn generate(
         body["resolution"] = serde_json::json!(r);
     }
 
-    let res = client
+    let res = gateway_client
         .post(format!("{base}/v1/videos/generations"))
         .bearer_auth(api_key)
         .timeout(START_TIMEOUT)
@@ -94,8 +105,8 @@ pub async fn generate(
             ))
             .with_hint("缩短时长或降低分辨率再试。"));
         }
-        tokio::time::sleep(POLL_INTERVAL).await;
-        let res = client
+        tokio::time::sleep(poll_interval).await;
+        let res = gateway_client
             .get(format!("{base}/v1/videos/{request_id}"))
             .bearer_auth(api_key)
             .timeout(POLL_TIMEOUT)
@@ -134,7 +145,7 @@ pub async fn generate(
         .or_else(|| done["url"].as_str())
         .filter(|s| !s.is_empty());
     let bytes = match download(
-        &client,
+        &gateway_client,
         &format!("{base}/v1/videos/{request_id}/content"),
         Some(api_key),
     )
@@ -142,7 +153,24 @@ pub async fn generate(
     {
         Ok(b) => b,
         Err(first) => match url {
-            Some(u) => download(&client, u, None).await?,
+            Some(u) => {
+                if !u.starts_with("https://") && !u.starts_with("http://") {
+                    return Err(AppError::upstream("成片地址不是 http(s)。"));
+                }
+                let media_client;
+                let dl_client = if crate::is_loopback_url(u) {
+                    if crate::is_loopback_url(base_url) {
+                        &gateway_client
+                    } else {
+                        media_client = crate::http_client_for_url(u, Duration::from_secs(5), None)?;
+                        &media_client
+                    }
+                } else {
+                    media_client = crate::http_client_for_url(u, Duration::from_secs(10), None)?;
+                    &media_client
+                };
+                download(dl_client, u, None).await?
+            }
             None => return Err(first),
         },
     };
@@ -193,4 +221,144 @@ async fn download(
         return Err(AppError::upstream("成片超过 400MB，拒收。"));
     }
     Ok(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn write_http_response(
+        stream: &mut std::net::TcpStream,
+        status: &str,
+        content_type: &str,
+        body: &[u8],
+    ) {
+        use std::io::Write;
+        let head = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let _ = stream.flush();
+    }
+
+    #[tokio::test]
+    async fn loopback_video_gateway_bypasses_proxy_and_external_fallback_uses_proxy() {
+        let _guard = crate::PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let gw_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+
+        let mp4_bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom".to_vec();
+        let mp4_for_proxy = mp4_bytes.clone();
+
+        let gw_thread = std::thread::spawn(move || {
+            // 1. POST /v1/videos/generations
+            let (mut s1, _) = gw_listener.accept().unwrap();
+            let r1 = read_http_request(&mut s1);
+            assert!(r1.starts_with("POST /v1/videos/generations "), "{r1}");
+            write_http_response(
+                &mut s1,
+                "200 OK",
+                "application/json",
+                br#"{"request_id":"vid-42"}"#,
+            );
+
+            // 2. GET /v1/videos/vid-42
+            let (mut s2, _) = gw_listener.accept().unwrap();
+            let r2 = read_http_request(&mut s2);
+            assert!(r2.starts_with("GET /v1/videos/vid-42 "), "{r2}");
+            write_http_response(
+                &mut s2,
+                "200 OK",
+                "application/json",
+                br#"{"status":"completed","video":{"url":"http://video-cdn.example.invalid/vid-42.mp4","duration":8.0,"resolution":"720p"}}"#,
+            );
+
+            // 3. GET /v1/videos/vid-42/content -> 404，触发外部 URL 回退下载
+            let (mut s3, _) = gw_listener.accept().unwrap();
+            let r3 = read_http_request(&mut s3);
+            assert!(r3.starts_with("GET /v1/videos/vid-42/content "), "{r3}");
+            write_http_response(
+                &mut s3,
+                "404 Not Found",
+                "application/json",
+                br#"{"error":"not cached"}"#,
+            );
+        });
+
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut s, _) = proxy_listener.accept().unwrap();
+            let req_text = read_http_request(&mut s);
+            assert!(
+                req_text.contains("video-cdn.example.invalid/vid-42.mp4"),
+                "外部成片 URL 应通过出站代理拉取：{req_text}"
+            );
+            write_http_response(&mut s, "200 OK", "video/mp4", &mp4_for_proxy);
+        });
+
+        crate::set_outbound_proxy(Some(format!("http://127.0.0.1:{proxy_port}")));
+        let result = generate_with_poll(
+            &format!("http://127.0.0.1:{gw_port}"),
+            "sk-local",
+            "veo-3",
+            &VideoRequest {
+                prompt: "ocean waves".into(),
+                ..Default::default()
+            },
+            Duration::from_millis(5),
+        )
+        .await;
+        crate::set_outbound_proxy(None);
+
+        gw_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+
+        let video = result.unwrap();
+        assert_eq!(video.request_id, "vid-42");
+        assert_eq!(video.bytes, mp4_bytes);
+        assert_eq!(video.duration_secs, Some(8));
+        assert_eq!(video.resolution.as_deref(), Some("720p"));
+    }
 }

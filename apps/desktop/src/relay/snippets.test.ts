@@ -15,6 +15,8 @@ import {
   grokToml,
   KEY_PLACEHOLDER,
   opencodeJson,
+  piModelsJson,
+  piSettingsJson,
   protocolBase,
   sdkSnippet,
   shellLabel,
@@ -54,12 +56,14 @@ describe("Claude Code settings", () => {
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME).toBe("zcode/glm-4.7");
     // Fable 没配：跟 Opus。
     expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME).toBe("cursor/claude-opus-5");
+    expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe("1");
   });
 
-  it("marks 1M context on every role but Haiku", () => {
+  it("marks lowercase [1m] context on every role but Haiku", () => {
     const env = JSON.parse(claudeSettings(LOCAL, "k", { model: "cursor/claude-sonnet-5", context1m: true })).env as Record<string, string>;
-    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(`${CLAUDE_ALIASES.sonnet}[1M]`);
-    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(`${CLAUDE_ALIASES.fable}[1M]`);
+    expect(env.ANTHROPIC_DEFAULT_SONNET_MODEL).toBe(`${CLAUDE_ALIASES.sonnet}[1m]`);
+    expect(env.ANTHROPIC_DEFAULT_OPUS_MODEL).toBe(`${CLAUDE_ALIASES.opus}[1m]`);
+    expect(env.ANTHROPIC_DEFAULT_FABLE_MODEL).toBe(`${CLAUDE_ALIASES.fable}[1m]`);
     expect(env.ANTHROPIC_DEFAULT_HAIKU_MODEL).toBe(CLAUDE_ALIASES.haiku);
   });
 
@@ -110,16 +114,17 @@ describe("Codex config", () => {
  * bash 语法贴进 PowerShell 不会「大致能用」，是直接报错。
  */
 describe("Windows 上的配置与命令", () => {
-  it("环境变量用 PowerShell 的写法，不是 export", () => {
-    expect(envLines("claude", CLOUD, "sk-x", "m", "windows")).toEqual([
-      '$env:ANTHROPIC_BASE_URL = "https://relay.example.com"',
+  it("环境变量用 PowerShell 的写法，POSIX 用单引号防 zsh 通配符展开", () => {
+    expect(envLines("claude", CLOUD, "sk-x", "claude-sonnet-4-6[1m]", "windows")).toEqual([
+      '$env:ANTHROPIC_BASE_URL = "https://relay.example.com/client/claude"',
       '$env:ANTHROPIC_AUTH_TOKEN = "sk-x"',
-      '$env:ANTHROPIC_MODEL = "m"',
+      '$env:ANTHROPIC_MODEL = "claude-sonnet-4-6[1m]"',
     ]);
-    // 其它系统保持原样。
-    expect(envLines("claude", CLOUD, "sk-x", "m", "macos")[0]).toBe(
-      "export ANTHROPIC_BASE_URL=https://relay.example.com",
-    );
+    expect(envLines("claude", CLOUD, "a'b", "claude-sonnet-4-6[1m]", "macos")).toEqual([
+      "export ANTHROPIC_BASE_URL='https://relay.example.com/client/claude'",
+      "export ANTHROPIC_AUTH_TOKEN='a'\\''b'",
+      "export ANTHROPIC_MODEL='claude-sonnet-4-6[1m]'",
+    ]);
   });
 
   it("配置文件路径写成 %USERPROFILE% 形式", () => {
@@ -169,13 +174,50 @@ describe("SDK snippets", () => {
   });
 });
 
-describe("OpenCode / Grok CLI", () => {
-  it("points OpenCode at the built-in openai provider, not a custom one", () => {
-    const json = JSON.parse(opencodeJson(CLOUD, "nx-1", "grok-4.5"));
-    expect(json.provider.openai.options.baseURL).toBe("https://relay.example.com/v1");
-    expect(json.provider.openai.options.apiKey).toBe("nx-1");
-    expect(json.model).toBe("openai/grok-4.5");
-    expect(json.provider.nexus).toBeUndefined();
+describe("OpenCode / Grok CLI / Pi", () => {
+  it("registers a dedicated nexus provider for OpenCode without hijacking openai", () => {
+    const json = JSON.parse(opencodeJson(CLOUD, "nx-1", "cursor/claude-sonnet-5"));
+    expect(json.$schema).toBe("https://opencode.ai/config.json");
+    expect(json.provider.openai).toBeUndefined();
+    expect(json.provider.nexus).toEqual({
+      npm: "@ai-sdk/openai-compatible",
+      name: "Nexus",
+      options: {
+        baseURL: "https://relay.example.com/v1",
+        apiKey: "nx-1",
+      },
+      models: {
+        "claude-sonnet-5": {
+          name: "claude-sonnet-5",
+          tool_call: true,
+          reasoning: true,
+          attachment: true,
+          limit: {
+            context: 200000,
+            output: 32000,
+          },
+        },
+      },
+    });
+    expect(json.model).toBe("nexus/claude-sonnet-5");
+  });
+
+  it("enriches Pi models.json with vision, reasoning, and token limits", () => {
+    const models = JSON.parse(piModelsJson(LOCAL, "!nx-$1", "cursor/claude-sonnet-5"));
+    expect(models.providers.nexus.apiKey).toBe("$!nx-$$1");
+    expect(models.providers.nexus.models).toEqual([
+      {
+        id: "claude-sonnet-5",
+        reasoning: true,
+        input: ["text", "image"],
+        contextWindow: 200000,
+        maxTokens: 32000,
+      },
+    ]);
+    expect(JSON.parse(piSettingsJson("cursor/claude-sonnet-5"))).toEqual({
+      defaultProvider: "nexus",
+      defaultModel: "claude-sonnet-5",
+    });
   });
 
   it("writes a named Responses model for Grok CLI", () => {

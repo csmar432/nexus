@@ -68,15 +68,53 @@ pub fn v1_url(origin: &str, rpc: &str) -> String {
     format!("{origin}/{rpc}")
 }
 
-/// 构造带有 macOS 系统代理自适应的 HTTP 客户端。
-pub fn http_client() -> reqwest::Client {
+static OUTBOUND_PROXY: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+
+pub fn set_outbound_proxy(proxy_url: Option<String>) {
+    let clean = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let slot = OUTBOUND_PROXY.get_or_init(|| std::sync::RwLock::new(None));
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+pub fn current_outbound_proxy() -> Option<String> {
+    OUTBOUND_PROXY
+        .get()
+        .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+/// 按显式代理地址构造 HTTP 客户端；未传显式代理时才回退到环境变量与 macOS 系统代理探测。
+pub fn http_client_with_proxy(proxy_url: Option<&str>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(25));
-    if let Some(proxy_url) = detect_system_proxy() {
-        if let Ok(proxy) = reqwest::Proxy::all(&proxy_url) {
+    if let Some(explicit) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(explicit) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %explicit, "Antigravity 出站代理地址无效，忽略");
+            }
+        }
+    } else if let Some(sys_proxy) = detect_system_proxy() {
+        if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy) {
+            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
             builder = builder.proxy(proxy);
         }
     }
     builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// 构造带有网关出站代理优先、macOS 系统代理兜底的 HTTP 客户端。
+/// 当网关显式设置了代理时直接使用，绝不阻塞调用 `/usr/sbin/scutil --proxy`。
+pub fn http_client() -> reqwest::Client {
+    if let Some(explicit) = current_outbound_proxy() {
+        return http_client_with_proxy(Some(&explicit));
+    }
+    http_client_with_proxy(None)
 }
 
 /// 自动探测系统代理（优先环境变量，其次 macOS scutil）。
@@ -1072,10 +1110,98 @@ const GEMINI_SCHEMA_FIELDS: &[&str] = &[
     "title",
 ];
 
-/// Gemini 的 Schema 只认很少几个字段。Claude Code 的工具声明带着 `$schema`、
-/// `const`、`propertyNames`、`exclusiveMinimum`，原样送上去就是 400。
+const MAX_SCHEMA_REF_DEPTH: usize = 8;
+
+/// Gemini 的 Schema 只认很少几个字段。Claude Code / Pydantic / FastMCP / Zod 的工具声明常带
+/// `$ref`、`$defs`、`definitions`、`$schema`、`const`、`propertyNames`、`exclusiveMinimum`，
+/// 先把本地 JSON Pointer 引用递归内联展开（带环检测与深度保护），再做清洗。
 pub fn clean_tool_schema(value: &mut Value) {
+    let root = value.clone();
+    let mut visited = std::collections::HashSet::new();
+    inline_schema_refs(value, &root, &mut visited, 0);
     clean_schema_node(value, 0);
+}
+
+fn resolve_local_ref<'a>(root: &'a Value, ref_str: &str) -> Option<&'a Value> {
+    if ref_str == "#" {
+        return Some(root);
+    }
+    let ptr = ref_str.strip_prefix('#')?;
+    if !ptr.starts_with('/') {
+        return None;
+    }
+    root.pointer(ptr)
+}
+
+fn inline_schema_refs(
+    value: &mut Value,
+    root: &Value,
+    visited: &mut std::collections::HashSet<String>,
+    ref_depth: usize,
+) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                inline_schema_refs(item, root, visited, ref_depth);
+            }
+        }
+        Value::Object(map) => {
+            map.remove("$defs");
+            map.remove("definitions");
+
+            if let Some(ref_val) = map.remove("$ref") {
+                if let Some(ref_str) = ref_val.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    if ref_depth >= MAX_SCHEMA_REF_DEPTH || visited.contains(ref_str) {
+                        map.entry("type".to_string())
+                            .or_insert_with(|| Value::String("OBJECT".to_string()));
+                    } else if let Some(target) = resolve_local_ref(root, ref_str) {
+                        visited.insert(ref_str.to_string());
+                        let mut resolved = target.clone();
+                        inline_schema_refs(&mut resolved, root, visited, ref_depth + 1);
+                        visited.remove(ref_str);
+
+                        if let Value::Object(resolved_map) = resolved {
+                            for (k, v) in resolved_map {
+                                match k.as_str() {
+                                    "properties" => merge_object_field(map, "properties", &v),
+                                    "required" => merge_array_field(map, "required", &v),
+                                    _ => {
+                                        map.entry(k).or_insert(v);
+                                    }
+                                }
+                            }
+                        }
+                    } else if !map.contains_key("type")
+                        && !map.contains_key("properties")
+                        && !map.contains_key("items")
+                        && !map.contains_key("anyOf")
+                        && !map.contains_key("oneOf")
+                        && !map.contains_key("allOf")
+                    {
+                        map.insert("type".to_string(), Value::String("OBJECT".to_string()));
+                    }
+                }
+            }
+
+            for child in map.values_mut() {
+                inline_schema_refs(child, root, visited, ref_depth);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_pure_null_branch(branch: &Value) -> bool {
+    let Value::Object(map) = branch else {
+        return false;
+    };
+    map.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|t| t.eq_ignore_ascii_case("null"))
+        && !map.contains_key("properties")
+        && !map.contains_key("items")
+        && !map.contains_key("enum")
+        && !map.contains_key("const")
 }
 
 fn clean_schema_node(value: &mut Value, depth: usize) {
@@ -1159,6 +1285,9 @@ fn clean_schema_node(value: &mut Value, depth: usize) {
 
     for key in ["anyOf", "oneOf"] {
         if let Some(Value::Array(branches)) = map.get_mut(key) {
+            if branches.iter().any(|b| !is_pure_null_branch(b)) {
+                branches.retain(|b| !is_pure_null_branch(b));
+            }
             for branch in branches.iter_mut() {
                 clean_schema_node(branch, depth + 1);
             }
@@ -1258,30 +1387,67 @@ fn clean_schema_node(value: &mut Value, depth: usize) {
         *type_val = Value::String(picked.unwrap_or_else(|| fallback.into()));
     }
 
-    let mut has_enum = false;
-    if let Some(Value::Array(items)) = map.get_mut("enum") {
-        for item in items.iter_mut() {
-            if !item.is_string() {
-                let text = if item.is_null() {
-                    "null".to_string()
-                } else {
-                    item.to_string()
-                };
-                *item = Value::String(text);
+    let explicit_type = map
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase);
+    if matches!(
+        explicit_type.as_deref(),
+        Some("integer" | "number" | "boolean")
+    ) {
+        if let Some(Value::Array(items)) = map.remove("enum") {
+            let allowed: Vec<String> = items
+                .into_iter()
+                .filter(|item| !item.is_null())
+                .map(|item| match item {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !allowed.is_empty() {
+                let suffix = format!("Allowed values: {}", allowed.join(", "));
+                match map.get("description").and_then(Value::as_str) {
+                    Some(desc) if !desc.trim().is_empty() => {
+                        if !desc.contains("Allowed values:") {
+                            let merged = format!("{} ({suffix})", desc.trim());
+                            map.insert("description".into(), Value::String(merged));
+                        }
+                    }
+                    _ => {
+                        map.insert("description".into(), Value::String(suffix));
+                    }
+                }
             }
         }
-        items.retain(|item| item.as_str().is_some_and(|text| !text.is_empty()));
-        has_enum = !items.is_empty();
-    }
-    if map
-        .get("enum")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.is_empty())
-    {
+    } else if matches!(explicit_type.as_deref(), Some("object" | "array")) {
         map.remove("enum");
-    }
-    if has_enum {
-        map.insert("type".into(), Value::String("string".into()));
+    } else {
+        let mut has_enum = false;
+        if let Some(Value::Array(items)) = map.get_mut("enum") {
+            for item in items.iter_mut() {
+                if !item.is_string() {
+                    let text = if item.is_null() {
+                        "null".to_string()
+                    } else {
+                        item.to_string()
+                    };
+                    *item = Value::String(text);
+                }
+            }
+            items.retain(|item| item.as_str().is_some_and(|text| !text.is_empty()));
+            has_enum = !items.is_empty();
+        }
+        if map
+            .get("enum")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.is_empty())
+        {
+            map.remove("enum");
+        }
+        if has_enum {
+            map.insert("type".into(), Value::String("string".into()));
+        }
     }
     if let Some(Value::String(text)) = map.get_mut("type") {
         *text = text.to_ascii_uppercase();
@@ -1383,17 +1549,19 @@ fn score_schema_branch(value: &Value) -> i32 {
     let Value::Object(map) = value else {
         return 0;
     };
-    if map.contains_key("properties") || map.get("type").and_then(Value::as_str) == Some("object") {
+    let ty = map.get("type").and_then(Value::as_str);
+    if map.contains_key("properties") || ty.is_some_and(|t| t.eq_ignore_ascii_case("object")) {
         return 3;
     }
-    if map.contains_key("items") || map.get("type").and_then(Value::as_str) == Some("array") {
+    if map.contains_key("items") || ty.is_some_and(|t| t.eq_ignore_ascii_case("array")) {
         return 2;
     }
     if map.contains_key("enum") {
         return 2;
     }
-    match map.get("type").and_then(Value::as_str) {
-        Some("null") | None => 0,
+    match ty {
+        Some(t) if t.eq_ignore_ascii_case("null") => 0,
+        None => 0,
         Some(_) => 1,
     }
 }
@@ -1550,6 +1718,106 @@ mod tests {
         assert!(schema["properties"]["rows"]["items"]["properties"]["width"]
             .get("exclusiveMinimum")
             .is_none());
+    }
+
+    #[test]
+    fn clean_tool_schema_inlines_defs_and_definitions_and_guards_cycles() {
+        let mut schema = json!({
+            "type": "object",
+            "$defs": {
+                "Address": {
+                    "type": "object",
+                    "properties": {
+                        "city": { "type": "string" },
+                        "zip": { "type": "integer", "enum": [10001, 94107], "description": "Postal code" }
+                    },
+                    "required": ["city"]
+                },
+                "TreeNode": {
+                    "type": "object",
+                    "properties": {
+                        "label": { "type": "string" },
+                        "children": {
+                            "type": "array",
+                            "items": { "$ref": "#/$defs/TreeNode" }
+                        }
+                    },
+                    "required": ["label"]
+                }
+            },
+            "definitions": {
+                "RetryFlag": {
+                    "type": "boolean",
+                    "enum": [true]
+                }
+            },
+            "properties": {
+                "billing": {
+                    "$ref": "#/$defs/Address",
+                    "description": "Billing address"
+                },
+                "shipping": {
+                    "anyOf": [
+                        { "type": "null" },
+                        { "$ref": "#/$defs/Address" }
+                    ]
+                },
+                "tree": { "$ref": "#/$defs/TreeNode" },
+                "retry": { "$ref": "#/definitions/RetryFlag" },
+                "ratio": { "type": "number", "enum": [0.25, 0.5, 1.0] }
+            },
+            "required": ["billing", "tree"]
+        });
+
+        clean_tool_schema(&mut schema);
+        let serialized = schema.to_string();
+        assert!(!serialized.contains("$ref"), "{serialized}");
+        assert!(!serialized.contains("$defs"), "{serialized}");
+        assert!(!serialized.contains("definitions"), "{serialized}");
+
+        // 1. $defs 引用完整保留嵌套属性，且保留外层兄弟 description
+        assert_eq!(schema["properties"]["billing"]["type"], "OBJECT");
+        assert_eq!(
+            schema["properties"]["billing"]["description"],
+            "Billing address"
+        );
+        assert_eq!(
+            schema["properties"]["billing"]["properties"]["city"]["type"],
+            "STRING"
+        );
+        assert_eq!(schema["properties"]["billing"]["required"], json!(["city"]));
+
+        // 2. 菱形复用（shipping 的 nullable anyOf）同样完整展开
+        assert_eq!(
+            schema["properties"]["shipping"]["properties"]["city"]["type"],
+            "STRING"
+        );
+
+        // 3. INTEGER / BOOLEAN / NUMBER 的 enum 不强转成 STRING，而是剥掉 enum 并写入 description
+        let zip = &schema["properties"]["billing"]["properties"]["zip"];
+        assert_eq!(zip["type"], "INTEGER");
+        assert!(zip.get("enum").is_none());
+        assert!(zip["description"]
+            .as_str()
+            .unwrap()
+            .contains("Postal code (Allowed values: 10001, 94107)"));
+
+        let retry = &schema["properties"]["retry"];
+        assert_eq!(retry["type"], "BOOLEAN");
+        assert!(retry.get("enum").is_none());
+        assert_eq!(retry["description"], "Allowed values: true");
+
+        let ratio = &schema["properties"]["ratio"];
+        assert_eq!(ratio["type"], "NUMBER");
+        assert!(ratio.get("enum").is_none());
+        assert!(ratio["description"]
+            .as_str()
+            .unwrap()
+            .contains("Allowed values:"));
+
+        // 4. 自引用递归 TreeNode 在环处优雅收敛为 OBJECT，不死循环
+        let tree_items = &schema["properties"]["tree"]["properties"]["children"]["items"];
+        assert_eq!(tree_items["type"], "OBJECT");
     }
 
     #[test]

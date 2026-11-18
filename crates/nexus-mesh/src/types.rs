@@ -41,6 +41,17 @@ impl MeshIdentity {
     }
 }
 
+fn prefix_up_to(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 /// 节点唯一身份标识。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub String);
@@ -57,6 +68,17 @@ impl NodeId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// 提取由公钥哈希决定的稳定短标识（前 8 位十六进制，不随设备改名变化）。
+    pub fn short_id(&self) -> &str {
+        let raw = self.0.strip_prefix("node_").unwrap_or(&self.0);
+        prefix_up_to(raw, 8)
+    }
+
+    /// 稳定的节点路由前缀（如 `node_8f3a12bc`）。
+    pub fn route_prefix(&self) -> String {
+        format!("node_{}", self.short_id())
     }
 }
 
@@ -81,12 +103,56 @@ pub enum MeshRole {
     Peer,
 }
 
-/// 临时配对码信息 (`NX-XXXX-XXXX-XXXX-XXXX`，10 分钟有效，用一次就作废)
+/// 配对码默认最大使用次数。
+pub const DEFAULT_PAIRING_MAX_USES: u32 = 1;
+/// 配对码允许的最大使用次数上限。
+pub const MAX_PAIRING_USES: u32 = 100;
+/// 配对码最小有效期（60 秒）。
+pub const MIN_PAIRING_TTL_SECS: u64 = 60;
+/// 配对码默认有效期（600 秒 = 10 分钟）。
+pub const DEFAULT_PAIRING_TTL_SECS: u64 = 600;
+/// 配对码最大有效期（604800 秒 = 7 天）。
+pub const MAX_PAIRING_TTL_SECS: u64 = 604_800;
+
+/// 将配对码可用次数钳制在安全区间 `1..=100`。
+pub fn clamp_pairing_max_uses(max_uses: u32) -> u32 {
+    max_uses.clamp(1, MAX_PAIRING_USES)
+}
+
+/// 将配对码有效期钳制在安全区间 `60..=604_800`（1 分钟至 7 天）。
+pub fn clamp_pairing_ttl_secs(ttl_secs: u64) -> u64 {
+    ttl_secs.clamp(MIN_PAIRING_TTL_SECS, MAX_PAIRING_TTL_SECS)
+}
+
+fn default_pairing_max_uses() -> u32 {
+    DEFAULT_PAIRING_MAX_USES
+}
+
+fn default_pairing_ttl_secs() -> u64 {
+    DEFAULT_PAIRING_TTL_SECS
+}
+
+/// 配对码生成与登记可选参数（支持单次短效码与多人团队自定义 TTL 配对码）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRegisterRequest {
+    #[serde(default)]
+    pub max_uses: Option<u32>,
+    #[serde(default)]
+    pub ttl_secs: Option<u64>,
+}
+
+/// 临时配对码信息 (`NX-XXXX-XXXX-XXXX-XXXX`，默认 10 分钟有效、单次作废；支持团队多次使用与自定义 TTL)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PairingCodeInfo {
     pub code: String,
     pub created_at: i64,
     pub expires_at: i64,
+    #[serde(default = "default_pairing_max_uses")]
+    pub max_uses: u32,
+    #[serde(default = "default_pairing_max_uses")]
+    pub uses_remaining: u32,
+    #[serde(default = "default_pairing_ttl_secs")]
+    pub ttl_secs: u64,
 }
 
 /// 已配对的受信任对等设备 (Trusted Peer)
@@ -108,6 +174,67 @@ pub struct MeshPeer {
     pub fingerprint: String,
     pub paired_at: i64,
     pub last_seen_at: i64,
+}
+
+/// 远端对等设备类型别名（与 [`MeshPeer`] 等价）。
+pub type RemotePeer = MeshPeer;
+
+impl MeshPeer {
+    /// 稳定的短节点标识（8 位十六进制，源自对端公钥哈希）。
+    pub fn short_id(&self) -> &str {
+        let raw = self.node_id.strip_prefix("node_").unwrap_or(&self.node_id);
+        prefix_up_to(raw, 8)
+    }
+
+    /// 稳定的节点路由前缀（如 `node_8f3a12bc`，即使对端修改设备名称也保持不变）。
+    pub fn route_prefix(&self) -> String {
+        format!("node_{}", self.short_id())
+    }
+
+    /// 判断路由前缀（支持完整 `node_id`、短前缀 `node_8f3a12bc`、`mesh:<prefix>` 或设备名）是否匹配该节点。
+    pub fn matches_prefix(&self, selector: &str) -> bool {
+        let sel = selector.trim();
+        if sel.is_empty() {
+            return false;
+        }
+        let sel = if sel
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mesh:"))
+        {
+            &sel[5..]
+        } else {
+            sel
+        };
+        if sel.is_empty() {
+            return false;
+        }
+        if self.node_id.eq_ignore_ascii_case(sel) {
+            return true;
+        }
+        let peer_hex = self.node_id.strip_prefix("node_").unwrap_or(&self.node_id);
+        if sel
+            .as_bytes()
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"node_"))
+        {
+            let hex_prefix = &sel[5..];
+            if hex_prefix.len() >= 6
+                && hex_prefix.bytes().all(|b| b.is_ascii_hexdigit())
+                && peer_hex.len() >= hex_prefix.len()
+                && peer_hex[..hex_prefix.len()].eq_ignore_ascii_case(hex_prefix)
+            {
+                return true;
+            }
+        } else if sel.len() >= 6
+            && sel.bytes().all(|b| b.is_ascii_hexdigit())
+            && peer_hex.len() >= sel.len()
+            && peer_hex[..sel.len()].eq_ignore_ascii_case(sel)
+        {
+            return true;
+        }
+        !self.device_name.is_empty() && self.device_name.eq_ignore_ascii_case(sel)
+    }
 }
 
 /// 出借方授权过的使用方设备。只认公钥：名字是对方自己报的，仅供显示。

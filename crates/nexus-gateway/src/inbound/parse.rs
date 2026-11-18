@@ -5,8 +5,8 @@
 
 use super::Dialect;
 use crate::normalized::{
-    ChatRequest, ImageInput, Message, Reasoning, Role, Sampling, ToolCall, ToolChoice, ToolDef,
-    ToolResult,
+    ChatRequest, ImageInput, Message, RawInbound, Reasoning, Role, Sampling, ToolCall, ToolChoice,
+    ToolDef, ToolResult,
 };
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -55,6 +55,21 @@ pub struct ParsedRequest {
 
 /// 把内容块（字符串 / 数组 / 对象）压成纯文本。各协议的 content 形态都能进来。
 pub fn content_to_text(v: Option<&Value>) -> String {
+    fn doc_source_text(o: &serde_json::Map<String, Value>) -> Option<String> {
+        if o.get("type").and_then(Value::as_str) != Some("document") {
+            return None;
+        }
+        let src = o.get("source")?.as_object()?;
+        match src.get("type").and_then(Value::as_str) {
+            Some("text") => src
+                .get("data")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            Some("content") => Some(content_to_text(src.get("content"))),
+            _ => None,
+        }
+    }
+
     match v {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(s)) => s.clone(),
@@ -63,7 +78,9 @@ pub fn content_to_text(v: Option<&Value>) -> String {
             .filter_map(|p| match p {
                 Value::String(s) => Some(s.clone()),
                 Value::Object(o) => {
-                    if let Some(Value::String(t)) = o.get("text") {
+                    if let Some(t) = doc_source_text(o) {
+                        Some(t)
+                    } else if let Some(Value::String(t)) = o.get("text") {
                         Some(t.clone())
                     } else if o.contains_key("content") {
                         // tool_result 的 content 可能又是一层数组，递归穿透。
@@ -78,7 +95,9 @@ pub fn content_to_text(v: Option<&Value>) -> String {
             .collect::<Vec<_>>()
             .join("\n"),
         Some(Value::Object(o)) => {
-            if let Some(Value::String(t)) = o.get("text") {
+            if let Some(t) = doc_source_text(o) {
+                t
+            } else if let Some(Value::String(t)) = o.get("text") {
                 t.clone()
             } else if o.contains_key("content") {
                 content_to_text(o.get("content"))
@@ -128,7 +147,7 @@ fn str_of(v: Option<&Value>) -> String {
     v.and_then(Value::as_str).unwrap_or("").to_string()
 }
 
-/// 一个图片引用能长成什么样：data URL 收下，http(s) 链接是错误（见 [`ParseError`]），其余忽略。
+/// 一个媒体引用能长成什么样：data URL 解出 base64，`http(s)://` 链接原样存入 [`ImageInput`]，其余忽略。
 fn image_from(url: &str, media_type: Option<&str>) -> Result<Option<ImageInput>, ParseError> {
     let url = url.trim();
     if url.is_empty() {
@@ -151,7 +170,18 @@ fn image_from(url: &str, media_type: Option<&str>) -> Result<Option<ImageInput>,
         return Ok(None);
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        return Err(ParseError::ImageUrlUnsupported(url.to_string()));
+        let inferred = media_type.filter(|m| !m.trim().is_empty()).or_else(|| {
+            let path = url.split(['?', '#']).next().unwrap_or(url);
+            if path.to_ascii_lowercase().ends_with(".pdf") {
+                Some("application/pdf")
+            } else {
+                None
+            }
+        });
+        return Ok(Some(ImageInput {
+            data: url.to_string(),
+            mime_type: inferred.unwrap_or("").to_string(),
+        }));
     }
     Ok(None)
 }
@@ -165,6 +195,44 @@ fn url_of(field: Option<&Value>) -> Option<&str> {
     }
 }
 
+fn file_media_from_obj(obj: &serde_json::Map<String, Value>) -> Result<Option<ImageInput>, ParseError> {
+    let filename = obj
+        .get("filename")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let media_hint = obj
+        .get("media_type")
+        .or_else(|| obj.get("mime_type"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .or(if filename.is_empty() || filename.ends_with(".pdf") {
+            Some("application/pdf")
+        } else {
+            None
+        });
+    if let Some(fd) = obj.get("file_data").and_then(Value::as_str) {
+        let fd = fd.trim();
+        if fd.starts_with("data:") || fd.starts_with("http://") || fd.starts_with("https://") {
+            return image_from(fd, media_hint);
+        }
+        if !fd.is_empty() {
+            return Ok(Some(ImageInput {
+                data: fd.to_string(),
+                mime_type: media_hint.unwrap_or("application/pdf").to_string(),
+            }));
+        }
+    }
+    if let Some(u) = obj
+        .get("file_url")
+        .or_else(|| obj.get("url"))
+        .and_then(Value::as_str)
+    {
+        return image_from(u, media_hint);
+    }
+    Ok(None)
+}
+
 fn extract_images(content: Option<&Value>) -> Result<Vec<ImageInput>, ParseError> {
     let Some(Value::Array(parts)) = content else {
         return Ok(Vec::new());
@@ -175,10 +243,21 @@ fn extract_images(content: Option<&Value>) -> Result<Vec<ImageInput>, ParseError
         match part.get("type").and_then(Value::as_str) {
             // OpenAI Chat：{ type: "image_url", image_url: { url } }；Responses：input_image
             Some("image_url") | Some("input_image") => {
-                if let Some(u) = url_of(part.get("image_url")) {
+                if let Some(u) = url_of(part.get("image_url")).or_else(|| url_of(part.get("url"))) {
                     if let Some(img) = image_from(u, None)? {
                         out.push(img);
                     }
+                }
+            }
+            // OpenAI Chat：{ type: "file", file: { filename, file_data | file_url } }；Responses：input_file
+            Some("file") | Some("input_file") => {
+                let inner = part
+                    .get("file")
+                    .or_else(|| part.get("input_file"))
+                    .and_then(Value::as_object)
+                    .unwrap_or(part);
+                if let Some(doc) = file_media_from_obj(inner)? {
+                    out.push(doc);
                 }
             }
             // Anthropic：{ type: "image", source: { type: "base64" | "url", media_type, data | url } }
@@ -200,8 +279,13 @@ fn extract_images(content: Option<&Value>) -> Result<Vec<ImageInput>, ParseError
                     .unwrap_or("application");
                 let src = part.get("source").and_then(Value::as_object);
                 let Some(src) = src else { continue };
+                let src_type = src.get("type").and_then(Value::as_str);
+                // Anthropic 文本型 document（type: "text" / "content"）已由 content_to_text 收进正文。
+                if kind == "document" && matches!(src_type, Some("text") | Some("content")) {
+                    continue;
+                }
                 let media = src.get("media_type").and_then(Value::as_str);
-                if src.get("type").and_then(Value::as_str) == Some("base64") {
+                if src_type == Some("base64") {
                     let data = str_of(src.get("data"));
                     if !data.is_empty() {
                         out.push(ImageInput {
@@ -212,7 +296,8 @@ fn extract_images(content: Option<&Value>) -> Result<Vec<ImageInput>, ParseError
                         });
                     }
                 } else if let Some(u) = src.get("url").and_then(Value::as_str) {
-                    if let Some(img) = image_from(u, media)? {
+                    let fallback = media.or_else(|| (kind == "document").then_some("application/pdf"));
+                    if let Some(img) = image_from(u, fallback)? {
                         out.push(img);
                     }
                 }
@@ -375,22 +460,41 @@ fn parse_message(raw: &Value) -> Result<Vec<Message>, ParseError> {
             reasoning: Vec::new(),
         });
     }
-    let has_body = !text.trim().is_empty() || !images.is_empty() || !tool_calls.is_empty();
+    let assistant = role == Role::Assistant;
+    let assistant_reasoning = if assistant {
+        let mut r = reasoning_of(&parts);
+        if r.is_empty() {
+            if let Some(rc) = m
+                .get("reasoning_content")
+                .or_else(|| m.get("reasoning"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                r.push(Reasoning {
+                    text: rc.to_string(),
+                    signature: None,
+                    redacted: None,
+                });
+            }
+        }
+        r
+    } else {
+        Vec::new()
+    };
+    let has_body = !text.trim().is_empty()
+        || !images.is_empty()
+        || !tool_calls.is_empty()
+        || !assistant_reasoning.is_empty();
     // 只承载 tool_result 的 user 消息拆完就没剩下什么了；system 即便为空也留着（无害，
     // 上游映射会过滤），其余空消息不发。
     if has_body || role == Role::System {
-        let assistant = role == Role::Assistant;
         out.push(Message {
             role,
             text,
             images,
             tool_calls: if assistant { tool_calls } else { Vec::new() },
             tool_results: Vec::new(),
-            reasoning: if assistant {
-                reasoning_of(&parts)
-            } else {
-                Vec::new()
-            },
+            reasoning: assistant_reasoning,
         });
     }
     Ok(out)
@@ -723,19 +827,31 @@ fn parse_responses_item(it: &Value) -> Result<Vec<Message>, ParseError> {
         }]);
     }
 
-    // 图片有时不裹在 message 里，直接就是一个 input item。
+    // 图片 / 文件有时不裹在 message 里，直接就是一个 input item。
     if matches!(
         t,
-        "input_image" | "image_url" | "image" | "input_audio" | "audio" | "video" | "document"
+        "input_image"
+            | "image_url"
+            | "image"
+            | "input_audio"
+            | "audio"
+            | "video"
+            | "document"
+            | "file"
+            | "input_file"
     ) {
         let imgs = extract_images(Some(&Value::Array(vec![it.clone()])))?;
-        return Ok(match imgs.into_iter().next() {
-            Some(img) => vec![Message {
+        if let Some(img) = imgs.into_iter().next() {
+            return Ok(vec![Message {
                 images: vec![img],
                 ..Message::text(Role::User, "")
-            }],
-            None => Vec::new(),
-        });
+            }]);
+        }
+        let doc_text = content_to_text(Some(it));
+        if !doc_text.is_empty() {
+            return Ok(vec![Message::text(Role::User, doc_text)]);
+        }
+        return Ok(Vec::new());
     }
 
     // 剩下走通用 message 形态：`{ type: "message", role, content }` 或裸的
@@ -765,8 +881,8 @@ fn parse_responses_item(it: &Value) -> Result<Vec<Message>, ParseError> {
 /// 这一轮的新内容，历史由服务端补齐；`item_reference` 更直接，指向一条只存在于
 /// 服务端的历史条目。我们是无状态转发，两样都补不了。
 ///
-/// 判据是历史在不在，不是字段在不在：有些客户端两样都发（带上 id 同时也带全历史），
-/// 那种情况下这个字段无害，忽略就好。
+/// 判据是历史在不在，不是字段在不在：有些客户端两样都发（带上 id 同时也带 input items 数组
+/// 或显式 `store: false`），那种情况下这个字段无害，忽略就好。
 fn missing_history_message(dialect: Dialect, body: &Value) -> Option<String> {
     if dialect != Dialect::OpenAiResponses {
         return None;
@@ -796,22 +912,17 @@ fn missing_history_message(dialect: Dialect, body: &Value) -> Option<String> {
         return None;
     }
 
-    let has_history = input
-        .map(|items| {
-            items.iter().any(|it| {
-                let o = it.as_object();
-                let t = o.and_then(|o| o.get("type")).and_then(Value::as_str);
-                if matches!(
-                    t,
-                    Some("function_call") | Some("custom_tool_call") | Some("reasoning")
-                ) {
-                    return true;
-                }
-                o.and_then(|o| o.get("role")).and_then(Value::as_str) == Some("assistant")
-            })
-        })
-        .unwrap_or(false);
-    if has_history {
+    if body.get("store").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    if input.is_some_and(|items| !items.is_empty()) {
+        return None;
+    }
+    if body
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_some_and(|msgs| !msgs.is_empty())
+    {
         return None;
     }
 
@@ -822,7 +933,7 @@ fn missing_history_message(dialect: Dialect, body: &Value) -> Option<String> {
 
 /// 语法工具声明给上游时套的壳。
 ///
-/// `type: "custom"` 的工具带的是一份语法定义（Codex 的 exec 用 lark），不是 JSON Schema，
+/// `type: "custom"` 的工具带的是一份语法定义（Codex 的 exec / apply_patch 用 lark），不是 JSON Schema，
 /// 而上游一律只认 Schema。用一个自由文本字段把它放过去，回程由序列化层拆壳还原成
 /// `custom_tool_call`（`ToolDef::grammar`）。怎么写由工具自己的 description 约定——那段
 /// 文字本来就是给模型看的。
@@ -881,13 +992,34 @@ fn parse_tools(dialect: Dialect, body: &Value) -> Vec<ToolDef> {
                         f.get("parameters").cloned(),
                         false,
                     ),
-                    // Responses 的语法工具：参数形状由 grammar_tool_schema 顶上。
-                    (Some("custom"), _) => (
-                        str_of(t.get("name")),
-                        str_of(t.get("description")),
-                        Some(grammar_tool_schema()),
-                        true,
-                    ),
+                    // Responses 的语法工具：参数形状由 grammar_tool_schema 顶上，并将 Lark 语法附入描述。
+                    (Some("custom"), _) => {
+                        let mut desc = str_of(t.get("description"));
+                        if let Some(fmt) = t.get("format").and_then(Value::as_object) {
+                            let definition = str_of(fmt.get("definition"));
+                            let syntax = str_of(fmt.get("syntax"));
+                            if !definition.trim().is_empty() {
+                                let label = if syntax.trim().is_empty() {
+                                    "custom"
+                                } else {
+                                    syntax.trim()
+                                };
+                                if desc.is_empty() {
+                                    desc = format!("Input format ({label} grammar):\n{definition}");
+                                } else {
+                                    desc = format!(
+                                        "{desc}\n\nInput format ({label} grammar):\n{definition}"
+                                    );
+                                }
+                            }
+                        }
+                        (
+                            str_of(t.get("name")),
+                            desc,
+                            Some(grammar_tool_schema()),
+                            true,
+                        )
+                    }
                     // Responses 扁平形态 / Anthropic：{ name, description, parameters | input_schema }
                     _ => (
                         str_of(t.get("name")),
@@ -1117,6 +1249,7 @@ pub fn parse_request(
     let sampling = parse_sampling(dialect, body);
     let model = str_of(body.get("model")).trim().to_string();
     let conversation_id = conversation_key(body, explicit_conversation, &messages, &model);
+    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
     Ok(ParsedRequest {
         request: ChatRequest {
             model,
@@ -1128,9 +1261,14 @@ pub fn parse_request(
             // 由 server 决定要不要附原始体（只有 ChatGPT 通道的 Responses 请求要）与客户端头。
             raw_responses: None,
             client_headers: Default::default(),
-            raw_inbound: None,
+            raw_inbound: Some(RawInbound {
+                dialect,
+                body: std::sync::Arc::new(body.clone()),
+                stream,
+                headers: Vec::new(),
+            }),
         },
-        stream: body.get("stream").and_then(Value::as_bool).unwrap_or(false),
+        stream,
     })
 }
 
@@ -1413,7 +1551,7 @@ mod tests {
     }
 
     #[test]
-    fn images_are_taken_from_all_three_shapes_and_urls_are_rejected() {
+    fn images_are_taken_from_all_three_shapes_and_remote_urls_are_preserved() {
         let p = openai(json!({"messages":[{"role":"user","content":[
             {"type":"text","text":"see"},
             {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,AAAA"}},
@@ -1429,13 +1567,16 @@ mod tests {
         assert_eq!(imgs[1].mime_type, "image/png");
         assert_eq!(imgs[2].mime_type, "image/webp");
 
-        let err = parse_request(
+        let remote = parse_request(
             Dialect::OpenAiChat,
-            &json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x/y.png"}}]}]}),
+            &json!({"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://x.example/y.png"}}]}]}),
             None,
         )
-        .unwrap_err();
-        assert!(matches!(err, ParseError::ImageUrlUnsupported(_)));
+        .unwrap();
+        assert_eq!(
+            remote.request.messages[0].images[0].as_remote_url(),
+            Some("https://x.example/y.png")
+        );
     }
 
     #[test]
@@ -1932,5 +2073,87 @@ mod tests {
         let m = &p.request.messages;
         assert_eq!(m[1].tool_calls[0].id, "fc_1");
         assert_eq!(m[2].tool_results[0].tool_call_id, "fc_1");
+    }
+
+    #[test]
+    fn pdf_documents_and_text_documents_parse_across_all_three_dialects() {
+        let p_anth = anthropic(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "document", "source": { "type": "base64", "media_type": "application/pdf", "data": "UERGPQ==" } },
+                    { "type": "document", "source": { "type": "text", "media_type": "text/plain", "data": "inline doc text" } },
+                    { "type": "text", "text": "summarize" }
+                ]
+            }]
+        }));
+        assert_eq!(p_anth.request.messages[0].images.len(), 1);
+        assert!(p_anth.request.messages[0].images[0].is_pdf());
+        assert_eq!(p_anth.request.messages[0].images[0].data, "UERGPQ==");
+        assert_eq!(p_anth.request.messages[0].text, "inline doc text\nsummarize");
+
+        let p_chat = openai(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "file", "file": { "filename": "spec.pdf", "file_data": "data:application/pdf;base64,Q0hBVA==" } }
+                ]
+            }]
+        }));
+        assert!(p_chat.request.messages[0].images[0].is_pdf());
+        assert_eq!(p_chat.request.messages[0].images[0].data, "Q0hBVA==");
+
+        let p_resp = responses(json!({
+            "input": [{
+                "role": "user",
+                "content": [
+                    { "type": "input_file", "filename": "spec.pdf", "file_data": "data:application/pdf;base64,UkVTUA==" }
+                ]
+            }]
+        }));
+        assert!(p_resp.request.messages[0].images[0].is_pdf());
+        assert_eq!(p_resp.request.messages[0].images[0].data, "UkVTUA==");
+    }
+
+    #[test]
+    fn custom_tool_lark_grammar_and_previous_response_id_with_items_are_preserved() {
+        let p = responses(json!({
+            "previous_response_id": "resp_prev",
+            "input": [{ "role": "user", "content": "patch main.rs" }],
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Apply a patch",
+                "format": {
+                    "type": "grammar",
+                    "syntax": "lark",
+                    "definition": "start: \"*** Begin Patch\" /.+/ \"*** End Patch\""
+                }
+            }]
+        }));
+        let desc = &p.request.tools[0].description;
+        assert!(desc.contains("Apply a patch"));
+        assert!(desc.contains("Input format (lark grammar):"));
+        assert!(desc.contains("*** Begin Patch"));
+    }
+
+    #[test]
+    fn openai_assistant_reasoning_content_is_captured_on_message() {
+        let p = openai(json!({
+            "messages": [
+                { "role": "user", "content": "calc" },
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "first call calculator",
+                    "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "calc", "arguments": "{}" } }]
+                },
+                { "role": "tool", "tool_call_id": "c1", "content": "42" }
+            ]
+        }));
+        assert_eq!(
+            p.request.messages[1].reasoning[0].text,
+            "first call calculator"
+        );
     }
 }

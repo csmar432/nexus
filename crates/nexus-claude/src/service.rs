@@ -13,6 +13,7 @@ use nexus_core::{AppError, ClaudeAccountId, Result, Secret};
 use nexus_store::{Db, SecretStore};
 use rand::Rng;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ struct Pending {
     expires_at: i64,
     note: Option<String>,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     server: Option<CallbackServer>,
     /// 授权码只能换一次。自动回调和手贴可能同时走到这里。
     used: Arc<AtomicBool>,
@@ -36,17 +38,33 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub struct ClaudeService {
     accounts: ClaudeAccounts,
-    pending: Mutex<Option<Pending>>,
-    refresh: tokio::sync::Mutex<()>,
+    pending: Mutex<HashMap<String, Pending>>,
+    latest_login: Mutex<Option<String>>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl ClaudeService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             accounts: ClaudeAccounts::new(db, secrets),
-            pending: Mutex::new(None),
-            refresh: tokio::sync::Mutex::new(()),
+            pending: Mutex::new(HashMap::new()),
+            latest_login: Mutex::new(None),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 同步网关配置的出站代理（同时作用于推理与 OAuth 换票 / 资料 / 角色 / 额度请求）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        crate::transport::set_outbound_proxy(proxy_url);
+    }
+
+    fn refresh_lock(&self, id: &ClaudeAccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn list(&self) -> Result<Vec<ClaudeAccount>> {
@@ -57,23 +75,67 @@ impl ClaudeService {
         let verifier = random_token(32);
         let state = random_token(24);
         let authorize_url = protocol::authorize_url(&state, &protocol::code_challenge(&verifier));
+
+        // 清理已过期会话，并通知任何仍在监听 54545 端口的旧回调退出释放端口，
+        // 同时保留未过期未使用的 PKCE verifier 以防用户手贴上一页的回调地址。
+        let had_active_listener = {
+            let now = unix_now();
+            let mut map = self.pending.lock().expect("claude login");
+            map.retain(|_, p| {
+                if p.expires_at < now || p.used.load(Ordering::SeqCst) {
+                    p.cancelled.store(true, Ordering::SeqCst);
+                    p.cancel_notify.notify_waiters();
+                    false
+                } else {
+                    true
+                }
+            });
+            let mut released = false;
+            for p in map.values_mut() {
+                if !p.cancelled.swap(true, Ordering::SeqCst) || p.server.is_some() {
+                    released = true;
+                }
+                p.server.take();
+                p.cancel_notify.notify_waiters();
+            }
+            released
+        };
+        if had_active_listener {
+            tokio::task::yield_now().await;
+        }
+
         let server = match CallbackServer::bind().await {
             Ok(server) => Some(server),
+            Err(_) if had_active_listener => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match CallbackServer::bind().await {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        tracing::info!(%err, "54545 端口绑不上，退回手贴回调地址");
+                        None
+                    }
+                }
+            }
             Err(err) => {
                 tracing::info!(%err, "54545 端口绑不上，退回手贴回调地址");
                 None
             }
         };
         let callback_listening = server.is_some();
-        *self.pending.lock().expect("claude login") = Some(Pending {
-            state: state.clone(),
-            verifier,
-            expires_at: unix_now() + 600,
-            note,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            server,
-            used: Arc::new(AtomicBool::new(false)),
-        });
+        self.pending.lock().expect("claude login").insert(
+            state.clone(),
+            Pending {
+                state: state.clone(),
+                verifier,
+                expires_at: unix_now() + 600,
+                note,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                server,
+                used: Arc::new(AtomicBool::new(false)),
+            },
+        );
+        *self.latest_login.lock().expect("claude latest login") = Some(state.clone());
         Ok(LoginStart {
             login_id: state,
             authorize_url,
@@ -82,10 +144,12 @@ impl ClaudeService {
     }
 
     pub fn cancel_login(&self) {
-        let pending = self.pending.lock().expect("claude login").take();
-        if let Some(pending) = pending {
-            pending.cancelled.store(true, Ordering::SeqCst);
+        let mut map = self.pending.lock().expect("claude login");
+        for (_, p) in map.drain() {
+            p.cancelled.store(true, Ordering::SeqCst);
+            p.cancel_notify.notify_waiters();
         }
+        *self.latest_login.lock().expect("claude latest login") = None;
     }
 
     /// 等浏览器跳回 `localhost:54545/callback`，换票并落库。
@@ -94,18 +158,22 @@ impl ClaudeService {
         session_id: &str,
         on_state: &(dyn Fn(LoginState) + Sync),
     ) -> Result<ClaudeAccount> {
-        let (server, cancelled) = {
+        let (server, cancelled, cancel_notify) = {
             let mut pending = self.pending.lock().expect("claude login");
-            let Some(slot) = pending.as_mut() else {
+            if pending.is_empty() {
                 return Err(AppError::new(
                     nexus_core::ErrorCode::Cancelled,
                     "已取消这次授权。",
                 ));
-            };
-            if slot.state != session_id {
-                return Err(AppError::invalid("这次授权已过期或不存在，重新发起一次。"));
             }
-            (slot.server.take(), slot.cancelled.clone())
+            let Some(slot) = pending.get_mut(session_id) else {
+                return Err(AppError::invalid("这次授权已过期或不存在，重新发起一次。"));
+            };
+            (
+                slot.server.take(),
+                slot.cancelled.clone(),
+                slot.cancel_notify.clone(),
+            )
         };
         let Some(server) = server else {
             return Err(AppError::invalid("这次授权没有在本机监听回调。")
@@ -127,17 +195,26 @@ impl ClaudeService {
             }
         };
         let is_cancelled = || cancelled.load(Ordering::SeqCst);
+        let cancel_wait = async {
+            if !cancelled.load(Ordering::SeqCst) {
+                cancel_notify.notified().await;
+            }
+        };
         let received = tokio::select! {
             r = server.wait(session_id, CALLBACK_TIMEOUT, &is_cancelled) => r,
+            _ = cancel_wait => Err(AppError::new(
+                nexus_core::ErrorCode::Cancelled,
+                "已取消这次授权。",
+            )),
             _ = progress => unreachable!("进度循环不会自己结束"),
         };
         let received = match received {
             Ok(r) => r,
             Err(err) => {
-                self.pending.lock().expect("claude login").take();
                 if err.code == nexus_core::ErrorCode::Cancelled {
                     on_state(LoginState::Cancelled { session_id: sid });
                 } else {
+                    self.pending.lock().expect("claude login").remove(session_id);
                     on_state(LoginState::Failed {
                         session_id: sid,
                         message: err.message.clone(),
@@ -277,7 +354,12 @@ impl ClaudeService {
     }
 
     pub fn remove(&self, id: &ClaudeAccountId) -> Result<()> {
-        self.accounts.remove(id)
+        self.accounts.remove(id)?;
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id.as_str());
+        Ok(())
     }
 
     pub fn auth_mode_of_label(&self, label: &str) -> Option<ClaudeAuthMode> {
@@ -320,39 +402,50 @@ impl ClaudeService {
     async fn finish_code(&self, code: OAuthCode, note: Option<&str>) -> Result<ClaudeAccount> {
         let (verifier, state, saved_note, used, expired) = {
             let pending = self.pending.lock().expect("claude login");
-            let Some(pending) = pending.as_ref() else {
+            if pending.is_empty() {
                 return Err(AppError::invalid("还没有开始授权。")
                     .with_hint("先点「打开授权页」，登录后再把回调地址贴回来。"));
-            };
-            if let Some(got) = code.state.as_deref() {
-                if got != pending.state {
-                    return Err(AppError::invalid("授权回调的 state 对不上。")
-                        .with_hint("重新打开授权页，不要混用上一次的链接。"));
-                }
             }
+            let target = match code.state.as_deref() {
+                Some(got) => pending.get(got).ok_or_else(|| {
+                    AppError::invalid("授权回调的 state 对不上。")
+                        .with_hint("重新打开授权页，不要混用已失效的链接。")
+                })?,
+                None => {
+                    let latest = self.latest_login.lock().expect("claude latest login").clone();
+                    latest
+                        .as_deref()
+                        .and_then(|k| pending.get(k))
+                        .ok_or_else(|| {
+                            AppError::invalid("还没有开始授权。")
+                                .with_hint("先点「打开授权页」，登录后再把回调地址贴回来。")
+                        })?
+                }
+            };
             (
-                pending.verifier.clone(),
-                pending.state.clone(),
-                pending.note.clone(),
-                pending.used.clone(),
-                pending.expires_at < unix_now(),
+                target.verifier.clone(),
+                target.state.clone(),
+                target.note.clone(),
+                target.used.clone(),
+                target.expires_at < unix_now(),
             )
         };
         if expired {
-            self.pending.lock().expect("claude login").take();
+            self.pending.lock().expect("claude login").remove(&state);
             return Err(AppError::invalid("这次授权过期了。").with_hint("重新打开授权页。"));
         }
         if used.swap(true, Ordering::SeqCst) {
             return Err(AppError::invalid("这次授权已经用过了。"));
         }
         let tokens = oauth::exchange_code(&code.code, &verifier, &state).await?;
-        self.pending.lock().expect("claude login").take();
+        self.pending.lock().expect("claude login").remove(&state);
         let note = note.map(str::to_string).or(saved_note);
         self.store_tokens(tokens, None, note.as_deref()).await
     }
 
     async fn refresh_oauth(&self, id: &ClaudeAccountId) -> Result<()> {
-        let _guard = self.refresh.lock().await;
+        let lock = self.refresh_lock(id);
+        let guard = lock.lock().await;
         let _account = self.accounts.get(id)?;
         let expires = self.expiry_of(id)?;
         if !ClaudeAccounts::expires_soon(expires.as_deref(), unix_now())
@@ -365,7 +458,16 @@ impl ClaudeService {
         })?;
         match oauth::refresh(refresh.expose()).await {
             Ok(tokens) => {
-                let _ = self.store_tokens(tokens, Some(id), None).await?;
+                let expires_at = rfc3339_in(tokens.expires_in);
+                // 续期换到的新票先落库，随即释放该账号的刷新锁，绝不跨 profile / roles 网络查询持锁！
+                self.accounts.store_access(
+                    id,
+                    &tokens.access_token,
+                    tokens.refresh_token.as_deref(),
+                    expires_at.as_deref(),
+                )?;
+                drop(guard);
+                self.enrich_profile_after_refresh(id, tokens).await;
                 Ok(())
             }
             // 换票端点说这把登录作废了：要用户重新授权，号先退出号池。
@@ -389,6 +491,21 @@ impl ClaudeService {
                 Err(err)
             }
         }
+    }
+
+    async fn enrich_profile_after_refresh(&self, id: &ClaudeAccountId, tokens: TokenSet) {
+        let profile = oauth::profile(&tokens.access_token).await.ok();
+        if let Err(err) = oauth::roles(&tokens.access_token).await {
+            tracing::warn!("读取 Claude CLI 角色失败：{err}");
+        }
+        let email = profile
+            .as_ref()
+            .and_then(protocol::email_from_profile)
+            .or(tokens.email);
+        let plan = profile.as_ref().and_then(protocol::plan_from_profile);
+        let _ = self
+            .accounts
+            .touch_profile(id, email.as_deref(), plan.as_deref());
     }
 
     async fn store_tokens(
@@ -599,5 +716,52 @@ mod local_import_tests {
     fn keychain_fills_in_when_the_file_has_no_token() {
         let chosen = prefer_local_blob(Some("{}".into()), Some(blob("key-token", 1))).unwrap();
         assert!(chosen.contains("key-token"));
+    }
+
+    #[test]
+    fn route_of_label_matches_case_insensitively_and_per_account_locks_are_isolated() {
+        let svc = ClaudeService::new(
+            Arc::new(Db::open_in_memory().unwrap()),
+            Arc::new(nexus_store::MemorySecrets::new()),
+        );
+        let acct = svc
+            .accounts
+            .save_oauth(SavedOauth {
+                account_ref: "ABCDEF123456".into(),
+                email: Some("Alice.Upper@Example.COM".into()),
+                plan: Some("max".into()),
+                access_token: "at_1".into(),
+                refresh_token: Some("rt_1".into()),
+                expires_at: rfc3339_in(3600),
+                note: None,
+            })
+            .unwrap();
+        assert_eq!(acct.label, "Alice.Upper@Example.COM");
+        // RelayLane 把标签转小写后仍然能找回原账号路由。
+        let (mode, account_ref) = svc
+            .route_of_label("alice.upper@example.com")
+            .expect("case-insensitive label match");
+        assert_eq!(mode, ClaudeAuthMode::Oauth);
+        assert_eq!(account_ref, "ABCDEF123456");
+
+        let api = svc
+            .accounts
+            .save_static(SavedToken {
+                account_ref: "apikey:DEADBEEF1234".into(),
+                mode: ClaudeAuthMode::ApiKey,
+                token: "sk-ant-api03-test".into(),
+                note: None,
+            })
+            .unwrap();
+        assert_eq!(
+            svc.auth_mode_of_label(&api.label.to_ascii_lowercase()),
+            Some(ClaudeAuthMode::ApiKey)
+        );
+
+        // 两个不同账号各自拥有独立的单飞锁，互不阻塞。
+        let lock_a = svc.refresh_lock(&acct.id);
+        let lock_b = svc.refresh_lock(&api.id);
+        assert!(!Arc::ptr_eq(&lock_a, &lock_b));
+        assert!(Arc::ptr_eq(&lock_a, &svc.refresh_lock(&acct.id)));
     }
 }

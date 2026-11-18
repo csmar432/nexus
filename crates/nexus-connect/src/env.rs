@@ -66,10 +66,16 @@ fn rules(tool: Tool) -> &'static [Rule] {
                 "终端里也设了这个变量，和配置里的值不一样时容易查不清到底用了哪个。",
             ),
         ],
-        Tool::Codex => &[Rule::Exact(
-            "CODEX_HOME",
-            "Codex 会去读这个目录里的 config.toml，接入写的那份不生效。",
-        )],
+        Tool::Codex => &[
+            Rule::Exact(
+                "CODEX_HOME",
+                "Codex 会去读这个目录里的 config.toml，接入写的那份不生效。",
+            ),
+            Rule::Exact(
+                "OPENAI_BASE_URL",
+                "Codex 可能优先走这个环境变量指定的地址，覆盖 config.toml 里配的中转地址。",
+            ),
+        ],
         Tool::OpenCode => &[
             Rule::Exact(
                 "OPENCODE_CONFIG",
@@ -211,6 +217,27 @@ fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -
             }
         }
     }
+    if tool == Tool::ClaudeCode {
+        let settings = home.join(".claude").join("settings.json");
+        if let Ok(text) = std::fs::read_to_string(&settings) {
+            if let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&text) {
+                if let Some(helper) = root
+                    .get("apiKeyHelper")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(EnvConflict {
+                        name: "apiKeyHelper".into(),
+                        value: mask("apiKeyHelper", helper),
+                        source: "~/.claude/settings.json".into(),
+                        effect: "Claude Code 会优先调用这个脚本获取密钥，覆盖接入写入的认证口令。"
+                            .into(),
+                    });
+                }
+            }
+        }
+    }
     out.truncate(20);
     out
 }
@@ -262,7 +289,36 @@ mod tests {
         assert_eq!(found[1].name, "ANTHROPIC_API_KEY");
         assert_eq!(found[1].source, "~/.zshrc:2");
         assert_eq!(found[1].value, "sk-ant…");
-        // Codex 不关心 ANTHROPIC_*。
+        // Codex 不关心 ANTHROPIC_*，但会检测 OPENAI_BASE_URL 与 CODEX_HOME。
         assert!(scan(Tool::Codex, home.path(), std::iter::empty()).is_empty());
+        let codex_conflicts = scan(
+            Tool::Codex,
+            home.path(),
+            vec![(
+                "OPENAI_BASE_URL".to_string(),
+                "https://api.example.com/v1".to_string(),
+            )]
+            .into_iter(),
+        );
+        assert_eq!(codex_conflicts.len(), 1);
+        assert_eq!(codex_conflicts[0].name, "OPENAI_BASE_URL");
+    }
+
+    #[test]
+    fn claude_api_key_helper_in_settings_is_reported_as_conflict() {
+        let home = tempfile::tempdir().unwrap();
+        let claude_dir = home.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"apiKeyHelper": "/usr/local/bin/get-claude-key.sh", "env": {}}"#,
+        )
+        .unwrap();
+        let found = scan(Tool::ClaudeCode, home.path(), std::iter::empty());
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].name, "apiKeyHelper");
+        assert_eq!(found[0].value, "/usr/local/bin/get-claude-key.sh");
+        assert_eq!(found[0].source, "~/.claude/settings.json");
+        assert!(found[0].effect.contains("密钥"));
     }
 }

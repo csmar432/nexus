@@ -30,9 +30,11 @@ pub struct ImportReport {
 
 impl ZcodeService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
-        Self {
+        let svc = Self {
             repo: ZcodeAccounts::new(db, secrets),
-        }
+        };
+        let _ = svc.cleanup_duplicates();
+        svc
     }
 
     pub fn models(&self) -> Vec<String> {
@@ -82,7 +84,6 @@ impl ZcodeService {
     }
 
     pub fn list(&self) -> Result<Vec<ZcodeAccount>> {
-        let _ = self.cleanup_duplicates();
         self.repo.list()
     }
 
@@ -115,9 +116,7 @@ impl ZcodeService {
     pub fn import_from_client(&self, note: Option<&str>) -> Result<ImportReport> {
         let path = self.client_credentials_path();
         let found = import::read_local(&path)?;
-        let report = self.absorb(found, note.or(Some("来自本机 ZCode 客户端")))?;
-        let _ = self.cleanup_duplicates();
-        Ok(report)
+        self.absorb(found, note.or(Some("来自本机 ZCode 客户端")))
     }
 
     /// 粘贴导入：一行 `{apiKeyId}.{apiKeySecret}`、一个 JWT，或一整份 credentials.json。
@@ -162,6 +161,21 @@ impl ZcodeService {
             } else {
                 format!("没有导入到任何 ZCode 账号：{why}")
             }));
+        }
+        if let Ok(removed) = self.cleanup_duplicates() {
+            if removed > 0 {
+                if let Ok(live) = self.repo.list() {
+                    let survivors: Vec<ZcodeAccount> = report
+                        .accounts
+                        .iter()
+                        .filter(|acct| live.iter().any(|item| item.id == acct.id))
+                        .cloned()
+                        .collect();
+                    if !survivors.is_empty() {
+                        report.accounts = survivors;
+                    }
+                }
+            }
         }
         Ok(report)
     }
@@ -274,5 +288,79 @@ mod tests {
         let m = s.models();
         assert!(!m.is_empty());
         assert!(m.iter().all(|id| id.starts_with("glm-")));
+    }
+
+    #[test]
+    fn list_is_read_only_while_new_and_import_prune_duplicates() {
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecrets::new());
+        let s = ZcodeService::new(Arc::clone(&db), Arc::clone(&secrets));
+
+        // Seed both a CodingPlan and a redundant StartPlan directly in repo to verify
+        // list() does NOT mutate SQLite on read, whereas ZcodeService::new() and import_text() do.
+        s.repo
+            .upsert(
+                &ImportedAccount {
+                    provider: ZcodeProvider::Zai,
+                    plan: ZcodePlan::CodingPlan,
+                    family: Some("zai-individual-coding-plan".into()),
+                    account_uuid: Some("u-1".into()),
+                    email: Some("dev@example.com".into()),
+                    api_key: Some("key12345.sec67890".into()),
+                    jwt: None,
+                },
+                None,
+            )
+            .unwrap();
+        s.repo
+            .upsert(
+                &ImportedAccount {
+                    provider: ZcodeProvider::Zai,
+                    plan: ZcodePlan::StartPlan,
+                    family: None,
+                    account_uuid: Some("u-start".into()),
+                    email: Some("dev@example.com".into()),
+                    api_key: None,
+                    jwt: Some("hdr.payload.sig".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // list() must not delete rows behind the caller's back
+        assert_eq!(s.list().unwrap().len(), 2);
+
+        // Constructing a new ZcodeService runs startup cleanup_duplicates() once
+        let reopened = ZcodeService::new(Arc::clone(&db), Arc::clone(&secrets));
+        let remaining = reopened.list().unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].plan, ZcodePlan::CodingPlan);
+
+        // Importing via import_text also prunes redundant StartPlan entries
+        reopened
+            .repo
+            .upsert(
+                &ImportedAccount {
+                    provider: ZcodeProvider::Zai,
+                    plan: ZcodePlan::StartPlan,
+                    family: None,
+                    account_uuid: Some("u-anon".into()),
+                    email: None,
+                    api_key: None,
+                    jwt: Some("anon.jwt.sig".into()),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(reopened.list().unwrap().len(), 2);
+
+        reopened
+            .import_text("other123.secret456", ZcodeProvider::Zai, None)
+            .unwrap();
+        let after_import = reopened.list().unwrap();
+        assert!(after_import
+            .iter()
+            .all(|acct| acct.plan == ZcodePlan::CodingPlan));
+        assert_eq!(after_import.len(), 2);
     }
 }

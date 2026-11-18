@@ -106,20 +106,18 @@ impl KiroUpstream {
             match result {
                 Ok(done) if !content_sent && is_empty_reply(&done) => {
                     if attempt >= EMPTY_REPLY_ATTEMPTS {
-                        // 按「这个模型现在过载」报：529 是官方 API 的过载状态，Claude Code 和各家 SDK 都认它，
-                        // 会照 Retry-After 退避再试，而不是当成网关坏了。上游整个模型下线的那种情况
-                        //（2026-11-01 实测 opus-5.5 两个号都只回空）也是这个处置——等，或者换模型。
-                        // 不记成限流冷却：偶发的空回答（五次都空，约 1%）不该把整个号对这个模型封一分钟。
+                        // 连续多次返回空流：标记为短冷却 RateLimit（429），让 RelayLane 自动切到池里下一个 Kiro 号，
+                        // 同时客户端单号时也能按 Retry-After 退避重试。
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map(|d| d.as_millis() as i64)
                             .unwrap_or(0);
                         return Err(UpstreamError::new(
-                            UpstreamKind::Provider,
-                            529,
+                            UpstreamKind::RateLimit,
+                            429,
                             format!(
                                 "Kiro 连续 {EMPTY_REPLY_ATTEMPTS} 次对 {} 返回空回答（200，但没有正文、\
-                                 思考和工具调用），已放弃。这个模型此刻可能不可用，稍后重试，或换一个模型",
+                                 思考和工具调用），已切换或退避重试",
                                 request.model
                             ),
                         )
@@ -146,31 +144,45 @@ impl KiroUpstream {
         on_delta: DeltaSink<'_>,
     ) -> Result<Completion, UpstreamError> {
         let model = upstream_model(&request.model);
+        let resolved_req = request.resolve_remote_media().await;
+        let canonical_label = self
+            .accounts
+            .as_ref()
+            .and_then(|accounts| {
+                accounts
+                    .list()
+                    .ok()?
+                    .into_iter()
+                    .find(|a| a.label().eq_ignore_ascii_case(&credential.label))
+                    .map(|a| a.label())
+            })
+            .unwrap_or_else(|| credential.label.clone());
         let mut outbound = self
             .accounts
             .as_ref()
-            .map(|accounts| accounts.outbound_for(&credential.label));
+            .map(|accounts| accounts.outbound_for(&canonical_label));
         if let Some(accounts) = &self.accounts {
             if let Some(out) = outbound.as_mut() {
                 out.profile_arn = accounts
-                    .ensure_streaming_profile(&credential.label, &credential.access_token)
+                    .ensure_streaming_profile(&canonical_label, &credential.access_token)
                     .await;
             }
         }
         let machine = outbound
             .as_ref()
             .map(|o| o.machine_id.clone())
-            .unwrap_or_else(|| protocol::machine_id(None, &credential.label));
+            .unwrap_or_else(|| protocol::machine_id(None, &canonical_label));
         let profile = outbound.as_ref().and_then(|o| o.profile_arn.clone());
         let token_type = outbound.as_ref().and_then(|o| o.token_type.clone());
-        let (body, names) = build_body(request, &model, profile.as_deref());
-        let thinking_on = thinking_dir(request).is_on();
-        let tool_policy = tool_policy(request, &names);
+        let (body, names) = build_body(&resolved_req, &model, profile.as_deref());
+        let tool_schemas = build_tool_schema_map(&resolved_req, &names);
+        let thinking_on = thinking_dir(&resolved_req).is_on();
+        let tool_policy = tool_policy(&resolved_req, &names);
         // 缓存命中是预测出来的（Kiro 不报），见 `cache` 模块。预测在发请求之前算：
         // 它只看「之前发过什么」，不能把这次请求自己算进去。
         let cache_chain = cache::Chain::of(&body);
         let cache_scope = cache::scope_of(
-            &credential.label,
+            &canonical_label,
             &model,
             body["conversationState"]["conversationId"]
                 .as_str()
@@ -281,6 +293,7 @@ impl KiroUpstream {
             started,
             self.idle_timeout,
             names,
+            tool_schemas,
             tool_policy,
             model,
             thinking_on,
@@ -488,12 +501,18 @@ pub fn build_body_at(
             Role::Tool => {
                 let had_images = !m.images.is_empty();
                 pending_images.extend(m.images.iter().cloned());
+                if m.images.is_empty() {
+                    pending_images
+                        .extend(m.tool_results.iter().flat_map(|r| r.images.iter().cloned()));
+                }
                 for r in &m.tool_results {
                     let text = if r.text.is_empty() {
-                        if had_images {
+                        if !r.images.is_empty() || had_images {
                             "[image attached]"
+                        } else if r.is_error {
+                            "[tool returned error with empty output]"
                         } else {
-                            "Tool use was cancelled by the user"
+                            "[tool completed with empty output]"
                         }
                     } else {
                         r.text.as_str()
@@ -789,27 +808,42 @@ fn tool_description(name: &str, description: &str) -> String {
     }
 }
 
+fn build_tool_schema_map(
+    request: &ChatRequest,
+    names: &HashMap<String, String>,
+) -> HashMap<String, Value> {
+    let mut out = HashMap::new();
+    for tool in &request.tools {
+        let cleaned = kiro_schema(&tool.parameters);
+        out.insert(tool.name.trim().to_ascii_lowercase(), cleaned);
+    }
+    for (wire, orig) in names {
+        if let Some(s) = out.get(&orig.trim().to_ascii_lowercase()).cloned() {
+            out.insert(wire.trim().to_ascii_lowercase(), s);
+        }
+    }
+    out
+}
+
 fn kiro_schema(schema: &Value) -> Value {
-    let Some(obj) = schema.as_object() else {
+    let Some(root_obj) = schema.as_object() else {
         return default_schema();
     };
-    let mut obj = obj.clone();
-    obj.remove("$schema");
-    strip_top_level_combinators(&mut obj);
-    if obj.get("type").and_then(Value::as_str) != Some("object") {
-        obj.insert("type".into(), json!("object"));
+    let mut defs = serde_json::Map::new();
+    for key in ["$defs", "definitions"] {
+        if let Some(Value::Object(d)) = root_obj.get(key) {
+            for (k, v) in d {
+                defs.insert(k.clone(), v.clone());
+            }
+        }
     }
-    match obj.remove("properties") {
-        Some(Value::Object(props)) => {
-            let normalized = props
-                .into_iter()
-                .map(|(k, v)| (k, normalize_property_schema(v)))
-                .collect();
-            obj.insert("properties".into(), Value::Object(normalized));
-        }
-        _ => {
-            obj.insert("properties".into(), json!({}));
-        }
+    let cleaned = clean_schema_node(Value::Object(root_obj.clone()), &defs, 0);
+    let Value::Object(mut obj) = cleaned else {
+        return default_schema();
+    };
+    obj.insert("type".into(), json!("object"));
+    if !matches!(obj.get("properties"), Some(Value::Object(_))) {
+        obj.insert("properties".into(), json!({}));
     }
     let required = match obj.remove("required") {
         Some(Value::Array(items)) => Value::Array(
@@ -830,44 +864,115 @@ fn kiro_schema(schema: &Value) -> Value {
     Value::Object(obj)
 }
 
-/// 顶层 oneOf / anyOf / allOf 会让 Kiro 回 `TOOL_SCHEMA_INVALID`。没有 properties 时，
-/// 从第一个 object 分支里把字段救回来。
-fn strip_top_level_combinators(obj: &mut serde_json::Map<String, Value>) {
-    let had_properties = obj.contains_key("properties");
-    for combinator in ["oneOf", "anyOf", "allOf"] {
-        let Some(Value::Array(variants)) = obj.remove(combinator) else {
-            continue;
-        };
-        if had_properties || obj.contains_key("properties") {
-            continue;
-        }
-        for variant in variants {
-            let Value::Object(map) = variant else {
-                continue;
-            };
-            if map.get("type").and_then(Value::as_str) != Some("object") {
-                continue;
-            }
-            for key in [
-                "properties",
-                "required",
-                "additionalProperties",
-                "description",
-            ] {
-                if let Some(val) = map.get(key) {
-                    obj.entry(key.to_string()).or_insert_with(|| val.clone());
-                }
-            }
-            break;
-        }
-    }
+fn resolve_local_ref<'a>(
+    ref_str: &str,
+    defs: &'a serde_json::Map<String, Value>,
+) -> Option<&'a Value> {
+    let key = ref_str
+        .strip_prefix("#/$defs/")
+        .or_else(|| ref_str.strip_prefix("#/definitions/"))?;
+    defs.get(key)
 }
 
-fn normalize_property_schema(schema: Value) -> Value {
+fn clean_schema_node(
+    schema: Value,
+    defs: &serde_json::Map<String, Value>,
+    depth: usize,
+) -> Value {
+    if depth > 16 {
+        return json!({ "type": "object", "properties": {}, "additionalProperties": true });
+    }
     let Value::Object(mut obj) = schema else {
         return schema;
     };
-    obj.remove("$schema");
+    for meta in ["$schema", "$id", "$comment", "$defs", "definitions", "not"] {
+        obj.remove(meta);
+    }
+    if let Some(ref_str) = obj
+        .remove("$ref")
+        .and_then(|v| v.as_str().map(str::to_string))
+    {
+        if let Some(target) = resolve_local_ref(&ref_str, defs) {
+            if let Value::Object(mut resolved) = target.clone() {
+                for (k, v) in obj {
+                    resolved.entry(k).or_insert(v);
+                }
+                return clean_schema_node(Value::Object(resolved), defs, depth + 1);
+            }
+        }
+    }
+    // 联合类型 `["string", "null"]` 压成第一个非 null 类型，防止 Kiro 报 TOOL_SCHEMA_INVALID。
+    if let Some(Value::Array(types)) = obj.get("type").cloned() {
+        let picked = types
+            .iter()
+            .filter_map(Value::as_str)
+            .find(|t| *t != "null")
+            .unwrap_or("string");
+        obj.insert("type".into(), Value::String(picked.to_string()));
+    }
+    if let Some(Value::Array(all_of)) = obj.remove("allOf") {
+        for variant in all_of {
+            let cleaned_var = clean_schema_node(variant, defs, depth + 1);
+            if let Value::Object(vmap) = cleaned_var {
+                if let Some(Value::Object(vprops)) = vmap.get("properties") {
+                    let dst = obj
+                        .entry("properties".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Value::Object(dmap) = dst {
+                        for (pk, pv) in vprops {
+                            dmap.entry(pk.clone()).or_insert_with(|| pv.clone());
+                        }
+                    }
+                }
+                if let Some(Value::Array(vreq)) = vmap.get("required") {
+                    let dst = obj
+                        .entry("required".to_string())
+                        .or_insert_with(|| json!([]));
+                    if let Value::Array(darr) = dst {
+                        for r in vreq {
+                            if !darr.contains(r) {
+                                darr.push(r.clone());
+                            }
+                        }
+                    }
+                }
+                for key in ["type", "items", "enum", "description", "additionalProperties"] {
+                    if let Some(val) = vmap.get(key) {
+                        obj.entry(key.to_string()).or_insert_with(|| val.clone());
+                    }
+                }
+            }
+        }
+    }
+    for combinator in ["oneOf", "anyOf"] {
+        let Some(Value::Array(variants)) = obj.remove(combinator) else {
+            continue;
+        };
+        let mut chosen: Option<serde_json::Map<String, Value>> = None;
+        for variant in variants {
+            let cleaned_var = clean_schema_node(variant, defs, depth + 1);
+            let Value::Object(vmap) = cleaned_var else {
+                continue;
+            };
+            if vmap.get("type").and_then(Value::as_str) == Some("null") {
+                continue;
+            }
+            if vmap.get("type").and_then(Value::as_str) == Some("object")
+                || vmap.contains_key("properties")
+            {
+                chosen = Some(vmap);
+                break;
+            }
+            if chosen.is_none() {
+                chosen = Some(vmap);
+            }
+        }
+        if let Some(vmap) = chosen {
+            for (k, v) in vmap {
+                obj.entry(k).or_insert(v);
+            }
+        }
+    }
     if obj
         .get("exclusiveMinimum")
         .and_then(Value::as_f64)
@@ -892,12 +997,26 @@ fn normalize_property_schema(schema: Value) -> Value {
     if let Some(Value::Object(props)) = obj.remove("properties") {
         let normalized = props
             .into_iter()
-            .map(|(k, v)| (k, normalize_property_schema(v)))
+            .map(|(k, v)| (k, clean_schema_node(v, defs, depth + 1)))
             .collect();
         obj.insert("properties".into(), Value::Object(normalized));
     }
     if let Some(items) = obj.remove("items") {
-        obj.insert("items".into(), normalize_property_schema(items));
+        let cleaned_items = match items {
+            Value::Array(arr) => Value::Array(
+                arr.into_iter()
+                    .map(|v| clean_schema_node(v, defs, depth + 1))
+                    .collect(),
+            ),
+            other => clean_schema_node(other, defs, depth + 1),
+        };
+        obj.insert("items".into(), cleaned_items);
+    }
+    if let Some(Value::Object(ap)) = obj.remove("additionalProperties") {
+        obj.insert(
+            "additionalProperties".into(),
+            clean_schema_node(Value::Object(ap), defs, depth + 1),
+        );
     }
     Value::Object(obj)
 }
@@ -1626,11 +1745,18 @@ struct Collected {
     /// 上游明确说的错误（`errorEvent` / 异常帧）。
     error: Option<String>,
     names: HashMap<String, String>,
-    /// 已经交给客户端的工具，按名字 + 参数去重。正文里的 `[Called …]` 和 toolUseEvent 会撞车。
+    tool_schemas: HashMap<String, Value>,
+    /// 已收下的原生 `toolUseEvent` 调用 id（仅按 `toolUseId` 去重，保留合法的同参多次调用）。
+    seen_tool_ids: HashSet<String>,
+    /// 正文里回显的 `[Called …]` / `<invoke>` 去重表（按名字 + 参数去重，防止与 `toolUseEvent` 重复）。
     seen_tools: HashSet<String>,
+    /// 先于 `toolUseEvent` 从正文里拆出来的内嵌调用键，等随后到达的同参 `toolUseEvent` 合并消重一次。
+    unmatched_embedded_tools: HashSet<String>,
     thinking_on: bool,
     in_thinking: bool,
     in_fence: bool,
+    thinking_in_fence: bool,
+    thinking_fence_partial: String,
     hold: String,
     /// 还没确认是不是 `[Called name with args: {…}]` 的正文尾巴。
     tool_hold: String,
@@ -1673,6 +1799,7 @@ async fn read_eventstream(
     started: Instant,
     idle: Duration,
     names: HashMap<String, String>,
+    tool_schemas: HashMap<String, Value>,
     tool_policy: ToolPolicy,
     model: String,
     thinking_on: bool,
@@ -1682,6 +1809,7 @@ async fn read_eventstream(
     let mut buf = prefix;
     let mut c = Collected {
         names,
+        tool_schemas,
         known_tools: tool_policy.allowed,
         tool_policy_active: true,
         tool_requirement: tool_policy.requirement,
@@ -1785,12 +1913,24 @@ fn apply_predicted_cache(usage: &mut Usage, prediction: cache::Prediction) {
 }
 
 fn finish(c: Collected, started: Instant) -> Completion {
+    let tool_tokens: u32 = c
+        .tool_calls
+        .iter()
+        .map(|tc| estimate_tokens(&tc.name).saturating_add(estimate_tokens(&tc.arguments)))
+        .sum();
+    let estimated_output = estimate_tokens(&c.text)
+        .saturating_add(estimate_tokens(&c.thinking))
+        .saturating_add(tool_tokens);
     let mut out = done(c.text, started);
+    out.usage.output_tokens = estimated_output;
     out.routed_model = Some(c.model);
     out.thinking = c.thinking;
     out.ttft_ms = c.ttft;
     if c.saw_token_usage {
         if let Some(mut usage) = c.usage {
+            if usage.output_tokens == 0 {
+                usage.output_tokens = estimated_output;
+            }
             apply_predicted_cache(&mut usage, c.cache);
             out.usage = usage;
             out.usage_measured = true;
@@ -1964,6 +2104,16 @@ fn json_balance(input: &str) -> JsonBalance {
     }
 }
 
+fn restore_wire_tool_name(names: &HashMap<String, String>, wire: &str) -> String {
+    if let Some(orig) = names.get(wire) {
+        return orig.clone();
+    }
+    if let Some((_, orig)) = names.iter().find(|(k, _)| k.eq_ignore_ascii_case(wire)) {
+        return orig.clone();
+    }
+    wire.to_string()
+}
+
 fn finish_tool(names: &HashMap<String, String>, id: String, buf: ToolUseBuf) -> Option<ToolCall> {
     let wire = if buf.name.is_empty() {
         "tool".to_string()
@@ -1975,9 +2125,10 @@ fn finish_tool(names: &HashMap<String, String>, id: String, buf: ToolUseBuf) -> 
     if tool_is_truncated(&wire, raw, &repaired) {
         return None;
     }
+    let name = restore_wire_tool_name(names, &wire);
     Some(ToolCall {
         id,
-        name: names.get(&wire).cloned().unwrap_or(wire),
+        name,
         arguments: repaired,
     })
 }
@@ -1993,9 +2144,47 @@ fn accept_tool(c: &mut Collected, call: ToolCall) {
         });
         return;
     }
-    let key = tool_content_key(&call.name, &call.arguments);
-    if key.is_empty() || !c.seen_tools.insert(key) {
+    if !call.id.is_empty() && !c.seen_tool_ids.insert(call.id.clone()) {
         return;
+    }
+    let key = tool_content_key(&call.name, &call.arguments);
+    if key.is_empty() {
+        return;
+    }
+    if c.unmatched_embedded_tools.remove(&key) {
+        if !call.id.is_empty() {
+            if let Some(existing) = c
+                .tool_calls
+                .iter_mut()
+                .find(|tc| tc.id.starts_with("toolu_") && tool_content_key(&tc.name, &tc.arguments) == key)
+            {
+                existing.id = call.id;
+            }
+        }
+        return;
+    }
+    c.seen_tools.insert(key);
+    c.tool_calls.push(call);
+}
+
+fn accept_embedded_tool(c: &mut Collected, call: ToolCall) {
+    if c.tool_policy_active
+        && !c
+            .known_tools
+            .contains(&call.name.trim().to_ascii_lowercase())
+    {
+        c.tool_violation.get_or_insert_with(|| {
+            format!("上游返回了本轮 tool_choice 不允许的工具调用：{}", call.name)
+        });
+        return;
+    }
+    let key = tool_content_key(&call.name, &call.arguments);
+    if key.is_empty() || !c.seen_tools.insert(key.clone()) {
+        return;
+    }
+    c.unmatched_embedded_tools.insert(key);
+    if !call.id.is_empty() {
+        c.seen_tool_ids.insert(call.id.clone());
     }
     c.tool_calls.push(call);
 }
@@ -2099,11 +2288,7 @@ fn handle_event(ev: &Event, c: &mut Collected, started: Instant, on_delta: Delta
                     // 露出去的后果是「50...」，或者答案后面多出一个思考块、无界面模式取到空串。
                 } else {
                     c.reasoning_seen = true;
-                    if c.thinking_on {
-                        emit_thinking(c, piece, started, on_delta);
-                    } else {
-                        emit_text(c, piece, started, on_delta);
-                    }
+                    emit_thinking(c, piece, started, on_delta);
                 }
             }
             if let Some(redacted) = body
@@ -2270,6 +2455,8 @@ fn feed_assistant_text(c: &mut Collected, piece: &str, started: Instant, on_delt
                 let rest = c.hold[pos + THINK_OPEN.len()..].to_string();
                 c.hold = rest;
                 c.in_thinking = true;
+                c.thinking_in_fence = false;
+                c.thinking_fence_partial.clear();
                 if !before.is_empty() {
                     note_fences(&before, &mut c.in_fence);
                     emit_text(c, &before, started, on_delta);
@@ -2286,7 +2473,12 @@ fn feed_assistant_text(c: &mut Collected, piece: &str, started: Instant, on_delt
             }
             break;
         }
-        if let Some(pos) = find_thinking_end(&c.hold, c.in_fence, false) {
+        if let Some(pos) = find_thinking_end(
+            &c.hold,
+            c.thinking_in_fence,
+            &c.thinking_fence_partial,
+            false,
+        ) {
             let before = c.hold[..pos].to_string();
             let after_tag = pos + THINK_CLOSE.len();
             let rest = if c.hold[after_tag..].starts_with("\n\n") {
@@ -2296,17 +2488,28 @@ fn feed_assistant_text(c: &mut Collected, piece: &str, started: Instant, on_delt
             };
             c.hold = rest;
             c.in_thinking = false;
+            c.thinking_in_fence = false;
+            c.thinking_fence_partial.clear();
             if !before.is_empty() {
                 emit_thinking(c, &before, started, on_delta);
             }
             continue;
         }
         // 标签后面还只有空白就从标签处留着，不能连标签一起当思考发出去：发出去就再也认不出收尾了。
-        let emit_len = undecided_thinking_end(&c.hold, c.in_fence)
-            .unwrap_or_else(|| split_keeping_tail(&c.hold, THINK_CLOSE.len() + 2));
+        let emit_len = undecided_thinking_end(
+            &c.hold,
+            c.thinking_in_fence,
+            &c.thinking_fence_partial,
+        )
+        .unwrap_or_else(|| split_keeping_tail(&c.hold, THINK_CLOSE.len() + 2));
         if emit_len > 0 {
             let text = c.hold[..emit_len].to_string();
             c.hold = c.hold[emit_len..].to_string();
+            advance_thinking_fence(
+                &mut c.thinking_in_fence,
+                &mut c.thinking_fence_partial,
+                &text,
+            );
             emit_thinking(c, &text, started, on_delta);
         }
         break;
@@ -2316,11 +2519,18 @@ fn feed_assistant_text(c: &mut Collected, piece: &str, started: Instant, on_delt
 fn flush_hold(c: &mut Collected, started: Instant, on_delta: DeltaSink<'_>, eof: bool) {
     if !c.hold.is_empty() {
         if c.in_thinking {
-            if let Some(pos) = find_thinking_end(&c.hold, c.in_fence, true) {
+            if let Some(pos) = find_thinking_end(
+                &c.hold,
+                c.thinking_in_fence,
+                &c.thinking_fence_partial,
+                true,
+            ) {
                 let before = c.hold[..pos].to_string();
                 let after = c.hold[pos + THINK_CLOSE.len()..].trim_start().to_string();
                 c.hold.clear();
                 c.in_thinking = false;
+                c.thinking_in_fence = false;
+                c.thinking_fence_partial.clear();
                 if !before.is_empty() {
                     emit_thinking(c, &before, started, on_delta);
                 }
@@ -2332,6 +2542,8 @@ fn flush_hold(c: &mut Collected, started: Instant, on_delta: DeltaSink<'_>, eof:
                 let rest = std::mem::take(&mut c.hold);
                 emit_thinking(c, &rest, started, on_delta);
                 c.in_thinking = false;
+                c.thinking_in_fence = false;
+                c.thinking_fence_partial.clear();
             }
         } else {
             let rest = std::mem::take(&mut c.hold);
@@ -2343,9 +2555,16 @@ fn flush_hold(c: &mut Collected, started: Instant, on_delta: DeltaSink<'_>, eof:
 }
 
 /// 找真正结束思考的那个 `</thinking>`（判据见 [`closes_thinking`]）。
-fn find_thinking_end(buf: &str, in_fence: bool, at_end: bool) -> Option<usize> {
+fn find_thinking_end(
+    buf: &str,
+    in_fence: bool,
+    fence_partial: &str,
+    at_end: bool,
+) -> Option<usize> {
     let mut search_from = 0;
-    while let Some(pos) = find_real_tag_from(buf, THINK_CLOSE, in_fence, search_from) {
+    while let Some(pos) =
+        find_real_tag_from_with_partial(buf, THINK_CLOSE, in_fence, fence_partial, search_from)
+    {
         let rest = &buf[pos + THINK_CLOSE.len()..];
         if closes_thinking(rest, at_end) {
             return Some(pos);
@@ -2379,23 +2598,25 @@ fn closes_thinking(rest: &str, at_end: bool) -> bool {
 }
 
 /// 缓冲末尾那个真的 `</thinking>`，后面还只有空白——还判断不了是不是收尾，得留到下一截。
-fn undecided_thinking_end(buf: &str, in_fence: bool) -> Option<usize> {
+fn undecided_thinking_end(buf: &str, in_fence: bool, fence_partial: &str) -> Option<usize> {
     let pos = buf.rfind(THINK_CLOSE)?;
-    let real = find_real_tag_from(buf, THINK_CLOSE, in_fence, pos) == Some(pos);
+    let real =
+        find_real_tag_from_with_partial(buf, THINK_CLOSE, in_fence, fence_partial, pos) == Some(pos);
     (real && buf[pos + THINK_CLOSE.len()..].trim().is_empty()).then_some(pos)
 }
 
-fn find_real_tag_from(
+fn find_real_tag_from_with_partial(
     buf: &str,
     tag: &str,
     in_fence: bool,
+    fence_partial: &str,
     mut search_from: usize,
 ) -> Option<usize> {
     while let Some(rel) = buf[search_from..].find(tag) {
         let pos = search_from + rel;
         let after = pos + tag.len();
         let quoted = quoted_tag(buf, pos, after);
-        let fenced = fence_before(buf, pos, in_fence);
+        let fenced = thinking_fence_before(buf, pos, in_fence, fence_partial);
         let quoted_line = line_is_blockquote(buf, pos);
         if !quoted && !fenced && !quoted_line {
             return Some(pos);
@@ -2403,6 +2624,15 @@ fn find_real_tag_from(
         search_from = pos + 1;
     }
     None
+}
+
+fn find_real_tag_from(
+    buf: &str,
+    tag: &str,
+    in_fence: bool,
+    search_from: usize,
+) -> Option<usize> {
+    find_real_tag_from_with_partial(buf, tag, in_fence, "", search_from)
 }
 
 fn find_real_tag(buf: &str, tag: &str, in_fence: bool) -> Option<usize> {
@@ -2421,9 +2651,31 @@ fn line_is_blockquote(buf: &str, pos: usize) -> bool {
     buf[line_start..pos].trim_start().starts_with('>')
 }
 
-fn fence_before(buf: &str, pos: usize, mut in_fence: bool) -> bool {
-    note_fences(&buf[..pos], &mut in_fence);
-    in_fence
+fn is_fence_opener(line: &str) -> bool {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn advance_thinking_fence(open: &mut bool, partial: &mut String, text: &str) {
+    for ch in text.chars() {
+        if ch == '\n' {
+            if is_fence_opener(partial) {
+                *open = !*open;
+            }
+            partial.clear();
+        } else {
+            partial.push(ch);
+        }
+    }
+}
+
+fn thinking_fence_before(buf: &str, pos: usize, mut open: bool, partial: &str) -> bool {
+    let mut line = partial.to_string();
+    advance_thinking_fence(&mut open, &mut line, &buf[..pos]);
+    if is_fence_opener(&line) {
+        open = !open;
+    }
+    open
 }
 
 fn note_fences(text: &str, in_fence: &mut bool) {
@@ -2597,16 +2849,19 @@ fn drain_invoke_at(
         return false;
     };
     let block = c.tool_hold[start..end].to_string();
-    let parsed = invoke::parse_block(&block);
-    let known = parsed
+    let parsed_name = invoke::parse_block(&block).map(|(n, _)| n);
+    let known = parsed_name
         .as_ref()
-        .is_some_and(|(name, _)| c.known_tools.contains(&name.to_ascii_lowercase()));
+        .is_some_and(|name| c.known_tools.contains(&name.to_ascii_lowercase()));
     c.tool_hold = c.tool_hold[end..].to_string();
     if leak && !fenced && known {
         push_text(c, &before, started, on_delta);
-        let (name, input) = parsed.expect("known implies parsed");
+        let raw_name = parsed_name.expect("known implies parsed");
+        let schema = c.tool_schemas.get(&raw_name.trim().to_ascii_lowercase());
+        let (name, input) = invoke::parse_block_with_schema(&block, schema)
+            .expect("parse_block succeeded so parse_block_with_schema succeeds");
         if let Some(call) = embedded_tool(&c.names, &name, &input) {
-            accept_tool(c, call);
+            accept_embedded_tool(c, call);
         } else {
             push_text(c, &block, started, on_delta);
         }
@@ -2633,7 +2888,7 @@ fn drain_called_at(
         c.tool_hold = c.tool_hold[end..].to_string();
         push_text(c, &before, started, on_delta);
         if let Some(call) = embedded_tool(&c.names, &name, &raw) {
-            accept_tool(c, call);
+            accept_embedded_tool(c, call);
         }
         return true;
     }
@@ -2734,7 +2989,7 @@ fn embedded_tool(names: &HashMap<String, String>, name: &str, raw: &str) -> Opti
     let id = format!("toolu_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
     Some(ToolCall {
         id,
-        name: names.get(wire).cloned().unwrap_or_else(|| wire.to_string()),
+        name: restore_wire_tool_name(names, wire),
         arguments: repaired,
     })
 }
@@ -3945,11 +4200,11 @@ mod tests {
             .await
             .expect_err("一直是空回答，不能交一个看起来成功的空结果");
         assert_eq!(calls.load(Ordering::SeqCst), EMPTY_REPLY_ATTEMPTS as usize);
-        // 529 overloaded：官方 API 的「过载，退避再试」，客户端现成就会处理。
-        assert_eq!((err.kind, err.status), (UpstreamKind::Provider, 529));
+        // 连续空回答按 RateLimit(429) 报给 RelayLane，触发短暂退避并立即换池里下一个健康号重试。
+        assert_eq!((err.kind, err.status), (UpstreamKind::RateLimit, 429));
         assert!(
-            !err.kind.blames_account(),
-            "空回答不是这个号的错，不能罚号 / 触发换号"
+            err.kind.blames_account(),
+            "连续空回答归因到当前账号，才能触发 RelayLane 换号"
         );
         assert!(err.message.contains("空回答"), "{}", err.message);
         assert!(
@@ -4454,5 +4709,165 @@ mod tests {
         assert!(deltas
             .iter()
             .any(|d| matches!(d, Delta::Text(t) if t == "public answer")));
+    }
+
+    #[test]
+    fn recursive_kiro_schema_cleans_nested_combinators_and_inlines_defs() {
+        let raw = json!({
+            "$defs": {
+                "Item": {
+                    "anyOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "count": { "type": ["integer", "null"], "exclusiveMinimum": 0 }
+                            }
+                        },
+                        { "type": "null" }
+                    ]
+                }
+            },
+            "type": "object",
+            "properties": {
+                "entry": { "$ref": "#/$defs/Item" },
+                "list": {
+                    "type": "array",
+                    "items": { "$ref": "#/$defs/Item" }
+                }
+            }
+        });
+        let cleaned = kiro_schema(&raw);
+        assert!(cleaned.get("$defs").is_none());
+        let entry = &cleaned["properties"]["entry"];
+        assert!(entry.get("$ref").is_none());
+        assert!(entry.get("anyOf").is_none());
+        assert_eq!(entry["type"], "object");
+        assert_eq!(entry["properties"]["count"]["type"], "integer");
+        assert!(entry["properties"]["count"].get("exclusiveMinimum").is_none());
+        assert_eq!(cleaned["properties"]["list"]["items"]["type"], "object");
+    }
+
+    #[test]
+    fn parallel_tool_use_events_with_distinct_ids_keep_identical_arguments() {
+        let started = Instant::now();
+        let mut c = Collected::default();
+        let mut buf = Vec::new();
+        buf.extend(frame(
+            Some("toolUseEvent"),
+            br#"{"toolUseId":"tu_1","name":"get_time","input":"{}","stop":true}"#,
+        ));
+        buf.extend(frame(
+            Some("toolUseEvent"),
+            br#"{"toolUseId":"tu_2","name":"get_time","input":"{}","stop":true}"#,
+        ));
+        buf.extend(frame(
+            Some("toolUseEvent"),
+            br#"{"toolUseId":"tu_1","name":"get_time","input":"{}","stop":true}"#,
+        ));
+        let mut off = 0;
+        while let Some((n, ev)) = next_event(&buf[off..]) {
+            off += n;
+            handle_event(&ev, &mut c, started, &mut |_| {});
+        }
+        assert_eq!(c.tool_calls.len(), 2, "不同 toolUseId 的合法重复调用要保留，相同 id 去重");
+        assert_eq!(c.tool_calls[0].id, "tu_1");
+        assert_eq!(c.tool_calls[1].id, "tu_2");
+    }
+
+    #[test]
+    fn reasoning_content_event_never_leaks_into_text_when_thinking_is_off() {
+        let started = Instant::now();
+        let mut c = Collected {
+            thinking_on: false,
+            ..Collected::default()
+        };
+        let mut deltas = Vec::new();
+        let mut buf = frame(
+            Some("reasoningContentEvent"),
+            br#"{"text":"internal chain of thought"}"#,
+        );
+        buf.extend(frame(
+            Some("assistantResponseEvent"),
+            br#"{"content":"42"}"#,
+        ));
+        let mut off = 0;
+        while let Some((n, ev)) = next_event(&buf[off..]) {
+            off += n;
+            handle_event(&ev, &mut c, started, &mut |d| deltas.push(d));
+        }
+        flush_hold(&mut c, started, &mut |d| deltas.push(d), true);
+        assert_eq!(c.text, "42");
+        assert_eq!(c.thinking, "internal chain of thought");
+        assert!(!deltas
+            .iter()
+            .any(|d| matches!(d, Delta::Text(t) if t.contains("internal"))));
+        let out = finish(c, started);
+        assert!(out.usage.output_tokens > estimate_tokens("42"));
+    }
+
+    #[test]
+    fn fenced_closing_thinking_tag_across_chunks_does_not_close_thinking_early() {
+        let started = Instant::now();
+        let mut c = Collected {
+            thinking_on: true,
+            ..Collected::default()
+        };
+        let mut deltas = Vec::new();
+        for piece in [
+            "<thinking>Check sample:\n```xml\nlong line before nested tag ..........................\n",
+            "<thinking>inner</thinking>\nstill inside fence\n```\nDone thinking.</thinking>\n\nPublic reply",
+        ] {
+            feed_assistant_text(&mut c, piece, started, &mut |d| deltas.push(d));
+        }
+        flush_hold(&mut c, started, &mut |d| deltas.push(d), true);
+        assert_eq!(c.text, "Public reply");
+        assert!(c.thinking.contains("<thinking>inner</thinking>"));
+        assert!(c.thinking.contains("Done thinking."));
+        assert!(!c.text.contains("Done thinking."));
+    }
+
+    #[test]
+    fn shortened_tool_names_restore_case_insensitively_and_empty_error_message_is_honest() {
+        use crate::normalized::ToolResult;
+        let names = HashMap::from([(
+            "mcp_very_long_shortened".to_string(),
+            "mcp__very_long_original_tool_name".to_string(),
+        )]);
+        let call = finish_tool(
+            &names,
+            "tu_1".into(),
+            ToolUseBuf {
+                name: "MCP_VERY_LONG_SHORTENED".into(),
+                input: r#"{"k":1}"#.into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(call.name, "mcp__very_long_original_tool_name");
+
+        let mut asst = Message::text(Role::Assistant, "");
+        asst.tool_calls.push(ToolCall {
+            id: "tu_err".into(),
+            name: "bash".into(),
+            arguments: r#"{"command":"false"}"#.into(),
+        });
+        let mut tool = Message::text(Role::Tool, "");
+        tool.tool_results.push(ToolResult {
+            tool_call_id: "tu_err".into(),
+            tool_name: "bash".into(),
+            text: String::new(),
+            is_error: true,
+            ..Default::default()
+        });
+        let req = ChatRequest {
+            model: "kiro-claude-sonnet-4.5".into(),
+            messages: vec![Message::text(Role::User, "run"), asst, tool],
+            ..Default::default()
+        };
+        let (body, _) = build_body(&req, "claude-sonnet-4.5", None);
+        let result_text = body["conversationState"]["currentMessage"]["userInputMessage"]
+            ["userInputMessageContext"]["toolResults"][0]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert_eq!(result_text, "[tool returned error with empty output]");
     }
 }

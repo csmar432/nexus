@@ -180,12 +180,16 @@ struct AppState {
 
 fn client_ip(state: &AppState, peer: SocketAddr, headers: &HeaderMap) -> String {
     if state.trust_proxy || peer.ip().is_loopback() {
+        // 信任前置反代时，必须取最右侧（`rsplit(',')`）由可信反向代理最后追加的真实来源 IP，
+        // 绝不能取客户端可随意伪造的最左侧项，否则攻击者每发一包换一个假 X-Forwarded-For 就能绕过限流。
         if let Some(xff) = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next())
+            .get_all("x-forwarded-for")
+            .iter()
+            .rev()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|s| s.rsplit(','))
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .find(|s| !s.is_empty())
         {
             return xff.to_string();
         }
@@ -223,7 +227,7 @@ fn router(state: Arc<AppState>) -> Router {
 }
 
 async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let online = state.broker.online_providers().await.len();
+    let online = state.broker.online_provider_count();
     Json(json!({
         "status": "ok",
         "service": "nexus-broker",
@@ -289,6 +293,9 @@ async fn resolve_handler(
                 "models": rec.models,
                 "expires_at": rec.expires_at,
                 "reg_mac": rec.reg_mac,
+                "max_uses": rec.max_uses,
+                "uses_remaining": rec.uses_remaining,
+                "ttl_secs": rec.ttl_secs,
             }))
             .into_response()
         }
@@ -1490,7 +1497,7 @@ mod tests {
     }
 
     #[test]
-    fn forwarded_for_is_only_trusted_from_a_local_proxy() {
+    fn forwarded_for_is_only_trusted_from_a_local_proxy_and_takes_rightmost_ip() {
         let st = |trust| AppState {
             broker: Arc::new(EmbeddedBroker::new()),
             fails: FailLimiter::default(),
@@ -1500,13 +1507,17 @@ mod tests {
             shared_secret: None,
         };
         let mut h = HeaderMap::new();
-        h.insert("x-forwarded-for", "203.0.113.9, 10.0.0.1".parse().unwrap());
+        // 客户端伪造最左侧 1.1.1.1，可信反代在最右侧追加真实客户端 IP 203.0.113.9。
+        h.insert(
+            "x-forwarded-for",
+            "1.1.1.1, 10.0.0.5, 203.0.113.9".parse().unwrap(),
+        );
         let local: SocketAddr = "127.0.0.1:5000".parse().unwrap();
         let remote: SocketAddr = "198.51.100.7:5000".parse().unwrap();
         assert_eq!(
             client_ip(&st(false), local, &h),
             "203.0.113.9",
-            "本机反代:信任"
+            "本机反代：取最右侧由反代追加的真实 IP，忽略左侧伪造项"
         );
         assert_eq!(
             client_ip(&st(false), remote, &h),
@@ -1516,8 +1527,18 @@ mod tests {
         assert_eq!(
             client_ip(&st(true), remote, &h),
             "203.0.113.9",
-            "显式声明在代理后面"
+            "显式声明在代理后面时同样取最右侧条目"
         );
+
+        // 单一条目、末尾多余逗号/空白、以及多条 X-Forwarded-For 头均能正确提取最右侧有效 IP。
+        let mut single = HeaderMap::new();
+        single.insert("x-forwarded-for", "  203.0.113.42  ".parse().unwrap());
+        assert_eq!(client_ip(&st(true), remote, &single), "203.0.113.42");
+
+        let mut multi_hdr = HeaderMap::new();
+        multi_hdr.append("x-forwarded-for", "8.8.8.8".parse().unwrap());
+        multi_hdr.append("x-forwarded-for", "9.9.9.9, 192.0.2.88, ".parse().unwrap());
+        assert_eq!(client_ip(&st(true), remote, &multi_hdr), "192.0.2.88");
     }
 
     #[test]

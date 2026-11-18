@@ -10,8 +10,8 @@ use crate::error::{UpstreamError, UpstreamKind};
 use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
 use crate::lane::{BoxFuture, Credential};
 use crate::normalized::{
-    ChatRequest, Completion, Delta, FinishReason, ImageInput, Message, Role, ToolCall, ToolChoice,
-    Usage,
+    ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Message, Role, ToolCall,
+    ToolChoice, Usage,
 };
 use crate::sse::{SseDecoder, SseEvent};
 use crate::upstream::{DeltaSink, Upstream};
@@ -107,7 +107,8 @@ impl ZcodeUpstream {
             ));
         }
 
-        let body = build_body(request, &model, route.plan);
+        let resolved = request.resolve_remote_media().await;
+        let body = build_body(&resolved, &model, route.plan);
         let payload = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
                 UpstreamKind::BadRequest,
@@ -196,15 +197,41 @@ fn text_block(text: &str) -> Value {
     json!({ "type": "text", "text": text })
 }
 
-fn image_block(img: &ImageInput) -> Value {
-    json!({
-        "type": "image",
-        "source": {
-            "type": "base64",
-            "media_type": if img.mime_type.is_empty() { "image/png" } else { img.mime_type.as_str() },
-            "data": img.data,
+fn media_block(img: &ImageInput) -> Option<Value> {
+    if let Some(url) = img.as_remote_url() {
+        if img.is_pdf() {
+            return Some(json!({
+                "type": "document",
+                "source": { "type": "url", "url": url }
+            }));
         }
-    })
+        return Some(json!({
+            "type": "image",
+            "source": { "type": "url", "url": url }
+        }));
+    }
+    if img.data.is_empty() {
+        return None;
+    }
+    if img.is_pdf() {
+        Some(json!({
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": img.data,
+            }
+        }))
+    } else {
+        Some(json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.effective_image_mime(),
+                "data": img.data,
+            }
+        }))
+    }
 }
 
 /// 一条 assistant 消息的内容块。thinking 不回放：我们手里只有明文，没有上游签发的
@@ -262,7 +289,9 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
             Role::User => {
                 let mut blocks = Vec::new();
                 for img in &m.images {
-                    blocks.push(image_block(img));
+                    if let Some(b) = media_block(img) {
+                        blocks.push(b);
+                    }
                 }
                 if !m.text.trim().is_empty() {
                     blocks.push(text_block(&m.text));
@@ -276,10 +305,22 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
                 // 工具结果是 user 那一轮的内容块，Anthropic 没有独立的 tool 角色。
                 let mut blocks = Vec::new();
                 for r in &m.tool_results {
+                    let mut content_blocks = Vec::new();
+                    if !r.text.is_empty() {
+                        content_blocks.push(text_block(&r.text));
+                    }
+                    for img in &r.images {
+                        if let Some(b) = media_block(img) {
+                            content_blocks.push(b);
+                        }
+                    }
+                    if content_blocks.is_empty() {
+                        content_blocks.push(text_block(" "));
+                    }
                     blocks.push(json!({
                         "type": "tool_result",
                         "tool_use_id": if r.tool_call_id.is_empty() { "toolu_0".to_string() } else { r.tool_call_id.clone() },
-                        "content": [text_block(&r.text)],
+                        "content": content_blocks,
                         "is_error": r.is_error,
                     }));
                 }
@@ -291,12 +332,12 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
         }
     }
 
-    // Anthropic 要求 messages 非空，且第一条是 user。
+    // Anthropic 要求 messages 非空，且第一条是 user；绝不发空串 text 块。
     if turns.is_empty() {
-        turns.push(("user", vec![text_block("")]));
+        turns.push(("user", vec![text_block(" ")]));
     }
     if turns[0].0 != "user" {
-        turns.insert(0, ("user", vec![text_block("")]));
+        turns.insert(0, ("user", vec![text_block(" ")]));
     }
 
     let messages: Vec<Value> = turns
@@ -364,15 +405,19 @@ pub fn build_body(request: &ChatRequest, model: &str, plan: ZcodePlan) -> Value 
     // `thinking.budget_tokens`；低于 1024 上游会塌缩成几乎不思考。
     // 5 / 5.1 / 5.2 都不认 effort，别顺手放进来。
     if is_glm53_family(model) {
-        let (effort, budget) = glm53_effort(None);
-        let budget = budget
-            .max(GLM53_MIN_BUDGET)
-            .min(max_tokens.max(GLM53_MIN_BUDGET));
-        body.insert("output_config".into(), json!({ "effort": effort }));
-        body.insert(
-            "thinking".into(),
-            json!({ "type": "enabled", "budget_tokens": budget }),
-        );
+        if request.is_thinking_disabled() {
+            body.insert("thinking".into(), json!({ "type": "disabled" }));
+        } else {
+            let (effort, budget) = glm53_effort(request.requested_reasoning_effort());
+            let budget = budget
+                .max(GLM53_MIN_BUDGET)
+                .min(max_tokens.max(GLM53_MIN_BUDGET));
+            body.insert("output_config".into(), json!({ "effort": effort }));
+            body.insert(
+                "thinking".into(),
+                json!({ "type": "enabled", "budget_tokens": budget }),
+            );
+        }
     }
 
     let _ = plan;
@@ -595,6 +640,7 @@ fn handle_event(ev: &SseEvent, c: &mut Collected, started: Instant, on_delta: De
                 c.routed_model = Some(m.to_string());
             }
             if let Some(u) = msg.get("usage") {
+                c.usage.input_basis = InputBasis::ExcludesCache;
                 c.usage.input_tokens = u32_at(u, "input_tokens").unwrap_or(0);
                 c.usage.cache_read_tokens = u32_at(u, "cache_read_input_tokens").unwrap_or(0);
                 c.usage.cache_write_tokens = u32_at(u, "cache_creation_input_tokens").unwrap_or(0);
@@ -1335,5 +1381,62 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.kind, UpstreamKind::BadRequest);
         assert!(err.message.contains("验证码"), "要说清为什么不支持");
+    }
+
+    #[test]
+    fn zcode_includes_tool_result_images_pdfs_effort_and_never_emits_empty_text() {
+        use crate::inbound::Dialect;
+        use crate::normalized::RawInbound;
+
+        let mut asst = Message::text(Role::Assistant, "");
+        asst.tool_calls.push(ToolCall {
+            id: "t1".into(),
+            name: "shot".into(),
+            arguments: "{}".into(),
+        });
+        let tool = Message {
+            tool_results: vec![ToolResult {
+                tool_call_id: "t1".into(),
+                tool_name: "shot".into(),
+                text: String::new(),
+                is_error: false,
+                images: vec![ImageInput {
+                    data: "SU1H".into(),
+                    mime_type: "image/png".into(),
+                }],
+            }],
+            ..Message::text(Role::Tool, "")
+        };
+        let mut user = Message::text(Role::User, "");
+        user.images.push(ImageInput {
+            data: "UERGPQ==".into(),
+            mime_type: "application/pdf".into(),
+        });
+
+        let mut r = req(vec![user, asst, tool]);
+        r.raw_inbound = Some(RawInbound {
+            dialect: Dialect::OpenAiChat,
+            body: Arc::new(json!({ "reasoning_effort": "low" })),
+            stream: true,
+            headers: Vec::new(),
+        });
+        let body = build_body(&r, "glm-5.3", ZcodePlan::CodingPlan);
+        let dumped = body.to_string();
+        assert!(
+            !dumped.contains(r#""text":"""#),
+            "绝不能发出空 text 块: {dumped}"
+        );
+        assert_eq!(body["messages"][0]["content"][0]["type"], "document");
+        assert_eq!(
+            body["messages"][2]["content"][0]["content"][0]["type"],
+            "image"
+        );
+        assert_eq!(body["output_config"]["effort"], "low");
+
+        let (c, _) = drain(vec![ev(
+            "message_start",
+            json!({ "message": { "model": "glm-5.3", "usage": { "input_tokens": 10, "cache_read_input_tokens": 20 } } }),
+        )]);
+        assert_eq!(c.usage.input_basis, InputBasis::ExcludesCache);
     }
 }

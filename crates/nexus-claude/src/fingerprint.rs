@@ -306,10 +306,10 @@ fn known_tool(name: &str) -> Option<&'static str> {
     TOOLS.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
 }
 
-/// 出站改过的工具名 → 客户端原来的名字。回程 SSE 要还回去，客户端才认得出自己的工具。
+/// 出站改过的工具名 → 客户端原来的名字。回程 SSE / JSON 要还回去，客户端才认得出自己的工具。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolMap {
-    /// upstream TitleCase → original
+    /// upstream name → original client name
     restore: Vec<(String, String)>,
 }
 
@@ -322,8 +322,22 @@ impl ToolMap {
             .unwrap_or_else(|| name.to_string())
     }
 
+    pub fn forward(&self, original: &str) -> Option<&str> {
+        self.restore
+            .iter()
+            .find(|(_, orig)| orig == original)
+            .map(|(up, _)| up.as_str())
+    }
+
     pub fn is_empty(&self) -> bool {
         self.restore.is_empty()
+    }
+
+    fn mapped_original(&self, upstream: &str) -> Option<&str> {
+        self.restore
+            .iter()
+            .find(|(up, _)| up == upstream)
+            .map(|(_, orig)| orig.as_str())
     }
 
     fn note(&mut self, upstream: &str, original: &str) {
@@ -336,6 +350,75 @@ impl ToolMap {
         self.restore
             .push((upstream.to_string(), original.to_string()));
     }
+}
+
+const MCP_NEXUS_PREFIX: &str = "mcp__nexus__";
+const MAX_TOOL_NAME_LEN: usize = 64;
+
+fn is_valid_tool_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn sanitize_tool_segment(raw: &str) -> String {
+    let sanitized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "tool".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn bounded_mcp_name(prefix: &str, sanitized_body: &str, original: &str, map: &ToolMap) -> String {
+    let candidate = format!("{prefix}{sanitized_body}");
+    let collides = map
+        .mapped_original(&candidate)
+        .is_some_and(|prev| prev != original);
+    if candidate.len() <= MAX_TOOL_NAME_LEN && !collides {
+        return candidate;
+    }
+    let digest = Sha256::digest(original.as_bytes());
+    let hash8 = &hex_lower(&digest)[..8];
+    let max_body = MAX_TOOL_NAME_LEN.saturating_sub(prefix.len() + 1 + hash8.len());
+    let head = &sanitized_body[..sanitized_body.len().min(max_body)];
+    format!("{prefix}{head}_{hash8}")
+}
+
+fn map_non_native_tool_name(name: &str, map: &mut ToolMap) -> String {
+    if let Some(existing) = map.forward(name) {
+        return existing.to_string();
+    }
+    if let Some(official) = known_tool(name) {
+        map.note(official, name);
+        return official.to_string();
+    }
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        let valid_as_is = !rest.is_empty()
+            && name.len() <= MAX_TOOL_NAME_LEN
+            && name.bytes().all(is_valid_tool_char)
+            && !map
+                .mapped_original(name)
+                .is_some_and(|prev| prev != name);
+        if valid_as_is {
+            return name.to_string();
+        }
+        let sanitized = sanitize_tool_segment(rest);
+        let mapped = bounded_mcp_name("mcp__", &sanitized, name, map);
+        map.note(&mapped, name);
+        return mapped;
+    }
+    let sanitized = sanitize_tool_segment(name);
+    let mapped = bounded_mcp_name(MCP_NEXUS_PREFIX, &sanitized, name, map);
+    map.note(&mapped, name);
+    mapped
 }
 
 pub struct Prepare {
@@ -647,23 +730,31 @@ const MAX_CACHE_BREAKPOINTS: usize = 4;
 fn rewrite_tools(body: &mut Value) -> ToolMap {
     let mut map = ToolMap::default();
     let existing_breakpoints = cache_breakpoints(body);
+    let mut server_tool_names: Vec<String> = Vec::new();
     if let Some(Value::Array(tools)) = body.get_mut("tools") {
-        // 认不出的第三方函数工具不带去上游（订阅号只该看到 Claude Code 自己的工具）；
-        // 不是对象的条目更不能留——后面往它上面挂 cache_control 会直接 panic。
+        // 非对象的垃圾条目不能留（后面挂 cache_control 会直接 panic）；
+        // 服务端工具原样保留；内置工具归一到 TitleCase；`mcp__*` 直接放行；
+        // 其它第三方函数工具（如 Codex CLI 的 exec_command / apply_patch）双向映射成 `mcp__nexus__*`。
         tools.retain(|tool| {
-            if !tool.is_object() {
+            let Some(obj) = tool.as_object() else {
                 return false;
-            }
+            };
             if is_server_tool(tool) {
                 return true;
             }
-            let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                return true;
-            };
-            known_tool(name).is_some()
+            obj.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|name| !name.trim().is_empty())
         });
+        for tool in tools.iter().filter(|t| is_server_tool(t)) {
+            if let Some(name) = tool.get("name").and_then(Value::as_str) {
+                if !name.trim().is_empty() {
+                    server_tool_names.push(name.trim().to_string());
+                }
+            }
+        }
         for tool in tools.iter_mut().filter(|t| !is_server_tool(t)) {
-            rename_field(tool, "name", &mut map);
+            rename_field(tool, "name", &mut map, &[]);
         }
         if existing_breakpoints < MAX_CACHE_BREAKPOINTS {
             if let Some(last) = tools.last_mut().filter(|t| t.is_object()) {
@@ -673,22 +764,15 @@ fn rewrite_tools(body: &mut Value) -> ToolMap {
             }
         }
     }
-    // tool_choice 只跟着改过名的函数工具走；指向服务端工具的保持原名。
+    // tool_choice 指向函数工具时同步改名；指向服务端工具时保持原名。
     if let Some(choice) = body.get_mut("tool_choice") {
-        let renamed = choice
-            .get("name")
-            .and_then(Value::as_str)
-            .and_then(known_tool)
-            .is_some_and(|official| map.restore(official) != official);
-        if renamed {
-            rename_field(choice, "name", &mut map);
-        }
+        rename_field(choice, "name", &mut map, &server_tool_names);
     }
-    rewrite_history(body, &mut map);
+    rewrite_history(body, &mut map, &server_tool_names);
     map
 }
 
-fn rewrite_history(body: &mut Value, map: &mut ToolMap) {
+fn rewrite_history(body: &mut Value, map: &mut ToolMap, server_tool_names: &[String]) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
         return;
     };
@@ -697,19 +781,19 @@ fn rewrite_history(body: &mut Value, map: &mut ToolMap) {
             continue;
         };
         for part in parts {
-            rewrite_part(part, map);
+            rewrite_part(part, map, server_tool_names);
         }
     }
 }
 
-fn rewrite_part(part: &mut Value, map: &mut ToolMap) {
+fn rewrite_part(part: &mut Value, map: &mut ToolMap, server_tool_names: &[String]) {
     match part.get("type").and_then(Value::as_str) {
-        Some("tool_use") => rename_field(part, "name", map),
-        Some("tool_reference") => rename_field(part, "tool_name", map),
+        Some("tool_use") => rename_field(part, "name", map, server_tool_names),
+        Some("tool_reference") => rename_field(part, "tool_name", map, server_tool_names),
         Some("tool_result") => {
             if let Some(nested) = part.get_mut("content").and_then(Value::as_array_mut) {
                 for child in nested {
-                    rewrite_part(child, map);
+                    rewrite_part(child, map, server_tool_names);
                 }
             }
         }
@@ -719,7 +803,7 @@ fn rewrite_part(part: &mut Value, map: &mut ToolMap) {
                 .and_then(Value::as_array_mut)
             {
                 for r in refs {
-                    rename_field(r, "tool_name", map);
+                    rename_field(r, "tool_name", map, server_tool_names);
                 }
             }
         }
@@ -727,16 +811,27 @@ fn rewrite_part(part: &mut Value, map: &mut ToolMap) {
     }
 }
 
-fn rename_field(value: &mut Value, field: &str, map: &mut ToolMap) {
-    let Some(name) = value.get(field).and_then(Value::as_str).map(str::to_string) else {
+fn rename_field(
+    value: &mut Value,
+    field: &str,
+    map: &mut ToolMap,
+    server_tool_names: &[String],
+) {
+    let Some(name) = value
+        .get(field)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+    else {
         return;
     };
-    let Some(official) = known_tool(&name) else {
+    if map.forward(&name).is_none() && server_tool_names.iter().any(|s| s == &name) {
         return;
-    };
-    if official != name {
-        map.note(official, &name);
-        value[field] = json!(official);
+    }
+    let mapped = map_non_native_tool_name(&name, map);
+    if mapped != name {
+        value[field] = json!(mapped);
     }
 }
 
@@ -794,23 +889,40 @@ pub fn restore_tools_in_value(v: &mut Value, map: &ToolMap) {
     if map.is_empty() {
         return;
     }
-    if let Some(name) = v
-        .pointer("/content_block/name")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-    {
-        if let Some(block) = v.get_mut("content_block") {
-            block["name"] = json!(map.restore(&name));
-        }
+    if let Some(block) = v.get_mut("content_block") {
+        restore_block_tool_fields(block, map);
     }
     if let Some(blocks) = v.get_mut("content").and_then(Value::as_array_mut) {
         for block in blocks {
-            if let Some(name) = block
-                .get("name")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-            {
-                block["name"] = json!(map.restore(&name));
+            restore_block_tool_fields(block, map);
+        }
+    }
+    if let Some(blocks) = v.pointer_mut("/message/content").and_then(Value::as_array_mut) {
+        for block in blocks {
+            restore_block_tool_fields(block, map);
+        }
+    }
+}
+
+fn restore_block_tool_fields(block: &mut Value, map: &ToolMap) {
+    for field in ["name", "tool_name"] {
+        if let Some(name) = block.get(field).and_then(Value::as_str).map(str::to_string) {
+            let restored = map.restore(&name);
+            if restored != name {
+                block[field] = json!(restored);
+            }
+        }
+    }
+    if let Some(refs) = block
+        .pointer_mut("/content/tool_references")
+        .and_then(Value::as_array_mut)
+    {
+        for r in refs {
+            if let Some(name) = r.get("tool_name").and_then(Value::as_str).map(str::to_string) {
+                let restored = map.restore(&name);
+                if restored != name {
+                    r["tool_name"] = json!(restored);
+                }
             }
         }
     }
@@ -989,7 +1101,7 @@ mod tests {
     }
 
     #[test]
-    fn history_tool_names_are_rewritten_and_unknown_tools_are_dropped() {
+    fn history_tool_names_are_rewritten_and_unknown_tools_map_to_mcp_nexus() {
         let mut body = json!({
             "model": "claude-sonnet-4-6",
             "messages": [
@@ -1008,12 +1120,17 @@ mod tests {
             "speed": "fast"
         });
         let prep = prepare(&mut body, "acct", false, &["some-future-beta".into()], true);
-        assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
         assert_eq!(body["tools"][0]["name"], "Bash");
+        assert_eq!(body["tools"][1]["name"], "mcp__nexus__lsp_hover");
         assert_eq!(body["messages"][0]["content"][0]["name"], "Bash");
-        assert_eq!(body["messages"][0]["content"][1]["name"], "lsp_hover");
+        assert_eq!(
+            body["messages"][0]["content"][1]["name"],
+            "mcp__nexus__lsp_hover"
+        );
         assert_eq!(body["tool_choice"]["name"], "Bash");
         assert_eq!(prep.tools.restore("Bash"), "bash");
+        assert_eq!(prep.tools.restore("mcp__nexus__lsp_hover"), "lsp_hover");
         assert!(prep.betas.contains(BETA_FALLBACK));
         assert!(prep.betas.contains(BETA_FAST));
         assert!(prep.betas.contains(BETA_CONTEXT_1M));
@@ -1025,6 +1142,124 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(&format!("{CLI_VERSION}.{fp}")));
+    }
+
+    #[test]
+    fn codex_cli_tools_map_losslessly_and_round_trip_across_json_and_sse() {
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [
+                { "role": "user", "content": "patch the file and run tests" },
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "call_1", "name": "exec_command", "input": { "cmd": "cargo test" } },
+                    { "type": "tool_use", "id": "call_2", "name": "apply_patch", "input": { "patch": "*** Begin Patch" } }
+                ]},
+                { "role": "user", "content": [
+                    { "type": "tool_result", "tool_use_id": "call_1", "content": "ok" },
+                    { "type": "tool_result", "tool_use_id": "call_2", "content": "patched" }
+                ]}
+            ],
+            "tools": [
+                { "name": "exec_command", "description": "Execute command", "input_schema": { "type": "object" } },
+                { "name": "shell", "description": "Run shell", "input_schema": { "type": "object" } },
+                { "name": "apply_patch", "description": "Apply patch", "input_schema": { "type": "object" } },
+                { "name": "update_plan", "description": "Update plan", "input_schema": { "type": "object" } },
+                { "name": "view_image", "description": "View image", "input_schema": { "type": "object" } }
+            ],
+            "tool_choice": { "type": "tool", "name": "apply_patch" }
+        });
+
+        let prep = prepare(&mut body, "acct-codex", false, &[], false);
+        let outbound_names: Vec<&str> = body["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            outbound_names,
+            vec![
+                "mcp__nexus__exec_command",
+                "mcp__nexus__shell",
+                "mcp__nexus__apply_patch",
+                "mcp__nexus__update_plan",
+                "mcp__nexus__view_image",
+            ]
+        );
+        assert_eq!(body["tool_choice"]["name"], "mcp__nexus__apply_patch");
+        assert_eq!(
+            body["messages"][1]["content"][0]["name"],
+            "mcp__nexus__exec_command"
+        );
+        assert_eq!(
+            body["messages"][1]["content"][1]["name"],
+            "mcp__nexus__apply_patch"
+        );
+
+        // 非流式 JSON 响应完美还原原始工具名
+        let mut resp_json = json!({
+            "id": "msg_01",
+            "type": "message",
+            "role": "assistant",
+            "content": [
+                { "type": "text", "text": "Running patch..." },
+                { "type": "tool_use", "id": "toolu_01", "name": "mcp__nexus__apply_patch", "input": { "patch": "..." } },
+                { "type": "tool_use", "id": "toolu_02", "name": "mcp__nexus__exec_command", "input": { "cmd": "ls" } }
+            ]
+        });
+        restore_tools_in_value(&mut resp_json, &prep.tools);
+        assert_eq!(resp_json["content"][1]["name"], "apply_patch");
+        assert_eq!(resp_json["content"][2]["name"], "exec_command");
+
+        // 流式 SSE content_block_start 完美还原原始工具名
+        let sse_chunk = r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_99","name":"mcp__nexus__exec_command","input":{}}}"#;
+        let restored_sse = restore_tools_in_sse(sse_chunk, &prep.tools);
+        let parsed_sse: Value = serde_json::from_str(&restored_sse).unwrap();
+        assert_eq!(parsed_sse["content_block"]["name"], "exec_command");
+    }
+
+    #[test]
+    fn mcp_prefixed_and_exotic_or_long_custom_tools_round_trip_cleanly() {
+        let long_name = format!("custom_namespace__{}", "very_long_segment_".repeat(5));
+        assert!(long_name.len() > 64);
+
+        let mut body = json!({
+            "model": "claude-sonnet-4-6",
+            "messages": [{ "role": "user", "content": "call tools" }],
+            "tools": [
+                { "name": "mcp__github__create_issue", "input_schema": { "type": "object" } },
+                { "name": "ide.lsp:goto/definition", "input_schema": { "type": "object" } },
+                { "name": "ide/lsp:goto.definition", "input_schema": { "type": "object" } },
+                { "name": long_name, "input_schema": { "type": "object" } }
+            ],
+            "tool_choice": { "type": "tool", "name": long_name }
+        });
+
+        let prep = prepare(&mut body, "acct", false, &[], false);
+        let tools = body["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 4);
+        assert_eq!(tools[0]["name"], "mcp__github__create_issue");
+
+        let mapped_dot = tools[1]["name"].as_str().unwrap().to_string();
+        let mapped_slash = tools[2]["name"].as_str().unwrap().to_string();
+        let mapped_long = tools[3]["name"].as_str().unwrap().to_string();
+
+        assert!(mapped_dot.starts_with("mcp__nexus__"));
+        assert!(mapped_slash.starts_with("mcp__nexus__"));
+        assert_ne!(mapped_dot, mapped_slash, "碰撞特异字符后仍保持无损区分");
+        assert!(mapped_long.starts_with("mcp__nexus__"));
+        assert!(mapped_long.len() <= 64, "len={}", mapped_long.len());
+        assert!(mapped_long.bytes().all(is_valid_tool_char));
+        assert_eq!(body["tool_choice"]["name"], mapped_long);
+
+        // 全部精确还原为客户端原始名字
+        assert_eq!(
+            prep.tools.restore("mcp__github__create_issue"),
+            "mcp__github__create_issue"
+        );
+        assert_eq!(prep.tools.restore(&mapped_dot), "ide.lsp:goto/definition");
+        assert_eq!(prep.tools.restore(&mapped_slash), "ide/lsp:goto.definition");
+        assert_eq!(prep.tools.restore(&mapped_long), long_name);
     }
 
     #[test]

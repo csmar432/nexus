@@ -19,6 +19,7 @@ const TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
 struct TurnSig {
     signature: String,
+    claude: Option<bool>,
     at: Instant,
 }
 
@@ -29,6 +30,16 @@ pub struct SignatureLedger {
 
 impl SignatureLedger {
     pub fn remember(&self, session: &str, turn: usize, signature: &str) {
+        self.remember_with_family(session, turn, signature, None);
+    }
+
+    fn remember_with_family(
+        &self,
+        session: &str,
+        turn: usize,
+        signature: &str,
+        claude: Option<bool>,
+    ) {
         let signature = signature.trim();
         if session.is_empty() || signature.is_empty() || turn >= MAX_TURNS {
             return;
@@ -39,11 +50,13 @@ impl SignatureLedger {
         if turns.len() <= turn {
             turns.resize_with(turn + 1, || TurnSig {
                 signature: String::new(),
+                claude: None,
                 at: Instant::now(),
             });
         }
         turns[turn] = TurnSig {
             signature: signature.to_string(),
+            claude,
             at: Instant::now(),
         };
         if sessions.len() > MAX_SESSIONS {
@@ -60,16 +73,24 @@ impl SignatureLedger {
     }
 
     pub fn recall(&self, session: &str, turn: usize) -> Option<String> {
+        self.recall_for_family(session, turn, None)
+    }
+
+    fn recall_for_family(&self, session: &str, turn: usize, claude: Option<bool>) -> Option<String> {
         let sessions = self.sessions.lock().expect("signature ledger");
         sessions
             .get(session)
             .and_then(|turns| turns.get(turn))
             .and_then(|turn| {
                 if turn.signature.is_empty() || turn.at.elapsed() > TTL {
-                    None
-                } else {
-                    Some(turn.signature.clone())
+                    return None;
                 }
+                if let (Some(expected), Some(recorded)) = (claude, turn.claude) {
+                    if expected != recorded {
+                        return None;
+                    }
+                }
+                Some(turn.signature.clone())
             })
     }
 
@@ -80,14 +101,20 @@ impl SignatureLedger {
             seal_model_turns(model, contents);
             return;
         }
+        let claude = is_claude_model(model);
         let mut turn = 0usize;
         for message in contents.iter_mut() {
             if message.role.as_deref() != Some("model") {
                 continue;
             }
             if let Some(existing) = current_signature(message) {
-                self.remember(session, turn, &signature_for_client(model, &existing));
-            } else if let Some(saved) = self.recall(session, turn) {
+                self.remember_with_family(
+                    session,
+                    turn,
+                    &signature_for_client(model, &existing),
+                    Some(claude),
+                );
+            } else if let Some(saved) = self.recall_for_family(session, turn, Some(claude)) {
                 if let Some(part) = message.parts.last_mut() {
                     part.thought_signature = Some(saved);
                 }
@@ -130,7 +157,7 @@ pub fn seal_model_turns(model: &str, contents: &mut [ContentMessage]) {
     }
 }
 
-fn seal_model_turn(model: &str, parts: &mut [ContentPart]) {
+fn seal_model_turn(model: &str, parts: &mut Vec<ContentPart>) {
     let claude = is_claude_model(model);
     let existing = turn_signature(parts).map(|sig| prepare_upstream_signature(model, &sig));
     for part in parts.iter_mut() {
@@ -139,6 +166,8 @@ fn seal_model_turn(model: &str, parts: &mut [ContentPart]) {
     if claude {
         if let (Some(sig), Some(index)) = (existing, first_non_thought(parts)) {
             parts[index].thought_signature = Some(sig);
+        } else {
+            downgrade_unsigned_thoughts(parts);
         }
         return;
     }
@@ -163,6 +192,41 @@ fn seal_model_turn(model: &str, parts: &mut [ContentPart]) {
             parts[index].thought_signature = Some(GEMINI_SIGNATURE_SENTINEL.to_string());
         }
     }
+}
+
+/// CloudCode Claude 严禁出现无有效签名的 `thought: true` 块（否则直接 HTTP 400）。
+/// 当缺失有效签名（例如跨模型切换、客户端丢弃签名或历史导入）时，
+/// 将思考块安全降级为 `<thinking>...</thinking>` 普通文本并确保 `parts` 非空。
+fn downgrade_unsigned_thoughts(parts: &mut Vec<ContentPart>) {
+    let mut out = Vec::with_capacity(parts.len().max(1));
+    for mut part in parts.drain(..) {
+        part.thought_signature = None;
+        if part.thought == Some(true) {
+            part.thought = None;
+            let has_payload = part.function_call.is_some()
+                || part.function_response.is_some()
+                || part.inline_data.is_some();
+            let raw = part.text.as_deref().unwrap_or("").trim();
+            if !raw.is_empty() {
+                let wrapped = if raw.starts_with("<thinking>") && raw.ends_with("</thinking>") {
+                    raw.to_string()
+                } else {
+                    format!("<thinking>{raw}</thinking>")
+                };
+                part.text = Some(wrapped);
+                out.push(part);
+            } else if has_payload {
+                part.text = None;
+                out.push(part);
+            }
+        } else {
+            out.push(part);
+        }
+    }
+    if out.is_empty() {
+        out.push(ContentPart::text("..."));
+    }
+    *parts = out;
 }
 
 fn turn_signature(parts: &[ContentPart]) -> Option<String> {
@@ -367,6 +431,125 @@ mod tests {
         assert_eq!(
             contents[0].parts[2].thought_signature.as_deref(),
             Some(GEMINI_SIGNATURE_SENTINEL)
+        );
+    }
+
+    #[test]
+    fn claude_unsigned_thoughts_downgrade_to_thinking_text_and_never_leave_empty_parts() {
+        // 1. Unsigned [thought, text] -> [<thinking>...</thinking>, text], zero thought:true parts
+        let mut turn_with_text = vec![ContentMessage::model(vec![
+            ContentPart::thought("plan step 1"),
+            ContentPart::text("final answer"),
+        ])];
+        seal_model_turns("claude-sonnet-4-6-thinking", &mut turn_with_text);
+        assert_eq!(turn_with_text[0].parts.len(), 2);
+        assert!(turn_with_text[0]
+            .parts
+            .iter()
+            .all(|p| p.thought != Some(true) && p.thought_signature.is_none()));
+        assert_eq!(
+            turn_with_text[0].parts[0].text.as_deref(),
+            Some("<thinking>plan step 1</thinking>")
+        );
+        assert_eq!(
+            turn_with_text[0].parts[1].text.as_deref(),
+            Some("final answer")
+        );
+
+        // 2. Unsigned [thought, function_call] -> [<thinking>...</thinking>, function_call]
+        let mut turn_with_tool = vec![ContentMessage::model(vec![
+            ContentPart::thought("let me run ls"),
+            ContentPart {
+                text: None,
+                thought: None,
+                thought_signature: Some(GEMINI_SIGNATURE_SENTINEL.into()),
+                function_call: Some(crate::protocol::FunctionCall {
+                    id: Some("call_claude_1".into()),
+                    name: "Bash".into(),
+                    args: serde_json::json!({"command": "ls"}),
+                }),
+                function_response: None,
+                inline_data: None,
+            },
+        ])];
+        seal_model_turns("claude-opus-4-6-thinking", &mut turn_with_tool);
+        assert_eq!(turn_with_tool[0].parts.len(), 2);
+        assert!(turn_with_tool[0]
+            .parts
+            .iter()
+            .all(|p| p.thought != Some(true) && p.thought_signature.is_none()));
+        assert_eq!(
+            turn_with_tool[0].parts[0].text.as_deref(),
+            Some("<thinking>let me run ls</thinking>")
+        );
+        assert!(turn_with_tool[0].parts[1].function_call.is_some());
+
+        // 3. Only empty thought stub -> parts is never left empty
+        let mut empty_thought_turn = vec![ContentMessage::model(vec![ContentPart::thought("   ")])];
+        seal_model_turns("claude-sonnet-4-6-thinking", &mut empty_thought_turn);
+        assert_eq!(empty_thought_turn[0].parts.len(), 1);
+        assert!(empty_thought_turn[0].parts[0].thought.is_none());
+        assert_eq!(empty_thought_turn[0].parts[0].text.as_deref(), Some("..."));
+    }
+
+    #[test]
+    fn claude_signed_turn_preserves_thought_and_rejects_foreign_gemini_ledger_signature() {
+        let ledger = SignatureLedger::default();
+        let raw_claude_sig = base64::engine::general_purpose::STANDARD
+            .encode(b"claude-sig-payload-0123456789abcdef");
+
+        // Record a Gemini signature in turn 0 of session "cross-family"
+        let mut gemini_history = vec![ContentMessage::model(vec![
+            ContentPart::thought("gemini plan"),
+            ContentPart {
+                text: Some("gemini reply".into()),
+                thought: None,
+                thought_signature: Some("EqUGeminiOnlySignature".into()),
+                function_call: None,
+                function_response: None,
+                inline_data: None,
+            },
+        ])];
+        ledger.restore("cross-family", "gemini-4-carbon-thinking", &mut gemini_history);
+
+        // Next turn switches model to Claude without bringing a Claude signature:
+        // must NOT inject Gemini's signature, and must downgrade thought safely!
+        let mut claude_followup = vec![ContentMessage::model(vec![
+            ContentPart::thought("gemini plan"),
+            ContentPart::text("gemini reply"),
+        ])];
+        ledger.restore(
+            "cross-family",
+            "claude-opus-4-6-thinking",
+            &mut claude_followup,
+        );
+        assert!(claude_followup[0]
+            .parts
+            .iter()
+            .all(|p| p.thought != Some(true) && p.thought_signature.is_none()));
+        assert_eq!(
+            claude_followup[0].parts[0].text.as_deref(),
+            Some("<thinking>gemini plan</thinking>")
+        );
+
+        // Signed Claude turn keeps thought: Some(true) and attaches wrapped signature on non-thought part
+        let mut signed_claude = vec![ContentMessage::model(vec![
+            ContentPart::thought("authentic claude thought"),
+            ContentPart {
+                text: Some("authentic answer".into()),
+                thought: None,
+                thought_signature: Some(raw_claude_sig.clone()),
+                function_call: None,
+                function_response: None,
+                inline_data: None,
+            },
+        ])];
+        seal_model_turns("claude-opus-4-6-thinking", &mut signed_claude);
+        assert_eq!(signed_claude[0].parts[0].thought, Some(true));
+        assert!(signed_claude[0].parts[0].thought_signature.is_none());
+        assert_eq!(
+            signed_claude[0].parts[1].thought_signature.as_deref(),
+            Some(prepare_upstream_signature("claude-opus-4-6-thinking", &raw_claude_sig).as_str())
         );
     }
 }

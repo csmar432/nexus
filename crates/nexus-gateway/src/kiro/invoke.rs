@@ -25,7 +25,7 @@ pub fn scan(buf: &str) -> InvokeScan {
     let Some(end) = find_invoke_block_end(buf, start) else {
         return InvokeScan::Partial;
     };
-    match parse_invoke_block(&buf[start..end]) {
+    match parse_invoke_block(&buf[start..end], None) {
         Some((name, input)) => InvokeScan::Block {
             start,
             end,
@@ -49,7 +49,14 @@ pub fn block_end(buf: &str, start: usize) -> Option<usize> {
 }
 
 pub fn parse_block(block: &str) -> Option<(String, String)> {
-    parse_invoke_block(block)
+    parse_invoke_block(block, None)
+}
+
+pub fn parse_block_with_schema(
+    block: &str,
+    schema: Option<&serde_json::Value>,
+) -> Option<(String, String)> {
+    parse_invoke_block(block, schema)
 }
 
 /// 剥掉块前文本尾部独占一行的 `call` / `count` / `card`，保留前一行的换行。
@@ -229,9 +236,80 @@ fn extract_name_attr(tag: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn parse_invoke_block(block: &str) -> Option<(String, String)> {
+fn collect_schema_types<'a>(schema: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    let Some(obj) = schema.as_object() else {
+        return;
+    };
+    match obj.get("type") {
+        Some(serde_json::Value::String(t)) => out.push(t.as_str()),
+        Some(serde_json::Value::Array(arr)) => {
+            for v in arr {
+                if let Some(t) = v.as_str() {
+                    out.push(t);
+                }
+            }
+        }
+        _ => {}
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(serde_json::Value::Array(subs)) = obj.get(key) {
+            for sub in subs {
+                collect_schema_types(sub, out);
+            }
+        }
+    }
+}
+
+fn coerce_param_value(raw: &str, prop_schema: Option<&serde_json::Value>) -> serde_json::Value {
+    let Some(ps) = prop_schema else {
+        return serde_json::Value::String(raw.to_string());
+    };
+    let mut types = Vec::new();
+    collect_schema_types(ps, &mut types);
+    if types.is_empty() {
+        // 属性未写明 type（任意 JSON）：仅在能干净解析成非字符串字面量时采用。
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+            if !parsed.is_string() {
+                return parsed;
+            }
+        }
+        return serde_json::Value::String(raw.to_string());
+    }
+    let wants_num = types.iter().any(|&t| t == "number");
+    let wants_int = types.iter().any(|&t| t == "integer");
+    let wants_bool = types.iter().any(|&t| t == "boolean");
+    let wants_arr = types.iter().any(|&t| t == "array");
+    let wants_obj = types.iter().any(|&t| t == "object");
+    let wants_null = types.iter().any(|&t| t == "null");
+    if !(wants_num || wants_int || wants_bool || wants_arr || wants_obj || wants_null) {
+        return serde_json::Value::String(raw.to_string());
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        match &parsed {
+            serde_json::Value::Number(n)
+                if wants_num || (wants_int && (n.is_i64() || n.is_u64())) =>
+            {
+                return parsed;
+            }
+            serde_json::Value::Bool(_) if wants_bool => return parsed,
+            serde_json::Value::Array(_) if wants_arr => return parsed,
+            serde_json::Value::Object(_) if wants_obj => return parsed,
+            serde_json::Value::Null if wants_null => return parsed,
+            _ => {}
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+fn parse_invoke_block(
+    block: &str,
+    schema: Option<&serde_json::Value>,
+) -> Option<(String, String)> {
     let open_end = block.find('>')?;
     let tool_name = extract_name_attr(&block[..=open_end])?;
+    let props = schema
+        .and_then(|s| s.get("properties"))
+        .and_then(serde_json::Value::as_object);
     let mut map = serde_json::Map::new();
     let body = &block[open_end + 1..];
     let mut cursor = 0usize;
@@ -245,10 +323,9 @@ fn parse_invoke_block(block: &str) -> Option<(String, String)> {
         let key = extract_name_attr(&body[name_kw..=tag_gt])?;
         let val_start = tag_gt + 1;
         let (close_start, close_end) = find_param_close(body, val_start)?;
-        map.insert(
-            key,
-            serde_json::Value::String(body[val_start..close_start].to_string()),
-        );
+        let raw_val = &body[val_start..close_start];
+        let prop_schema = props.and_then(|p| p.get(&key));
+        map.insert(key, coerce_param_value(raw_val, prop_schema));
         cursor = close_end;
     }
     let input = serde_json::to_string(&serde_json::Value::Object(map)).ok()?;
@@ -315,5 +392,43 @@ mod tests {
             }
             _ => panic!("expected a block"),
         }
+    }
+
+    #[test]
+    fn parses_typed_json_literals_when_tool_schema_expects_them() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "line": { "type": "integer" },
+                "ratio": { "type": "number" },
+                "recursive": { "type": "boolean" },
+                "tags": { "type": "array", "items": { "type": "string" } },
+                "meta": { "type": "object" },
+                "literal_str": { "type": "string" }
+            }
+        });
+        let block = concat!(
+            "<invoke name=\"search\">",
+            "<parameter name=\"line\">42</parameter>",
+            "<parameter name=\"ratio\">0.75</parameter>",
+            "<parameter name=\"recursive\">true</parameter>",
+            "<parameter name=\"tags\">[\"a\",\"b\"]</parameter>",
+            "<parameter name=\"meta\">{\"k\":1}</parameter>",
+            "<parameter name=\"literal_str\">true</parameter>",
+            "</invoke>",
+        );
+        let (name, input) = parse_block_with_schema(block, Some(&schema)).unwrap();
+        assert_eq!(name, "search");
+        let parsed: serde_json::Value = serde_json::from_str(&input).unwrap();
+        assert_eq!(parsed["line"], serde_json::json!(42));
+        assert_eq!(parsed["ratio"], serde_json::json!(0.75));
+        assert_eq!(parsed["recursive"], serde_json::json!(true));
+        assert_eq!(parsed["tags"], serde_json::json!(["a", "b"]));
+        assert_eq!(parsed["meta"], serde_json::json!({ "k": 1 }));
+        assert_eq!(
+            parsed["literal_str"],
+            serde_json::json!("true"),
+            "声明为 string 的字段保留字符串字面量"
+        );
     }
 }

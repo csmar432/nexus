@@ -18,6 +18,7 @@ const DEFAULT_MAX_BYTES: usize = 400_000;
 const DEFAULT_JPEG_QUALITY: u8 = 85;
 const OMITTED: &str = "[image omitted: identical to an earlier screenshot]";
 const TOO_LARGE: &str = "[image omitted: it could not be reduced below Kiro's size limit]";
+const PDF_OMITTED: &str = "[PDF attachment omitted: unsupported by Kiro upstream]";
 
 #[derive(Clone, Copy)]
 struct ResizeConfig {
@@ -71,6 +72,13 @@ pub fn prepare(images: &[ImageInput], seen: &mut HashSet<String>) -> Prepared {
     let mut notes = Vec::new();
     for image in images {
         if image.data.is_empty() {
+            continue;
+        }
+        if image.is_pdf() {
+            notes.push(PDF_OMITTED.to_string());
+            continue;
+        }
+        if image.as_remote_url().is_some() {
             continue;
         }
         let digest = hex_sha256(image.data.as_bytes());
@@ -330,5 +338,20 @@ mod tests {
             "this-is-not-an-image",
         )
         .is_none());
+    }
+
+    #[test]
+    fn pdf_attachment_is_omitted_with_note_instead_of_png_fallback() {
+        let images = [ImageInput {
+            data: "JVBERi0xLjQK".into(),
+            mime_type: "application/pdf".into(),
+        }];
+        let mut seen = HashSet::new();
+        let prepared = prepare(&images, &mut seen);
+        assert!(prepared.images.is_empty());
+        assert_eq!(
+            prepared.notes,
+            vec!["[PDF attachment omitted: unsupported by Kiro upstream]".to_string()]
+        );
     }
 }

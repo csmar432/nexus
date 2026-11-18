@@ -423,16 +423,34 @@ pub struct DeltaTracker {
 
 impl DeltaTracker {
     pub fn push(&mut self, full: &str) -> String {
-        if full.starts_with(&self.emitted) {
-            let delta = full[self.emitted.len()..].to_string();
-            self.emitted = full.to_string();
-            delta
-        } else if full.len() > self.emitted.len() {
-            self.emitted = full.to_string();
-            full.to_string()
-        } else {
-            String::new()
+        if let Some(delta) = full.strip_prefix(&self.emitted) {
+            let out = delta.to_string();
+            self.emitted.clear();
+            self.emitted.push_str(full);
+            return out;
         }
+        if full.is_empty() {
+            return String::new();
+        }
+        // 上游修订了早先的快照文本（`!full.starts_with(&self.emitted)`）：
+        // 绝不能从下标 0 重新吐整段全文；计算公共前缀与已发送字符长度，
+        // 仅返回超过已发送长度的新增尾部（若修订后总长未增长则返回空串并更新基准）。
+        let common_chars = self
+            .emitted
+            .chars()
+            .zip(full.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let emitted_chars = self.emitted.chars().count();
+        let full_chars = full.chars().count();
+        if full_chars <= emitted_chars {
+            self.emitted = full.to_string();
+            return String::new();
+        }
+        let skip_chars = emitted_chars.max(common_chars);
+        let delta: String = full.chars().skip(skip_chars).collect();
+        self.emitted = full.to_string();
+        delta
     }
 }
 
@@ -673,7 +691,7 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ParsedTool>) {
     while let Some(start) = rest.find("```tool_call") {
         clean.push_str(&rest[..start]);
         let after = &rest[start + "```tool_call".len()..];
-        let Some(end) = after.find("```") else {
+        let Some(end) = find_tool_call_fence_end(after) else {
             clean.push_str(&rest[start..]);
             rest = "";
             break;
@@ -692,6 +710,49 @@ pub fn parse_tool_calls(text: &str) -> (String, Vec<ParsedTool>) {
     }
     clean.push_str(rest);
     (clean.trim().to_string(), calls)
+}
+
+/// 扫描 `after` 中的 JSON 字符串引号（含 `\"`、`\\` 转义）与 `{ ... }` 花括号深度，
+/// 定位完整 JSON 对象之后的闭合 ```` ``` ```` 围栏，避免参数字符串内嵌代码块围栏导致提前截断。
+fn find_tool_call_fence_end(after: &str) -> Option<usize> {
+    let trimmed_offset = after.len() - after.trim_start().len();
+    let body = &after[trimmed_offset..];
+    if !body.starts_with('{') {
+        return after.find("```");
+    }
+
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_depth = 0usize;
+    let mut json_end = None;
+
+    for (rel_idx, ch) in body.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => brace_depth += 1,
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    json_end = Some(trimmed_offset + rel_idx + ch.len_utf8());
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let obj_end = json_end?;
+    after[obj_end..].find("```").map(|rel| obj_end + rel)
 }
 
 pub fn parse_follow(raw: &str, turn: i64) -> Option<FollowUp> {
@@ -919,6 +980,30 @@ mod tests {
     }
 
     #[test]
+    fn tracker_handles_revised_snapshots_without_duplicating_full_response() {
+        let mut tracker = DeltaTracker::default();
+        assert_eq!(tracker.push("Hello world"), "Hello world");
+        // Earlier token revised AND new suffix appended: must only emit suffix beyond 11 chars
+        assert_eq!(
+            tracker.push("Hello WORLD! How are you?"),
+            "! How are you?"
+        );
+        // Subsequent normal append continues seamlessly
+        assert_eq!(
+            tracker.push("Hello WORLD! How are you? Fine."),
+            " Fine."
+        );
+
+        // Shorter / equal-length revision emits empty string and updates baseline
+        let mut utf8_tracker = DeltaTracker::default();
+        assert_eq!(utf8_tracker.push("你好a"), "你好a");
+        // Multi-byte UTF-8 revision where old byte length (7) would fall mid-codepoint in "你好，世界！"
+        assert_eq!(utf8_tracker.push("你好，世界！"), "世界！");
+        assert_eq!(utf8_tracker.push("你好！"), "");
+        assert_eq!(utf8_tracker.push("你好！再见"), "再见");
+    }
+
+    #[test]
     fn cookie_and_tools_round_trip() {
         assert_eq!(normalize_cookie("abc"), "__Secure-1PSID=abc");
         assert_eq!(
@@ -934,5 +1019,33 @@ mod tests {
         assert!(text.contains("before") && text.contains("after"));
         assert!(!text.contains("tool_call"));
         assert_eq!(calls[0].name, "exec");
+    }
+
+    #[test]
+    fn parse_tool_calls_handles_nested_markdown_code_fences_and_escaped_quotes() {
+        let raw = concat!(
+            "Writing markdown:\n",
+            "```tool_call\n",
+            "{\n",
+            "  \"name\": \"write_file\",\n",
+            "  \"arguments\": {\n",
+            "    \"path\": \"README.md\",\n",
+            "    \"content\": \"# Demo\\n```rust\\nfn main() { println!(\\\"```nested } fence```\\\"); }\\n```\\n\"\n",
+            "  }\n",
+            "}\n",
+            "```\n",
+            "Done writing."
+        );
+        let (clean, calls) = parse_tool_calls(raw);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "write_file");
+        let args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        assert_eq!(args["path"], "README.md");
+        let content = args["content"].as_str().unwrap();
+        assert!(content.contains("```rust"));
+        assert!(content.contains("```nested } fence```"));
+        assert!(clean.contains("Writing markdown:"));
+        assert!(clean.contains("Done writing."));
+        assert!(!clean.contains("write_file"));
     }
 }

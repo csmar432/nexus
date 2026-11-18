@@ -12,14 +12,16 @@
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::inbound::Dialect;
 use crate::normalized::{
-    ChatRequest, Completion, Delta, FinishReason, ImageInput, Message, RawInbound, Role, Sampling,
-    ToolCall, ToolChoice, ToolDef, ToolResult, Usage,
+    is_valid_anthropic_signature, ChatRequest, Completion, Delta, FinishReason, ImageInput,
+    InputBasis, Message, RawInbound, Role, Sampling, ToolCall, ToolChoice, ToolDef, ToolResult,
+    Usage,
 };
 use crate::sse::SseDecoder;
 use nexus_claude::fingerprint::{self, ToolMap};
 use nexus_claude::transport;
 use nexus_store::key_providers::{self, ApiFormat, AuthField, Endpoint};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 /// Claude 订阅号（OAuth / setup-token）出站时要按官方 CLI 补指纹。
@@ -88,6 +90,78 @@ pub async fn execute(
     }
 }
 
+/// 清洗发往 Anthropic / Claude 上游请求体里的历史 `thinking` 块签名。
+///
+/// 会话中途从 ChatGPT / Grok / ZCode / Qoder / Antigravity 切到 Claude 或 Anthropic 供应商时，
+/// 历史 assistant 消息里的 `thinking` 块带的是 SHA-256 占位符或谷歌包装签名，原样发给 Anthropic
+/// 必报 `400 Invalid signature in thinking block`。
+///
+/// 规则：
+/// - 签名有效（`is_valid_anthropic_signature`）的 `thinking` 块原样保留；
+/// - 签名缺失、为空、占位符或非 Anthropic 签名的 `thinking` 块：
+///   - 若该条 assistant 消息还有其他非空块（`text`、`tool_use`、有效 `thinking`、`redacted_thinking`），直接省去无效 `thinking` 块；
+///   - 若无效 `thinking` 是该轮唯一内容，则降级成普通文本 `{"type": "text", "text": "<thinking>\n...\n</thinking>"}`。
+pub fn sanitize_anthropic_thinking_blocks(body: &mut Value) {
+    let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for msg in messages {
+        if msg.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let Some(blocks) = msg.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let is_bad_thinking = |b: &Value| -> bool {
+            if b.get("type").and_then(Value::as_str) != Some("thinking") {
+                return false;
+            }
+            let text = b.get("thinking").and_then(Value::as_str).unwrap_or("");
+            let sig = b.get("signature").and_then(Value::as_str).unwrap_or("");
+            !is_valid_anthropic_signature(text, sig)
+        };
+        if !blocks.iter().any(&is_bad_thinking) {
+            continue;
+        }
+        let has_other_substantive = blocks.iter().any(|b| {
+            if is_bad_thinking(b) {
+                return false;
+            }
+            match b.get("type").and_then(Value::as_str) {
+                Some("text") => b
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| !t.trim().is_empty()),
+                Some("thinking") => true,
+                Some("redacted_thinking") => b
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| !d.trim().is_empty()),
+                Some(_) => true,
+                None => false,
+            }
+        });
+        if has_other_substantive {
+            blocks.retain(|b| !is_bad_thinking(b));
+        } else {
+            let joined = blocks
+                .iter()
+                .filter(|b| is_bad_thinking(b))
+                .filter_map(|b| b.get("thinking").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let fallback_text = if joined.is_empty() {
+                " ".to_string()
+            } else {
+                format!("<thinking>\n{joined}\n</thinking>")
+            };
+            *blocks = vec![json!({ "type": "text", "text": fallback_text })];
+        }
+    }
+}
+
 async fn passthrough(
     target: &Target,
     raw: &RawInbound,
@@ -101,6 +175,9 @@ async fn passthrough(
         if raw.dialect == Dialect::OpenAiChat && raw.stream && !obj.contains_key("stream_options") {
             obj.insert("stream_options".into(), json!({ "include_usage": true }));
         }
+    }
+    if target.format == ApiFormat::Anthropic {
+        sanitize_anthropic_thinking_blocks(&mut body);
     }
     let tuned = apply_claude_oauth(&mut body, target);
     let tools = tuned.tools;
@@ -392,6 +469,9 @@ fn prepare_count(target: &Target, request: &ChatRequest) -> CountPrep {
         let mut body = (*raw.body).clone();
         if let Some(obj) = body.as_object_mut() {
             obj.insert("model".into(), json!(target.upstream_model));
+        }
+        if target.format == ApiFormat::Anthropic {
+            sanitize_anthropic_thinking_blocks(&mut body);
         }
         body
     } else {
@@ -811,12 +891,18 @@ fn encode_chat(target: &Target, request: &ChatRequest) -> Value {
         body["tools"] = json!(request.tools.iter().map(openai_tool).collect::<Vec<_>>());
         body["tool_choice"] = openai_tool_choice(&request.tool_choice);
     }
+    if let Some(rf) = request.requested_response_format() {
+        body["response_format"] = rf;
+    }
+    if let Some(eff) = request.requested_reasoning_effort() {
+        body["reasoning_effort"] = json!(eff);
+    }
     body
 }
 
 fn encode_anthropic(target: &Target, request: &ChatRequest) -> Value {
     let (system, messages) = anthropic_messages(request);
-    let max = request.sampling.max_output_tokens.unwrap_or(8192);
+    let mut max = request.sampling.max_output_tokens.unwrap_or(8192);
     let mut body = json!({
         "model": target.upstream_model,
         "max_tokens": max,
@@ -839,6 +925,30 @@ fn encode_anthropic(target: &Target, request: &ChatRequest) -> Value {
         body["tools"] = json!(request.tools.iter().map(anthropic_tool).collect::<Vec<_>>());
         body["tool_choice"] = anthropic_tool_choice(&request.tool_choice);
     }
+    if request.is_thinking_disabled() {
+        body["thinking"] = json!({ "type": "disabled" });
+    } else if let Some(budget) = request.requested_thinking_budget() {
+        let budget = budget.max(1024);
+        if max <= budget {
+            max = budget.saturating_add(4096);
+            body["max_tokens"] = json!(max);
+        }
+        if let Some(obj) = body.as_object_mut() {
+            obj.remove("top_p");
+            if obj
+                .get("temperature")
+                .and_then(Value::as_f64)
+                .is_some_and(|t| (t - 1.0).abs() > f64::EPSILON)
+            {
+                obj.remove("temperature");
+            }
+        }
+        body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+    }
+    if let Some(fmt) = request.requested_anthropic_output_format() {
+        body["output_config"] = json!({ "format": fmt });
+    }
+    sanitize_anthropic_thinking_blocks(&mut body);
     body
 }
 
@@ -863,6 +973,12 @@ fn encode_responses(target: &Target, request: &ChatRequest) -> Value {
         body["tools"] = json!(request.tools.iter().map(responses_tool).collect::<Vec<_>>());
         body["tool_choice"] = responses_tool_choice(&request.tool_choice);
     }
+    if let Some(fmt) = request.requested_responses_text_format() {
+        body["text"] = json!({ "format": fmt });
+    }
+    if let Some(eff) = request.requested_reasoning_effort() {
+        body["reasoning"] = json!({ "effort": eff, "summary": "auto" });
+    }
     body
 }
 
@@ -886,6 +1002,96 @@ fn data_url(mime: &str, data: &str) -> String {
     format!("data:{mime};base64,{data}")
 }
 
+fn openai_media_part(img: &ImageInput) -> Value {
+    if img.is_pdf() {
+        if let Some(url) = img.as_remote_url() {
+            json!({
+                "type": "file",
+                "file": { "filename": "document.pdf", "file_url": url },
+            })
+        } else {
+            json!({
+                "type": "file",
+                "file": {
+                    "filename": "document.pdf",
+                    "file_data": format!("data:application/pdf;base64,{}", img.data),
+                },
+            })
+        }
+    } else if let Some(url) = img.as_remote_url() {
+        json!({
+            "type": "image_url",
+            "image_url": { "url": url },
+        })
+    } else {
+        json!({
+            "type": "image_url",
+            "image_url": { "url": data_url(&img.mime_type, &img.data) },
+        })
+    }
+}
+
+fn anthropic_media_block(img: &ImageInput) -> Value {
+    if img.is_pdf() {
+        if let Some(url) = img.as_remote_url() {
+            json!({
+                "type": "document",
+                "source": { "type": "url", "url": url },
+            })
+        } else {
+            json!({
+                "type": "document",
+                "source": {
+                    "type": "base64",
+                    "media_type": "application/pdf",
+                    "data": img.data,
+                },
+            })
+        }
+    } else if let Some(url) = img.as_remote_url() {
+        json!({
+            "type": "image",
+            "source": { "type": "url", "url": url },
+        })
+    } else {
+        json!({
+            "type": "image",
+            "source": {
+                "type": "base64",
+                "media_type": img.effective_image_mime(),
+                "data": img.data,
+            },
+        })
+    }
+}
+
+fn responses_media_part(img: &ImageInput) -> Value {
+    if img.is_pdf() {
+        if let Some(url) = img.as_remote_url() {
+            json!({
+                "type": "input_file",
+                "file_url": url,
+            })
+        } else {
+            json!({
+                "type": "input_file",
+                "filename": "document.pdf",
+                "file_data": format!("data:application/pdf;base64,{}", img.data),
+            })
+        }
+    } else if let Some(url) = img.as_remote_url() {
+        json!({
+            "type": "input_image",
+            "image_url": url,
+        })
+    } else {
+        json!({
+            "type": "input_image",
+            "image_url": data_url(&img.mime_type, &img.data),
+        })
+    }
+}
+
 fn openai_messages(request: &ChatRequest) -> Vec<Value> {
     let mut out = Vec::new();
     for m in &request.messages {
@@ -901,7 +1107,7 @@ fn openai_messages(request: &ChatRequest) -> Vec<Value> {
                         "content": r.text,
                     }));
                 }
-                // OpenAI Chat 的 tool 消息只收文本。截图、读图这类工具的图跟在后面一条 user 消息里，
+                // OpenAI Chat 的 tool 消息只收文本。截图、读图这类工具的图/PDF 跟在后面一条 user 消息里，
                 // 不然模型根本看不到它刚截的图。
                 let images: Vec<&ImageInput> = m
                     .tool_results
@@ -914,10 +1120,7 @@ fn openai_messages(request: &ChatRequest) -> Vec<Value> {
                         "text": "Images returned by the tool calls above:",
                     })];
                     for img in images {
-                        parts.push(json!({
-                            "type": "image_url",
-                            "image_url": { "url": data_url(&img.mime_type, &img.data) },
-                        }));
+                        parts.push(openai_media_part(img));
                     }
                     out.push(json!({ "role": "user", "content": parts }));
                 }
@@ -927,20 +1130,7 @@ fn openai_messages(request: &ChatRequest) -> Vec<Value> {
     out
 }
 
-/// Anthropic 的 `image` 块。
-fn anthropic_image(img: &ImageInput) -> Value {
-    let mime = if img.mime_type.is_empty() {
-        "image/png"
-    } else {
-        &img.mime_type
-    };
-    json!({
-        "type": "image",
-        "source": { "type": "base64", "media_type": mime, "data": img.data },
-    })
-}
-
-/// 工具结果的内容：只有文本就是字符串；带图就是块数组（空文本块会被拒，不放）。
+/// 工具结果的内容：只有文本就是字符串；带图/文档就是块数组（空文本块会被拒，不放）。
 fn anthropic_tool_result_content(r: &ToolResult) -> Value {
     if r.images.is_empty() {
         return json!(r.text);
@@ -949,11 +1139,11 @@ fn anthropic_tool_result_content(r: &ToolResult) -> Value {
     if !r.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": r.text }));
     }
-    blocks.extend(r.images.iter().map(anthropic_image));
+    blocks.extend(r.images.iter().map(anthropic_media_block));
     Value::Array(blocks)
 }
 
-/// Responses 的 `function_call_output.output`：带图时是 input 内容数组。
+/// Responses 的 `function_call_output.output`：带图/文档时是 input 内容数组。
 fn responses_tool_output(r: &ToolResult) -> Value {
     if r.images.is_empty() {
         return json!(r.text);
@@ -963,10 +1153,7 @@ fn responses_tool_output(r: &ToolResult) -> Value {
         parts.push(json!({ "type": "input_text", "text": r.text }));
     }
     for img in &r.images {
-        parts.push(json!({
-            "type": "input_image",
-            "image_url": data_url(&img.mime_type, &img.data),
-        }));
+        parts.push(responses_media_part(img));
     }
     Value::Array(parts)
 }
@@ -975,18 +1162,30 @@ fn openai_user(m: &Message) -> Value {
     if m.images.is_empty() {
         return json!({ "role": "user", "content": m.text });
     }
-    let mut parts = vec![json!({ "type": "text", "text": m.text })];
+    let mut parts = Vec::new();
+    if !m.text.is_empty() {
+        parts.push(json!({ "type": "text", "text": m.text }));
+    }
     for img in &m.images {
-        parts.push(json!({
-            "type": "image_url",
-            "image_url": { "url": data_url(&img.mime_type, &img.data) },
-        }));
+        parts.push(openai_media_part(img));
     }
     json!({ "role": "user", "content": parts })
 }
 
 fn openai_assistant(m: &Message) -> Value {
     let mut msg = json!({ "role": "assistant", "content": m.text });
+    if !m.reasoning.is_empty() {
+        let joined = m
+            .reasoning
+            .iter()
+            .map(|r| r.text.as_str())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            msg["reasoning_content"] = json!(joined);
+        }
+    }
     if !m.tool_calls.is_empty() {
         msg["tool_calls"] = json!(m
             .tool_calls
@@ -1034,6 +1233,52 @@ fn openai_tool_choice(choice: &ToolChoice) -> Value {
     }
 }
 
+fn content_to_blocks(content: Value) -> Vec<Value> {
+    match content {
+        Value::Array(arr) => arr,
+        Value::String(s) => {
+            if s.is_empty() {
+                Vec::new()
+            } else {
+                vec![json!({ "type": "text", "text": s })]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn push_anthropic_message(messages: &mut Vec<Value>, msg: Value) {
+    let is_user = msg.get("role").and_then(Value::as_str) == Some("user");
+    let prev_is_user = messages
+        .last()
+        .and_then(|p| p.get("role"))
+        .and_then(Value::as_str)
+        == Some("user");
+    if is_user && prev_is_user {
+        let prev = messages.pop().expect("prev user");
+        let mut combined = content_to_blocks(prev.get("content").cloned().unwrap_or(Value::Null));
+        combined.extend(content_to_blocks(
+            msg.get("content").cloned().unwrap_or(Value::Null),
+        ));
+        let mut tool_results = Vec::new();
+        let mut rest = Vec::new();
+        for b in combined {
+            if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                tool_results.push(b);
+            } else {
+                rest.push(b);
+            }
+        }
+        tool_results.extend(rest);
+        if tool_results.is_empty() {
+            tool_results.push(json!({ "type": "text", "text": " " }));
+        }
+        messages.push(json!({ "role": "user", "content": tool_results }));
+    } else {
+        messages.push(msg);
+    }
+}
+
 fn anthropic_messages(request: &ChatRequest) -> (String, Vec<Value>) {
     let mut system = String::new();
     let mut messages = Vec::new();
@@ -1045,8 +1290,8 @@ fn anthropic_messages(request: &ChatRequest) -> (String, Vec<Value>) {
                 }
                 system.push_str(&m.text);
             }
-            Role::User => messages.push(anthropic_user(m)),
-            Role::Assistant => messages.push(anthropic_assistant(m)),
+            Role::User => push_anthropic_message(&mut messages, anthropic_user(m)),
+            Role::Assistant => push_anthropic_message(&mut messages, anthropic_assistant(m)),
             Role::Tool => {
                 let blocks: Vec<Value> = m
                     .tool_results
@@ -1061,7 +1306,10 @@ fn anthropic_messages(request: &ChatRequest) -> (String, Vec<Value>) {
                     })
                     .collect();
                 if !blocks.is_empty() {
-                    messages.push(json!({ "role": "user", "content": blocks }));
+                    push_anthropic_message(
+                        &mut messages,
+                        json!({ "role": "user", "content": blocks }),
+                    );
                 }
             }
         }
@@ -1071,28 +1319,40 @@ fn anthropic_messages(request: &ChatRequest) -> (String, Vec<Value>) {
 
 fn anthropic_user(m: &Message) -> Value {
     if m.images.is_empty() {
+        if m.text.is_empty() {
+            return json!({ "role": "user", "content": [{ "type": "text", "text": " " }] });
+        }
         return json!({ "role": "user", "content": m.text });
     }
-    let mut blocks = vec![json!({ "type": "text", "text": m.text })];
+    let mut blocks = Vec::new();
+    if !m.text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": m.text }));
+    }
     for img in &m.images {
-        let mime = if img.mime_type.is_empty() {
-            "image/png"
-        } else {
-            &img.mime_type
-        };
-        blocks.push(json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": mime, "data": img.data },
-        }));
+        blocks.push(anthropic_media_block(img));
+    }
+    if blocks.is_empty() {
+        blocks.push(json!({ "type": "text", "text": " " }));
     }
     json!({ "role": "user", "content": blocks })
 }
 
 fn anthropic_assistant(m: &Message) -> Value {
-    if m.tool_calls.is_empty() {
+    if m.tool_calls.is_empty() && m.reasoning.is_empty() {
         return json!({ "role": "assistant", "content": m.text });
     }
     let mut blocks = Vec::new();
+    for r in &m.reasoning {
+        if let Some(data) = r.redacted.as_deref().filter(|d| !d.is_empty()) {
+            blocks.push(json!({ "type": "redacted_thinking", "data": data }));
+        } else if !r.text.is_empty() || r.signature.is_some() {
+            blocks.push(json!({
+                "type": "thinking",
+                "thinking": r.text,
+                "signature": r.signature.clone().unwrap_or_default(),
+            }));
+        }
+    }
     if !m.text.is_empty() {
         blocks.push(json!({ "type": "text", "text": m.text }));
     }
@@ -1137,12 +1397,12 @@ fn responses_input(request: &ChatRequest) -> (String, Vec<Value>) {
                 instructions.push_str(&m.text);
             }
             Role::User => {
-                let mut content = vec![json!({ "type": "input_text", "text": m.text })];
+                let mut content = Vec::new();
+                if !m.text.is_empty() || m.images.is_empty() {
+                    content.push(json!({ "type": "input_text", "text": m.text }));
+                }
                 for img in &m.images {
-                    content.push(json!({
-                        "type": "input_image",
-                        "image_url": data_url(&img.mime_type, &img.data),
-                    }));
+                    content.push(responses_media_part(img));
                 }
                 input.push(json!({ "type": "message", "role": "user", "content": content }));
             }
@@ -1204,14 +1464,19 @@ struct ToolAcc {
 struct Acc {
     text: String,
     thinking: String,
+    thinking_signature: Option<String>,
+    redacted_thinking: Option<String>,
     tools: Vec<ToolAcc>,
     usage: Usage,
     usage_measured: bool,
     finish: FinishReason,
     started: Instant,
     ttft: Option<Instant>,
-    /// Anthropic / Responses 当前正在写参数的工具下标。
+    /// Anthropic / Responses 当前正在写参数的工具下标（兜底）。
     tool_index: Option<usize>,
+    /// Responses 并行工具调用：按 `output_index` 与 `item_id` 精确对位，防止参数串台。
+    resp_tool_by_output_index: HashMap<u64, usize>,
+    resp_tool_by_item_id: HashMap<String, usize>,
     /// 流里报的错（HTTP 200 之后才出的那种）。
     error: Option<(UpstreamKind, u16, String)>,
 }
@@ -1221,6 +1486,8 @@ impl Acc {
         Self {
             text: String::new(),
             thinking: String::new(),
+            thinking_signature: None,
+            redacted_thinking: None,
             tools: Vec::new(),
             usage: Usage::default(),
             usage_measured: false,
@@ -1228,12 +1495,17 @@ impl Acc {
             started,
             ttft: None,
             tool_index: None,
+            resp_tool_by_output_index: HashMap::new(),
+            resp_tool_by_item_id: HashMap::new(),
             error: None,
         }
     }
 
     fn emitted(&self) -> bool {
-        !self.text.is_empty() || !self.thinking.is_empty() || !self.tools.is_empty()
+        !self.text.is_empty()
+            || !self.thinking.is_empty()
+            || !self.tools.is_empty()
+            || self.redacted_thinking.is_some()
     }
 
     fn mark(&mut self) {
@@ -1331,8 +1603,8 @@ impl Acc {
                 .map(|t| t.duration_since(self.started).as_millis() as u64),
             turn_ms: self.started.elapsed().as_millis() as u64,
             raw_response: None,
-            thinking_signature: None,
-            redacted_thinking: None,
+            thinking_signature: self.thinking_signature.take(),
+            redacted_thinking: self.redacted_thinking.take(),
         }
     }
 }
@@ -1411,19 +1683,33 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
         "error" => acc.fail(v),
         "content_block_start" => {
             let block = v.get("content_block");
-            if block.and_then(|b| b.get("type")).and_then(Value::as_str) == Some("tool_use") {
-                let index = v
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(acc.tools.len() as u64) as usize;
-                let slot = acc.tool_slot(index);
-                if let Some(id) = block.and_then(|b| b.get("id")).and_then(Value::as_str) {
-                    slot.id = id.to_string();
+            match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
+                Some("tool_use") => {
+                    let index = v
+                        .get("index")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(acc.tools.len() as u64) as usize;
+                    let slot = acc.tool_slot(index);
+                    if let Some(id) = block.and_then(|b| b.get("id")).and_then(Value::as_str) {
+                        slot.id = id.to_string();
+                    }
+                    if let Some(name) = block.and_then(|b| b.get("name")).and_then(Value::as_str) {
+                        slot.name = name.to_string();
+                    }
+                    acc.tool_index = Some(index);
                 }
-                if let Some(name) = block.and_then(|b| b.get("name")).and_then(Value::as_str) {
-                    slot.name = name.to_string();
+                Some("redacted_thinking") => {
+                    if let Some(data) = block
+                        .and_then(|b| b.get("data"))
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                    {
+                        acc.mark();
+                        acc.redacted_thinking = Some(data.to_string());
+                        on_delta(Delta::RedactedThinking(data.to_string()));
+                    }
                 }
-                acc.tool_index = Some(index);
+                _ => {}
             }
         }
         "content_block_delta" => {
@@ -1444,6 +1730,16 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
                         .and_then(Value::as_str)
                     {
                         acc.push_thinking(s, on_delta);
+                    }
+                }
+                "signature_delta" => {
+                    if let Some(sig) = delta
+                        .and_then(|d| d.get("signature"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        acc.thinking_signature = Some(sig.to_string());
+                        on_delta(Delta::ThinkingSignature(sig.to_string()));
                     }
                 }
                 "input_json_delta" => {
@@ -1494,6 +1790,25 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
                             if let Some(s) = block.get("thinking").and_then(Value::as_str) {
                                 acc.push_thinking(s, on_delta);
                             }
+                            if let Some(sig) = block
+                                .get("signature")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                            {
+                                acc.thinking_signature = Some(sig.to_string());
+                                on_delta(Delta::ThinkingSignature(sig.to_string()));
+                            }
+                        }
+                        Some("redacted_thinking") => {
+                            if let Some(data) = block
+                                .get("data")
+                                .and_then(Value::as_str)
+                                .filter(|d| !d.is_empty())
+                            {
+                                acc.mark();
+                                acc.redacted_thinking = Some(data.to_string());
+                                on_delta(Delta::RedactedThinking(data.to_string()));
+                            }
                         }
                         Some("tool_use") => {
                             let index = acc.tools.len();
@@ -1530,6 +1845,41 @@ fn apply_anthropic(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
     }
 }
 
+fn resolve_responses_tool_slot(v: &Value, acc: &mut Acc) -> usize {
+    if let Some(item_id) = v
+        .get("item_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(&idx) = acc.resp_tool_by_item_id.get(item_id) {
+            return idx;
+        }
+    }
+    if let Some(out_idx) = v.get("output_index").and_then(Value::as_u64) {
+        if let Some(&idx) = acc.resp_tool_by_output_index.get(&out_idx) {
+            return idx;
+        }
+    }
+    if v.get("item_id").is_none() && v.get("output_index").is_none() {
+        if let Some(idx) = acc.tool_index {
+            return idx;
+        }
+    }
+    let idx = acc.tools.len();
+    if let Some(out_idx) = v.get("output_index").and_then(Value::as_u64) {
+        acc.resp_tool_by_output_index.insert(out_idx, idx);
+    }
+    if let Some(item_id) = v
+        .get("item_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        acc.resp_tool_by_item_id.insert(item_id.to_string(), idx);
+    }
+    acc.tool_slot(idx);
+    idx
+}
+
 fn apply_responses(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnMut(Delta)) {
     let kind = if event.is_empty() {
         v.get("type").and_then(Value::as_str).unwrap_or("")
@@ -1555,6 +1905,17 @@ fn apply_responses(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
             let item = v.get("item");
             if item.and_then(|i| i.get("type")).and_then(Value::as_str) == Some("function_call") {
                 let index = acc.tools.len();
+                if let Some(out_idx) = v.get("output_index").and_then(Value::as_u64) {
+                    acc.resp_tool_by_output_index.insert(out_idx, index);
+                }
+                if let Some(item_id) = item
+                    .and_then(|i| i.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    acc.resp_tool_by_item_id
+                        .insert(item_id.to_string(), index);
+                }
                 let slot = acc.tool_slot(index);
                 slot.id = item
                     .and_then(|i| i.get("call_id").or_else(|| i.get("id")))
@@ -1571,8 +1932,17 @@ fn apply_responses(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
         }
         "response.function_call_arguments.delta" => {
             if let Some(s) = v.get("delta").and_then(Value::as_str) {
-                let index = acc.tool_index.unwrap_or(0);
+                let index = resolve_responses_tool_slot(v, acc);
                 acc.tool_slot(index).arguments.push_str(s);
+            }
+        }
+        "response.function_call_arguments.done" => {
+            if let Some(s) = v.get("arguments").and_then(Value::as_str) {
+                let index = resolve_responses_tool_slot(v, acc);
+                let slot = acc.tool_slot(index);
+                if slot.arguments.is_empty() {
+                    slot.arguments = s.to_string();
+                }
             }
         }
         "response.completed" | "response.incomplete" => {
@@ -1646,6 +2016,7 @@ fn finish_responses(kind: &str, response: &Value, acc: &mut Acc, on_delta: &mut 
 
 fn take_openai_usage(u: &Value, acc: &mut Acc) {
     acc.usage_measured = true;
+    acc.usage.input_basis = InputBasis::IncludesCache;
     acc.usage.input_tokens = num(u.get("prompt_tokens"));
     acc.usage.output_tokens = num(u.get("completion_tokens"));
     acc.usage.cache_read_tokens = num(u.pointer("/prompt_tokens_details/cached_tokens"));
@@ -1654,6 +2025,7 @@ fn take_openai_usage(u: &Value, acc: &mut Acc) {
 
 fn take_anthropic_usage(u: &Value, acc: &mut Acc) {
     acc.usage_measured = true;
+    acc.usage.input_basis = InputBasis::ExcludesCache;
     if let Some(n) = u.get("input_tokens").and_then(Value::as_u64) {
         acc.usage.input_tokens = n as u32;
     }
@@ -1670,6 +2042,7 @@ fn take_anthropic_usage(u: &Value, acc: &mut Acc) {
 
 fn take_responses_usage(u: &Value, acc: &mut Acc) {
     acc.usage_measured = true;
+    acc.usage.input_basis = InputBasis::IncludesCache;
     acc.usage.input_tokens = num(u.get("input_tokens"));
     acc.usage.output_tokens = num(u.get("output_tokens"));
     acc.usage.cache_read_tokens = num(u.pointer("/input_tokens_details/cached_tokens"));
@@ -2231,5 +2604,179 @@ mod tests {
         let done = acc.finish(&t);
         assert_eq!(done.text, "hi");
         assert_eq!(done.usage.input_tokens, 5);
+        assert_eq!(done.usage.input_basis, InputBasis::IncludesCache);
+    }
+
+    #[test]
+    fn sanitize_anthropic_thinking_omits_or_converts_poisoned_signatures_and_keeps_valid_ones() {
+        use base64::Engine;
+        let valid_sig = base64::engine::general_purpose::STANDARD
+            .encode([&[0x12, 0x28][..], &[0xab; 40][..]].concat());
+        let google_sig = base64::engine::general_purpose::STANDARD
+            .encode([&[0x08, 0x04, 0x12, 0x28][..], &[0xcd; 40][..]].concat());
+        let hex_sig = "e".repeat(64);
+
+        let mut body = json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "step 1", "signature": hex_sig },
+                        { "type": "tool_use", "id": "t1", "name": "read", "input": {} }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "only thought", "signature": google_sig }
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "content": [
+                        { "type": "thinking", "thinking": "real claude", "signature": valid_sig }
+                    ]
+                }
+            ]
+        });
+        sanitize_anthropic_thinking_blocks(&mut body);
+        let m0 = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(m0.len(), 1);
+        assert_eq!(m0[0]["type"], "tool_use");
+
+        let m1 = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0]["type"], "text");
+        assert_eq!(m1[0]["text"], "<thinking>\nonly thought\n</thinking>");
+
+        let m2 = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(m2[0]["type"], "thinking");
+        assert_eq!(m2[0]["signature"], valid_sig);
+    }
+
+    #[test]
+    fn anthropic_merges_parallel_tool_turns_and_omits_empty_text_with_media() {
+        let mut user_img = Message::text(Role::User, "");
+        user_img.images.push(ImageInput {
+            data: "UERGPQ==".into(),
+            mime_type: "application/pdf".into(),
+        });
+        user_img.images.push(ImageInput {
+            data: "https://cdn.example/pic.png".into(),
+            mime_type: String::new(),
+        });
+
+        let mut asst = Message::text(Role::Assistant, "");
+        asst.reasoning.push(crate::normalized::Reasoning {
+            text: "parallel calls".into(),
+            signature: None,
+            redacted: None,
+        });
+        asst.tool_calls.push(ToolCall {
+            id: "c1".into(),
+            name: "a".into(),
+            arguments: "{}".into(),
+        });
+        asst.tool_calls.push(ToolCall {
+            id: "c2".into(),
+            name: "b".into(),
+            arguments: "{}".into(),
+        });
+
+        let tool1 = Message {
+            tool_results: vec![ToolResult {
+                tool_call_id: "c1".into(),
+                tool_name: "a".into(),
+                text: "r1".into(),
+                is_error: false,
+                images: Vec::new(),
+            }],
+            ..Message::text(Role::Tool, "")
+        };
+        let tool2 = Message {
+            tool_results: vec![ToolResult {
+                tool_call_id: "c2".into(),
+                tool_name: "b".into(),
+                text: "r2".into(),
+                is_error: false,
+                images: Vec::new(),
+            }],
+            ..Message::text(Role::Tool, "")
+        };
+        let follow = Message::text(Role::User, "continue");
+
+        let r = ChatRequest {
+            model: "m".into(),
+            messages: vec![user_img, asst, tool1, tool2, follow],
+            ..ChatRequest::default()
+        };
+
+        let anth = encode(&target(ApiFormat::Anthropic, "https://a.example"), &r);
+        let msgs = anth["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "两条 Role::Tool + 紧跟的 Role::User 并成一条 user");
+        let u0 = msgs[0]["content"].as_array().unwrap();
+        assert_eq!(u0.len(), 2, "不塞空 text 块");
+        assert_eq!(u0[0]["type"], "document");
+        assert_eq!(u0[0]["source"]["media_type"], "application/pdf");
+        assert_eq!(u0[1]["type"], "image");
+        assert_eq!(u0[1]["source"]["type"], "url");
+        assert_eq!(u0[1]["source"]["url"], "https://cdn.example/pic.png");
+
+        let merged = msgs[2]["content"].as_array().unwrap();
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0]["type"], "tool_result");
+        assert_eq!(merged[1]["type"], "tool_result");
+        assert_eq!(merged[2]["type"], "text");
+        assert_eq!(merged[2]["text"], "continue");
+
+        let chat = encode(&target(ApiFormat::OpenaiChat, "https://o.example"), &r);
+        assert_eq!(
+            chat["messages"][1]["reasoning_content"],
+            "parallel calls",
+            "DeepSeek / Kimi 工具续轮必须带回 reasoning_content"
+        );
+        assert_eq!(chat["messages"][0]["content"][0]["type"], "file");
+        assert_eq!(chat["messages"][0]["content"][1]["type"], "image_url");
+
+        let resp = encode(&target(ApiFormat::OpenaiResponses, "https://r.example"), &r);
+        assert_eq!(resp["input"][0]["content"][0]["type"], "input_file");
+        assert_eq!(resp["input"][0]["content"][1]["type"], "input_image");
+    }
+
+    #[test]
+    fn parallel_responses_tool_deltas_do_not_scramble_arguments() {
+        let mut acc = Acc::new(Instant::now());
+        for ev in [
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "item": { "id": "fc_a", "call_id": "call_a", "type": "function_call", "name": "read" }
+            }),
+            json!({
+                "type": "response.output_item.added",
+                "output_index": 1,
+                "item": { "id": "fc_b", "call_id": "call_b", "type": "function_call", "name": "write" }
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_a",
+                "output_index": 0,
+                "delta": "{\"p\":\"a\"}"
+            }),
+            json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_b",
+                "output_index": 1,
+                "delta": "{\"p\":\"b\"}"
+            }),
+        ] {
+            apply_piece(ApiFormat::OpenaiResponses, "", &ev, &mut acc, &mut |_| {});
+        }
+        let done = acc.finish(&target(ApiFormat::OpenaiResponses, "https://r.example"));
+        assert_eq!(done.tool_calls.len(), 2);
+        assert_eq!(done.tool_calls[0].id, "call_a");
+        assert_eq!(done.tool_calls[0].arguments, "{\"p\":\"a\"}");
+        assert_eq!(done.tool_calls[1].id, "call_b");
+        assert_eq!(done.tool_calls[1].arguments, "{\"p\":\"b\"}");
     }
 }

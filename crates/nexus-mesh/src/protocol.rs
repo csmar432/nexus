@@ -63,6 +63,10 @@ pub enum TunnelFrame {
         models: Vec<String>,
         expires_at: i64,
         reg_mac: String,
+        #[serde(default)]
+        max_uses: Option<u32>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
     },
     PairRegisterAck {
         lookup_id: String,
@@ -381,6 +385,8 @@ mod tests {
                 models: vec!["claude-sonnet-5".into()],
                 expires_at: 1_800_000_600,
                 reg_mac: "ee".repeat(32),
+                max_uses: Some(10),
+                ttl_secs: Some(86_400),
             },
             TunnelFrame::PairRegisterAck {
                 lookup_id: "11".repeat(16),
@@ -409,6 +415,20 @@ mod tests {
         for f in frames {
             let mut buf = BytesMut::from(f.encode().unwrap().as_ref());
             assert_eq!(TunnelFrame::decode(&mut buf).unwrap(), Some(f));
+        }
+
+        // 旧版客户端发来的 PairRegister 没有 max_uses / ttl_secs，应无缝反序列化为 None。
+        let mut legacy = wrap(
+            br#"{"type":"pair_register","payload":{"lookup_id":"11","pubkey":"dd","device_name":"d","channels":[],"models":[],"expires_at":100,"reg_mac":"ee"}}"#,
+        );
+        match TunnelFrame::decode(&mut legacy).unwrap().expect("decoded") {
+            TunnelFrame::PairRegister {
+                max_uses, ttl_secs, ..
+            } => {
+                assert_eq!(max_uses, None);
+                assert_eq!(ttl_secs, None);
+            }
+            other => panic!("unexpected {other:?}"),
         }
     }
 

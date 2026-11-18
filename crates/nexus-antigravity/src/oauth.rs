@@ -110,6 +110,16 @@ struct RefreshBody<'a> {
 }
 
 pub async fn exchange_code(code: &str, verifier: &str, redirect_uri: &str) -> Result<TokenSet> {
+    let client = crate::protocol::http_client();
+    exchange_code_with_client(&client, code, verifier, redirect_uri).await
+}
+
+pub async fn exchange_code_with_client(
+    client: &reqwest::Client,
+    code: &str,
+    verifier: &str,
+    redirect_uri: &str,
+) -> Result<TokenSet> {
     let body = ExchangeBody {
         grant_type: "authorization_code",
         client_id: &OAUTH_CLIENT_ID,
@@ -118,28 +128,38 @@ pub async fn exchange_code(code: &str, verifier: &str, redirect_uri: &str) -> Re
         redirect_uri,
         code_verifier: verifier,
     };
-    let value = post_token(&body, "兑换 Google Antigravity 授权凭证").await?;
-    token_set(&value).await
+    let value = post_token(client, &body, "兑换 Google Antigravity 授权凭证").await?;
+    token_set(client, &value).await
 }
 
 pub async fn refresh(refresh_token: &str) -> Result<TokenSet> {
+    let client = crate::protocol::http_client();
+    refresh_with_client(&client, refresh_token).await
+}
+
+pub async fn refresh_with_client(
+    client: &reqwest::Client,
+    refresh_token: &str,
+) -> Result<TokenSet> {
     let body = RefreshBody {
         grant_type: "refresh_token",
         client_id: &OAUTH_CLIENT_ID,
         client_secret: &OAUTH_CLIENT_SECRET,
         refresh_token,
     };
-    let value = post_token(&body, "刷新 Google Antigravity 登录凭证").await?;
-    let mut tokens = token_set(&value).await?;
+    let value = post_token(client, &body, "刷新 Google Antigravity 登录凭证").await?;
+    let mut tokens = token_set(client, &value).await?;
     if tokens.refresh_token.is_none() {
         tokens.refresh_token = Some(refresh_token.to_string());
     }
     Ok(tokens)
 }
 
-async fn post_token<T: Serialize>(body: &T, action: &'static str) -> Result<Value> {
-    let client = crate::protocol::http_client();
-
+async fn post_token<T: Serialize>(
+    client: &reqwest::Client,
+    body: &T,
+    action: &'static str,
+) -> Result<Value> {
     let resp = client
         .post(TOKEN_URL)
         .header("Content-Type", "application/json")
@@ -186,7 +206,7 @@ async fn post_token<T: Serialize>(body: &T, action: &'static str) -> Result<Valu
     })
 }
 
-async fn token_set(value: &Value) -> Result<TokenSet> {
+async fn token_set(client: &reqwest::Client, value: &Value) -> Result<TokenSet> {
     let access_token = value
         .get("access_token")
         .and_then(|v| v.as_str())
@@ -211,7 +231,7 @@ async fn token_set(value: &Value) -> Result<TokenSet> {
     // 优先从 id_token 解码邮箱；若未解析出则尝试调 userinfo 接口
     let mut email = id_token.as_deref().and_then(email_from_jwt);
     if email.is_none() {
-        email = fetch_email(&access_token).await;
+        email = fetch_email_with_client(client, &access_token).await;
     }
 
     Ok(TokenSet {
@@ -249,6 +269,13 @@ pub fn email_from_jwt(token: &str) -> Option<String> {
 /// 尝试调用 Google userinfo 接口读取用户邮箱。
 pub async fn fetch_email(access_token: &str) -> Option<String> {
     let client = crate::protocol::http_client();
+    fetch_email_with_client(&client, access_token).await
+}
+
+pub async fn fetch_email_with_client(
+    client: &reqwest::Client,
+    access_token: &str,
+) -> Option<String> {
     let resp = client
         .get(USERINFO_URL)
         .bearer_auth(access_token)

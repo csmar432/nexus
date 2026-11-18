@@ -9,11 +9,14 @@
 //! 全部发生在两个端点上。
 
 use crate::protocol::{StreamId, TunnelFrame};
-use crate::types::NodeId;
+use crate::types::{
+    clamp_pairing_max_uses, clamp_pairing_ttl_secs, NodeId, DEFAULT_PAIRING_MAX_USES,
+    DEFAULT_PAIRING_TTL_SECS,
+};
 use bytes::Bytes;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, RwLock};
@@ -21,9 +24,9 @@ use tracing::{debug, info, warn};
 
 /// 一帧 `Sealed` 最多带多少密文字节（Base64 之后约 256 KiB）。
 const SEALED_FRAME_BYTES: usize = 192 * 1024;
-/// 同一个出借节点同时最多中继多少路，保护出借方不被一次打满。
-pub const MAX_INFLIGHT_PER_NODE: usize = 16;
-/// 配对码登记的有效期。
+/// 同一个出借节点同时最多中继多少路（默认上限，可通过环境变量 `NEXUS_MAX_INFLIGHT_PER_NODE` 覆盖）。
+pub const MAX_INFLIGHT_PER_NODE: usize = 128;
+/// 配对码默认登记有效期（秒）。
 pub const PAIRING_TTL_SECS: i64 = 600;
 /// 每个出借节点同时保留几个有效配对码（与客户端 `MAX_PENDING_PAIRINGS` 对齐）。
 const MAX_PAIRINGS_PER_NODE: usize = 10;
@@ -33,6 +36,25 @@ const CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 const CONSUMER_STALL: Duration = Duration::from_secs(10);
 /// 隧道上这么久没收到任何帧（客户端每 15 秒发一次 Ping）就判定链路已死。
 const TUNNEL_IDLE: Duration = Duration::from_secs(45);
+
+/// 获取单节点最大在途并发流上限（支持通过 `NEXUS_MAX_INFLIGHT_PER_NODE` 环境变量配置，默认 128）。
+pub fn max_inflight_per_node() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("NEXUS_MAX_INFLIGHT_PER_NODE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(MAX_INFLIGHT_PER_NODE)
+    })
+}
+
+fn consumer_node_id_of(consumer_pubkey: &str) -> String {
+    match crate::e2e::key_from_hex(consumer_pubkey) {
+        Ok(pk) => crate::e2e::node_id_of(&pk),
+        Err(_) => consumer_pubkey.trim().to_ascii_lowercase(),
+    }
+}
 
 fn now_secs() -> i64 {
     std::time::SystemTime::now()
@@ -80,6 +102,10 @@ pub struct PairingRecord {
     pub models: Vec<String>,
     pub expires_at: i64,
     pub reg_mac: String,
+    pub max_uses: u32,
+    pub uses_remaining: u32,
+    pub ttl_secs: u64,
+    pub confirmed_consumers: HashSet<String>,
 }
 
 type SealedTxs = Arc<RwLock<HashMap<StreamId, mpsc::Sender<SealedOut>>>>;
@@ -99,6 +125,7 @@ struct ProviderSession {
 
 pub struct EmbeddedBroker {
     providers: Arc<RwLock<HashMap<NodeId, ProviderSession>>>,
+    online_count: AtomicUsize,
     pairings: Arc<RwLock<HashMap<String, PairingRecord>>>,
     next_stream_id: AtomicU64,
     next_conn_id: AtomicU64,
@@ -207,6 +234,7 @@ impl EmbeddedBroker {
     pub fn new() -> Self {
         Self {
             providers: Arc::new(RwLock::new(HashMap::new())),
+            online_count: AtomicUsize::new(0),
             pairings: Arc::new(RwLock::new(HashMap::new())),
             next_stream_id: AtomicU64::new(1),
             next_conn_id: AtomicU64::new(1),
@@ -219,15 +247,20 @@ impl EmbeddedBroker {
         self.providers.read().await.contains_key(node_id)
     }
 
+    /// O(1) 无克隆获取当前在线 Provider 节点总数（供 `/v2/mesh/health` 高频探测使用）。
+    pub fn online_provider_count(&self) -> usize {
+        self.online_count.load(Ordering::Relaxed)
+    }
+
     /// 获取当前所有在线 Provider 列表。
     pub async fn online_providers(&self) -> Vec<NodeId> {
         self.providers.read().await.keys().cloned().collect()
     }
 
-    /// 有效的（未过期、出借方仍在线的那条连接上登记的）配对码。
+    /// 有效的（未过期、仍有剩余次数、且出借方仍在线的那条连接上登记的）配对码。
     pub async fn resolve_pairing(&self, lookup_id: &str) -> Option<PairingRecord> {
         let rec = self.pairings.read().await.get(lookup_id).cloned()?;
-        if rec.expires_at < now_secs() {
+        if rec.expires_at < now_secs() || rec.uses_remaining == 0 {
             return None;
         }
         let providers = self.providers.read().await;
@@ -237,7 +270,8 @@ impl EmbeddedBroker {
         Some(rec)
     }
 
-    /// 把使用方的确认转给出借方，等它的回执。成功返回出借方签的 `ack_mac`，并让这个码作废。
+    /// 把使用方的确认转给出借方，等它的回执。成功返回出借方签的 `ack_mac`，
+    /// 并扣减剩余可用次数（同一 `consumer_node_id` 重试幂等不重复扣减，用尽时移除）。
     pub async fn confirm_pairing(
         &self,
         lookup_id: &str,
@@ -277,8 +311,18 @@ impl EmbeddedBroker {
         pending.write().await.remove(&req_id);
         match outcome {
             Ok(Ok(Ok(ack_mac))) => {
-                // 码只能用一次。
-                self.pairings.write().await.remove(lookup_id);
+                let consumer_id = consumer_node_id_of(consumer_pubkey);
+                let mut reg = self.pairings.write().await;
+                if let Some(entry) = reg.get_mut(lookup_id) {
+                    if !entry.confirmed_consumers.contains(&consumer_id) {
+                        if entry.uses_remaining > 1 {
+                            entry.uses_remaining -= 1;
+                            entry.confirmed_consumers.insert(consumer_id);
+                        } else {
+                            reg.remove(lookup_id);
+                        }
+                    }
+                }
                 Ok(ack_mac)
             }
             Ok(Ok(Err(msg))) => Err(PairError::Rejected(msg)),
@@ -301,7 +345,7 @@ impl EmbeddedBroker {
                 Arc::clone(&s.inflight),
             )
         };
-        if inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT_PER_NODE {
+        if inflight.fetch_add(1, Ordering::SeqCst) >= max_inflight_per_node() {
             inflight.fetch_sub(1, Ordering::SeqCst);
             return Err(RelayError::Busy);
         }
@@ -351,7 +395,7 @@ impl EmbeddedBroker {
                 Arc::clone(&s.inflight),
             )
         };
-        if inflight.fetch_add(1, Ordering::SeqCst) >= MAX_INFLIGHT_PER_NODE {
+        if inflight.fetch_add(1, Ordering::SeqCst) >= max_inflight_per_node() {
             inflight.fetch_sub(1, Ordering::SeqCst);
             return Err(RelayError::Busy);
         }
@@ -388,6 +432,8 @@ impl EmbeddedBroker {
             models,
             expires_at,
             reg_mac,
+            max_uses,
+            ttl_secs,
         } = frame
         else {
             unreachable!("register_pairing 只处理 PairRegister");
@@ -409,7 +455,13 @@ impl EmbeddedBroker {
         if !pubkey.eq_ignore_ascii_case(session_pubkey) {
             return nack("登记的公钥与隧道握手时的不一致");
         }
-        if expires_at <= now || expires_at > now + PAIRING_TTL_SECS + 60 {
+        let effective_max_uses = max_uses
+            .map(clamp_pairing_max_uses)
+            .unwrap_or(DEFAULT_PAIRING_MAX_USES);
+        let effective_ttl = ttl_secs
+            .map(clamp_pairing_ttl_secs)
+            .unwrap_or(DEFAULT_PAIRING_TTL_SECS);
+        if expires_at <= now || expires_at > now + (effective_ttl as i64) + 60 {
             return nack("配对码有效期不合法");
         }
         if channels.len() > 32 || models.len() > 512 {
@@ -426,6 +478,10 @@ impl EmbeddedBroker {
             models,
             expires_at,
             reg_mac,
+            max_uses: effective_max_uses,
+            uses_remaining: effective_max_uses,
+            ttl_secs: effective_ttl,
+            confirmed_consumers: HashSet::new(),
         };
         let mut reg = self.pairings.write().await;
         reg.retain(|_, r| r.expires_at >= now);
@@ -442,7 +498,7 @@ impl EmbeddedBroker {
             }
         }
         reg.insert(lookup_id.clone(), rec);
-        info!(%node_id, "出借方登记了配对码");
+        info!(%node_id, max_uses = effective_max_uses, ttl_secs = effective_ttl, "出借方登记了配对码");
         TunnelFrame::PairRegisterAck {
             lookup_id,
             ok: true,
@@ -476,10 +532,13 @@ impl EmbeddedBroker {
             pending_confirms: Arc::clone(&pending_confirms),
             inflight: Arc::new(AtomicUsize::new(0)),
         };
-        self.providers
-            .write()
-            .await
-            .insert(node_id.clone(), session);
+        {
+            let mut providers = self.providers.write().await;
+            let replaced = providers.insert(node_id.clone(), session).is_some();
+            if !replaced {
+                self.online_count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
 
         // 写任务
         let writer_task = async move {
@@ -607,6 +666,7 @@ impl EmbeddedBroker {
                 .is_some_and(|s| s.conn_id == conn_id)
             {
                 providers.remove(&node_id);
+                self.online_count.fetch_sub(1, Ordering::SeqCst);
                 true
             } else {
                 false
@@ -694,6 +754,8 @@ mod tests {
             models: vec!["m".into()],
             expires_at: now_secs() + PAIRING_TTL_SECS,
             reg_mac: hex('a', 64),
+            max_uses: None,
+            ttl_secs: None,
         }
     }
 
@@ -1085,5 +1147,143 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
         // 没有 End 就关闭 = 异常中断，由 HTTP 层转成错误事件。
         assert!(stream.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn multi_use_pairing_code_decrements_remaining_uses_and_is_idempotent_per_consumer() {
+        let broker = Arc::new(EmbeddedBroker::new());
+        let pk = hex('1', 64);
+        let (mut client, _h) = spawn_provider(&broker, NODE, &pk);
+        let mut buf = bytes::BytesMut::new();
+        let lookup = hex('f', 32);
+
+        // 注册一个可使用 3 次、7 天有效期的团队配对码。
+        let seven_days: u64 = 7 * 86_400;
+        write_frame(
+            &mut client,
+            &TunnelFrame::PairRegister {
+                lookup_id: lookup.clone(),
+                pubkey: pk.clone(),
+                device_name: "团队主机".into(),
+                channels: vec!["claude".into()],
+                models: vec![],
+                expires_at: now_secs() + seven_days as i64,
+                reg_mac: hex('a', 64),
+                max_uses: Some(3),
+                ttl_secs: Some(seven_days),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            next(&mut client, &mut buf).await,
+            TunnelFrame::PairRegisterAck { ok: true, .. }
+        ));
+
+        let rec = broker.resolve_pairing(&lookup).await.unwrap();
+        assert_eq!(rec.max_uses, 3);
+        assert_eq!(rec.uses_remaining, 3);
+        assert_eq!(rec.ttl_secs, seven_days);
+
+        // 模拟 Provider 自动签发回执的辅助任务。
+        let provider_responder = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let TunnelFrame::PairConfirm { req_id, .. } = next(&mut client, &mut buf).await {
+                    write_frame(
+                        &mut client,
+                        &TunnelFrame::PairConfirmAck {
+                            req_id,
+                            ok: true,
+                            error: None,
+                            ack_mac: Some(hex('e', 64)),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                }
+            }
+            client
+        });
+
+        let c1 = hex('a', 64);
+        let c2 = hex('b', 64);
+        let c3 = hex('c', 64);
+
+        // 第 1 位成员兑换：剩余次数 3 -> 2。
+        assert!(broker
+            .confirm_pairing(&lookup, &c1, "成员1", &hex('d', 64))
+            .await
+            .is_ok());
+        assert_eq!(
+            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            2
+        );
+
+        // 第 1 位成员网络抖动重试同一配对码：幂等成功，不重复扣减，仍为 2！
+        assert!(broker
+            .confirm_pairing(&lookup, &c1, "成员1", &hex('d', 64))
+            .await
+            .is_ok());
+        assert_eq!(
+            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            2,
+            "同一消费方重试不得重复扣减次数"
+        );
+
+        // 第 2 位成员兑换：剩余次数 2 -> 1。
+        assert!(broker
+            .confirm_pairing(&lookup, &c2, "成员2", &hex('d', 64))
+            .await
+            .is_ok());
+        assert_eq!(
+            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            1
+        );
+
+        // 第 3 位成员兑换：耗尽最后一次，配对码下架。
+        assert!(broker
+            .confirm_pairing(&lookup, &c3, "成员3", &hex('d', 64))
+            .await
+            .is_ok());
+        assert!(broker.resolve_pairing(&lookup).await.is_none());
+
+        // 第 4 位成员尝试兑换：返回 NotFound。
+        assert_eq!(
+            broker
+                .confirm_pairing(&lookup, &hex('9', 64), "成员4", &hex('d', 64))
+                .await,
+            Err(PairError::NotFound)
+        );
+        let _keep = provider_responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn online_provider_count_tracks_live_sessions_in_o1() {
+        let broker = Arc::new(EmbeddedBroker::new());
+        assert_eq!(broker.online_provider_count(), 0);
+
+        let n1 = NodeId("node_1".into());
+        let n2 = NodeId("node_2".into());
+        let (c1_old, h1_old) = spawn_provider(&broker, "node_1", &hex('1', 64));
+        let (c2, h2) = spawn_provider(&broker, "node_2", &hex('2', 64));
+        wait_until(|| async {
+            broker.is_provider_online(&n1).await && broker.is_provider_online(&n2).await
+        })
+        .await;
+        assert_eq!(broker.online_provider_count(), 2);
+
+        // 同一节点重连顶替旧连接：总数保持 2，旧连接退出也不误减。
+        let (c1_new, h1_new) = spawn_provider(&broker, "node_1", &hex('1', 64));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(broker.online_provider_count(), 2);
+        drop(c1_old);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h1_old).await;
+        assert_eq!(broker.online_provider_count(), 2);
+
+        drop(c1_new);
+        drop(c2);
+        let _ = tokio::time::timeout(Duration::from_secs(3), h1_new).await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), h2).await;
+        assert_eq!(broker.online_provider_count(), 0);
     }
 }

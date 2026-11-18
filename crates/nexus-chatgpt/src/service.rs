@@ -359,8 +359,9 @@ fn import_unrecognized(text: &str) -> AppError {
 pub struct ChatGptService {
     pub repo: ChatGptAccounts,
     db: Arc<Db>,
-    http: reqwest::Client,
-    tokens: TokenClient,
+    http: std::sync::RwLock<reqwest::Client>,
+    tokens: std::sync::RwLock<TokenClient>,
+    proxy_url: std::sync::RwLock<Option<String>>,
     backend_url: String,
     logins: Mutex<HashMap<String, LoginSession>>,
     refresh_locks: Mutex<HashMap<ChatGptAccountId, Arc<tokio::sync::Mutex<()>>>>,
@@ -371,29 +372,82 @@ pub struct ChatGptService {
 /// 上游目录落库的键。
 pub const SETTING_MODELS: &str = "chatgpt.models";
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
+    proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    if let Some(url) = proxy_url {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "ChatGPT 出站代理地址无效，忽略");
+            }
+        }
+    }
+    builder
         .build()
         .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
 }
 
 impl ChatGptService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
-        let http = http_client();
+        let http = build_http_client(None);
         let models: Vec<ManifestModel> =
             nexus_store::settings::get_or(&db, SETTING_MODELS, Vec::new());
         Self {
             repo: ChatGptAccounts::new(db.clone(), secrets),
             db,
-            tokens: TokenClient::new(http.clone()),
-            http,
+            tokens: std::sync::RwLock::new(TokenClient::new(http.clone())),
+            http: std::sync::RwLock::new(http),
+            proxy_url: std::sync::RwLock::new(None),
             backend_url: DEFAULT_BACKEND_URL.to_string(),
             logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             models: std::sync::RwLock::new(models),
         }
+    }
+
+    /// 同步网关配置的出站代理（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = normalize_proxy(proxy_url);
+        {
+            let current = self.proxy_url.read().unwrap_or_else(|e| e.into_inner());
+            if *current == clean {
+                return;
+            }
+        }
+        let http = build_http_client(clean.as_deref());
+        let token_url = self
+            .tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .token_url()
+            .to_string();
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = http.clone();
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) =
+            TokenClient::new(http).with_token_url(token_url);
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn token_client(&self) -> TokenClient {
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     // ── 模型目录 ─────────────────────────────────────────────────────────────
@@ -408,7 +462,8 @@ impl ChatGptService {
     pub async fn refresh_models(&self, id: &ChatGptAccountId) -> Result<Vec<ManifestModel>> {
         let access = self.access_token(id).await?;
         let account = self.repo.get(id)?;
-        let mut req = self.http.get(format!(
+        let http = self.http_client();
+        let mut req = http.get(format!(
             "{}/codex/models?client_version={}",
             self.backend_url,
             protocol::CLIENT_VERSION
@@ -479,8 +534,8 @@ impl ChatGptService {
             .no_proxy()
             .build()
             .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）");
-        self.http = http.clone();
-        self.tokens = TokenClient::new(http).with_token_url(token_url);
+        self.http = std::sync::RwLock::new(http.clone());
+        self.tokens = std::sync::RwLock::new(TokenClient::new(http).with_token_url(token_url));
         self.backend_url = backend_url.trim_end_matches('/').to_string();
         self
     }
@@ -650,7 +705,7 @@ impl ChatGptService {
             );
         }
         let tokens = self
-            .tokens
+            .token_client()
             .exchange_code(code, &session.pkce.verifier)
             .await
             .map_err(|e| e.into_app_error())?;
@@ -728,7 +783,7 @@ impl ChatGptService {
             },
             (None, Some(refresh)) => {
                 let mut fresh = self
-                    .tokens
+                    .token_client()
                     .refresh(&Secret::new(refresh.clone()))
                     .await
                     .map_err(|e| e.into_app_error())?;
@@ -810,7 +865,7 @@ impl ChatGptService {
                 )
                 .with_hint("重新授权一次。")
             })?;
-        match self.tokens.refresh(&refresh).await {
+        match self.token_client().refresh(&refresh).await {
             Ok(mut fresh) => {
                 if fresh.refresh_token.is_none() {
                     fresh.refresh_token = Some(refresh);
@@ -999,7 +1054,8 @@ impl ChatGptService {
     async fn backend_get(&self, id: &ChatGptAccountId, path: &str) -> Result<(u16, String)> {
         let access = self.access_token(id).await?;
         let account_ref = self.account_ref(id)?;
-        let mut req = self.http.get(format!("{}{path}", self.backend_url));
+        let http = self.http_client();
+        let mut req = http.get(format!("{}{path}", self.backend_url));
         for (k, v) in protocol::identity_headers(access.expose(), Some(&account_ref)) {
             req = req.header(k, v);
         }
@@ -1919,5 +1975,25 @@ mod tests {
         assert_eq!(b.will_renew, Some(true));
         assert_eq!(b.billing_period.as_deref(), Some("monthly"));
         assert_eq!(b.plan_type.as_deref(), Some("pro"));
+    }
+
+    #[tokio::test]
+    async fn set_proxy_updates_client_and_bypasses_loopback_fake_upstream() {
+        let (_fake, base) = spawn_fake().await;
+        let svc = service(&base);
+        svc.set_proxy(Some("  http://127.0.0.1:9  ".into()));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:9")
+        );
+        // 127.0.0.1 走 no_proxy 白名单直连，因此假上游仍然可达，而不会撞到死端口 9。
+        let up = svc
+            .import_text(&format!("someone@x.com----{RT}"), None)
+            .await
+            .unwrap();
+        assert_eq!(up.account.status, ChatGptStatus::Active);
+
+        svc.set_proxy(Some("   ".into()));
+        assert!(svc.proxy_url.read().unwrap().is_none());
     }
 }

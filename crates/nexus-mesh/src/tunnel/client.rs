@@ -30,7 +30,7 @@ pub type MeshInvokeHook = Arc<
 >;
 
 /// 同时在途（含还在接收中）的密文请求上限。再多就是被刷。
-const MAX_INBOUND_STREAMS: usize = 32;
+pub const MAX_INBOUND_STREAMS: usize = 128;
 /// 单个密文请求的接收上限：请求体上限再加记录开销。
 const MAX_INBOUND_BYTES: usize = e2e::MAX_BODY + 4 * 1024 * 1024;
 /// 等 Broker 确认配对码登记的最长时间。
@@ -42,6 +42,40 @@ const REGISTER_TIMEOUT: Duration = Duration::from_secs(8);
 /// 要等操作系统几分钟甚至二十几分钟才报错。期间界面一直显示「已连接」，Broker 却早在 45 秒后把这个节点
 /// 当离线了，别人就调不到它。所以客户端也要自己判。
 const LINK_IDLE: Duration = Duration::from_secs(60);
+/// 休眠唤醒检测采样周期：每 5 秒检查一次系统墙钟（`SystemTime::now()`）。
+const WAKE_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// 墙钟跳变阈值：5 秒采样间隔内系统时间前进超过 30 秒，判定设备刚从睡眠/合盖唤醒。
+const WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(30);
+/// 唤醒后立刻发 Ping 探测死 NAT 连接的短超时（3 秒无回音立即重连，无需苦等 60 秒）。
+const WAKE_PING_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// 为重连指数退避增加 ±25% 随机抖动，消除 Broker 重启时的重连惊群效应。
+pub fn jittered_backoff(base_secs: u64) -> Duration {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let base_ms = base_secs.saturating_mul(1000);
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let quarter = base_ms / 4;
+    if quarter == 0 {
+        return Duration::from_millis(base_ms);
+    }
+    let mut rnd = [0u8; 8];
+    let offset = if SystemRandom::new().fill(&mut rnd).is_ok() {
+        u64::from_le_bytes(rnd) % (quarter * 2 + 1)
+    } else {
+        quarter
+    };
+    Duration::from_millis(base_ms - quarter + offset)
+}
+
+pub(crate) fn wall_clock_jumped(
+    prev: std::time::SystemTime,
+    curr: std::time::SystemTime,
+    threshold: Duration,
+) -> bool {
+    curr.duration_since(prev).is_ok_and(|d| d > threshold)
+}
 
 type PendingRegister = Arc<Mutex<HashMap<String, oneshot::Sender<Result<(), String>>>>>;
 type Inbound = Arc<Mutex<HashMap<StreamId, Vec<u8>>>>;
@@ -85,6 +119,12 @@ pub struct TunnelClient {
     is_running: Arc<AtomicBool>,
     /// 链路静默多久判死（毫秒）。默认 [`LINK_IDLE`]，测试里调小。
     link_idle_ms: Arc<AtomicU64>,
+    /// 墙钟休眠唤醒采样间隔（毫秒）。默认 [`WAKE_CHECK_INTERVAL`]。
+    wake_check_ms: Arc<AtomicU64>,
+    /// 唤醒后 Ping 探测超时（毫秒）。默认 [`WAKE_PING_TIMEOUT`]。
+    wake_ping_timeout_ms: Arc<AtomicU64>,
+    /// 测试用模拟墙钟向前跳变偏移（秒）。线上恒为 0。
+    simulated_wall_jump_secs: Arc<AtomicU64>,
 }
 
 impl TunnelClient {
@@ -102,6 +142,9 @@ impl TunnelClient {
             pending_register: Arc::new(Mutex::new(HashMap::new())),
             is_running: Arc::new(AtomicBool::new(false)),
             link_idle_ms: Arc::new(AtomicU64::new(LINK_IDLE.as_millis() as u64)),
+            wake_check_ms: Arc::new(AtomicU64::new(WAKE_CHECK_INTERVAL.as_millis() as u64)),
+            wake_ping_timeout_ms: Arc::new(AtomicU64::new(WAKE_PING_TIMEOUT.as_millis() as u64)),
+            simulated_wall_jump_secs: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -110,6 +153,20 @@ impl TunnelClient {
     pub fn set_link_idle(&self, idle: Duration) {
         self.link_idle_ms
             .store(idle.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn configure_wake_detector(&self, check_interval: Duration, ping_timeout: Duration) {
+        self.wake_check_ms
+            .store(check_interval.as_millis().max(1) as u64, Ordering::Relaxed);
+        self.wake_ping_timeout_ms
+            .store(ping_timeout.as_millis().max(1) as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    fn simulate_sleep_jump(&self, secs: u64) {
+        self.simulated_wall_jump_secs
+            .fetch_add(secs, Ordering::SeqCst);
     }
 
     pub fn is_running(&self) -> bool {
@@ -262,14 +319,22 @@ impl TunnelClient {
         let is_running = Arc::clone(&self.is_running);
         let outbound_tx_clone = outbound_tx.clone();
         let link_idle = Duration::from_millis(self.link_idle_ms.load(Ordering::Relaxed));
+        let inbound_seq = Arc::new(AtomicU64::new(0));
+        let inbound_notify = Arc::new(tokio::sync::Notify::new());
 
+        let reader_seq = Arc::clone(&inbound_seq);
+        let reader_notify = Arc::clone(&inbound_notify);
+        let reader_running = Arc::clone(&is_running);
+        let last_error_wake = Arc::clone(&ctx.last_error);
         let reader_task = async move {
             let mut read_buf = bytes::BytesMut::with_capacity(16 * 1024);
-            while is_running.load(Ordering::Relaxed) {
+            while reader_running.load(Ordering::Relaxed) {
                 // read_frame 只在 read_buf 里攒字节、整帧到齐才返回，超时丢掉这次等待不会丢数据。
                 match tokio::time::timeout(link_idle, read_frame(&mut reader, &mut read_buf)).await
                 {
                     Ok(Ok(Some(frame))) => {
+                        reader_seq.fetch_add(1, Ordering::Release);
+                        reader_notify.notify_waiters();
                         Self::handle_incoming_frame(frame, &ctx, &outbound_tx_clone).await
                     }
                     Ok(Ok(None)) => {
@@ -292,9 +357,70 @@ impl TunnelClient {
             }
         };
 
+        // 笔记本合盖休眠/唤醒墙钟跳变检测：每 5 秒采样一次 SystemTime::now()，
+        // 若发现墙钟前进超过 30 秒（单调时钟在系统睡眠时暂停，而墙钟记录真实流逝时间），
+        // 立刻发送探测 Ping 并在 3 秒短超时内等待回音，死连接瞬间重连而不必干等 60 秒。
+        let wake_check = Duration::from_millis(self.wake_check_ms.load(Ordering::Relaxed));
+        let wake_ping_timeout =
+            Duration::from_millis(self.wake_ping_timeout_ms.load(Ordering::Relaxed));
+        let sim_jump = Arc::clone(&self.simulated_wall_jump_secs);
+        let wake_outbound = outbound_tx.clone();
+        let wake_watchdog = async move {
+            let sample_wall = || {
+                std::time::SystemTime::now()
+                    + Duration::from_secs(sim_jump.load(Ordering::SeqCst))
+            };
+            let mut last_wall = sample_wall();
+            while is_running.load(Ordering::Relaxed) {
+                tokio::time::sleep(wake_check).await;
+                if !is_running.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now_wall = sample_wall();
+                let jumped = wall_clock_jumped(last_wall, now_wall, WAKE_JUMP_THRESHOLD);
+                last_wall = now_wall;
+                if !jumped {
+                    continue;
+                }
+
+                let seq_before = inbound_seq.load(Ordering::Acquire);
+                let notified = inbound_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let ts = now_wall
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                info!("检测到系统墙钟跳变 > 30s（设备休眠唤醒），立即发起 3s 快速心跳探测");
+                if wake_outbound
+                    .send(TunnelFrame::Ping { timestamp: ts })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                if inbound_seq.load(Ordering::Acquire) == seq_before
+                    && tokio::time::timeout(wake_ping_timeout, &mut notified)
+                        .await
+                        .is_err()
+                    && inbound_seq.load(Ordering::Acquire) == seq_before
+                {
+                    warn!(
+                        "设备休眠唤醒后 {:?} 内未收到协调服务器心跳回应，判定旧 NAT 连接已失效，立即重连",
+                        wake_ping_timeout
+                    );
+                    *lock(&last_error_wake) = Some(
+                        "检测到设备从休眠唤醒且旧连接已失效，正在立即重新连接".to_string(),
+                    );
+                    break;
+                }
+            }
+        };
+
         tokio::select! {
             _ = writer_task => {},
             _ = reader_task => {},
+            _ = wake_watchdog => {},
         }
 
         self.is_running.store(false, Ordering::Relaxed);
@@ -1412,6 +1538,8 @@ mod tests {
             models: vec![],
             expires_at: 1,
             reg_mac: "m".into(),
+            max_uses: None,
+            ttl_secs: None,
         };
 
         let c = Arc::clone(&rig.client);
@@ -1464,5 +1592,68 @@ mod tests {
         assert!(err.contains("断开"), "{err}");
         // 没有会话时调用也是明确的错误。
         assert!(client.register_pairing(frame("id-none")).await.is_err());
+    }
+
+    #[test]
+    fn jittered_backoff_stays_within_plus_or_minus_25_percent() {
+        assert_eq!(jittered_backoff(0), Duration::ZERO);
+        for base in [1u64, 2, 4, 8, 16, 30] {
+            let min_ms = base * 750;
+            let max_ms = base * 1250;
+            for _ in 0..64 {
+                let d = jittered_backoff(base).as_millis() as u64;
+                assert!(
+                    (min_ms..=max_ms).contains(&d),
+                    "base={base}s 抖动结果 {d}ms 超出 [{min_ms}, {max_ms}]"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_wake_wall_clock_jump_triggers_fast_ping_and_instant_reconnect_on_dead_socket() {
+        let host = TestHost::new();
+        let c = client(2, &host);
+        // 把正常链路静默设为 60s，唤醒检测采样设为 30ms、Ping 超时设为 100ms，验证不必等 60s。
+        c.set_link_idle(Duration::from_secs(60));
+        c.configure_wake_detector(Duration::from_millis(30), Duration::from_millis(100));
+        let (client_end, mut server) = tokio::io::duplex(1 << 20);
+        let c2 = Arc::clone(&c);
+        let session = tokio::spawn(async move { c2.run_session(client_end).await });
+
+        send(
+            &mut server,
+            &TunnelFrame::HandshakeAck {
+                success: true,
+                node_id: "node_a".into(),
+                error: None,
+            },
+        )
+        .await;
+        for _ in 0..100 {
+            if c.is_registered() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(c.is_registered());
+
+        // 模拟笔记本合盖睡眠 120 秒后唤醒，且死 NAT 连接不再回复 Pong。
+        c.simulate_sleep_jump(120);
+        let mut buf = bytes::BytesMut::new();
+        let probe = next_frame(&mut server, &mut buf).await;
+        assert!(
+            matches!(probe, TunnelFrame::Ping { .. }),
+            "唤醒后应立即发出探测 Ping，实际收到: {probe:?}"
+        );
+
+        let ended = tokio::time::timeout(Duration::from_secs(2), session).await;
+        assert!(ended.is_ok(), "死连接应在短超时内立即结束会话以触发重连");
+        assert!(!c.is_registered());
+        assert!(c
+            .last_error()
+            .unwrap_or_default()
+            .contains("休眠唤醒"));
+        drop(server);
     }
 }

@@ -236,8 +236,9 @@ pub fn parse_import_text(text: &str) -> Option<Imported> {
 pub struct GrokService {
     pub repo: GrokAccounts,
     db: Arc<Db>,
-    http: reqwest::Client,
-    tokens: TokenClient,
+    http: std::sync::RwLock<reqwest::Client>,
+    tokens: std::sync::RwLock<TokenClient>,
+    proxy_url: std::sync::RwLock<Option<String>>,
     discovery: tokio::sync::Mutex<Option<Discovery>>,
     logins: Mutex<HashMap<String, LoginSession>>,
     refresh_locks: Mutex<HashMap<GrokAccountId, Arc<tokio::sync::Mutex<()>>>>,
@@ -245,22 +246,42 @@ pub struct GrokService {
     quota_locks: Mutex<HashMap<GrokAccountId, Arc<tokio::sync::Mutex<()>>>>,
 }
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
+    proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    if let Some(url) = proxy_url {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "Grok 出站代理地址无效，忽略");
+            }
+        }
+    }
+    builder
         .build()
         .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
 }
 
 impl GrokService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
-        let http = http_client();
+        let http = build_http_client(None);
         Self {
             repo: GrokAccounts::new(db.clone(), secrets),
             db,
-            http: http.clone(),
-            tokens: TokenClient::new(http),
+            http: std::sync::RwLock::new(http.clone()),
+            tokens: std::sync::RwLock::new(TokenClient::new(http)),
+            proxy_url: std::sync::RwLock::new(None),
             discovery: tokio::sync::Mutex::new(None),
             logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
@@ -268,9 +289,43 @@ impl GrokService {
         }
     }
 
+    /// 同步网关配置的出站代理（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = normalize_proxy(proxy_url);
+        {
+            let current = self.proxy_url.read().unwrap_or_else(|e| e.into_inner());
+            if *current == clean {
+                return;
+            }
+        }
+        let http = build_http_client(clean.as_deref());
+        let discovery_url = self
+            .tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .discovery_url()
+            .to_string();
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = http.clone();
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) =
+            TokenClient::with_discovery(http, discovery_url);
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn token_client(&self) -> TokenClient {
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     #[cfg(test)]
     pub fn with_discovery_url(mut self, url: &str) -> Self {
-        self.tokens = TokenClient::with_discovery(http_client(), url.to_string());
+        let http = self.http_client();
+        self.tokens = std::sync::RwLock::new(TokenClient::with_discovery(http, url.to_string()));
         self
     }
 
@@ -305,7 +360,8 @@ impl GrokService {
             "{}/models-v2",
             protocol::CLI_CHAT_PROXY.trim_end_matches('/')
         );
-        let mut req = self.http.get(&url).timeout(Duration::from_secs(20));
+        let http = self.http_client();
+        let mut req = http.get(&url).timeout(Duration::from_secs(20));
         for (k, v) in protocol::cli_headers(token.expose()) {
             req = req.header(k, v);
         }
@@ -347,8 +403,9 @@ impl GrokService {
             .clone();
         let _guard = lock.lock().await;
         let token = self.access_token(id).await?;
+        let http = self.http_client();
         let mut quota = match quota::fetch_billing(
-            &self.http,
+            &http,
             token.expose(),
             Some(&account.account_ref),
         )
@@ -372,7 +429,7 @@ impl GrokService {
             }
         };
         if quota.subscription_tier.is_none() {
-            if let Some(user) = quota::fetch_user(&self.http, token.expose()).await {
+            if let Some(user) = quota::fetch_user(&http, token.expose()).await {
                 quota.subscription_tier = quota::tier_from_user(&user);
                 if account.email.is_none() {
                     if let Some(email) = user.get("email").and_then(|v| v.as_str()) {
@@ -481,7 +538,7 @@ impl GrokService {
     async fn probe_api_key(&self, key: &str) -> Result<(String, Option<String>)> {
         let url = format!("{}/api-key", XAI_API.trim_end_matches('/'));
         let res = self
-            .http
+            .http_client()
             .get(&url)
             .bearer_auth(key)
             .timeout(Duration::from_secs(15))
@@ -553,7 +610,7 @@ impl GrokService {
         if let Some(d) = self.discovery.lock().await.clone() {
             return Ok(d);
         }
-        let d = self.tokens.discover().await?;
+        let d = self.token_client().discover().await?;
         *self.discovery.lock().await = Some(d.clone());
         Ok(d)
     }
@@ -562,7 +619,7 @@ impl GrokService {
         self.sweep_logins();
         let discovery = self.discovery().await?;
         let device = self
-            .tokens
+            .token_client()
             .start_device(&discovery.device_authorization_endpoint)
             .await?;
         let session_id = uuid::Uuid::new_v4().to_string();
@@ -630,7 +687,7 @@ impl GrokService {
                 return Err(err);
             }
             match self
-                .tokens
+                .token_client()
                 .poll_once(&discovery.token_endpoint, &device.device_code)
                 .await
             {
@@ -729,7 +786,10 @@ impl GrokService {
             },
             (None, Some(refresh)) => {
                 let disc = self.discovery().await?;
-                let mut fresh = self.tokens.refresh(&disc.token_endpoint, refresh).await?;
+                let mut fresh = self
+                    .token_client()
+                    .refresh(&disc.token_endpoint, refresh)
+                    .await?;
                 if fresh.refresh_token.is_none() {
                     fresh.refresh_token = Some(Secret::new(refresh.clone()));
                 }
@@ -809,7 +869,7 @@ impl GrokService {
         })?;
         let disc = self.discovery().await?;
         match self
-            .tokens
+            .token_client()
             .refresh(&disc.token_endpoint, refresh.expose())
             .await
         {
@@ -868,5 +928,20 @@ mod tests {
         );
         let dashed = format!("{access}----rt_abcdefghijklmnopqrst");
         assert!(parse_import_text(&dashed).unwrap().refresh_token.is_some());
+    }
+
+    #[test]
+    fn set_proxy_stores_normalized_proxy_and_resets_blank_url() {
+        let svc = GrokService::new(
+            Arc::new(Db::open_in_memory().unwrap()),
+            Arc::new(nexus_store::MemorySecrets::new()),
+        );
+        svc.set_proxy(Some("  socks5h://127.0.0.1:1080  ".into()));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        svc.set_proxy(Some(" ".into()));
+        assert!(svc.proxy_url.read().unwrap().is_none());
     }
 }

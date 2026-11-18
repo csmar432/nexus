@@ -37,6 +37,15 @@ const UA: &str =
 ///
 /// `user_id` 是 `WorkosCursorSessionToken` cookie 里 `::` 前面那截；`jwt` 是后面那截裸 JWT。
 pub async fn web_to_session(user_id: &str, jwt: &str) -> Result<OauthTokens> {
+    let proxy = crate::service::current_outbound_proxy();
+    web_to_session_with_proxy(user_id, jwt, proxy.as_deref()).await
+}
+
+pub async fn web_to_session_with_proxy(
+    user_id: &str,
+    jwt: &str,
+    proxy_url: Option<&str>,
+) -> Result<OauthTokens> {
     let user_id = user_id.trim();
     let jwt = jwt.trim();
     if user_id.is_empty() || jwt.is_empty() {
@@ -66,10 +75,23 @@ pub async fn web_to_session(user_id: &str, jwt: &str) -> Result<OauthTokens> {
         &format!("WorkosCursorSessionToken={user_id}%3A%3A{jwt}; Domain=.cursor.com; Path=/"),
         &site,
     );
-    let http = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
         .user_agent(UA)
-        .cookie_provider(jar)
+        .cookie_provider(jar);
+    if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "Cursor web 转换出站代理地址无效，忽略");
+            }
+        }
+    }
+    let http = builder
         .build()
         .map_err(|e| AppError::internal(format!("构造 HTTP 客户端失败：{e}")))?;
 

@@ -12,7 +12,8 @@ use crate::error::{UpstreamError, UpstreamKind};
 use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
 use crate::lane::{BoxFuture, Credential};
 use crate::normalized::{
-    ChatRequest, Completion, Delta, FinishReason, Message, Role, ToolCall, Usage,
+    ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Message, Role, ToolCall,
+    Usage,
 };
 use crate::sse::{SseDecoder, SseEvent};
 use crate::upstream::{DeltaSink, Upstream};
@@ -104,13 +105,14 @@ impl QoderUpstream {
             }
         };
 
+        let resolved = request.resolve_remote_media().await;
         let body = chat::build_body(
             &model,
             &identity.user_id,
-            request.conversation_id.as_deref().unwrap_or(""),
-            &turns_of(request),
-            &tools_of(request),
-            request.sampling.max_output_tokens,
+            resolved.conversation_id.as_deref().unwrap_or(""),
+            &turns_of(&resolved),
+            &tools_of(&resolved),
+            resolved.sampling.max_output_tokens,
         );
         let plaintext = serde_json::to_vec(&body).map_err(|e| {
             UpstreamError::new(
@@ -210,6 +212,17 @@ fn turns_of(request: &ChatRequest) -> Vec<InTurn> {
     request.messages.iter().flat_map(turn_of).collect()
 }
 
+fn qoder_images_of(images: &[ImageInput]) -> Vec<InImage> {
+    images
+        .iter()
+        .filter(|img| img.as_remote_url().is_none() && !img.is_pdf() && !img.data.is_empty())
+        .map(|img| InImage {
+            mime: img.effective_image_mime().to_string(),
+            data: img.data.clone(),
+        })
+        .collect()
+}
+
 fn turn_of(message: &Message) -> Vec<InTurn> {
     match message.role {
         Role::System => vec![InTurn {
@@ -222,14 +235,7 @@ fn turn_of(message: &Message) -> Vec<InTurn> {
         Role::User => vec![InTurn {
             role: InRole::User,
             text: message.text.clone(),
-            images: message
-                .images
-                .iter()
-                .map(|img| InImage {
-                    mime: img.mime_type.clone(),
-                    data: img.data.clone(),
-                })
-                .collect(),
+            images: qoder_images_of(&message.images),
             tool_calls: Vec::new(),
             tool_call_id: String::new(),
         }],
@@ -253,7 +259,7 @@ fn turn_of(message: &Message) -> Vec<InTurn> {
                 return vec![InTurn {
                     role: InRole::Tool,
                     text: message.text.clone(),
-                    images: Vec::new(),
+                    images: qoder_images_of(&message.images),
                     tool_calls: Vec::new(),
                     tool_call_id: String::new(),
                 }];
@@ -264,7 +270,7 @@ fn turn_of(message: &Message) -> Vec<InTurn> {
                 .map(|result| InTurn {
                     role: InRole::Tool,
                     text: result.text.clone(),
-                    images: Vec::new(),
+                    images: qoder_images_of(&result.images),
                     tool_calls: Vec::new(),
                     tool_call_id: result.tool_call_id.clone(),
                 })
@@ -466,7 +472,7 @@ fn handle_event(
                     cache_read_tokens: usage.cache_read_tokens,
                     cache_write_tokens: usage.cache_write_tokens,
                     reasoning_tokens: usage.reasoning_tokens,
-                    ..Default::default()
+                    input_basis: InputBasis::ExcludesCache,
                 };
                 collected.usage_measured = true;
             }
@@ -656,5 +662,28 @@ data: [DONE]\n\
             .await
             .unwrap_err();
         assert_eq!(err.kind, UpstreamKind::ModelUnsupported);
+    }
+
+    #[test]
+    fn tool_turns_carry_their_own_result_images() {
+        use crate::normalized::ToolResult;
+
+        let msg = Message {
+            tool_results: vec![ToolResult {
+                tool_call_id: "c1".into(),
+                tool_name: "shot".into(),
+                text: "ok".into(),
+                is_error: false,
+                images: vec![ImageInput {
+                    data: "SU1H".into(),
+                    mime_type: "image/png".into(),
+                }],
+            }],
+            ..Message::text(Role::Tool, "")
+        };
+        let turns = turn_of(&msg);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].images.len(), 1);
+        assert_eq!(turns[0].images[0].data, "SU1H");
     }
 }

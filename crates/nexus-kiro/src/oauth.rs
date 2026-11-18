@@ -56,6 +56,7 @@ pub struct Identity {
     pub profile_arn: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TokenClient {
     http: reqwest::Client,
     oidc_base: String,
@@ -69,9 +70,12 @@ impl TokenClient {
         }
     }
 
-    #[cfg(test)]
     pub fn with_oidc_base(http: reqwest::Client, oidc_base: String) -> Self {
         Self { http, oidc_base }
+    }
+
+    pub fn oidc_base(&self) -> &str {
+        &self.oidc_base
     }
 
     fn url(&self, path: &str) -> String {

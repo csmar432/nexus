@@ -75,6 +75,8 @@ pub trait Source: Send + Sync {
         &'a self,
         candidate: &'a Candidate,
     ) -> BoxFuture<'a, Result<ResolvedToken, UpstreamError>>;
+    /// 上游 401 时清掉该候选在本地来源里的短缓存，让下次取票走真实刷新或重读。
+    fn invalidate(&self, _label: &str) {}
 }
 
 /// 到线的判据。留 0.5% 余量：到 100% 再换，最后那一两个请求会先撞一次错。
@@ -228,6 +230,16 @@ impl Source for CursorLoginSource {
             })
         })
     }
+
+    fn invalidate(&self, label: &str) {
+        let mut cache = self.cache.lock().expect("login cache");
+        if let Some((_, Some(login))) = &*cache {
+            if !login.email.eq_ignore_ascii_case(label) {
+                return;
+            }
+        }
+        *cache = None;
+    }
 }
 
 // ---------- 存在 nexus-accounts 里的号 ----------
@@ -238,6 +250,8 @@ pub struct StoredAccountsSource {
     /// 按账号缓存 access token，快过期才重新 `session()`——那是一次联网的 refresh，
     /// 不能每个请求都做。
     tokens: Mutex<HashMap<AccountId, ResolvedToken>>,
+    /// 小写 label → AccountId，供 401 时按 label 驱逐缓存。
+    labels: Mutex<HashMap<String, AccountId>>,
 }
 
 impl StoredAccountsSource {
@@ -246,6 +260,7 @@ impl StoredAccountsSource {
             accounts,
             client_type: client_type.into(),
             tokens: Mutex::new(HashMap::new()),
+            labels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -328,11 +343,23 @@ impl Source for StoredAccountsSource {
                 .lock()
                 .expect("token cache")
                 .insert(id.clone(), token);
+            self.labels
+                .lock()
+                .expect("label cache")
+                .insert(candidate.label.trim().to_ascii_lowercase(), id.clone());
             Ok(ResolvedToken {
                 expires_at: jwt_expiry(&access),
                 access_token: access,
             })
         })
+    }
+
+    fn invalidate(&self, label: &str) {
+        let key = label.trim().to_ascii_lowercase();
+        let id = self.labels.lock().expect("label cache").remove(&key);
+        if let Some(id) = id {
+            self.tokens.lock().expect("token cache").remove(&id);
+        }
     }
 }
 

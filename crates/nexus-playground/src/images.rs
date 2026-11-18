@@ -24,25 +24,19 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// 单张图的体积上限。超过这个多半不是图。
 const MAX_IMAGE_BYTES: usize = 40 * 1024 * 1024;
 
+pub use crate::{is_loopback_url, outbound_proxy, set_outbound_proxy};
+
 pub async fn generate(
     base_url: &str,
     api_key: &str,
     model: &str,
     req: &ImageRequest,
 ) -> Result<Vec<Fetched>, AppError> {
-    let mut client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(TOTAL_TIMEOUT);
-    let loopback = {
-        let u = base_url.to_ascii_lowercase();
-        u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]")
-    };
-    if loopback {
-        client = client.http1_only().no_proxy();
-    }
-    let client = client
-        .build()
-        .map_err(|e| AppError::internal(format!("http 客户端初始化失败：{e}")))?;
+    // 网关客户端与外部 CDN 下载客户端分开建：
+    // - 本地网关（127.0.0.1 / localhost / [::1]）必须 `.no_proxy()` 绕开 Clash / Surge 劫持；
+    // - 上游回的外部 `https://` 图片地址不能复用那个 `.no_proxy()` 客户端，否则在代理环境下拉不回图。
+    let gateway_client =
+        crate::http_client_for_url(base_url, Duration::from_secs(5), Some(TOTAL_TIMEOUT))?;
 
     let mut body = serde_json::json!({
         "model": model,
@@ -54,7 +48,7 @@ pub async fn generate(
         body["size"] = serde_json::Value::String(size.to_string());
     }
 
-    let res = client
+    let res = gateway_client
         .post(format!(
             "{}/v1/images/generations",
             base_url.trim_end_matches('/')
@@ -90,6 +84,8 @@ pub async fn generate(
         .filter(|a| !a.is_empty())
         .ok_or_else(|| AppError::upstream("请求成功，但响应里没有图片。"))?;
 
+    let mut cdn_client: Option<reqwest::Client> = None;
+    let mut loopback_dl_client: Option<reqwest::Client> = None;
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let revised_prompt = item["revised_prompt"]
@@ -99,7 +95,27 @@ pub async fn generate(
         let bytes = if let Some(b64) = item["b64_json"].as_str() {
             decode_b64(b64)?
         } else if let Some(url) = item["url"].as_str() {
-            download(&client, url).await?
+            if !url.starts_with("https://") && !url.starts_with("http://") {
+                return Err(AppError::upstream("上游给的图片地址不是 http(s)。"));
+            }
+            let dl_client = if crate::is_loopback_url(url) {
+                match &loopback_dl_client {
+                    Some(c) => c,
+                    None => {
+                        let c = crate::http_client_for_url(url, Duration::from_secs(5), None)?;
+                        loopback_dl_client.insert(c)
+                    }
+                }
+            } else {
+                match &cdn_client {
+                    Some(c) => c,
+                    None => {
+                        let c = crate::http_client_for_url(url, Duration::from_secs(10), None)?;
+                        cdn_client.insert(c)
+                    }
+                }
+            };
+            download(dl_client, url).await?
         } else {
             continue;
         };
@@ -135,20 +151,32 @@ async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, AppErr
     if !url.starts_with("https://") && !url.starts_with("http://") {
         return Err(AppError::upstream("上游给的图片地址不是 http(s)。"));
     }
-    let res = tokio::time::timeout(DOWNLOAD_TIMEOUT, client.get(url).send())
-        .await
-        .map_err(|_| AppError::network("下载图片超时。"))?
-        .map_err(|e| AppError::network(format!("下载图片失败：{e}")))?;
+    let res = tokio::time::timeout(
+        DOWNLOAD_TIMEOUT,
+        client.get(url).timeout(DOWNLOAD_TIMEOUT).send(),
+    )
+    .await
+    .map_err(|_| AppError::network("下载图片超时。"))?
+    .map_err(|e| {
+        if e.is_timeout() {
+            AppError::network("下载图片超时。")
+        } else {
+            AppError::network(format!("下载图片失败：{e}"))
+        }
+    })?;
     if !res.status().is_success() {
         return Err(AppError::upstream(format!(
             "下载图片失败：上游返回 {}。",
             res.status().as_u16()
         )));
     }
-    let bytes = res
-        .bytes()
-        .await
-        .map_err(|e| AppError::network(format!("下载图片中断：{e}")))?;
+    let bytes = res.bytes().await.map_err(|e| {
+        if e.is_timeout() {
+            AppError::network("下载图片超时。")
+        } else {
+            AppError::network(format!("下载图片中断：{e}"))
+        }
+    })?;
     if bytes.len() > MAX_IMAGE_BYTES {
         return Err(AppError::upstream("上游给的图片超过 40MB，拒收。"));
     }
@@ -424,5 +452,110 @@ mod tests {
             );
             assert!(!m.contains("云端"), "桌面端没有云端可切，别指过去：{m}");
         }
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                return String::from_utf8_lossy(&buf).into_owned();
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let content_len = head
+            .lines()
+            .find_map(|line| {
+                let (k, v) = line.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("content-length")
+                    .then(|| v.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        while buf.len() < header_end + content_len {
+            let n = stream.read(&mut chunk).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    fn write_http_response(stream: &mut std::net::TcpStream, content_type: &str, body: &[u8]) {
+        use std::io::Write;
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(body).unwrap();
+        let _ = stream.flush();
+    }
+
+    #[tokio::test]
+    async fn loopback_gateway_bypasses_proxy_while_external_cdn_uses_outbound_proxy() {
+        let _guard = crate::PROXY_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        let gw_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let gw_port = gw_listener.local_addr().unwrap().port();
+        let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_port = proxy_listener.local_addr().unwrap().port();
+
+        let expected_png = png(32, 24);
+        let expected_png_for_proxy = expected_png.clone();
+
+        let gw_thread = std::thread::spawn(move || {
+            let (mut stream, _) = gw_listener.accept().unwrap();
+            let req_text = read_http_request(&mut stream);
+            assert!(
+                req_text.starts_with("POST /v1/images/generations "),
+                "本地网关应收到直连请求而不是代理请求：{req_text}"
+            );
+            let resp = br#"{"data":[{"url":"http://cdn.example.invalid/generated/cat.png","revised_prompt":"a fluffy cat"}]}"#;
+            write_http_response(&mut stream, "application/json", resp);
+        });
+
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = proxy_listener.accept().unwrap();
+            let req_text = read_http_request(&mut stream);
+            assert!(
+                req_text.contains("cdn.example.invalid/generated/cat.png"),
+                "外部 CDN 下载应经由出站代理发出：{req_text}"
+            );
+            write_http_response(&mut stream, "image/png", &expected_png_for_proxy);
+        });
+
+        crate::set_outbound_proxy(Some(format!("http://127.0.0.1:{proxy_port}")));
+        let result = generate(
+            &format!("http://127.0.0.1:{gw_port}"),
+            "sk-local",
+            "gpt-image-1",
+            &ImageRequest {
+                prompt: "cat".into(),
+                size: Some("1024x1024".into()),
+                n: 1,
+            },
+        )
+        .await;
+        crate::set_outbound_proxy(None);
+
+        gw_thread.join().unwrap();
+        proxy_thread.join().unwrap();
+
+        let fetched = result.unwrap();
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].bytes, expected_png);
+        assert_eq!(fetched[0].revised_prompt.as_deref(), Some("a fluffy cat"));
     }
 }

@@ -19,19 +19,24 @@ use crate::sse::SseDecoder;
 use crate::upstream::{DeltaSink, Upstream};
 use nexus_antigravity::protocol::{
     cap_max_output, clean_tool_schema, derive_session_id, image_config_for, is_image_model,
-    official_request_id, should_try_next_endpoint, thinking_config_for, upstream_model,
-    upstream_user_agent, v1_url, wrap_system_reminder, ContentMessage, ContentPart, FunctionCall,
-    FunctionCallingConfig, FunctionDeclaration, FunctionResponse, GenerateContentRequest,
-    GenerateContentResponse, GenerationConfig, InlineData, ThinkingTagParser, ToolConfig,
-    ToolDeclaration, ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA, CONTENT_ORIGINS, ENVELOPE_USER_AGENT,
-    RPC_COUNT_TOKENS, RPC_GENERATE_CONTENT, RPC_STREAM_GENERATE_CONTENT,
+    official_request_id, output_ceiling, should_try_next_endpoint, thinking_config_for,
+    upstream_model, upstream_user_agent, v1_url, wrap_system_reminder, ContentMessage, ContentPart,
+    FunctionCall, FunctionCallingConfig, FunctionDeclaration, FunctionResponse,
+    GenerateContentRequest, GenerateContentResponse, GenerationConfig, InlineData, ThinkingConfig,
+    ThinkingTagParser, ToolConfig, ToolDeclaration, ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA,
+    CONTENT_ORIGINS, ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS, RPC_GENERATE_CONTENT,
+    RPC_STREAM_GENERATE_CONTENT,
 };
 use nexus_antigravity::signatures::{seal_model_turns, signature_for_client};
 use nexus_antigravity::usage::{is_auth_expired, model_cooldown_ms};
 use nexus_antigravity::{AntigravityService, SignatureLedger};
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
+
+/// 进程级共享签名账本：编辑通道 / 重建路由时不会把进行中多轮会话的 `thoughtSignature` 清空。
+static SHARED_SIGNATURE_LEDGER: LazyLock<SignatureLedger> =
+    LazyLock::new(SignatureLedger::default);
 
 /// 一张图最多等多久。出图普遍十几到几十秒，2K / 4K 更慢；三分钟还没回来多半是上游卡住了。
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -49,8 +54,6 @@ pub struct AntigravityUpstream {
     accounts: Arc<AntigravityService>,
     /// 按顺序尝试。默认 Daily → Sandbox → Prod。测试可以只留一个。
     endpoints: Vec<String>,
-    /// 客户端丢掉的 thoughtSignature，按会话轮次补回。
-    ledger: SignatureLedger,
     idle_timeout: Duration,
     max_turn: Duration,
 }
@@ -61,7 +64,6 @@ impl AntigravityUpstream {
             client: crate::inference::http_client(),
             accounts,
             endpoints: CONTENT_ORIGINS.iter().map(|s| (*s).to_string()).collect(),
-            ledger: SignatureLedger::default(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
         }
@@ -73,7 +75,6 @@ impl AntigravityUpstream {
             client: crate::inference::http_client(),
             accounts,
             endpoints: vec![endpoint],
-            ledger: SignatureLedger::default(),
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
         }
@@ -177,29 +178,19 @@ impl Upstream for AntigravityUpstream {
     ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
         Box::pin(async move {
             let model = upstream_model(&request.model);
-
-            // 读取账号配置的 GCP Project ID
-            let project_id = self.accounts.list().ok().and_then(|list| {
-                list.into_iter()
-                    .find(|a| {
-                        a.label == credential.label || a.email.as_deref() == Some(&credential.label)
-                    })
-                    .and_then(|a| a.project_id)
-            });
-
-            let project_name = project_id.as_deref().unwrap_or("aicode-consumers");
-            let mut inner_req = build_request(&model, request);
+            let project_name = self.project_for(&credential.label);
+            let resolved = request.resolve_remote_media().await;
+            let mut inner_req = build_request(&model, &resolved);
             if let Some(session) = inner_req.session_id.clone() {
-                self.ledger
-                    .restore(&session, &model, &mut inner_req.contents);
+                SHARED_SIGNATURE_LEDGER.restore(&session, &model, &mut inner_req.contents);
             }
             let session_for_sig = inner_req.session_id.clone();
-            let prior_turns = request
+            let prior_turns = resolved
                 .messages
                 .iter()
                 .filter(|message| message.role == Role::Assistant)
                 .count();
-            let payload = envelope(project_name, &model, &inner_req);
+            let payload = envelope(&project_name, &model, &inner_req);
 
             let resp = self
                 .post_v1(
@@ -422,7 +413,7 @@ impl Upstream for AntigravityUpstream {
             }
 
             if let (Some(session), Some(sig)) = (session_for_sig, thinking_signature.as_deref()) {
-                self.ledger.remember(&session, prior_turns, sig);
+                SHARED_SIGNATURE_LEDGER.remember(&session, prior_turns, sig);
             }
 
             Ok(Completion {
@@ -449,16 +440,10 @@ impl Upstream for AntigravityUpstream {
     ) -> BoxFuture<'a, Result<u64, UpstreamError>> {
         Box::pin(async move {
             let model = upstream_model(&request.model);
-            let project_id = self.accounts.list().ok().and_then(|list| {
-                list.into_iter()
-                    .find(|a| {
-                        a.label == credential.label || a.email.as_deref() == Some(&credential.label)
-                    })
-                    .and_then(|a| a.project_id)
-            });
-            let project_name = project_id.as_deref().unwrap_or("aicode-consumers");
-            let inner_req = build_request(&model, request);
-            let payload = envelope(project_name, &model, &inner_req);
+            let project_name = self.project_for(&credential.label);
+            let resolved = request.resolve_remote_media().await;
+            let inner_req = build_request(&model, &resolved);
+            let payload = envelope(&project_name, &model, &inner_req);
 
             let resp = match self
                 .post_v1(
@@ -568,14 +553,19 @@ impl Upstream for AntigravityUpstream {
 }
 
 impl AntigravityUpstream {
-    /// 这个号绑的 GCP 项目；没绑就用官方客户端的缺省项目。
+    /// 这个号绑的 GCP 项目；没绑就用官方客户端的缺省项目。忽略大小写匹配 RelayLane 小写后的 label。
     fn project_for(&self, label: &str) -> String {
         self.accounts
             .list()
             .ok()
             .and_then(|list| {
                 list.into_iter()
-                    .find(|a| a.label == label || a.email.as_deref() == Some(label))
+                    .find(|a| {
+                        a.label.eq_ignore_ascii_case(label)
+                            || a.email
+                                .as_deref()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(label))
+                    })
                     .and_then(|a| a.project_id)
             })
             .unwrap_or_else(|| "aicode-consumers".to_string())
@@ -935,7 +925,9 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
                     text_parts.push(ContentPart::text(&msg.text));
                 }
                 for img in &msg.images {
-                    text_parts.push(inline_image(img));
+                    if let Some(part) = inline_image(img) {
+                        text_parts.push(part);
+                    }
                 }
                 push_tool_results(model, &mut contents, &mut text_parts, &msg.tool_results);
                 if !text_parts.is_empty() {
@@ -1031,19 +1023,50 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
         None
     };
 
+    let ceiling = output_ceiling(model);
+    let mut max_output_tokens = cap_max_output(
+        model,
+        request.sampling.max_output_tokens.map(|v| v as i32),
+    );
+    let mut thinking_config = thinking_config_for(model);
+    if request.is_thinking_disabled() {
+        if model.to_ascii_lowercase().contains("claude") {
+            thinking_config = None;
+        } else {
+            thinking_config = Some(ThinkingConfig {
+                thinking_budget: Some(0),
+                include_thoughts: Some(false),
+            });
+        }
+    } else if let Some(req_budget) = request.requested_thinking_budget() {
+        let is_segmented_flash = thinking_config
+            .as_ref()
+            .is_some_and(|tc| tc.thinking_budget.is_none());
+        if !is_segmented_flash {
+            let max_budget = (ceiling - 1024).max(1024);
+            let budget = (req_budget as i32).clamp(1024, max_budget);
+            if let Some(cur_max) = max_output_tokens {
+                if cur_max <= budget {
+                    max_output_tokens = Some((budget + 4096).min(ceiling).max(budget + 1));
+                }
+            }
+            thinking_config = Some(ThinkingConfig {
+                thinking_budget: Some(budget),
+                include_thoughts: Some(true),
+            });
+        }
+    }
+
     let generation_config = Some(GenerationConfig {
         temperature: request.sampling.temperature,
-        max_output_tokens: cap_max_output(
-            model,
-            request.sampling.max_output_tokens.map(|v| v as i32),
-        ),
+        max_output_tokens,
         top_p: request.sampling.top_p,
         stop_sequences: if request.sampling.stop_sequences.is_empty() {
             None
         } else {
             Some(request.sampling.stop_sequences.clone())
         },
-        thinking_config: thinking_config_for(model),
+        thinking_config,
         candidate_count: None,
         image_config: None,
     });
@@ -1116,18 +1139,26 @@ fn tool_config_for(choice: &ToolChoice, no_tools: bool) -> Option<ToolConfig> {
     })
 }
 
-fn inline_image(img: &crate::normalized::ImageInput) -> ContentPart {
-    ContentPart {
+fn inline_image(img: &crate::normalized::ImageInput) -> Option<ContentPart> {
+    if img.as_remote_url().is_some() || img.data.is_empty() {
+        return None;
+    }
+    let mime_type = if img.is_pdf() {
+        "application/pdf".to_string()
+    } else {
+        img.effective_image_mime().to_string()
+    };
+    Some(ContentPart {
         text: None,
         thought: None,
         thought_signature: None,
         function_call: None,
         function_response: None,
         inline_data: Some(InlineData {
-            mime_type: img.mime_type.clone(),
+            mime_type,
             data: img.data.clone(),
         }),
-    }
+    })
 }
 
 fn push_tool_results(
@@ -1144,7 +1175,9 @@ fn push_tool_results(
     for result in results {
         responses.push(tool_result_part(result));
         for image in &result.images {
-            images.push(inline_image(image));
+            if let Some(part) = inline_image(image) {
+                images.push(part);
+            }
         }
     }
     if model.to_ascii_lowercase().contains("claude") {
@@ -1625,5 +1658,52 @@ mod tests {
 
         let _ = upstream.image(&credential(), &image_request("auto")).await;
         assert_eq!(seen.lock().unwrap()[0].1["model"], "gemini-3.1-flash-image");
+    }
+
+    #[test]
+    fn build_request_honors_requested_thinking_budget_and_disabled_thinking() {
+        use crate::inbound::Dialect;
+        use crate::normalized::RawInbound;
+
+        let req_high = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![Message::text(Role::User, "solve")],
+            raw_inbound: Some(RawInbound {
+                dialect: Dialect::AnthropicMessages,
+                body: Arc::new(json!({
+                    "thinking": { "type": "enabled", "budget_tokens": 16384 }
+                })),
+                stream: true,
+                headers: Vec::new(),
+            }),
+            ..ChatRequest::default()
+        };
+        let built = build_request("claude-sonnet-4-6", &req_high);
+        let tc = built
+            .generation_config
+            .as_ref()
+            .and_then(|g| g.thinking_config.as_ref())
+            .unwrap();
+        assert_eq!(tc.thinking_budget, Some(16384));
+
+        let req_off = ChatRequest {
+            model: "claude-sonnet-4-6".into(),
+            messages: vec![Message::text(Role::User, "hi")],
+            raw_inbound: Some(RawInbound {
+                dialect: Dialect::AnthropicMessages,
+                body: Arc::new(json!({
+                    "thinking": { "type": "disabled" }
+                })),
+                stream: true,
+                headers: Vec::new(),
+            }),
+            ..ChatRequest::default()
+        };
+        let built_off = build_request("claude-sonnet-4-6", &req_off);
+        assert!(built_off
+            .generation_config
+            .as_ref()
+            .and_then(|g| g.thinking_config.as_ref())
+            .is_none());
     }
 }

@@ -1,8 +1,9 @@
-//! Codex CLI：`~/.codex/config.toml` + `~/.codex/auth.json`。
+//! Codex CLI：`~/.codex/config.toml`。
 //!
 //! 密钥内联进 config.toml（`experimental_bearer_token`）：这是 Codex 三条取钥匙的路里唯一不依赖
 //! 终端环境、也不会误发 ChatGPT 登录态的一条（`requires_openai_auth = false` 就是为了后者）。
-//! 0.46 及更早只认 `auth.json`，所以那份也写，两份都在就覆盖全部版本。
+//! 接入时不再往 `~/.codex/auth.json` 写 `OPENAI_API_KEY`，免得用户切回官方 ChatGPT OAuth 时
+//! 登录态被污染；撤销时若发现旧版留下的 `nx-` / `nxk-` 钥匙则顺手清掉。
 //!
 //! 用 `toml_edit` 而不是重新序列化：用户自己的 config.toml 里有注释、有他调好的别的
 //! provider，重排一遍等于替他改了一份他没让改的文件。
@@ -11,7 +12,7 @@
 
 use crate::{Seen, Target};
 use nexus_core::{AppError, Result};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use toml_edit::{value, DocumentMut, Item, Table};
 
 pub const PROVIDER: &str = "nexus";
@@ -87,6 +88,13 @@ pub fn strip_config(existing: &str) -> Result<Option<String>> {
 
 /// 现在指向哪：只在 `model_provider = "nexus"` 时给出地址和模型；用别的 provider 算「没接」。
 pub fn inspect_config(existing: Option<&str>) -> Seen {
+    inspect_config_with_env(existing, |k| std::env::var(k).ok())
+}
+
+fn inspect_config_with_env(
+    existing: Option<&str>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Seen {
     let Ok(doc) = parse(existing) else {
         return Seen::default();
     };
@@ -98,40 +106,47 @@ pub fn inspect_config(existing: Option<&str>) -> Seen {
     let field = |k: &str| {
         ours.and_then(|p| p.get(k))
             .and_then(Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
+    let api_key = field("experimental_bearer_token").or_else(|| {
+        let env_name = field("env_key")?;
+        lookup(&env_name)
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+    });
     Seen {
         base_url: field("base_url"),
-        model: doc.get("model").and_then(Item::as_str).map(str::to_string),
-        api_key: field("experimental_bearer_token"),
+        model: doc
+            .get("model")
+            .and_then(Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        api_key,
     }
 }
 
-/// `auth.json`：只动 `OPENAI_API_KEY`。
-pub fn merge_auth(existing: Option<&str>, t: &Target) -> Result<String> {
-    let mut root = match existing.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Map::new(),
-        Some(text) => match serde_json::from_str::<Value>(text) {
-            Ok(Value::Object(m)) => m,
-            _ => {
-                return Err(AppError::invalid(
-                    "~/.codex/auth.json 不是一个合法的 JSON 对象，没有改动它。",
-                )
-                .with_hint("手动修好这份文件，或先备份后删掉它再接入。"))
-            }
-        },
-    };
-    root.insert("OPENAI_API_KEY".into(), Value::String(t.api_key.clone()));
-    let mut s = serde_json::to_string_pretty(&Value::Object(root)).unwrap_or_else(|_| "{}".into());
-    s.push('\n');
-    Ok(s)
+fn is_nexus_key(val: &str) -> bool {
+    let s = val.trim();
+    s.starts_with("nx-") || s.starts_with("nxk-")
 }
 
+/// 撤销时顺手清理旧版写入 `auth.json` 的 `nx-` / `nxk-` 钥匙；用户自己的 OpenAI 密钥与 OAuth
+/// `tokens` 一字不碰。
 pub fn strip_auth(existing: &str) -> Result<Option<String>> {
     let mut root = match serde_json::from_str::<Value>(existing) {
         Ok(Value::Object(m)) => m,
         _ => return Ok(Some(existing.to_string())), // 看不懂的就别碰
     };
+    let remove_key = root
+        .get("OPENAI_API_KEY")
+        .and_then(Value::as_str)
+        .is_some_and(is_nexus_key);
+    if !remove_key {
+        return Ok(Some(existing.to_string()));
+    }
     root.remove("OPENAI_API_KEY");
     if root.is_empty() {
         return Ok(None);
@@ -209,6 +224,27 @@ name = "work"
     }
 
     #[test]
+    fn inspect_falls_back_to_env_key_when_bearer_token_is_absent() {
+        let cfg = r#"model_provider = "nexus"
+model = "gpt-5.6-sol"
+
+[model_providers.nexus]
+name = "nexus"
+base_url = "http://127.0.0.1:8787/client/codex/v1"
+env_key = "MY_NEXUS_KEY"
+"#;
+        let seen = inspect_config_with_env(Some(cfg), |k| {
+            (k == "MY_NEXUS_KEY").then(|| "nxk-from-env".to_string())
+        });
+        assert_eq!(
+            seen.base_url.as_deref(),
+            Some("http://127.0.0.1:8787/client/codex/v1")
+        );
+        assert_eq!(seen.model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(seen.api_key.as_deref(), Some("nxk-from-env"));
+    }
+
+    #[test]
     fn inspect_ignores_other_providers_and_broken_files() {
         assert_eq!(
             inspect_config(Some(r#"model_provider = "openai""#)),
@@ -219,17 +255,20 @@ name = "work"
     }
 
     #[test]
-    fn auth_json_only_touches_the_key() {
-        let out = merge_auth(Some(r#"{"tokens": {"a": 1}}"#), &target()).unwrap();
-        let v: Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(v["OPENAI_API_KEY"], "nx-key");
-        assert_eq!(v["tokens"]["a"], 1);
-        let back = strip_auth(&out).unwrap().unwrap();
+    fn strip_auth_only_removes_nexus_prefixed_keys() {
+        let legacy_with_oauth = r#"{"OPENAI_API_KEY": "nx-key", "tokens": {"a": 1}}"#;
+        let back = strip_auth(legacy_with_oauth).unwrap().unwrap();
         let v: Value = serde_json::from_str(&back).unwrap();
         assert!(v.get("OPENAI_API_KEY").is_none());
-        assert!(strip_auth(&merge_auth(None, &target()).unwrap())
-            .unwrap()
-            .is_none());
-        assert!(merge_auth(Some("[]"), &target()).is_err());
+        assert_eq!(v["tokens"]["a"], 1);
+
+        let legacy_nxk_only = r#"{"OPENAI_API_KEY": "nxk-cloud-1"}"#;
+        assert!(strip_auth(legacy_nxk_only).unwrap().is_none());
+
+        let user_own_key = r#"{"OPENAI_API_KEY":"sk-proj-user-key"}"#;
+        assert_eq!(
+            strip_auth(user_own_key).unwrap().as_deref(),
+            Some(user_own_key)
+        );
     }
 }

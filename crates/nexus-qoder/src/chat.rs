@@ -411,13 +411,11 @@ pub fn strip_thinking_tags(text: &str) -> String {
     out
 }
 
-/// 内容通道里的 `<thinking>` 块拆出来。标签可能跨好几个增量。
+/// 内容通道里的 `<thinking>` 块拆出来。标签可能跨好几个增量，同一轮也可能出现多段思考块。
 #[derive(Debug, Default)]
 pub struct ThinkingSplit {
     buf: String,
     close: Option<&'static str>,
-    /// 已经见过一对标签之后，后面的正文不再进思考。
-    after: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,10 +437,6 @@ impl ThinkingSplit {
     fn drain(&mut self, flush: bool) -> Vec<SplitOut> {
         let mut out = Vec::new();
         loop {
-            if self.after {
-                self.emit_text(&mut out, flush);
-                break;
-            }
             if let Some(close) = self.close {
                 if let Some(pos) = self.buf.find(close) {
                     if pos > 0 {
@@ -450,7 +444,6 @@ impl ThinkingSplit {
                     }
                     self.buf = self.buf[pos + close.len()..].trim_start().to_string();
                     self.close = None;
-                    self.after = true;
                     continue;
                 }
                 self.hold(&mut out, SplitOut::Thinking, &[close], flush);
@@ -684,5 +677,32 @@ mod tests {
         assert_eq!(text, "hithere");
         assert_eq!(thinking, "secret");
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn multiple_thinking_blocks_in_one_response_all_route_to_thinking() {
+        let mut split = ThinkingSplit::default();
+        let mut pieces = Vec::new();
+        for chunk in [
+            "intro <think",
+            "ing>plan one</thinking> mid ",
+            "<think>plan ",
+            "two</thi",
+            "nk> outro",
+        ] {
+            pieces.extend(split.push(chunk));
+        }
+        pieces.extend(split.finish());
+
+        let mut text = String::new();
+        let mut thinking = String::new();
+        for piece in pieces {
+            match piece {
+                SplitOut::Text(t) => text.push_str(&t),
+                SplitOut::Thinking(t) => thinking.push_str(&t),
+            }
+        }
+        assert_eq!(text, "intro mid outro");
+        assert_eq!(thinking, "plan oneplan two");
     }
 }

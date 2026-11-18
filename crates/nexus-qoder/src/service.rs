@@ -10,12 +10,15 @@ use crate::repo::{QoderAccounts, StoredPat, Upserted};
 use crate::usage;
 use nexus_core::{AppError, ErrorCode, QoderAccountId, Result, Secret};
 use nexus_store::{Db, QoderSecret, SecretStore};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 pub struct QoderService {
     pub repo: QoderAccounts,
-    http: reqwest::Client,
+    http: RwLock<reqwest::Client>,
+    proxy_url: RwLock<Option<String>>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -27,17 +30,66 @@ pub struct ImportReport {
     pub skipped: Vec<String>,
 }
 
+fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
+    proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(30));
+    if let Some(url) = proxy_url {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "Qoder 出站代理地址无效，忽略");
+            }
+        }
+    }
+    builder.build().unwrap_or_else(|_| reqwest::Client::new())
+}
+
 impl QoderService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            .timeout(Duration::from_secs(30))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             repo: QoderAccounts::new(db, secrets),
-            http,
+            http: RwLock::new(build_http_client(None)),
+            proxy_url: RwLock::new(None),
+            refresh_locks: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 同步网关配置的出站代理（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = normalize_proxy(proxy_url);
+        {
+            let current = self.proxy_url.read().unwrap_or_else(|e| e.into_inner());
+            if *current == clean {
+                return;
+            }
+        }
+        let http = build_http_client(clean.as_deref());
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = http;
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    fn refresh_lock(&self, id: &QoderAccountId) -> Arc<tokio::sync::Mutex<()>> {
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn models(&self) -> Vec<String> {
@@ -136,7 +188,8 @@ impl QoderService {
         pat: &str,
         note: Option<&str>,
     ) -> Result<Upserted> {
-        let exchanged = auth::exchange_pat(&self.http, backend, pat)
+        let http = self.http_client();
+        let exchanged = auth::exchange_pat(&http, backend, pat)
             .await
             .map_err(|message| {
                 AppError::invalid(message)
@@ -169,7 +222,8 @@ impl QoderService {
     pub async fn refresh_usage(&self, id: &QoderAccountId) -> Result<QoderAccount> {
         let token = self.credential(id).await?;
         let account = self.repo.get(id)?;
-        match usage::fetch(&self.http, account.backend, token.expose()).await {
+        let http = self.http_client();
+        match usage::fetch(&http, account.backend, token.expose()).await {
             Ok(snapshot) => {
                 self.repo.save_usage(id, &snapshot)?;
                 self.repo.get(id)
@@ -186,12 +240,34 @@ impl QoderService {
         }
     }
 
-    /// 网关要的短票。快过期就用 PAT 再换一把。
+    /// 网关要的短票。快过期就用 PAT 再换一把（按账号串行单飞）。
     pub async fn credential(&self, id: &QoderAccountId) -> Result<Secret> {
         let account = self.repo.get(id)?;
-        if auth::expired(account.access_expires_at.as_deref()) {
-            self.refresh(&account).await?;
+        if !auth::expired(account.access_expires_at.as_deref()) {
+            if let Some(token) = self
+                .repo
+                .secret(id, QoderSecret::JobToken)?
+                .filter(|t| !t.expose().is_empty())
+            {
+                return Ok(token);
+            }
         }
+
+        let lock = self.refresh_lock(id);
+        let _guard = lock.lock().await;
+
+        let account = self.repo.get(id)?;
+        if !auth::expired(account.access_expires_at.as_deref()) {
+            if let Some(token) = self
+                .repo
+                .secret(id, QoderSecret::JobToken)?
+                .filter(|t| !t.expose().is_empty())
+            {
+                return Ok(token);
+            }
+        }
+
+        self.refresh(&account).await?;
         match self.repo.secret(id, QoderSecret::JobToken)? {
             Some(token) if !token.expose().is_empty() => Ok(token),
             _ => {
@@ -221,7 +297,8 @@ impl QoderService {
                 AppError::new(ErrorCode::SecretMissing, "这个 Qoder 账号的 PAT 不在了。")
                     .with_hint("重新贴一次 Personal Access Token。")
             })?;
-        let exchanged = auth::exchange_pat(&self.http, account.backend, pat.expose())
+        let http = self.http_client();
+        let exchanged = auth::exchange_pat(&http, account.backend, pat.expose())
             .await
             .map_err(|message| {
                 let _ =
@@ -290,4 +367,82 @@ fn parse_lines(text: &str, default_backend: QoderBackend) -> Result<Vec<(QoderBa
         ));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_store::MemorySecrets;
+
+    fn service() -> QoderService {
+        QoderService::new(
+            Arc::new(Db::open_in_memory().unwrap()),
+            Arc::new(MemorySecrets::new()),
+        )
+    }
+
+    #[test]
+    fn set_proxy_normalizes_and_clears_proxy_url() {
+        let svc = service();
+        svc.set_proxy(Some("  http://127.0.0.1:7890  ".into()));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        svc.set_proxy(Some("   ".into()));
+        assert!(svc.proxy_url.read().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn credential_waits_on_per_account_lock_and_double_checks_expiry() {
+        let svc = Arc::new(service());
+        let up = svc
+            .repo
+            .upsert(
+                &StoredPat {
+                    backend: QoderBackend::Global,
+                    pat: "pat_1234567890".into(),
+                    user_id: "u1".into(),
+                    email: "u1@example.com".into(),
+                    name: "u1".into(),
+                    machine_id: "m1".into(),
+                    job_token: "stale-job-token".into(),
+                    job_refresh: "jr1".into(),
+                    expires_at: "2020-01-01T00:00:00Z".into(),
+                },
+                None,
+            )
+            .unwrap();
+        let id = up.account.id.clone();
+
+        // 模拟前一个并发任务正持有账号刷新锁并刚刚把新票写回库：
+        // 后一个任务拿到锁后双检发现已不过期，不应再去联网 exchange_pat。
+        let lock = svc.refresh_lock(&id);
+        let guard = lock.lock().await;
+        let svc_waiter = Arc::clone(&svc);
+        let id_waiter = id.clone();
+        let waiter = tokio::spawn(async move { svc_waiter.credential(&id_waiter).await });
+        tokio::task::yield_now().await;
+
+        svc.repo
+            .store_secrets(
+                &id,
+                &StoredPat {
+                    backend: QoderBackend::Global,
+                    pat: "pat_1234567890".into(),
+                    user_id: "u1".into(),
+                    email: "u1@example.com".into(),
+                    name: "u1".into(),
+                    machine_id: "m1".into(),
+                    job_token: "fresh-job-token".into(),
+                    job_refresh: "jr2".into(),
+                    expires_at: "2099-01-01T00:00:00Z".into(),
+                },
+            )
+            .unwrap();
+        drop(guard);
+
+        let token = waiter.await.unwrap().unwrap();
+        assert_eq!(token.expose(), "fresh-job-token");
+    }
 }

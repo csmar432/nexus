@@ -36,8 +36,8 @@ pub const ENV_KEYS: &[&str] = &[
     "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
-    "API_TIMEOUT_MS",
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
 ];
 
 /// 一档：写进配置的模型名，和菜单里显示的名字。
@@ -64,12 +64,12 @@ pub const ALIAS_HAIKU: &str = "claude-haiku-4-5";
 pub const ALIAS_FABLE: &str = "claude-fable-5";
 
 impl ClaudeModels {
-    /// 接本地网关用的四档：稳定档名 + 显示名。`context1m` 给 Sonnet / Opus / Fable 补 `[1M]`，
-    /// Claude Code 靠它按 1M 上下文算预算（Haiku 没有 1M 版）。
+    /// 接本地网关用的四档：稳定档名 + 显示名。`context1m` 给 Sonnet / Opus / Fable 补 `[1m]`，
+    /// Claude Code 靠小写 `[1m]` 按 1M 上下文算预算（Haiku 没有 1M 版）。
     pub fn gateway(sonnet: &str, opus: &str, haiku: &str, fable: &str, context1m: bool) -> Self {
         let slot = |alias: &str, display: &str, one_m: bool| ClaudeSlot {
             model: if one_m {
-                format!("{alias}[1M]")
+                format!("{alias}[1m]")
             } else {
                 alias.to_string()
             },
@@ -160,8 +160,11 @@ pub fn merge(existing: Option<&str>, t: &Target) -> Result<String> {
         "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE".into(),
         Value::String("75".into()),
     );
-    // 移除旧版粗暴的长超时设置，避免网络异常时 Claude Code 无响应冻结
-    env.remove("API_TIMEOUT_MS");
+    // 禁用后台非必要遥测与检查流量，避免中转环境下后台请求卡顿
+    env.insert(
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+        Value::String("1".into()),
+    );
     Ok(pretty(&Value::Object(root)))
 }
 
@@ -264,7 +267,7 @@ mod tests {
     fn merge_keeps_unrelated_settings_and_env() {
         let existing = r#"{
   "permissions": { "allow": ["Bash(ls:*)"] },
-  "env": { "MY_FLAG": "1", "ANTHROPIC_MODEL": "old" },
+  "env": { "MY_FLAG": "1", "API_TIMEOUT_MS": "600000", "ANTHROPIC_MODEL": "old" },
   "theme": "dark"
 }"#;
         let out = merge(Some(existing), &target()).unwrap();
@@ -272,10 +275,12 @@ mod tests {
         assert_eq!(v["permissions"]["allow"][0], "Bash(ls:*)");
         assert_eq!(v["theme"], "dark");
         assert_eq!(v["env"]["MY_FLAG"], "1");
+        assert_eq!(v["env"]["API_TIMEOUT_MS"], "600000");
         assert_eq!(v["env"]["ANTHROPIC_MODEL"], "claude-sonnet-5");
         assert_eq!(v["env"]["ANTHROPIC_BASE_URL"], "http://127.0.0.1:8787");
         assert_eq!(v["env"]["ANTHROPIC_AUTH_TOKEN"], "nx-key");
         assert_eq!(v["env"]["ANTHROPIC_DEFAULT_FABLE_MODEL"], "claude-sonnet-5");
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
         assert!(v["env"].get("ANTHROPIC_API_KEY").is_none());
         assert!(out.ends_with('\n'));
     }
@@ -317,9 +322,9 @@ mod tests {
     #[test]
     fn one_m_goes_on_every_role_but_haiku() {
         let m = ClaudeModels::gateway("a", "b", "c", "d", true);
-        assert_eq!(m.sonnet.model, "claude-sonnet-4-6[1M]");
-        assert_eq!(m.opus.model, "claude-opus-4-8[1M]");
-        assert_eq!(m.fable.model, "claude-fable-5[1M]");
+        assert_eq!(m.sonnet.model, "claude-sonnet-4-6[1m]");
+        assert_eq!(m.opus.model, "claude-opus-4-8[1m]");
+        assert_eq!(m.fable.model, "claude-fable-5[1m]");
         assert_eq!(m.haiku.model, "claude-haiku-4-5");
     }
 
@@ -327,8 +332,9 @@ mod tests {
     fn merge_from_nothing_builds_a_fresh_file() {
         let out = merge(None, &target()).unwrap();
         let v: Value = serde_json::from_str(&out).unwrap();
-        // 两个认证键只写一个，且不写已废弃的 API_TIMEOUT_MS，所以比 ENV_KEYS 少二。
-        assert_eq!(v["env"].as_object().unwrap().len(), ENV_KEYS.len() - 2);
+        // 两个认证键只写一个，所以比 ENV_KEYS 少一。
+        assert_eq!(v["env"].as_object().unwrap().len(), ENV_KEYS.len() - 1);
+        assert_eq!(v["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
         let seen = inspect(Some(&out));
         assert_eq!(seen.base_url.as_deref(), Some("http://127.0.0.1:8787"));
         assert_eq!(seen.model.as_deref(), Some("claude-sonnet-5"));

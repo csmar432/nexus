@@ -956,8 +956,37 @@ fn clamp_unsupported_effort(body: &mut Json) {
     }
 }
 
+fn codex_media_part(img: &crate::normalized::ImageInput) -> Value {
+    if img.is_pdf() {
+        if let Some(url) = img.as_remote_url() {
+            json!({
+                "type": "input_file",
+                "file_url": url,
+            })
+        } else {
+            json!({
+                "type": "input_file",
+                "filename": "document.pdf",
+                "file_data": format!("data:application/pdf;base64,{}", img.data),
+            })
+        }
+    } else if let Some(url) = img.as_remote_url() {
+        json!({
+            "type": "input_image",
+            "image_url": url,
+            "detail": "auto",
+        })
+    } else {
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", img.effective_image_mime(), img.data),
+            "detail": "auto",
+        })
+    }
+}
+
 /// 中间表示 → Codex 请求体。给 OpenAI SDK、Claude Code 这类不讲 Responses 的客户端。
-/// system 全部并进 instructions；采样参数一律不带（上游不收）；图片按 input_image 内联。
+/// system 全部并进 instructions；采样参数一律不带（上游不收）；图片/PDF 按 input_image / input_file 编码。
 pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Prepared {
     let (model, suffix_effort) = upstream_model(opts.model);
     let mut system: Vec<String> = Vec::new();
@@ -976,10 +1005,27 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
                     } else {
                         &r.tool_call_id
                     };
+                    let formatted_text = if r.is_error {
+                        format!("[error] {}", r.text)
+                    } else {
+                        r.text.clone()
+                    };
+                    let output = if r.images.is_empty() {
+                        Value::String(formatted_text)
+                    } else {
+                        let mut parts = Vec::new();
+                        if !formatted_text.is_empty() {
+                            parts.push(json!({ "type": "input_text", "text": formatted_text }));
+                        }
+                        for img in &r.images {
+                            parts.push(codex_media_part(img));
+                        }
+                        Value::Array(parts)
+                    };
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": fit_call_id(id, "function_call_output"),
-                        "output": if r.is_error { format!("[error] {}", r.text) } else { r.text.clone() },
+                        "output": output,
                     }));
                 }
             }
@@ -1006,11 +1052,7 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
                     content.push(json!({ "type": "input_text", "text": m.text }));
                 }
                 for img in &m.images {
-                    content.push(json!({
-                        "type": "input_image",
-                        "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
-                        "detail": "auto",
-                    }));
+                    content.push(codex_media_part(img));
                 }
                 input.push(json!({ "type": "message", "role": "user", "content": content }));
             }
@@ -1058,9 +1100,13 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
         };
         body.insert("tool_choice".into(), choice);
     }
+    if let Some(fmt) = request.requested_responses_text_format() {
+        body.insert("text".into(), json!({ "format": fmt }));
+    }
     // summary 有两个用处：客户端能看到思考，而且深档位思考几分钟不出正文时摘要增量让连接一直
     // 有字节流动，不被中间设备掐掉。
-    if let Some(effort) = to_effort(suffix_effort) {
+    if let Some(effort) = to_effort(suffix_effort).or_else(|| request.requested_reasoning_effort())
+    {
         body.insert(
             "reasoning".into(),
             json!({ "effort": effort, "summary": "auto" }),
@@ -2275,5 +2321,71 @@ mod tests {
             classify_stream_error("weird", "boom").kind,
             UpstreamKind::Provider
         );
+    }
+
+    #[test]
+    fn bridge_body_encodes_pdf_remote_urls_tool_result_images_effort_and_text_format() {
+        use crate::inbound::Dialect;
+        use crate::normalized::{ImageInput, Message, RawInbound, Role, ToolResult};
+        use std::sync::Arc;
+
+        let mut user = Message::text(Role::User, "read");
+        user.images.push(ImageInput {
+            data: "UERGPQ==".into(),
+            mime_type: "application/pdf".into(),
+        });
+        user.images.push(ImageInput {
+            data: "https://cdn.example/a.png".into(),
+            mime_type: String::new(),
+        });
+        let tool = Message {
+            tool_results: vec![ToolResult {
+                tool_call_id: "c1".into(),
+                tool_name: "shot".into(),
+                text: "done".into(),
+                is_error: false,
+                images: vec![ImageInput {
+                    data: "SU1H".into(),
+                    mime_type: "image/png".into(),
+                }],
+            }],
+            ..Message::text(Role::Tool, "")
+        };
+        let req = ChatRequest {
+            model: "gpt-5.4".into(),
+            messages: vec![user, tool],
+            raw_inbound: Some(RawInbound {
+                dialect: Dialect::OpenAiChat,
+                body: Arc::new(json!({
+                    "reasoning_effort": "high",
+                    "response_format": { "type": "json_object" }
+                })),
+                stream: true,
+                headers: Vec::new(),
+            }),
+            ..ChatRequest::default()
+        };
+        let headers = HashMap::new();
+        let prep = build_bridge_body(
+            &req,
+            &PrepareOptions {
+                model: "gpt-5.4",
+                session_key: "s1",
+                namespace: "ns",
+                client_headers: &headers,
+                identity_mode: IdentityMode::Scope,
+            },
+        );
+        let input = prep.body["input"].as_array().unwrap();
+        assert_eq!(input[0]["content"][1]["type"], "input_file");
+        assert_eq!(input[0]["content"][2]["type"], "input_image");
+        assert_eq!(
+            input[0]["content"][2]["image_url"],
+            "https://cdn.example/a.png"
+        );
+        assert_eq!(input[1]["output"][0]["type"], "input_text");
+        assert_eq!(input[1]["output"][1]["type"], "input_image");
+        assert_eq!(prep.body["reasoning"]["effort"], "high");
+        assert_eq!(prep.body["text"]["format"]["type"], "json_object");
     }
 }

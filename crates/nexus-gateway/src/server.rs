@@ -2935,7 +2935,8 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 200, "头已经出去了，只能在流里说");
         let text = res.text().await.unwrap();
-        assert!(text.contains("[网关错误] slow down"));
+        assert!(text.contains("slow down"));
+        assert!(!text.contains("[网关错误]"), "错误不混进 assistant 正文污染多轮历史");
         assert!(text.contains(r#""type":"error""#));
         assert!(text.trim_end().ends_with("data: [DONE]"));
     }

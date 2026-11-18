@@ -334,7 +334,8 @@ pub struct KiroOutbound {
 
 pub struct KiroService {
     pub repo: KiroAccounts,
-    tokens: TokenClient,
+    tokens: std::sync::RwLock<TokenClient>,
+    proxy_url: std::sync::RwLock<Option<String>>,
     logins: Mutex<HashMap<String, LoginSession>>,
     social_logins: Mutex<HashMap<String, SocialLoginSession>>,
     refresh_locks: Mutex<HashMap<KiroAccountId, Arc<tokio::sync::Mutex<()>>>>,
@@ -348,10 +349,29 @@ pub struct KiroService {
 /// 问 profile 出错之后，多久之内不再问。
 const PROFILE_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
-fn http_client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
+    proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
+    let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
-        .timeout(Duration::from_secs(30))
+        .timeout(Duration::from_secs(30));
+    if let Some(url) = proxy_url {
+        match reqwest::Proxy::all(url) {
+            Ok(proxy) => {
+                let proxy =
+                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                builder = builder.no_proxy().proxy(proxy);
+            }
+            Err(err) => {
+                tracing::warn!(%err, proxy = %url, "Kiro 出站代理地址无效，忽略");
+            }
+        }
+    }
+    builder
         .build()
         .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
 }
@@ -360,13 +380,42 @@ impl KiroService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             repo: KiroAccounts::new(db, secrets),
-            tokens: TokenClient::new(http_client()),
+            tokens: std::sync::RwLock::new(TokenClient::new(build_http_client(None))),
+            proxy_url: std::sync::RwLock::new(None),
             logins: Mutex::new(HashMap::new()),
             social_logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
             profile_attempts: Mutex::new(HashSet::new()),
             profile_failures: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// 同步网关配置的出站代理（`http://`、`https://`、`socks5://`、`socks5h://`）。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = normalize_proxy(proxy_url);
+        {
+            let current = self.proxy_url.read().unwrap_or_else(|e| e.into_inner());
+            if *current == clean {
+                return;
+            }
+        }
+        let http = build_http_client(clean.as_deref());
+        let oidc_base = self
+            .tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .oidc_base()
+            .to_string();
+        *self.tokens.write().unwrap_or_else(|e| e.into_inner()) =
+            TokenClient::with_oidc_base(http, oidc_base);
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+    }
+
+    fn token_client(&self) -> TokenClient {
+        self.tokens
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn models(&self) -> Vec<String> {
@@ -451,7 +500,7 @@ impl KiroService {
             return current;
         }
         match self
-            .tokens
+            .token_client()
             .list_profiles(access_token, outbound.token_type.as_deref())
             .await
         {
@@ -505,8 +554,9 @@ impl KiroService {
 
     pub async fn start_login(&self, note: Option<String>) -> Result<LoginHandle> {
         self.sweep_logins();
-        let client = self.tokens.register().await?;
-        let device = self.tokens.start_device(&client).await?;
+        let tokens = self.token_client();
+        let client = tokens.register().await?;
+        let device = tokens.start_device(&client).await?;
         let session_id = uuid::Uuid::new_v4().to_string();
         let handle = LoginHandle {
             session_id: session_id.clone(),
@@ -571,7 +621,7 @@ impl KiroService {
                 });
                 return Err(err);
             }
-            match self.tokens.poll_once(&client, &device.device_code).await {
+            match self.token_client().poll_once(&client, &device.device_code).await {
                 Ok(Some(tokens)) => {
                     self.logins.lock().expect("logins").remove(session_id);
                     match self
@@ -744,7 +794,7 @@ impl KiroService {
         }
 
         let (tokens, profile_arn) = self
-            .tokens
+            .token_client()
             .exchange_social_code(&code, &session.code_verifier)
             .await?;
 
@@ -861,7 +911,7 @@ impl KiroService {
             .is_some_and(|exp| exp <= OffsetDateTime::now_utc() + Duration::from_secs(60));
         let refreshed = stale && self.refresh_for_import(tokens).await;
         let first = self
-            .tokens
+            .token_client()
             .usage_limits(tokens.access_token.expose(), token_type, profile_arn)
             .await;
         match first {
@@ -874,7 +924,7 @@ impl KiroService {
                     && !refreshed =>
             {
                 if self.refresh_for_import(tokens).await {
-                    self.tokens
+                    self.token_client()
                         .usage_limits(tokens.access_token.expose(), token_type, profile_arn)
                         .await
                 } else {
@@ -1141,11 +1191,12 @@ impl KiroService {
         client_id: Option<&str>,
         client_secret: Option<&str>,
     ) -> Result<TokenSet> {
+        let tokens = self.token_client();
         match (client_id, client_secret) {
             (Some(cid), Some(csec)) if !cid.is_empty() && !csec.is_empty() => {
-                self.tokens.refresh_oidc(cid, csec, refresh).await
+                tokens.refresh_oidc(cid, csec, refresh).await
             }
-            _ => self.tokens.refresh_social(refresh).await,
+            _ => tokens.refresh_social(refresh).await,
         }
     }
 
@@ -1451,13 +1502,14 @@ impl KiroService {
         })?;
         let client_id = self.repo.secret(id, KiroSecret::ClientId)?;
         let client_secret = self.repo.secret(id, KiroSecret::ClientSecret)?;
+        let tokens = self.token_client();
         let result = match (client_id.as_ref(), client_secret.as_ref()) {
             (Some(cid), Some(csec)) => {
-                self.tokens
+                tokens
                     .refresh_oidc(cid.expose(), csec.expose(), refresh.expose())
                     .await
             }
-            _ => self.tokens.refresh_social(refresh.expose()).await,
+            _ => tokens.refresh_social(refresh.expose()).await,
         };
         match result {
             Ok(mut fresh) => {
@@ -1502,7 +1554,7 @@ impl KiroService {
         let token_type = crate::protocol::token_type_header(account.auth_method.as_deref());
         let profile_arn = account.stored_profile_arn();
         let mut result = self
-            .tokens
+            .token_client()
             .usage_limits(access.expose(), token_type, profile_arn.as_deref())
             .await;
         if account.has_refresh && matches!(&result, Err(err) if err.code == ErrorCode::Unauthorized)
@@ -1510,7 +1562,7 @@ impl KiroService {
             // 存着的 access token 没到期就被拒了：换一把再问一次，别直接判成要重新授权。
             let fresh = self.refresh_rejected(id, &access).await?;
             result = self
-                .tokens
+                .token_client()
                 .usage_limits(fresh.expose(), token_type, profile_arn.as_deref())
                 .await;
         }
@@ -1717,5 +1769,20 @@ mod tests {
             .secret(&legacy.account.id, KiroSecret::Access)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn set_proxy_stores_normalized_proxy_and_clears_blank() {
+        use nexus_store::MemorySecrets;
+
+        let db = Arc::new(Db::open_in_memory().unwrap());
+        let service = KiroService::new(db, Arc::new(MemorySecrets::new()));
+        service.set_proxy(Some(" http://127.0.0.1:7890 ".into()));
+        assert_eq!(
+            service.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        service.set_proxy(None);
+        assert!(service.proxy_url.read().unwrap().is_none());
     }
 }

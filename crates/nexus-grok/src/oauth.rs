@@ -47,6 +47,7 @@ pub struct Identity {
     pub email: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct TokenClient {
     http: reqwest::Client,
     discovery_url: String,
@@ -60,12 +61,15 @@ impl TokenClient {
         }
     }
 
-    #[cfg(test)]
     pub fn with_discovery(http: reqwest::Client, discovery_url: String) -> Self {
         Self {
             http,
             discovery_url,
         }
+    }
+
+    pub fn discovery_url(&self) -> &str {
+        &self.discovery_url
     }
 
     pub async fn discover(&self) -> Result<Discovery, AppError> {

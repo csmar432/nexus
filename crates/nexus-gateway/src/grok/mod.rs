@@ -19,8 +19,8 @@ use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
 use crate::lane::{BoxFuture, Credential};
 use crate::media::{VideoJob, VideoOp, VideoRequest, VideoStatus};
 use crate::normalized::{
-    estimate_tokens, ChatRequest, Completion, Delta, FinishReason, Role, ToolCall, ToolChoice,
-    Usage,
+    estimate_tokens, ChatRequest, Completion, Delta, FinishReason, ImageInput, InputBasis, Role,
+    ToolCall, ToolChoice, Usage,
 };
 use crate::sse::{SseDecoder, SseEvent};
 use crate::upstream::{DeltaSink, Upstream};
@@ -40,6 +40,12 @@ const STRIP: &[&str] = &[
     "stream_options",
     "service_tier",
     "user",
+    "context_management",
+    "compaction",
+    "compaction_trigger",
+    "truncation",
+    "client_metadata",
+    "background",
 ];
 
 /// 出一张图的等待上限。Imagine 一般十几秒；官方客户端给 300 秒。
@@ -102,15 +108,31 @@ impl GrokUpstream {
         )
     }
 
+    fn canonical_label(&self, label: &str) -> String {
+        if let Some(acc) = &self.accounts {
+            if let Ok(list) = acc.list() {
+                if let Some(hit) = list
+                    .into_iter()
+                    .find(|a| a.label().eq_ignore_ascii_case(label))
+                {
+                    return hit.label();
+                }
+            }
+        }
+        label.to_string()
+    }
+
     fn absorb(&self, credential: &Credential, headers: &[(String, String)]) {
         if let Some(acc) = &self.accounts {
-            acc.absorb_headers(&credential.label, headers);
+            let label = self.canonical_label(&credential.label);
+            acc.absorb_headers(&label, headers);
         }
     }
 
     fn media_verdict(&self, credential: &Credential, eligible: bool) {
         if let Some(acc) = &self.accounts {
-            acc.record_media_outcome(&credential.label, eligible);
+            let label = self.canonical_label(&credential.label);
+            acc.record_media_outcome(&label, eligible);
         }
     }
 
@@ -454,6 +476,122 @@ pub fn quota_headers(headers: &reqwest::header::HeaderMap) -> Vec<(String, Strin
         .collect()
 }
 
+fn convert_custom_tool_to_function(tool: &Value) -> Vec<Value> {
+    let Some(t) = tool.as_object() else {
+        return Vec::new();
+    };
+    if let Some(Value::Array(inner)) = t.get("tools") {
+        return inner.iter().flat_map(convert_custom_tool_to_function).collect();
+    }
+    if t.get("type").and_then(Value::as_str) == Some("custom") {
+        let name = t.get("name").and_then(Value::as_str).unwrap_or("tool");
+        let mut desc = t
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if let Some(fmt) = t.get("format").and_then(Value::as_object) {
+            let def = fmt.get("definition").and_then(Value::as_str).unwrap_or("");
+            let syn = fmt.get("syntax").and_then(Value::as_str).unwrap_or("custom");
+            if !def.trim().is_empty() {
+                let syn = if syn.trim().is_empty() { "custom" } else { syn.trim() };
+                if desc.is_empty() {
+                    desc = format!("Input format ({syn} grammar):\n{def}");
+                } else {
+                    desc = format!("{desc}\n\nInput format ({syn} grammar):\n{def}");
+                }
+            }
+        }
+        return vec![json!({
+            "type": "function",
+            "name": name,
+            "description": desc,
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "input": {
+                        "type": "string",
+                        "description": "Raw tool input, written exactly in the syntax this tool documents."
+                    }
+                },
+                "required": ["input"]
+            },
+            "strict": false,
+        })];
+    }
+    let mut cleaned = t.clone();
+    cleaned.remove("namespace");
+    vec![Value::Object(cleaned)]
+}
+
+fn sanitize_grok_passthrough_items(body: &mut Map<String, Value>) {
+    if let Some(Value::Array(inc)) = body.get_mut("include") {
+        inc.retain(|v| v.as_str() != Some("reasoning.encrypted_content"));
+        if inc.is_empty() {
+            body.remove("include");
+        }
+    }
+    let mut extra_tools: Vec<Value> = Vec::new();
+    if let Some(Value::Array(items)) = body.get_mut("input") {
+        let mut cleaned_items = Vec::with_capacity(items.len());
+        for item in std::mem::take(items) {
+            let Value::Object(mut obj) = item else {
+                cleaned_items.push(item);
+                continue;
+            };
+            let ty = obj
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            match ty.as_str() {
+                // OpenAI 专有项（加密思考 / 压缩快照 / 服务端历史引用）xAI 一律 400。
+                "compaction" | "compaction_summary" | "item_reference" => continue,
+                "reasoning" => continue,
+                "additional_tools" => {
+                    if let Some(Value::Array(ts)) = obj.get("tools") {
+                        extra_tools.extend(ts.iter().flat_map(convert_custom_tool_to_function));
+                    }
+                    continue;
+                }
+                "custom_tool_call" => {
+                    let raw_in = obj
+                        .remove("input")
+                        .unwrap_or_else(|| Value::String(String::new()));
+                    obj.remove("namespace");
+                    obj.remove("encrypted_content");
+                    obj.insert("type".into(), json!("function_call"));
+                    obj.insert("arguments".into(), json!(json!({ "input": raw_in }).to_string()));
+                    cleaned_items.push(Value::Object(obj));
+                }
+                "custom_tool_call_output" => {
+                    obj.remove("namespace");
+                    obj.remove("encrypted_content");
+                    obj.insert("type".into(), json!("function_call_output"));
+                    cleaned_items.push(Value::Object(obj));
+                }
+                _ => {
+                    obj.remove("encrypted_content");
+                    obj.remove("namespace");
+                    cleaned_items.push(Value::Object(obj));
+                }
+            }
+        }
+        *items = cleaned_items;
+    }
+    let mut normalized_tools: Vec<Value> = body
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().flat_map(convert_custom_tool_to_function).collect())
+        .unwrap_or_default();
+    normalized_tools.extend(extra_tools);
+    if !normalized_tools.is_empty() {
+        body.insert("tools".into(), Value::Array(normalized_tools));
+    } else if body.get("tools").is_some_and(|v| v.as_array().is_some_and(Vec::is_empty)) {
+        body.remove("tools");
+    }
+}
+
 pub fn prepare_passthrough(
     raw: &Map<String, Value>,
     model: &str,
@@ -463,6 +601,7 @@ pub fn prepare_passthrough(
     for k in STRIP {
         body.remove(*k);
     }
+    sanitize_grok_passthrough_items(&mut body);
     if !model.is_empty() {
         body.insert("model".into(), json!(model));
     }
@@ -486,9 +625,39 @@ fn split_effort(model: &str) -> (String, Option<&'static str>) {
     (model.to_string(), None)
 }
 
-/// 中间表示 → Responses 体。system 并进 `instructions`；工具、图片、工具调用与结果都带上。
+fn grok_media_part(img: &ImageInput) -> Value {
+    if img.is_pdf() {
+        if let Some(url) = img.as_remote_url() {
+            json!({
+                "type": "input_file",
+                "file_url": url,
+            })
+        } else {
+            json!({
+                "type": "input_file",
+                "filename": "document.pdf",
+                "file_data": format!("data:application/pdf;base64,{}", img.data),
+            })
+        }
+    } else if let Some(url) = img.as_remote_url() {
+        json!({
+            "type": "input_image",
+            "image_url": url,
+            "detail": "auto",
+        })
+    } else {
+        json!({
+            "type": "input_image",
+            "image_url": format!("data:{};base64,{}", img.effective_image_mime(), img.data),
+            "detail": "auto",
+        })
+    }
+}
+
+/// 中间表示 → Responses 体。system 并进 `instructions`；工具、图片/PDF、工具调用与结果都带上。
 pub fn build_bridge(request: &ChatRequest, model: &str, session: &str) -> Map<String, Value> {
     let (model, effort) = split_effort(model);
+    let effort = effort.or_else(|| request.requested_reasoning_effort());
     let mut instructions: Vec<String> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
     for m in &request.messages {
@@ -504,11 +673,7 @@ pub fn build_bridge(request: &ChatRequest, model: &str, session: &str) -> Map<St
                     content.push(json!({ "type": "input_text", "text": m.text }));
                 }
                 for img in &m.images {
-                    content.push(json!({
-                        "type": "input_image",
-                        "image_url": format!("data:{};base64,{}", img.mime_type, img.data),
-                        "detail": "auto",
-                    }));
+                    content.push(grok_media_part(img));
                 }
                 input.push(json!({ "type": "message", "role": "user", "content": content }));
             }
@@ -530,10 +695,27 @@ pub fn build_bridge(request: &ChatRequest, model: &str, session: &str) -> Map<St
             }
             Role::Tool => {
                 for r in &m.tool_results {
+                    let formatted_text = if r.is_error {
+                        format!("[error] {}", r.text)
+                    } else {
+                        r.text.clone()
+                    };
+                    let output = if r.images.is_empty() {
+                        Value::String(formatted_text)
+                    } else {
+                        let mut parts = Vec::new();
+                        if !formatted_text.is_empty() {
+                            parts.push(json!({ "type": "input_text", "text": formatted_text }));
+                        }
+                        for img in &r.images {
+                            parts.push(grok_media_part(img));
+                        }
+                        Value::Array(parts)
+                    };
                     input.push(json!({
                         "type": "function_call_output",
                         "call_id": if r.tool_call_id.is_empty() { "call_0" } else { r.tool_call_id.as_str() },
-                        "output": if r.is_error { format!("[error] {}", r.text) } else { r.text.clone() },
+                        "output": output,
                     }));
                 }
                 if m.tool_results.is_empty() && !m.text.is_empty() {
@@ -585,6 +767,9 @@ pub fn build_bridge(request: &ChatRequest, model: &str, session: &str) -> Map<St
     }
     if let Some(p) = request.sampling.top_p {
         body.insert("top_p".into(), json!(p));
+    }
+    if let Some(fmt) = request.requested_responses_text_format() {
+        body.insert("text".into(), json!({ "format": fmt }));
     }
     if let Some(e) = effort {
         body.insert(
@@ -811,6 +996,7 @@ fn retry_after_in(text: &str) -> Option<i64> {
 
 // ---------- SSE ----------
 
+#[derive(Default)]
 struct Collected {
     text: String,
     thinking: String,
@@ -820,6 +1006,24 @@ struct Collected {
     incomplete_reason: Option<String>,
     raw_response: Option<Value>,
     ttft: Option<u64>,
+    /// 透传模式下暂扣的开场帧（`response.created` / `response.in_progress`），
+    /// 等第一帧真实增量到达才放出；若紧接着就是 `response.failed`（如配额耗尽），
+    /// 因尚未向客户端吐出任何字节，`server::relay` 可以无损切换到下一个账号。
+    held: Vec<(String, String)>,
+    forwarded: bool,
+}
+
+impl Collected {
+    fn forward(&mut self, event: String, data: String, on_delta: DeltaSink<'_>) {
+        for (he, hd) in self.held.drain(..) {
+            on_delta(Delta::Raw {
+                event: he,
+                data: hd,
+            });
+        }
+        self.forwarded = true;
+        on_delta(Delta::Raw { event, data });
+    }
 }
 
 async fn read_sse(
@@ -830,16 +1034,7 @@ async fn read_sse(
     on_delta: DeltaSink<'_>,
 ) -> Result<Completion, UpstreamError> {
     let mut decoder = SseDecoder::default();
-    let mut c = Collected {
-        text: String::new(),
-        thinking: String::new(),
-        tool_calls: Vec::new(),
-        usage: None,
-        completed: false,
-        incomplete_reason: None,
-        raw_response: None,
-        ttft: None,
-    };
+    let mut c = Collected::default();
     loop {
         let chunk = match tokio::time::timeout(idle, res.chunk()).await {
             Ok(Ok(Some(chunk))) => chunk,
@@ -924,8 +1119,38 @@ fn usage_of(v: &Value) -> Option<Usage> {
             .pointer("/output_tokens_details/reasoning_tokens")
             .and_then(Value::as_u64)
             .unwrap_or(0) as u32,
-        ..Default::default()
+        input_basis: InputBasis::IncludesCache,
     })
+}
+
+fn classify_grok_stream_error(code: &str, msg: &str) -> (UpstreamKind, u16) {
+    let lower_code = code.to_ascii_lowercase();
+    let lower_msg = msg.to_ascii_lowercase();
+    if lower_code.contains("rate_limit")
+        || lower_msg.contains("rate limit")
+        || lower_msg.contains("too many requests")
+    {
+        (UpstreamKind::RateLimit, 429)
+    } else if lower_code.contains("insufficient")
+        || lower_code.contains("quota")
+        || lower_code.contains("credit")
+        || lower_code.contains("billing")
+        || lower_msg.contains("quota")
+        || lower_msg.contains("credit")
+        || lower_msg.contains("insufficient")
+        || lower_msg.contains("usage limit")
+    {
+        (UpstreamKind::Quota, 402)
+    } else if lower_code.contains("auth")
+        || lower_code.contains("invalid_api_key")
+        || lower_msg.contains("unauthorized")
+    {
+        (UpstreamKind::Auth, 401)
+    } else if crate::error::is_context_overflow(msg) {
+        (UpstreamKind::BadRequest, 400)
+    } else {
+        (UpstreamKind::Upstream, 502)
+    }
 }
 
 fn handle_event(
@@ -937,13 +1162,13 @@ fn handle_event(
 ) -> Result<(), UpstreamError> {
     if ev.data.trim() == "[DONE]" {
         c.completed = true;
+        if passthrough && c.forwarded {
+            on_delta(Delta::Raw {
+                event: ev.event.clone(),
+                data: ev.data.clone(),
+            });
+        }
         return Ok(());
-    }
-    if passthrough {
-        on_delta(Delta::Raw {
-            event: ev.event.clone(),
-            data: ev.data.clone(),
-        });
     }
     let data: Value = match serde_json::from_str(&ev.data) {
         Ok(v) => v,
@@ -952,8 +1177,20 @@ fn handle_event(
     let kind = data
         .get("type")
         .and_then(|t| t.as_str())
-        .unwrap_or(ev.event.as_str());
-    match kind {
+        .unwrap_or(ev.event.as_str())
+        .to_string();
+    let raw_event = if ev.event.is_empty() {
+        kind.clone()
+    } else {
+        ev.event.clone()
+    };
+    match kind.as_str() {
+        "response.created" | "response.in_progress" | "response.queued" => {
+            if passthrough && !c.forwarded {
+                c.held.push((raw_event, ev.data.clone()));
+                return Ok(());
+            }
+        }
         "response.output_text.delta" => {
             if let Some(d) = data.get("delta").and_then(|v| v.as_str()) {
                 if c.ttft.is_none() {
@@ -1036,12 +1273,21 @@ fn handle_event(
         }
         "response.failed" => {
             c.completed = true;
+            let code = data
+                .pointer("/response/error/code")
+                .or_else(|| data.pointer("/error/code"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let msg = data
                 .pointer("/response/error/message")
                 .or_else(|| data.get("error").and_then(|e| e.get("message")))
                 .and_then(|v| v.as_str())
                 .unwrap_or("Grok 响应失败");
-            return Err(UpstreamError::new(UpstreamKind::Upstream, 502, msg));
+            let (err_kind, status) = classify_grok_stream_error(code, msg);
+            if passthrough && c.forwarded {
+                c.forward(raw_event, ev.data.clone(), on_delta);
+            }
+            return Err(UpstreamError::new(err_kind, status, msg));
         }
         "error" => {
             let msg = data
@@ -1054,24 +1300,13 @@ fn handle_event(
                 .or_else(|| data.pointer("/error/code"))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let kind = if code.contains("rate_limit") {
-                UpstreamKind::RateLimit
-            } else if code.contains("insufficient")
-                || code.contains("quota")
-                || code.contains("credit")
-            {
-                UpstreamKind::Quota
-            } else {
-                UpstreamKind::Upstream
-            };
-            let status = match kind {
-                UpstreamKind::RateLimit => 429,
-                UpstreamKind::Quota => 402,
-                _ => 502,
-            };
-            return Err(UpstreamError::new(kind, status, msg));
+            let (err_kind, status) = classify_grok_stream_error(code, msg);
+            return Err(UpstreamError::new(err_kind, status, msg));
         }
         _ => {}
+    }
+    if passthrough {
+        c.forward(raw_event, ev.data.clone(), on_delta);
     }
     Ok(())
 }
@@ -1220,16 +1455,7 @@ mod tests {
 
     #[test]
     fn sse_collects_text_tools_usage_and_final_response() {
-        let mut c = Collected {
-            text: String::new(),
-            thinking: String::new(),
-            tool_calls: vec![],
-            usage: None,
-            completed: false,
-            incomplete_reason: None,
-            raw_response: None,
-            ttft: None,
-        };
+        let mut c = Collected::default();
         let started = Instant::now();
         let mut seen: Vec<Delta> = vec![];
         let mut sink = |d: Delta| seen.push(d);
@@ -1264,8 +1490,88 @@ mod tests {
         assert_eq!(c.text, "hi");
         assert_eq!(c.thinking, "think");
         assert_eq!(c.tool_calls.len(), 1);
-        assert_eq!(c.usage.unwrap().input_tokens, 3);
+        let usage = c.usage.unwrap();
+        assert_eq!(usage.input_tokens, 3);
+        assert_eq!(usage.input_basis, InputBasis::IncludesCache);
         assert!(c.completed);
         assert_eq!(seen.len(), 2);
+    }
+
+    #[test]
+    fn passthrough_holds_opening_frames_so_immediate_quota_failure_emits_zero_bytes() {
+        let mut c = Collected::default();
+        let started = Instant::now();
+        let seen: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::new(Vec::new());
+        let mut sink = |d: Delta| seen.lock().unwrap().push(d);
+        let ev = |t: &str, d: Value| SseEvent {
+            event: t.into(),
+            data: d.to_string(),
+        };
+        handle_event(
+            &ev("response.created", json!({ "type": "response.created" })),
+            true,
+            &mut c,
+            started,
+            &mut sink,
+        )
+        .unwrap();
+        handle_event(
+            &ev("response.in_progress", json!({ "type": "response.in_progress" })),
+            true,
+            &mut c,
+            started,
+            &mut sink,
+        )
+        .unwrap();
+        assert!(seen.lock().unwrap().is_empty(), "真实增量前不得向客户端吐出任何帧");
+        let err = handle_event(
+            &ev(
+                "response.failed",
+                json!({
+                    "type": "response.failed",
+                    "response": { "error": { "code": "insufficient_quota", "message": "out of credits" } }
+                }),
+            ),
+            true,
+            &mut c,
+            started,
+            &mut sink,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, UpstreamKind::Quota);
+        assert!(seen.lock().unwrap().is_empty(), "立即失败时整串开场帧都被丢弃，可无损换号");
+    }
+
+    #[test]
+    fn passthrough_strips_openai_proprietary_items_and_converts_custom_tools() {
+        let raw = json!({
+            "model": "grok-4",
+            "include": ["reasoning.encrypted_content"],
+            "input": [
+                { "type": "reasoning", "id": "rs_1", "encrypted_content": "ENC" },
+                { "type": "compaction", "encrypted_content": "COMP" },
+                { "type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Begin Patch" },
+                { "type": "custom_tool_call_output", "call_id": "c1", "output": "ok" },
+                { "role": "user", "content": "hi", "encrypted_content": "DROP" }
+            ],
+            "tools": [{
+                "type": "custom",
+                "name": "apply_patch",
+                "description": "Patch files",
+                "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" }
+            }]
+        });
+        let out = prepare_passthrough(raw.as_object().unwrap(), "grok-4.5", "sess");
+        assert!(out.get("include").is_none());
+        let input = out["input"].as_array().unwrap();
+        assert_eq!(input.len(), 3);
+        assert_eq!(input[0]["type"], "function_call");
+        assert_eq!(input[1]["type"], "function_call_output");
+        assert!(input[2].get("encrypted_content").is_none());
+        assert_eq!(out["tools"][0]["type"], "function");
+        assert!(out["tools"][0]["description"]
+            .as_str()
+            .unwrap()
+            .contains("lark grammar"));
     }
 }

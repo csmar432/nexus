@@ -153,7 +153,8 @@ export function clientModelId(id: string): string {
 
 /** 网关上这个客户端自己的口：`http://127.0.0.1:8787/client/claude`。 */
 export function clientEndpoint(ep: Endpoint, client: ClientId): Endpoint {
-  return endpointOf(`${ep.root}/client/${client}`);
+  const suffix = `/client/${client}`;
+  return ep.root.endsWith(suffix) ? ep : endpointOf(`${ep.root}${suffix}`);
 }
 
 // ── 各工具的配置 ─────────────────────────────────────────────────────────────
@@ -190,7 +191,7 @@ export function roleModel(route: ClientRoute, role: ClaudeRole): string {
  * 与 `nexus-connect` 的 `claude::merge` 是同一份键表。
  */
 export function claudeSettings(ep: Endpoint, key: string, route: ClientRoute): string {
-  const oneM = (role: ClaudeRole) => (route.context1m && role !== "haiku" ? "[1M]" : "");
+  const oneM = (role: ClaudeRole) => (route.context1m && role !== "haiku" ? "[1m]" : "");
   const slot = (role: ClaudeRole) => `${CLAUDE_ALIASES[role]}${oneM(role)}`;
   return JSON.stringify(
     {
@@ -208,6 +209,7 @@ export function claudeSettings(ep: Endpoint, key: string, route: ClientRoute): s
         ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: roleModel(route, "fable"),
         // 429 防限频与长会话优化：长上下文提前 75% 自动压缩，防止超长上下文消耗单次巨大 Token 并发
         CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: "75",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
       },
     },
     null,
@@ -245,23 +247,38 @@ export function codexAuth(key: string): string {
 }
 
 /**
- * 只改内置 `openai` provider 的地址和口令，模型写成 `openai/{id}`。
- * 不发明自定义 provider——否则丢掉 OpenCode 自带的模型元数据。
+ * 注册独立的自定义供应商 `provider.nexus`（`@ai-sdk/openai-compatible`），顶层模型写成 `nexus/{id}`。
+ * 不劫持内置 `openai` provider——避免破坏原生 OpenAI OAuth 或非 OpenAI 模型名报 `ModelNotFoundError`。
  */
 export function opencodeJson(ep: Endpoint, key: string, model: string): string {
   model = clientModelId(model);
   return (
     JSON.stringify(
       {
+        $schema: "https://opencode.ai/config.json",
         provider: {
-          openai: {
+          nexus: {
+            npm: "@ai-sdk/openai-compatible",
+            name: "Nexus",
             options: {
               baseURL: ep.v1,
               apiKey: key,
             },
+            models: {
+              [model]: {
+                name: model,
+                tool_call: true,
+                reasoning: true,
+                attachment: true,
+                limit: {
+                  context: 200000,
+                  output: 32000,
+                },
+              },
+            },
           },
         },
-        model: `openai/${model}`,
+        model: `nexus/${model}`,
       },
       null,
       2,
@@ -305,7 +322,15 @@ export function piModelsJson(ep: Endpoint, key: string, model: string): string {
             baseUrl: ep.v1,
             api: "openai-completions",
             apiKey: piLiteral(key),
-            models: [{ id: model }],
+            models: [
+              {
+                id: model,
+                reasoning: true,
+                input: ["text", "image"],
+                contextWindow: 200000,
+                maxTokens: 32000,
+              },
+            ],
           },
         },
       },
@@ -394,7 +419,7 @@ export function envLines(
   const pairs: Array<[string, string]> =
     tool === "claude"
       ? [
-          ["ANTHROPIC_BASE_URL", ep.root],
+          ["ANTHROPIC_BASE_URL", clientEndpoint(ep, "claude").root],
           ["ANTHROPIC_AUTH_TOKEN", key],
           ["ANTHROPIC_MODEL", model],
         ]
@@ -403,7 +428,9 @@ export function envLines(
           ["OPENAI_API_KEY", key],
         ];
   return pairs.map(([k, v]) =>
-    platform === "windows" ? `$env:${k} = "${v}"` : `export ${k}=${v}`,
+    platform === "windows"
+      ? `$env:${k} = "${v}"`
+      : `export ${k}='${v.replace(/'/g, "'\\''")}'`,
   );
 }
 

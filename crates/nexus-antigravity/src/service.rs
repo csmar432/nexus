@@ -24,9 +24,10 @@ use nexus_core::{AntigravityAccountId, AppError, ErrorCode, Result, Secret};
 use nexus_store::{Db, SecretStore};
 use rand::RngExt;
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -35,12 +36,11 @@ use time::OffsetDateTime;
 pub const REFRESH_AHEAD: Duration = Duration::from_secs(300);
 
 struct Pending {
-    state: String,
     verifier: String,
-    #[allow(dead_code)]
     expires_at: i64,
     note: Option<String>,
     cancelled: Arc<AtomicBool>,
+    cancel_notify: Arc<tokio::sync::Notify>,
     server: Option<CallbackServer>,
     used: Arc<AtomicBool>,
 }
@@ -49,17 +49,71 @@ const CALLBACK_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub struct AntigravityService {
     accounts: AntigravityAccounts,
-    pending: Mutex<Option<Pending>>,
-    refresh_lock: tokio::sync::Mutex<()>,
+    pending: Mutex<HashMap<String, Pending>>,
+    latest_login: Mutex<Option<String>>,
+    refresh_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    proxy_url: RwLock<Option<String>>,
+    http: RwLock<Option<reqwest::Client>>,
 }
 
 impl AntigravityService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
         Self {
             accounts: AntigravityAccounts::new(db, secrets),
-            pending: Mutex::new(None),
-            refresh_lock: tokio::sync::Mutex::new(()),
+            pending: Mutex::new(HashMap::new()),
+            latest_login: Mutex::new(None),
+            refresh_locks: Mutex::new(HashMap::new()),
+            proxy_url: RwLock::new(None),
+            http: RwLock::new(None),
         }
+    }
+
+    /// 统一配置出站代理。设置显式代理时立即构建带回环绕过的客户端，绝不阻塞触发 `/usr/sbin/scutil --proxy`。
+    pub fn set_proxy(&self, proxy_url: Option<String>) {
+        let clean = proxy_url
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        crate::protocol::set_outbound_proxy(clean.clone());
+        let rebuilt = clean
+            .as_deref()
+            .map(|url| crate::protocol::http_client_with_proxy(Some(url)));
+        *self.proxy_url.write().unwrap_or_else(|e| e.into_inner()) = clean;
+        *self.http.write().unwrap_or_else(|e| e.into_inner()) = rebuilt;
+    }
+
+    fn http_client(&self) -> reqwest::Client {
+        if let Some(client) = self
+            .http
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .cloned()
+        {
+            return client;
+        }
+        let explicit = self
+            .proxy_url
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let built = crate::protocol::http_client_with_proxy(explicit.as_deref());
+        let mut slot = self.http.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            return existing.clone();
+        }
+        *slot = Some(built.clone());
+        built
+    }
+
+    fn refresh_lock(&self, id: &AntigravityAccountId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(id.as_str().to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
     }
 
     pub fn list(&self) -> Result<Vec<AntigravityAccount>> {
@@ -76,23 +130,68 @@ impl AntigravityService {
         let challenge = oauth::code_challenge(&verifier);
         let authorize_url = oauth::authorize_url(&state, &challenge);
 
+        let now = unix_now();
+        let mut had_active_listener = false;
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.retain(|_, p| {
+                let alive = p.expires_at >= now && !p.used.load(Ordering::SeqCst);
+                if !alive {
+                    drop(p.server.take());
+                    p.cancelled.store(true, Ordering::SeqCst);
+                    p.cancel_notify.notify_waiters();
+                }
+                alive
+            });
+            // Google Antigravity 固定回调在 127.0.0.1:51121：唤醒并释放旧会话占用的回调监听，
+            // 同时保留未过期会话的 PKCE verifier 以便用户在旧标签页手动粘贴回调地址兑换。
+            for p in pending.values_mut() {
+                if p.server.take().is_some() || !p.cancelled.load(Ordering::SeqCst) {
+                    had_active_listener = true;
+                }
+                p.cancelled.store(true, Ordering::SeqCst);
+                p.cancel_notify.notify_waiters();
+            }
+        }
+
+        if had_active_listener {
+            tokio::task::yield_now().await;
+        }
+
         let server = match CallbackServer::bind().await {
             Ok(server) => Some(server),
+            Err(_) if had_active_listener => {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                match CallbackServer::bind().await {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        tracing::info!(%err, "51121 端口绑定失败，降级为手动粘贴授权回调地址");
+                        None
+                    }
+                }
+            }
             Err(err) => {
                 tracing::info!(%err, "51121 端口绑定失败，降级为手动粘贴授权回调地址");
                 None
             }
         };
         let callback_listening = server.is_some();
-        *self.pending.lock().expect("antigravity login lock") = Some(Pending {
-            state: state.clone(),
-            verifier,
-            expires_at: unix_now() + 600,
-            note,
-            cancelled: Arc::new(AtomicBool::new(false)),
-            server,
-            used: Arc::new(AtomicBool::new(false)),
-        });
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            pending.insert(
+                state.clone(),
+                Pending {
+                    verifier,
+                    expires_at: unix_now() + 600,
+                    note,
+                    cancelled: Arc::new(AtomicBool::new(false)),
+                    cancel_notify: Arc::new(tokio::sync::Notify::new()),
+                    server,
+                    used: Arc::new(AtomicBool::new(false)),
+                },
+            );
+            *self.latest_login.lock().unwrap_or_else(|e| e.into_inner()) = Some(state.clone());
+        }
 
         Ok(LoginStart {
             login_id: state,
@@ -102,10 +201,13 @@ impl AntigravityService {
     }
 
     pub fn cancel_login(&self) {
-        let pending = self.pending.lock().expect("antigravity login lock").take();
-        if let Some(p) = pending {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, mut p) in pending.drain() {
+            drop(p.server.take());
             p.cancelled.store(true, Ordering::SeqCst);
+            p.cancel_notify.notify_waiters();
         }
+        *self.latest_login.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub async fn wait_login(
@@ -113,18 +215,22 @@ impl AntigravityService {
         session_id: &str,
         on_state: &(dyn Fn(LoginState) + Sync),
     ) -> Result<AntigravityAccount> {
-        let (server, cancelled) = {
-            let mut pending = self.pending.lock().expect("antigravity login lock");
-            let Some(slot) = pending.as_mut() else {
+        let (server, cancelled, cancel_notify) = {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
                 return Err(AppError::new(
                     ErrorCode::AccountNotFound,
                     "没有进行中的登录流程",
                 ));
-            };
-            if slot.state != session_id {
-                return Err(AppError::new(ErrorCode::InvalidInput, "会话 ID 不匹配"));
             }
-            (slot.server.take(), Arc::clone(&slot.cancelled))
+            let Some(slot) = pending.get_mut(session_id) else {
+                return Err(AppError::new(ErrorCode::InvalidInput, "会话 ID 不匹配"));
+            };
+            (
+                slot.server.take(),
+                Arc::clone(&slot.cancelled),
+                Arc::clone(&slot.cancel_notify),
+            )
         };
 
         let Some(server) = server else {
@@ -154,13 +260,21 @@ impl AntigravityService {
         let is_cancelled = move || cancelled.load(Ordering::SeqCst);
         let received = tokio::select! {
             r = server.wait(session_id, CALLBACK_TIMEOUT, &is_cancelled) => r,
+            _ = cancel_notify.notified() => {
+                Err(AppError::new(ErrorCode::Cancelled, "已取消授权等待"))
+            }
             _ = progress => unreachable!("进度循环不会自己结束"),
         };
 
         let received = match received {
             Ok(r) => r,
             Err(err) => {
-                self.pending.lock().expect("antigravity login lock").take();
+                if err.code != ErrorCode::Cancelled {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(session_id);
+                }
                 if err.code == ErrorCode::Cancelled {
                     on_state(LoginState::Cancelled { session_id: sid });
                 } else {
@@ -200,15 +314,22 @@ impl AntigravityService {
         code: &str,
     ) -> Result<AntigravityAccount> {
         let (verifier, note) = {
-            let mut pending = self.pending.lock().expect("antigravity login lock");
-            let Some(slot) = pending.as_mut() else {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.is_empty() {
                 return Err(AppError::new(
                     ErrorCode::AccountNotFound,
                     "没有进行中的登录流程",
                 ));
-            };
-            if slot.state != session_id {
+            }
+            let Some(slot) = pending.get_mut(session_id) else {
                 return Err(AppError::new(ErrorCode::InvalidInput, "会话 ID 不匹配"));
+            };
+            if slot.expires_at < unix_now() {
+                pending.remove(session_id);
+                return Err(AppError::new(
+                    ErrorCode::OauthTimeout,
+                    "登录会话已过期，请重新点击登录",
+                ));
             }
             if slot.used.swap(true, Ordering::SeqCst) {
                 return Err(AppError::new(
@@ -216,10 +337,46 @@ impl AntigravityService {
                     "此授权码已被换取，请重新点击登录",
                 ));
             }
+            drop(slot.server.take());
+            slot.cancelled.store(true, Ordering::SeqCst);
+            slot.cancel_notify.notify_waiters();
             (slot.verifier.clone(), slot.note.clone())
         };
 
-        let tokens = oauth::exchange_code(code, &verifier, oauth::DEFAULT_REDIRECT_URI).await?;
+        let tokens = match oauth::exchange_code_with_client(
+            &self.http_client(),
+            code,
+            &verifier,
+            oauth::DEFAULT_REDIRECT_URI,
+        )
+        .await
+        {
+            Ok(tokens) => {
+                self.pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(session_id);
+                tokens
+            }
+            Err(err) => {
+                if err.code == ErrorCode::Network {
+                    if let Some(slot) = self
+                        .pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(session_id)
+                    {
+                        slot.used.store(false, Ordering::SeqCst);
+                    }
+                } else {
+                    self.pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(session_id);
+                }
+                return Err(err);
+            }
+        };
         let email = tokens
             .email
             .clone()
@@ -281,23 +438,42 @@ impl AntigravityService {
                 .map(|(_, q)| q)
                 .unwrap_or(candidate_text);
             let mut code = None;
+            let mut state = None;
             for pair in query.split('&') {
                 if let Some((k, v)) = pair.split_once('=') {
-                    if k == "code" {
-                        code = Some(crate::callback::percent_decode(v));
-                        break;
+                    let clean_v = v.split('#').next().unwrap_or(v);
+                    match k {
+                        "code" => code = Some(crate::callback::percent_decode(clean_v)),
+                        "state" => state = Some(crate::callback::percent_decode(clean_v)),
+                        _ => {}
                     }
                 }
             }
             if let Some(code) = code {
-                // 如果当前正好有 pending 会话，则走带 verifier 的兑换流程
-                let pending_info = {
-                    let pending = self.pending.lock().expect("antigravity login lock");
-                    pending
-                        .as_ref()
-                        .map(|p| (p.state.clone(), p.verifier.clone(), p.note.clone()))
+                // 优先按回调 URL 里的 state 匹配对应 PKCE 会话，缺省时回退到最近一次发起的会话
+                let session_id = {
+                    let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let chosen = if let Some(st) =
+                        state.as_deref().filter(|s| pending.contains_key(*s))
+                    {
+                        Some(st.to_string())
+                    } else {
+                        self.latest_login
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .clone()
+                            .filter(|s| pending.contains_key(s))
+                    };
+                    if let (Some(ref sid), Some(ref n)) = (&chosen, &note) {
+                        if let Some(slot) = pending.get_mut(sid) {
+                            if slot.note.is_none() {
+                                slot.note = Some(n.clone());
+                            }
+                        }
+                    }
+                    chosen
                 };
-                if let Some((session_id, _verifier, _p_note)) = pending_info {
+                if let Some(session_id) = session_id {
                     return self.finish_code_exchange(&session_id, &code).await;
                 } else {
                     return Err(AppError::new(
@@ -371,7 +547,7 @@ impl AntigravityService {
                 .or_else(|| id_token.as_deref().and_then(oauth::email_from_jwt));
 
             if let Some(rt) = refresh_token {
-                let tokens = oauth::refresh(&rt).await?;
+                let tokens = oauth::refresh_with_client(&self.http_client(), &rt).await?;
                 let em = email
                     .or(tokens.email.clone())
                     .unwrap_or_else(|| "antigravity_user".to_string());
@@ -415,7 +591,7 @@ impl AntigravityService {
                 .unwrap_or(rest.len());
             let rt = &rest[..token_end];
             if rt.len() > 10 {
-                let tokens = oauth::refresh(rt).await?;
+                let tokens = oauth::refresh_with_client(&self.http_client(), rt).await?;
                 let em = tokens
                     .email
                     .clone()
@@ -566,8 +742,9 @@ impl AntigravityService {
             }
         }
 
-        // 需要刷新：加锁以防并发踩踏 (Single-flight token refresh)
-        let _guard = self.refresh_lock.lock().await;
+        // 需要刷新：按账号独立加锁以防单号并发踩踏，且不阻塞其他 Antigravity 账号 (Per-account single-flight)
+        let lock = self.refresh_lock(&account_id);
+        let _guard = lock.lock().await;
 
         // 再次检查刷新后的状态
         let account = self
@@ -598,7 +775,7 @@ impl AntigravityService {
         };
 
         let rt = refresh_secret.expose();
-        match oauth::refresh(rt).await {
+        match oauth::refresh_with_client(&self.http_client(), rt).await {
             Ok(tokens) => {
                 let expires_at = OffsetDateTime::now_utc()
                     .checked_add(time::Duration::seconds(tokens.expires_in))
@@ -654,7 +831,7 @@ impl AntigravityService {
         &self,
         access_token: &str,
     ) -> Result<(Option<String>, Option<String>, Option<AntigravityUsage>)> {
-        let client = crate::protocol::http_client();
+        let client = self.http_client();
         let load = post_cloud(
             &client,
             access_token,
@@ -886,7 +1063,12 @@ impl AntigravityService {
 
     pub fn remove(&self, id: &str) -> Result<()> {
         let aid = AntigravityAccountId::from_raw(id);
-        self.accounts.remove(&aid)
+        self.accounts.remove(&aid)?;
+        self.refresh_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(aid.as_str());
+        Ok(())
     }
 
     /// 获取本机反重力客户端当前激活账号
@@ -1215,5 +1397,111 @@ fn format_quota_model_name(model_id: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_store::MemorySecrets;
+
+    fn test_service() -> AntigravityService {
+        AntigravityService::new(
+            Arc::new(Db::open_in_memory().unwrap()),
+            Arc::new(MemorySecrets::new()),
+        )
+    }
+
+    #[test]
+    fn set_proxy_normalizes_url_caches_client_immediately_and_clears_blank() {
+        let svc = test_service();
+        assert!(svc.http.read().unwrap().is_none());
+
+        svc.set_proxy(Some("  http://127.0.0.1:7890  ".into()));
+        assert_eq!(
+            svc.proxy_url.read().unwrap().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
+        assert!(svc.http.read().unwrap().is_some());
+
+        svc.set_proxy(Some("   ".into()));
+        assert!(svc.proxy_url.read().unwrap().is_none());
+        assert!(svc.http.read().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn per_account_refresh_locks_isolate_accounts_and_double_check_expiry() {
+        let svc = Arc::new(test_service());
+        let acc_a = svc
+            .accounts
+            .upsert_oauth(
+                "alice@example.com",
+                &TokenSet {
+                    access_token: "old-a".into(),
+                    refresh_token: Some("1//rt-a".into()),
+                    expires_in: 60, // within REFRESH_AHEAD (300s) -> needs refresh
+                    id_token: None,
+                    email: Some("alice@example.com".into()),
+                },
+                None,
+            )
+            .unwrap();
+        let acc_b = svc
+            .accounts
+            .upsert_oauth(
+                "bob@example.com",
+                &TokenSet {
+                    access_token: "fresh-b".into(),
+                    refresh_token: Some("1//rt-b".into()),
+                    expires_in: 3600,
+                    id_token: None,
+                    email: Some("bob@example.com".into()),
+                },
+                None,
+            )
+            .unwrap();
+
+        // Hold account A's refresh lock: account B must NOT block on account A
+        let lock_a = svc.refresh_lock(&acc_a.id);
+        let guard_a = lock_a.lock().await;
+
+        let tok_b = svc.access_token(acc_b.id.as_str()).await.unwrap();
+        assert_eq!(tok_b.expose(), "fresh-b");
+
+        // Spawn a concurrent caller for account A while lock_a is held, then simulate
+        // the leader completing refresh before releasing guard_a: waiter must see new token
+        // via double-check without hitting network!
+        let svc_waiter = Arc::clone(&svc);
+        let aid_a = acc_a.id.as_str().to_string();
+        let waiter = tokio::spawn(async move { svc_waiter.access_token(&aid_a).await });
+        tokio::task::yield_now().await;
+
+        let new_exp = (OffsetDateTime::now_utc() + time::Duration::seconds(3600))
+            .format(&Rfc3339)
+            .unwrap();
+        svc.accounts
+            .save_tokens(&acc_a.id, "refreshed-a", Some("1//rt-a"), Some(&new_exp))
+            .unwrap();
+        drop(guard_a);
+
+        let tok_a = waiter.await.unwrap().unwrap();
+        assert_eq!(tok_a.expose(), "refreshed-a");
+    }
+
+    #[tokio::test]
+    async fn retried_start_login_preserves_older_pkce_session_without_clobbering() {
+        let svc = test_service();
+        let first = svc.start_login(Some("tab-1".into())).await.unwrap();
+        let second = svc.start_login(Some("tab-2".into())).await.unwrap();
+        assert_ne!(first.login_id, second.login_id);
+
+        {
+            let pending = svc.pending.lock().unwrap();
+            assert!(pending.contains_key(&first.login_id));
+            assert!(pending.contains_key(&second.login_id));
+        }
+
+        svc.cancel_login();
+        assert!(svc.pending.lock().unwrap().is_empty());
     }
 }

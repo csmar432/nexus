@@ -39,6 +39,10 @@ pub const RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 pub const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
 /// 耗尽 / 鉴权失败：多久之后再试一次。
 pub const EXHAUSTED_TTL: Duration = Duration::from_secs(30 * 60);
+/// 上游短暂故障 / 超时（5xx / 504）：短暂绕行，让同次请求的自动重试立即换下一个号。
+pub const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(10);
+/// 在途请求槽位兜底超时：防止客户端异常断开未调 `report` 时永久占位。
+const INFLIGHT_MAX_AGE: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 struct Cooldown {
@@ -54,12 +58,40 @@ struct State {
     exhausted: HashMap<String, (Instant, String)>,
     /// (号, 模型) → 冷却。
     cooldowns: HashMap<(String, String), Cooldown>,
+    /// 号 → 正在处理中的请求起始时刻列表（用于并发分流）。
+    inflight: HashMap<String, Vec<Instant>>,
 }
 
 impl State {
     fn sweep(&mut self, now: Instant) {
         self.exhausted.retain(|_, (until, _)| *until > now);
         self.cooldowns.retain(|_, c| c.until > now);
+        self.inflight.retain(|_, slots| {
+            slots.retain(|started| now.saturating_duration_since(*started) < INFLIGHT_MAX_AGE);
+            !slots.is_empty()
+        });
+    }
+
+    fn inflight_count(&self, label: &str) -> usize {
+        self.inflight.get(label).map_or(0, Vec::len)
+    }
+
+    fn push_inflight(&mut self, label: &str, now: Instant) {
+        self.inflight
+            .entry(label.to_string())
+            .or_default()
+            .push(now);
+    }
+
+    fn pop_inflight(&mut self, label: &str) {
+        if let Some(slots) = self.inflight.get_mut(label) {
+            if !slots.is_empty() {
+                slots.remove(0);
+            }
+            if slots.is_empty() {
+                self.inflight.remove(label);
+            }
+        }
     }
 }
 
@@ -116,6 +148,7 @@ impl RelayLane {
         let mut st = self.state.lock().expect("lane state");
         st.exhausted.clear();
         st.cooldowns.clear();
+        st.inflight.clear();
     }
 
     /// 手动指定当前号（界面上点「用这个」）。不存在的号也记下——下次它出现就用它。
@@ -133,6 +166,7 @@ impl RelayLane {
         }
         st.exhausted.remove(&k);
         st.cooldowns.retain(|(l, _), _| *l != k);
+        st.inflight.remove(&k);
     }
 
     /// 合并各来源的候选：按邮箱去重，先到的赢，只把后来者的额度线索合并进去。
@@ -216,9 +250,34 @@ impl RelayLane {
             return Err(no_account_error(cands, &blocks, model, &self.roster));
         }
 
+        let least_loaded = |st: &State| -> usize {
+            *eligible
+                .iter()
+                .min_by_key(|&&idx| st.inflight_count(&cands[idx].1.label))
+                .expect("eligible is non-empty")
+        };
+
         if let Some(cur) = st.current.clone() {
-            if let Some(i) = eligible.iter().find(|i| cands[**i].1.label == cur) {
-                return Ok(cands[*i].clone());
+            if let Some(&cur_idx) = eligible.iter().find(|&&i| cands[i].1.label == cur) {
+                let cur_load = st.inflight_count(&cur);
+                if cur_load > 0 {
+                    let best_idx = least_loaded(&st);
+                    let best_load = st.inflight_count(&cands[best_idx].1.label);
+                    if best_load < cur_load {
+                        let alt = cands[best_idx].clone();
+                        tracing::debug!(
+                            current = %cur,
+                            detour = %alt.1.label,
+                            cur_load,
+                            best_load,
+                            "当前号有在途并发请求，临时分流到空闲号"
+                        );
+                        st.push_inflight(&alt.1.label, now);
+                        return Ok(alt);
+                    }
+                }
+                st.push_inflight(&cur, now);
+                return Ok(cands[cur_idx].clone());
             }
             // 当前号只是对这个模型冷却中：绕行，不换当前号。
             let cur_block = cands
@@ -226,19 +285,23 @@ impl RelayLane {
                 .position(|(_, c)| c.label == cur)
                 .and_then(|i| blocks[i].clone());
             if let Some(Block::Cooled { kind, secs_left }) = cur_block {
-                let alt = cands[eligible[0]].clone();
+                let best_idx = least_loaded(&st);
+                let alt = cands[best_idx].clone();
                 tracing::info!(
                     current = %cur, detour = %alt.1.label, model, kind = kind.as_str(), secs_left,
                     "当前号对此模型冷却中，本次绕行"
                 );
+                st.push_inflight(&alt.1.label, now);
                 return Ok(alt);
             }
             // 当前号耗尽 / 不在了 → 往下接力。
         }
 
-        let next = cands[eligible[0]].clone();
+        let best_idx = least_loaded(&st);
+        let next = cands[best_idx].clone();
         tracing::info!(from = ?st.current, to = %next.1.label, source = next.0.name(), "接力");
         st.current = Some(next.1.label.clone());
+        st.push_inflight(&next.1.label, now);
         Ok(next)
     }
 
@@ -467,11 +530,18 @@ impl Lane for RelayLane {
                         // 拿不到 token 的号这轮别再碰；是账号自身的问题就记成耗尽，下次也别碰。
                         tracing::warn!(account = %cand.label, kind = err.kind.as_str(), "取凭证失败，换下一个");
                         tried.insert(cand.label.clone());
-                        if err.kind.blames_account() {
-                            self.state.lock().expect("lane state").exhausted.insert(
-                                cand.label.clone(),
-                                (Instant::now() + self.exhausted_ttl, err.message.clone()),
-                            );
+                        if err.kind == UpstreamKind::Auth {
+                            source.invalidate(&cand.label);
+                        }
+                        {
+                            let mut st = self.state.lock().expect("lane state");
+                            st.pop_inflight(&cand.label);
+                            if err.kind.blames_account() {
+                                st.exhausted.insert(
+                                    cand.label.clone(),
+                                    (Instant::now() + self.exhausted_ttl, err.message.clone()),
+                                );
+                            }
                         }
                         if tried.len() >= cands.len() {
                             return Err(err);
@@ -515,7 +585,13 @@ impl Lane for RelayLane {
 
     fn report(&self, credential: &Credential, model: &str, outcome: Outcome<'_>) {
         let key = credential.label.trim().to_lowercase();
+        if matches!(outcome, Outcome::Err(e) if e.kind == UpstreamKind::Auth) {
+            for src in &self.sources {
+                src.invalidate(&key);
+            }
+        }
         let mut st = self.state.lock().expect("lane state");
+        st.pop_inflight(&key);
         match outcome {
             Outcome::Ok(_) => {
                 // 第一次成功就钉住；成功了也说明这对（号, 模型）不再冷却。
@@ -523,8 +599,26 @@ impl Lane for RelayLane {
                 st.cooldowns.remove(&(key, model.to_string()));
             }
             Outcome::Err(e) => match e.kind {
-                UpstreamKind::Quota | UpstreamKind::Auth | UpstreamKind::Forbidden => {
-                    tracing::warn!(account = %key, kind = e.kind.as_str(), "号耗尽 / 失效，下次接力");
+                UpstreamKind::Quota => {
+                    tracing::warn!(account = %key, kind = e.kind.as_str(), "号额度耗尽，下次接力");
+                    let ttl = e
+                        .reset_at_ms
+                        .and_then(|at| {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            (at > now_ms).then(|| {
+                                Duration::from_millis((at - now_ms).min(7 * 86_400_000) as u64)
+                                    .max(Duration::from_secs(30))
+                            })
+                        })
+                        .unwrap_or(self.exhausted_ttl);
+                    st.exhausted
+                        .insert(key, (Instant::now() + ttl, e.message.clone()));
+                }
+                UpstreamKind::Auth | UpstreamKind::Forbidden => {
+                    tracing::warn!(account = %key, kind = e.kind.as_str(), "号鉴权 / 权限失效，下次接力");
                     st.exhausted.insert(
                         key,
                         (Instant::now() + self.exhausted_ttl, e.message.clone()),
@@ -562,10 +656,23 @@ impl Lane for RelayLane {
                         },
                     );
                 }
-                // 供应商抖动 / 请求本身的问题 / 超时 / 取消：不怪号。
-                _ => {}
+                UpstreamKind::Upstream | UpstreamKind::Timeout | UpstreamKind::Provider => {
+                    st.cooldowns.insert(
+                        (key, model.to_string()),
+                        Cooldown {
+                            until: Instant::now() + UPSTREAM_COOLDOWN,
+                            kind: e.kind,
+                        },
+                    );
+                }
+                // 请求本身的问题 / 客户端取消：不怪号。
+                UpstreamKind::BadRequest | UpstreamKind::Canceled => {}
             },
         }
+    }
+
+    fn switch_helps_on_upstream_error(&self) -> bool {
+        true
     }
 }
 
@@ -632,6 +739,7 @@ mod tests {
         candidates: Mutex<Vec<Candidate>>,
         fail: Mutex<HashMap<String, UpstreamError>>,
         resolves: AtomicUsize,
+        invalidations: AtomicUsize,
     }
 
     impl FakeSource {
@@ -651,6 +759,7 @@ mod tests {
                 ),
                 fail: Mutex::new(HashMap::new()),
                 resolves: AtomicUsize::new(0),
+                invalidations: AtomicUsize::new(0),
             })
         }
     }
@@ -676,6 +785,9 @@ mod tests {
                     expires_at: None,
                 })
             })
+        }
+        fn invalidate(&self, _label: &str) {
+            self.invalidations.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -703,11 +815,13 @@ mod tests {
         let roster = Arc::new(Roster::in_memory(&["B@x.com", "gone@x.com"]));
         let lane = RelayLane::new(vec![src], roster.clone());
 
+        let first = lane.acquire("m").await.unwrap();
         assert_eq!(
-            lane.acquire("m").await.unwrap().label,
+            first.label,
             "b@x.com",
             "只在名单里挑"
         );
+        lane.report(&first, "m", Outcome::Ok(&usage()));
         let snap = lane.snapshot();
         assert_eq!(snap.candidates.len(), 1);
         assert_eq!(snap.candidates[0].label, "b@x.com");
@@ -808,7 +922,9 @@ mod tests {
         assert_eq!(c1.access_token, "tok-a@x.com");
         lane.report(&c1, "m", Outcome::Ok(&usage()));
         let c2 = lane.acquire("m").await.unwrap();
+        lane.report(&c2, "m", Outcome::Ok(&usage()));
         let c3 = lane.acquire("other-model").await.unwrap();
+        lane.report(&c3, "other-model", Outcome::Ok(&usage()));
         assert_eq!(c2.label, "a@x.com");
         assert_eq!(c3.label, "a@x.com", "换模型也粘住同一个号");
         assert_eq!(lane.snapshot().current.as_deref(), Some("a@x.com"));
@@ -822,13 +938,16 @@ mod tests {
         lane.report(&a, "m", Outcome::Err(&err(UpstreamKind::Quota, 402)));
         let b = lane.acquire("m").await.unwrap();
         assert_eq!(b.label, "b@x.com");
+        lane.report(&b, "m", Outcome::Ok(&usage()));
         assert_eq!(
             lane.snapshot().current.as_deref(),
             Some("b@x.com"),
             "接力后当前号变了"
         );
         // a 耗尽了，任何模型都不会再回到它。
-        assert_eq!(lane.acquire("z").await.unwrap().label, "b@x.com");
+        let bz = lane.acquire("z").await.unwrap();
+        assert_eq!(bz.label, "b@x.com");
+        lane.report(&bz, "z", Outcome::Ok(&usage()));
         let snap = lane.snapshot();
         assert!(matches!(
             snap.candidates[0].state,
@@ -929,10 +1048,14 @@ mod tests {
         );
         let a = lane.acquire("m").await.unwrap();
         lane.report(&a, "m", Outcome::Err(&err(UpstreamKind::Quota, 402)));
-        assert_eq!(lane.acquire("m").await.unwrap().label, "b@x.com");
+        let b1 = lane.acquire("m").await.unwrap();
+        assert_eq!(b1.label, "b@x.com");
+        lane.report(&b1, "m", Outcome::Ok(&usage()));
         tokio::time::sleep(Duration::from_millis(30)).await;
         // a 的耗尽到点了，但当前号已经是 b 且 b 还好，继续 b——接力不回头。
-        assert_eq!(lane.acquire("m").await.unwrap().label, "b@x.com");
+        let b2 = lane.acquire("m").await.unwrap();
+        assert_eq!(b2.label, "b@x.com");
+        lane.report(&b2, "m", Outcome::Ok(&usage()));
         // 直到 b 也不行了，a 作为「又可用了」的候选被重新接上。
         let b = lane.acquire("m").await.unwrap();
         lane.report(&b, "m", Outcome::Err(&err(UpstreamKind::Quota, 402)));
@@ -944,16 +1067,27 @@ mod tests {
         let src = FakeSource::new("fake", &["a@x.com", "b@x.com"]);
         let lane = lane_of(vec![src]);
         let a = lane.acquire("m").await.unwrap();
-        for kind in [
-            UpstreamKind::Provider,
-            UpstreamKind::BadRequest,
-            UpstreamKind::Timeout,
-            UpstreamKind::Upstream,
-            UpstreamKind::Canceled,
-        ] {
-            lane.report(&a, "m", Outcome::Err(&err(kind, 500)));
+        lane.report(&a, "m", Outcome::Ok(&usage()));
+        for kind in [UpstreamKind::BadRequest, UpstreamKind::Canceled] {
+            let cur = lane.acquire("m").await.unwrap();
+            assert_eq!(cur.label, "a@x.com");
+            lane.report(&cur, "m", Outcome::Err(&err(kind, 400)));
         }
-        assert_eq!(lane.acquire("m").await.unwrap().label, "a@x.com");
+        let after = lane.acquire("m").await.unwrap();
+        assert_eq!(after.label, "a@x.com");
+        lane.report(&after, "m", Outcome::Ok(&usage()));
+
+        // 上游 5xx / 504 超时 / 529：不标 Exhausted、不改当前号，但对该模型短暂绕行以便同次请求重试下一个号。
+        assert!(lane.switch_helps_on_upstream_error());
+        let first = lane.acquire("m").await.unwrap();
+        lane.report(&first, "m", Outcome::Err(&err(UpstreamKind::Upstream, 502)));
+        let detour = lane.acquire("m").await.unwrap();
+        assert_eq!(detour.label, "b@x.com", "502 绕行到池内下一个号");
+        lane.report(&detour, "m", Outcome::Ok(&usage()));
+        assert_eq!(lane.snapshot().current.as_deref(), Some("a@x.com"), "当前号不变");
+        let other_model = lane.acquire("other").await.unwrap();
+        assert_eq!(other_model.label, "a@x.com", "其他模型仍用当前号");
+        lane.report(&other_model, "other", Outcome::Ok(&usage()));
     }
 
     #[tokio::test]
@@ -1095,6 +1229,71 @@ mod tests {
         assert_eq!(
             serde_json::to_value(CandidateState::Current).unwrap()["kind"],
             "current"
+        );
+    }
+
+    #[tokio::test]
+    async fn quota_reset_at_ms_in_future_is_honoured_instead_of_fixed_exhausted_ttl() {
+        let src = FakeSource::new("fake", &["a@x.com", "b@x.com"]);
+        let lane = lane_of(vec![src]);
+        let a = lane.acquire("m").await.unwrap();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        // 重置时刻设在 2 小时后，不应被硬编码成 30 分钟 EXHAUSTED_TTL。
+        let quota_err = err(UpstreamKind::Quota, 402).with_reset_at_ms(now_ms + 2 * 3_600_000);
+        lane.report(&a, "m", Outcome::Err(&quota_err));
+        let snap = lane.snapshot();
+        match &snap.candidates[0].state {
+            CandidateState::Exhausted { retry_in_secs, .. } => {
+                assert!(
+                    *retry_in_secs > 3_600 && *retry_in_secs <= 2 * 3_600 + 5,
+                    "应按 reset_at_ms 设 2 小时左右，而非固定 1800s：{retry_in_secs}"
+                );
+            }
+            other => panic!("expected Exhausted, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_in_flight_requests_spread_across_idle_accounts_without_changing_sticky_current() {
+        let src = FakeSource::new("fake", &["a@x.com", "b@x.com", "c@x.com"]);
+        let lane = lane_of(vec![src]);
+
+        // 第一个请求建立粘性当前号 a@x.com 并保持在途（尚未 report）。
+        let r1 = lane.acquire("m").await.unwrap();
+        assert_eq!(r1.label, "a@x.com");
+        assert_eq!(lane.snapshot().current.as_deref(), Some("a@x.com"));
+
+        // 并发到达的第 2、3 个请求分流到空闲的 b@x.com、c@x.com，且不覆盖 current。
+        let r2 = lane.acquire("m").await.unwrap();
+        let r3 = lane.acquire("m").await.unwrap();
+        assert_eq!(r2.label, "b@x.com");
+        assert_eq!(r3.label, "c@x.com");
+        assert_eq!(lane.snapshot().current.as_deref(), Some("a@x.com"));
+
+        // r1 结束后，a@x.com 重新空闲，新请求回到粘性当前号 a@x.com。
+        lane.report(&r1, "m", Outcome::Ok(&usage()));
+        let r4 = lane.acquire("m").await.unwrap();
+        assert_eq!(r4.label, "a@x.com");
+
+        lane.report(&r2, "m", Outcome::Ok(&usage()));
+        lane.report(&r3, "m", Outcome::Ok(&usage()));
+        lane.report(&r4, "m", Outcome::Ok(&usage()));
+    }
+
+    #[tokio::test]
+    async fn auth_failure_invalidates_source_token_cache() {
+        let src = FakeSource::new("fake", &["a@x.com", "b@x.com"]);
+        let lane = lane_of(vec![src.clone()]);
+        let a = lane.acquire("m").await.unwrap();
+        assert_eq!(src.invalidations.load(Ordering::SeqCst), 0);
+        lane.report(&a, "m", Outcome::Err(&err(UpstreamKind::Auth, 401)));
+        assert_eq!(
+            src.invalidations.load(Ordering::SeqCst),
+            1,
+            "401 鉴权失败应通知来源驱逐旧 token 缓存"
         );
     }
 }

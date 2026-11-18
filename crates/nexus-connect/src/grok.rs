@@ -51,6 +51,13 @@ pub fn inspect(existing: Option<&str>) -> Seen {
     let Ok(doc) = text.parse::<DocumentMut>() else {
         return Seen::default();
     };
+    let default_model = doc
+        .get("models")
+        .and_then(|m| m.get("default"))
+        .and_then(Item::as_str);
+    if default_model != Some("grok") {
+        return Seen::default();
+    }
     let grok = doc.get("model").and_then(|m| m.get("grok"));
     let field = |k: &str| {
         grok.and_then(|t| t.get(k))
@@ -112,5 +119,19 @@ mod tests {
         assert_eq!(seen.base_url.as_deref(), Some("http://127.0.0.1:8787/v1"));
         assert_eq!(seen.model.as_deref(), Some("grok-4.5"));
         assert_eq!(seen.api_key.as_deref(), Some("nx-x"));
+    }
+
+    #[test]
+    fn inspect_returns_empty_when_default_model_switched_away() {
+        let other = r#"[models]
+default = "xai-official"
+
+[model.grok]
+model = "grok-4.5"
+base_url = "http://127.0.0.1:8787/v1"
+api_key = "nx-x"
+api_backend = "responses"
+"#;
+        assert_eq!(inspect(Some(other)), Seen::default());
     }
 }
