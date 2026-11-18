@@ -98,16 +98,27 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
         }
     }
 
-    // 3. 被网关就绪通道认领（如 MeshGate 认领的 kiro-claude-* 或其它对等节点共享模型）
-    for ch in reg.extras() {
-        if ch.gate.ready()
-            && (ch.gate.claims_bare(clean) || ch.gate.owns(crate::channel::Capability::Chat, clean))
-        {
-            return true;
-        }
+    // 3. 检查 Cursor 客户端接入模式：
+    // 当配置为 Direct Gateway 模式（如 cursor:mesh:<node_id> 或本地 Cursor 号池）时：
+    // 未加 (Nexus) 标识且无通道前缀的，明确 100% 判定为 Cursor 官方原生模型，
+    // 始终透明走 Direct 号池或 Mesh 出借节点，绝不被本地其它异构通道（如 Antigravity / Kiro 别名）截胡！
+    let is_direct_or_mesh = if let Ok(routes) = gw.routes.read() {
+        routes
+            .get("cursor")
+            .map(|cr| {
+                let m = cr.model.trim();
+                m.is_empty() || m.starts_with("cursor:mesh:") || m == "cursor"
+            })
+            .unwrap_or(true)
+    } else {
+        true
+    };
+
+    if is_direct_or_mesh {
+        return false;
     }
 
-    // 4. 与网关配置的 cursor 转发目标模型或别名一致
+    // 4. 显式配置了将 Cursor 异构转译至某个具体模型（如 routes["cursor"].model = "antigravity/gemini-2.5-pro"）
     if let Ok(routes) = gw.routes.read() {
         if let Some(cursor_route) = routes.get("cursor") {
             let bare_requested = nexus_store::key_providers::bare_model(clean);
@@ -148,6 +159,20 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
                     return true;
                 }
             }
+        }
+    }
+
+    // 5. 官方白名单模型：未加 (Nexus) 或异构通道前缀时，始终直通官方
+    if is_official_model_name(clean) {
+        return false;
+    }
+
+    // 6. 被网关就绪通道认领（如 MeshGate 认领的 kiro-claude-* 或其它对等节点共享模型）
+    for ch in reg.extras() {
+        if ch.gate.ready()
+            && (ch.gate.claims_bare(clean) || ch.gate.owns(crate::channel::Capability::Chat, clean))
+        {
+            return true;
         }
     }
 
@@ -206,12 +231,18 @@ pub async fn handle_cursor_route(
     );
 
     // 1. 一元辅助元数据（立即响应，无需拉取或阻塞 body，规避官方 502 / 未授权重试导致 Composer 规划卡死）
-    if subpath.contains("agent.v1.AgentService/UpdateConversationMetadata")
-        || subpath.contains("agent.v1.AgentService/NameAgent")
-        || subpath.contains("agent.v1.AgentService/CreateTranscriptOverview")
-        || subpath.contains("agent.v1.AgentService/GetAllowedModelIntents")
-        || subpath.contains("agent.v1.AgentService/GetDefaultModelForCli")
-        || subpath.contains("agent.v1.AgentService/GetPromptContextUsage")
+    let lower_sub = subpath.to_ascii_lowercase();
+    if lower_sub.contains("agent.v1.agentservice/updateconversationmetadata")
+        || lower_sub.contains("agent.v1.agentservice/nameagent")
+        || lower_sub.contains("agent.v1.agentservice/createtranscriptoverview")
+        || lower_sub.contains("agent.v1.agentservice/getallowedmodelintents")
+        || lower_sub.contains("agent.v1.agentservice/getdefaultmodelforcli")
+        || lower_sub.contains("agent.v1.agentservice/getpromptcontextusage")
+        || lower_sub.contains("getdefaultmodelnudgedata")
+        || lower_sub.contains("checkprivacymode")
+        || lower_sub.contains("getprivacymode")
+        || lower_sub.contains("getteams")
+        || lower_sub.contains("realtimevoice")
     {
         return agent_server::handle_agent_unary_metadata(&subpath, &headers);
     }

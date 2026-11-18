@@ -487,7 +487,7 @@ const GATEWAY: GatewayStatus = {
         baseUrl: "http://127.0.0.1:8787",
         startedAt: iso(40 * 60_000),
       },
-  settings: { port: 8787, autostart: false, forceModel: null, defaultChannel: "cursor" },
+  settings: { port: 8787, bindHost: "127.0.0.1", autostart: false, forceModel: null, defaultChannel: "cursor" },
   restartNeeded: false,
   apiKeySet: true,
   lane: laneSnapshot(),
@@ -663,6 +663,40 @@ const CLAUDE_ACCOUNTS: DeviceAccount[] = EMPTY
 const AGY_ACCOUNTS: DeviceAccount[] = EMPTY
   ? []
   : [
+      base("agy-ultra", "deepmind-fellow@google.com", {
+        tier: "Google AI Ultra",
+        projectId: "frontier-compute",
+        antigravityUsage: {
+          projectId: "frontier-compute",
+          tierName: "Google AI Ultra",
+          percentUsed: 18,
+          percentRemaining: 82,
+          resetsAt: new Date(NOW + 2 * H).toISOString(),
+          quotaGroups: [
+            {
+              displayName: "Gemini",
+              buckets: [
+                { window: "Weekly", remainingFraction: 0.85, percentRemaining: 85, resetTime: new Date(NOW + 5 * 24 * H).toISOString() },
+                { window: "5h", remainingFraction: 0.82, percentRemaining: 82, resetTime: new Date(NOW + 2 * H).toISOString() },
+              ],
+            },
+            {
+              displayName: "Others",
+              buckets: [
+                { window: "Weekly", remainingFraction: 0.90, percentRemaining: 90, resetTime: new Date(NOW + 6 * 24 * H).toISOString() },
+                { window: "5h", remainingFraction: 0.75, percentRemaining: 75, resetTime: new Date(NOW + 3 * H).toISOString() },
+              ],
+            },
+          ],
+          modelBuckets: [
+            { modelId: "gemini-4-carbon", displayName: "Gemini 4 Carbon", remainingFraction: 0.82, percentRemaining: 82, percentUsed: 18, resetTime: new Date(NOW + 2 * H).toISOString() },
+            { modelId: "gemini-4-argon", displayName: "Gemini 4 Argon", remainingFraction: 0.82, percentRemaining: 82, percentUsed: 18, resetTime: new Date(NOW + 2 * H).toISOString() },
+            { modelId: "gemini-3.8-flash-high", displayName: "Gemini 3.8 Flash", remainingFraction: 0.82, percentRemaining: 82, percentUsed: 18, resetTime: new Date(NOW + 2 * H).toISOString() },
+            { modelId: "claude-sonnet-4-6", displayName: "Claude 3.7 Sonnet", remainingFraction: 0.75, percentRemaining: 75, percentUsed: 25, resetTime: new Date(NOW + 3 * H).toISOString() },
+          ],
+          checkedAt: iso(2 * 60_000),
+        },
+      }),
       base("agy1", "ada@gmail.com", {
         tier: "Google AI Pro",
         projectId: "aicode-demo",

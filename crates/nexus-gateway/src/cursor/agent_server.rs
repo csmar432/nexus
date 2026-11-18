@@ -704,13 +704,12 @@ pub async fn handle_agent_run_direct_simple(
 pub fn handle_agent_unary_metadata(subpath: &str, headers: &HeaderMap) -> Response {
     debug!(subpath = %subpath, "本地响应 AgentService 一元元数据 RPC");
 
-    let is_connect_proto = headers
+    let ct = headers
         .get("content-type")
         .and_then(|h| h.to_str().ok())
-        .map(|ct| ct.contains("application/connect+proto"))
-        .unwrap_or(false);
+        .unwrap_or("");
 
-    let (content_type, body_bytes) = if is_connect_proto {
+    let (content_type, body_bytes) = if ct.contains("application/connect+proto") {
         // Connect-RPC framed stream envelope:
         // 1. Data frame: flag 0, len 0
         // 2. End-of-stream frame: flag 2, len 2, "{}"
@@ -720,6 +719,8 @@ pub fn handle_agent_unary_metadata(subpath: &str, headers: &HeaderMap) -> Respon
         buf.extend_from_slice(&(2u32).to_be_bytes());
         buf.extend_from_slice(b"{}");
         ("application/connect+proto", buf)
+    } else if ct.contains("application/json") {
+        ("application/json", b"{}".to_vec())
     } else {
         // Standard Connect-RPC unary Protobuf: raw empty protobuf message is 0 bytes!
         ("application/proto", Vec::new())

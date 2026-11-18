@@ -24,6 +24,7 @@ import { go, SETTINGS_TABS, type Route, type SettingsTab } from "../shell/nav";
 import { confirm } from "../ui/confirm";
 import { timeAgo } from "../ui/format";
 import { Mark } from "../ui/Mark";
+import { IS_WEB_ADMIN, logoutWebAdmin } from "../ui/platform";
 import { Banner, Empty, ErrorNote, Health, Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
 import { shownEmail, useEmailMask } from "../ui/privacy";
 import { Segmented } from "../ui/Segmented";
@@ -84,6 +85,9 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
     );
   }
 
+  const isServer = IS_WEB_ADMIN || status.runtimeMode === "server";
+  const visibleTabs = isServer ? SETTINGS_TABS.filter((t) => t.id !== "permissions") : SETTINGS_TABS;
+  const activeTab: SettingsTab = isServer && tab === "permissions" ? "general" : tab;
   // Rust 算好的（`SchemaCheck::writable`）。这里曾经自己拼一遍，还漏了「没人登着就该放行」
   // 那一支 —— 于是一台刚装好、还没登录的 Cursor 一进设置页就顶着「格式与预期不符」。
   const writable = status.cursor.writable;
@@ -96,15 +100,15 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
 
       <ErrorNote error={error} onRetry={() => void reload()} />
 
-      {/* 只在真出事时说话，说的是后果和下一步，不是原因。 */}
-      {!writable ? (
+      {/* 只在桌面端真出事时说话；服务端无头运行本来就不装 Cursor。 */}
+      {!isServer && !writable ? (
         <div className="set-banner">
           <Banner
             tone="warn"
             title={status.cursor.dbPresent ? "Cursor 的登录态格式与预期不符，切号已降级为只读" : "没找到 Cursor，切号已降级为只读"}
             hint={status.cursor.blockedReason ?? undefined}
             action={
-              tab !== "advanced" ? (
+              activeTab !== "advanced" ? (
                 <button type="button" className="btn btn-sm" onClick={() => goTab("advanced")}>
                   指定目录
                 </button>
@@ -114,13 +118,13 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         </div>
       ) : null}
       <div className="tabs set-tabs" role="tablist" aria-label="设置">
-        {SETTINGS_TABS.map((t) => (
+        {visibleTabs.map((t) => (
           <button
             key={t.id}
             type="button"
             role="tab"
             className="tab"
-            aria-selected={tab === t.id}
+            aria-selected={activeTab === t.id}
             onClick={() => goTab(t.id)}
           >
             <Icon name={t.icon} size={13} className="tab-ico" />
@@ -130,11 +134,11 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         ))}
       </div>
 
-      {tab === "general" ? <GeneralTab status={status} busy={busy} onSave={save} onReload={reload} /> : null}
-      {tab === "permissions" ? <PermissionsTab perms={perms} pendingCount={pending.length} /> : null}
-      {tab === "advanced" ? <AdvancedTab status={status} busy={busy} onSave={save} /> : null}
-      {tab === "log" ? <LogTab /> : null}
-      {tab === "about" ? <AboutTab status={status} writable={writable} /> : null}
+      {activeTab === "general" ? <GeneralTab status={status} busy={busy} isServer={isServer} onSave={save} onReload={reload} /> : null}
+      {activeTab === "permissions" ? <PermissionsTab perms={perms} pendingCount={pending.length} /> : null}
+      {activeTab === "advanced" ? <AdvancedTab status={status} busy={busy} isServer={isServer} onSave={save} /> : null}
+      {activeTab === "log" ? <LogTab /> : null}
+      {activeTab === "about" ? <AboutTab status={status} writable={writable} isServer={isServer} /> : null}
     </div>
   );
 }
@@ -179,11 +183,13 @@ export function clampKeep(raw: string): { value: number; clamped: boolean } | nu
 function GeneralTab({
   status,
   busy,
+  isServer,
   onSave,
   onReload,
 }: {
   status: AppStatus;
   busy: boolean;
+  isServer: boolean;
   onSave: SaveFn;
   onReload: () => Promise<void>;
 }) {
@@ -218,26 +224,40 @@ function GeneralTab({
         </div>
       </Sect>
 
-      <Sect icon="switcher" title="切号">
-        <div className="opts">
-          <Opt icon="cpu" title="切号时重置机器码" desc="切号时会退出并重启 Cursor">
-            <Switch
-              label="切号时重置机器码"
-              checked={status.switchMachineIds}
-              disabled={busy}
-              onChange={(next) => void onSave({ switchMachineIds: next })}
-            />
-          </Opt>
-          <Opt icon="layers" title="登录态备份保留" desc={`切号前自动留的份数，${KEEP_MIN}–${KEEP_MAX}`}>
-            <KeepInput saved={status.backupKeep} busy={busy} onSave={onSave} />
-          </Opt>
-          <Opt icon="undo" title="本机原始机器码" desc="还原到第一次切号前的那份">
-            <button type="button" className="btn btn-sm" disabled={busy || restoring} onClick={() => void restoreMachine()}>
-              {restoring ? "还原中…" : "还原"}
-            </button>
-          </Opt>
-        </div>
-      </Sect>
+      {IS_WEB_ADMIN ? (
+        <Sect icon="shield" title="管理会话">
+          <div className="opts">
+            <Opt icon="lock" title="当前浏览器会话" desc="清除本浏览器的管理后台登录凭证">
+              <button type="button" className="btn btn-sm" onClick={() => logoutWebAdmin()}>
+                退出登录
+              </button>
+            </Opt>
+          </div>
+        </Sect>
+      ) : null}
+
+      {!isServer ? (
+        <Sect icon="switcher" title="切号">
+          <div className="opts">
+            <Opt icon="cpu" title="切号时重置机器码" desc="切号时会退出并重启 Cursor">
+              <Switch
+                label="切号时重置机器码"
+                checked={status.switchMachineIds}
+                disabled={busy}
+                onChange={(next) => void onSave({ switchMachineIds: next })}
+              />
+            </Opt>
+            <Opt icon="layers" title="登录态备份保留" desc={`切号前自动留的份数，${KEEP_MIN}–${KEEP_MAX}`}>
+              <KeepInput saved={status.backupKeep} busy={busy} onSave={onSave} />
+            </Opt>
+            <Opt icon="undo" title="本机原始机器码" desc="还原到第一次切号前的那份">
+              <button type="button" className="btn btn-sm" disabled={busy || restoring} onClick={() => void restoreMachine()}>
+                {restoring ? "还原中…" : "还原"}
+              </button>
+            </Opt>
+          </div>
+        </Sect>
+      ) : null}
     </>
   );
 }
@@ -340,54 +360,60 @@ function PermissionsTab({ perms, pendingCount }: { perms: ReturnType<typeof useP
 
 /* ── 高级 ───────────────────────────────────────────────────────────────── */
 
-function AdvancedTab({ status, busy, onSave }: { status: AppStatus; busy: boolean; onSave: SaveFn }) {
+function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; busy: boolean; isServer: boolean; onSave: SaveFn }) {
   return (
     <>
-      <Sect icon="folder" title="路径">
-        <div className="opts">
-          <PathOpt
-            icon="folder"
-            title="Cursor 数据目录"
-            desc="登录态所在，切号读写它"
-            saved={status.cursorUserDir}
-            busy={busy}
-            folder
-            state={
-              status.cursor.writable ? (
-                <Health tone="ok">已找到</Health>
-              ) : (
-                <Health tone="warn">{status.cursor.blockedReason ?? "未找到"}</Health>
-              )
-            }
-            onSave={(v, ok) => onSave({ cursorUserDir: v }, ok)}
-          />
-          {/* 安装目录和数据目录是两件事：前者放程序本体（启动 Cursor、Sand 补丁要它），
-              后者放登录态（切号读写它）。Windows 上 Cursor 可以装在任意盘符，探测更容易
-              落空，所以它要能单独指定。
-
-              输入框里回填的是**用户填过的原文**而不是生效的那个：填错了也得留在那儿，
-              否则一保存就被抹掉，用户连改都无从改起。填了没生效就照实说是哪种情况。 */}
-          <PathOpt
-            icon="box"
-            title="Cursor 安装目录"
-            desc="程序本体，启动 Cursor 与 Sand 补丁要它"
-            saved={status.cursorAppDirSetting || status.cursorAppDir || ""}
-            placeholder="留空则自动探测"
-            busy={busy}
-            folder
-            state={
-              status.cursorAppDir ? (
-                <Health tone="ok">{status.cursorVersion ? `已找到 · ${status.cursorVersion}` : "已找到"}</Health>
-              ) : status.cursorAppDirSetting.trim() ? (
-                <Health tone="warn">这个目录里没有 Cursor</Health>
-              ) : (
-                <Health tone="warn">未检测到</Health>
-              )
-            }
-            onSave={(v, ok) => onSave({ cursorAppDir: v }, ok)}
-          />
-        </div>
-      </Sect>
+      {isServer ? (
+        status.dataDir ? (
+          <Sect icon="folder" title="服务端存储">
+            <div className="opts">
+              <Opt icon="folder" title="数据目录" desc={<span className="mono selectable">{status.dataDir}</span>}>
+                <Health tone="ok">SQLite 0600</Health>
+              </Opt>
+            </div>
+          </Sect>
+        ) : null
+      ) : (
+        <Sect icon="folder" title="路径">
+          <div className="opts">
+            <PathOpt
+              icon="folder"
+              title="Cursor 数据目录"
+              desc="登录态所在，切号读写它"
+              saved={status.cursorUserDir}
+              busy={busy}
+              folder
+              state={
+                status.cursor.writable ? (
+                  <Health tone="ok">已找到</Health>
+                ) : (
+                  <Health tone="warn">{status.cursor.blockedReason ?? "未找到"}</Health>
+                )
+              }
+              onSave={(v, ok) => onSave({ cursorUserDir: v }, ok)}
+            />
+            <PathOpt
+              icon="box"
+              title="Cursor 安装目录"
+              desc="程序本体，启动 Cursor 与 Sand 补丁要它"
+              saved={status.cursorAppDirSetting || status.cursorAppDir || ""}
+              placeholder="留空则自动探测"
+              busy={busy}
+              folder
+              state={
+                status.cursorAppDir ? (
+                  <Health tone="ok">{status.cursorVersion ? `已找到 · ${status.cursorVersion}` : "已找到"}</Health>
+                ) : status.cursorAppDirSetting.trim() ? (
+                  <Health tone="warn">这个目录里没有 Cursor</Health>
+                ) : (
+                  <Health tone="warn">未检测到</Health>
+                )
+              }
+              onSave={(v, ok) => onSave({ cursorAppDir: v }, ok)}
+            />
+          </div>
+        </Sect>
+      )}
 
       <LocalBackups />
     </>
@@ -702,7 +728,7 @@ function messageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
-function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }) {
+function AboutTab({ status, writable, isServer }: { status: AppStatus; writable: boolean; isServer: boolean }) {
   const [upd, setUpd] = useState<UpdateState>({ kind: "idle" });
   const [qrOpen, setQrOpen] = useState(false);
   const found = useRef<Update | null>(null);
@@ -784,23 +810,25 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
             desc={note ? `v${status.version} · ${note}` : `v${status.version}`}
             hint={upd.kind === "failed" ? upd.message : undefined}
           >
-            {upd.kind === "found" || upd.kind === "installing" ? (
-              <button type="button" className="btn btn-sm btn-primary" disabled={upd.kind === "installing"} onClick={() => void install()}>
-                {upd.kind === "installing" ? <Spinner /> : <Icon name="download" size={13} />}
-                {upd.kind === "installing" ? "安装中…" : "立即更新"}
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="btn btn-sm btn-icon btn-soft tip-end"
-                data-tip={upd.kind === "checking" ? "检查中…" : "检查更新"}
-                aria-label="检查更新"
-                disabled={upd.kind === "checking"}
-                onClick={() => void lookForUpdate()}
-              >
-                {upd.kind === "checking" ? <Spinner /> : <Icon name="download" size={13} />}
-              </button>
-            )}
+            {!isServer ? (
+              upd.kind === "found" || upd.kind === "installing" ? (
+                <button type="button" className="btn btn-sm btn-primary" disabled={upd.kind === "installing"} onClick={() => void install()}>
+                  {upd.kind === "installing" ? <Spinner /> : <Icon name="download" size={13} />}
+                  {upd.kind === "installing" ? "安装中…" : "立即更新"}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon btn-soft tip-end"
+                  data-tip={upd.kind === "checking" ? "检查中…" : "检查更新"}
+                  aria-label="检查更新"
+                  disabled={upd.kind === "checking"}
+                  onClick={() => void lookForUpdate()}
+                >
+                  {upd.kind === "checking" ? <Spinner /> : <Icon name="download" size={13} />}
+                </button>
+              )
+            ) : null}
             <button
               type="button"
               className="btn btn-sm btn-icon btn-soft tip-end"
@@ -827,10 +855,16 @@ function AboutTab({ status, writable }: { status: AppStatus; writable: boolean }
 
       <Sect icon="info" title="环境">
         <div className="opts">
-          <Opt icon="window" title="Cursor" desc={<span className="mono">{status.cursorAppDir ?? status.cursorUserDir}</span>}>
-            {status.cursorVersion ? <span className="faint mono tiny">v{status.cursorVersion}</span> : null}
-            <Health tone={writable ? "ok" : "bad"}>{writable ? "可切号" : "只读"}</Health>
-          </Opt>
+          {isServer ? (
+            <Opt icon="server" title="运行模式" desc={<span className="mono">{status.dataDir ?? "Linux Headless Daemon"}</span>}>
+              <Health tone="ok">服务端守护模式</Health>
+            </Opt>
+          ) : (
+            <Opt icon="window" title="Cursor" desc={<span className="mono">{status.cursorAppDir ?? status.cursorUserDir}</span>}>
+              {status.cursorVersion ? <span className="faint mono tiny">v{status.cursorVersion}</span> : null}
+              <Health tone={writable ? "ok" : "bad"}>{writable ? "可切号" : "只读"}</Health>
+            </Opt>
+          )}
         </div>
       </Sect>
 

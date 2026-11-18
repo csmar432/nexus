@@ -3437,6 +3437,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "nexus-server"
+version = "0.9.3"
+dependencies = [
+ "axum",
+ "bytes",
+ "futures-util",
+ "nexus-accounts",
+ "nexus-antigravity",
+ "nexus-chatgpt",
+ "nexus-claude",
+ "nexus-connect",
+ "nexus-core",
+ "nexus-cursor",
+ "nexus-gateway",
+ "nexus-gemini-web",
+ "nexus-grok",
+ "nexus-kiro",
+ "nexus-mesh",
+ "nexus-playground",
+ "nexus-qoder",
+ "nexus-store",
+ "nexus-zcode",
+ "rand 0.10.2",
+ "reqwest 0.12.28",
+ "ring",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "nexus-store"
 version = "0.9.3"
 dependencies = [

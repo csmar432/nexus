@@ -8,6 +8,7 @@
     "build": "tauri build",
     "dev:vite": "vite",
     "build:vite": "tsc --noEmit && vite build",
+    "build:web": "tsc --noEmit && vite build --config web-admin/vite.config.ts",
     "preview": "vite preview",
     "preview:ui": "vite --config ui-preview/vite.config.ts",
     "typecheck": "tsc --noEmit",

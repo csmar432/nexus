@@ -1,14 +1,12 @@
 /**
  * Google Antigravity 的纯函数与用量模型转换。
  *
- * Antigravity 在客户端按模型族分配各自独立的配额：
- * 1. Gemini：Gemini 2.5 / 3 系列共用一份；
- * 2. Claude & GPT：Claude Sonnet / Opus 与 GPT 模型共用一份；
- * 3. Gemini 4 Argon：部分旗舰 / 内测账号单独有一份 Argon 4 的用量桶。
- *
- * **没有 Argon 权限的号，模型目录里给的是 `gemini-4-argon-disabled`**（实测 10 个 PRO 号里 4 个是它，
- * 另外 6 个给的是 `-high` / `-low` / `-medium` 并且真有一个「Gemini 4 Argon」配额组）。所以认 Argon
- * 不能只看名字里有没有 `argon` —— 那会把「明确停掉」读成「有权限」，见 [`isArgonModel`]。
+ * Antigravity 账号配额架构：
+ * 1. Ultra 档位：统一双桶架构（Gemini + Claude & GPT），其中 Gemini 桶涵盖常规 Gemini 2.5 / 3
+ *    以及 Argon、Carbon 等次世代前沿旗舰模型；
+ * 2. Pro 等其他档位：
+ *    - 部分账号拥有独立的「Gemini 4 Argon」配额桶，呈现为三桶（Gemini + Claude & GPT + Gemini 4 Argon）；
+ *    - 部分账号未开放或停用 Argon（上游返回 `-disabled` 占位符），呈现为常规双桶（Gemini + Claude & GPT）。
  */
 import type { AntigravityUsage } from "../../ipc/types";
 import { googleTier, tierClass } from "../../ui/tier";
@@ -23,24 +21,48 @@ export interface QuotaLimitItem {
 export interface AntigravityCategoryQuota {
   category: "argon" | "gemini" | "claude_gpt";
   title: string;
+  tag?: string;
+  hasFrontier?: boolean;
   items: QuotaLimitItem[];
+}
+
+/** 是否为 Ultra 最高档账号。 */
+export function isUltraTier(tier?: string | null): boolean {
+  if (!tier) return false;
+  const lower = tier.toLowerCase();
+  return lower === "ultra" || lower.includes("ultra") || lower.includes("helium");
 }
 
 export function parseAntigravityCategories(
   usage: AntigravityUsage | null | undefined,
 ): AntigravityCategoryQuota[] {
+  const isUltra = isUltraTier(usage?.tier) || isUltraTier(usage?.tierName);
+  const buckets = usage?.modelBuckets ?? [];
+
   const groups = usage?.quotaGroups ?? [];
   if (groups.length > 0) {
-    return groups.flatMap((group) => {
+    const out: AntigravityCategoryQuota[] = [];
+    for (const group of groups) {
       const name = group.displayName.toLowerCase();
       let category: AntigravityCategoryQuota["category"];
       let title: string;
+      let tag: string | undefined;
+
       if (name.includes("argon")) {
+        // Ultra 账号统一为双桶，Argon 算入 Gemini 桶中，不重复出孤立桶；
+        // Pro 等其他档位若上游下发了单独的 Argon 分组，则作为单独的第三桶。
+        if (isUltra) {
+          continue;
+        }
         category = "argon";
         title = "Gemini 4 Argon";
       } else if (name.includes("gemini")) {
         category = "gemini";
         title = "Gemini";
+        // 只有 Ultra 账号的 Gemini 桶集成了 Argon / Carbon
+        if (isUltra) {
+          tag = "含 Argon / Carbon";
+        }
       } else {
         category = "claude_gpt";
         title = "Claude & GPT";
@@ -61,24 +83,100 @@ export function parseAntigravityCategories(
           },
         ];
       });
-      if (items.length === 0) return [];
-      return [{ category, title, items }];
-    });
+      if (items.length > 0) {
+        out.push({
+          category,
+          title,
+          tag,
+          hasFrontier: isUltra && category === "gemini" ? true : category === "argon",
+          items,
+        });
+      }
+    }
+    return out;
   }
 
-  const buckets = usage?.modelBuckets ?? [];
+  // 1. 对于 Ultra 账号：统一双桶架构（Gemini + Claude & GPT）
+  //    所有 Gemini、Argon、Carbon 模型统一合并入 Gemini 桶
+  if (isUltra) {
+    const geminiBuckets = buckets.filter((b) => {
+      const id = b.modelId.toLowerCase();
+      return (id.startsWith("gemini-") || id.startsWith("carbon") || id.startsWith("argon")) && !id.includes("disabled");
+    });
+    const geminiActive = geminiBuckets.length > 0
+      ? geminiBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
+      : null;
 
-  // 1. Argon 4 Models：真有 Argon 的那几个桶。`gemini-4-argon-disabled` 不算（它的
-  //    remainingFraction 恒为 1，当成 Argon 会给没权限的号凭空摆一条「还剩 100%」）。
+    const gemini5hPct = geminiActive
+      ? Math.round(geminiActive.remainingFraction * 100)
+      : (usage?.percentRemaining != null ? Math.round(usage.percentRemaining) : 100);
+
+    const gemini5hReset = geminiActive?.resetTime
+      ? formatTimeUntilShort(geminiActive.resetTime)
+      : formatTimeUntilShort(usage?.resetsAt);
+
+    const claudeGptBuckets = buckets.filter((b) => {
+      const id = b.modelId.toLowerCase();
+      return id.startsWith("claude-") || id.startsWith("gpt-");
+    });
+    const claudeGptActive = claudeGptBuckets.length > 0
+      ? claudeGptBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
+      : null;
+
+    const claudeGpt5hPct = claudeGptActive
+      ? Math.round(claudeGptActive.remainingFraction * 100)
+      : 100;
+
+    const claudeGpt5hReset = claudeGptActive?.resetTime
+      ? formatTimeUntilShort(claudeGptActive.resetTime)
+      : null;
+
+    const out: AntigravityCategoryQuota[] = [];
+    if (geminiActive || usage?.percentRemaining != null) {
+      out.push({
+        category: "gemini",
+        title: "Gemini",
+        tag: "含 Argon / Carbon",
+        hasFrontier: true,
+        items: [
+          {
+            name: "5h",
+            percentRemaining: Math.max(0, Math.min(100, gemini5hPct)),
+            resetsInText: gemini5hReset,
+            tone: toneOf(gemini5hPct),
+          },
+        ],
+      });
+    }
+    if (claudeGptActive) {
+      out.push({
+        category: "claude_gpt",
+        title: "Claude & GPT",
+        items: [
+          {
+            name: "5h",
+            percentRemaining: Math.max(0, Math.min(100, claudeGpt5hPct)),
+            resetsInText: claudeGpt5hReset,
+            tone: toneOf(claudeGpt5hPct),
+          },
+        ],
+      });
+    }
+    return out;
+  }
+
+  // 2. 非 Ultra 档位（如 Pro）：
+  //    - 有些 Pro 包含 Argon 单独一个桶（在 modelBuckets 中有有效的非 disabled 的 Argon 模型）；
+  //    - 有些 Pro 是双桶（无 Argon 或 disabled）。
   const argonBuckets = buckets.filter((b) => isArgonModel(b.modelId));
   const argonActive = argonBuckets.length > 0
     ? argonBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
     : null;
 
-  // 2. Gemini Models: 匹配所有以 gemini- 开头但不含 argon 的模型桶
+  // Gemini Models: 匹配所有以 gemini- 开头但不含 argon/carbon 的模型桶
   const geminiBuckets = buckets.filter((b) => {
     const id = b.modelId.toLowerCase();
-    return id.startsWith("gemini-") && !id.includes("argon");
+    return id.startsWith("gemini-") && !id.includes("argon") && !id.includes("carbon");
   });
   const geminiActive = geminiBuckets.length > 0
     ? geminiBuckets.reduce((prev, curr) => (curr.remainingFraction < prev.remainingFraction ? curr : prev))
@@ -92,7 +190,7 @@ export function parseAntigravityCategories(
     ? formatTimeUntilShort(geminiActive.resetTime)
     : formatTimeUntilShort(usage?.resetsAt);
 
-  // 3. Claude & GPT models: 匹配 claude- 或 gpt- 开头的模型桶
+  // Claude & GPT models: 匹配 claude- 或 gpt- 开头的模型桶
   const claudeGptBuckets = buckets.filter((b) => {
     const id = b.modelId.toLowerCase();
     return id.startsWith("claude-") || id.startsWith("gpt-");
@@ -144,6 +242,7 @@ export function parseAntigravityCategories(
     out.push({
       category: "argon",
       title: "Gemini 4 Argon",
+      hasFrontier: true,
       items: [
         {
           name: "5h",
@@ -177,6 +276,15 @@ export function formatTimeUntilShort(resetTimeIso?: string | null): string | nul
 }
 
 /**
+ * 这个模型 id 是不是前沿旗舰模型（Argon / Carbon 等）。
+ * 过滤掉上游返回的 `-disabled` 占位符。
+ */
+export function isFrontierModel(modelId: string): boolean {
+  const id = modelId.toLowerCase();
+  return (id.includes("argon") || id.includes("carbon")) && !id.includes("disabled");
+}
+
+/**
  * 这个模型 id 是不是一份**真的** Argon 配额。
  *
  * 上游对没有权限的号也会在目录里摆一条 Argon，名字写成 `gemini-4-argon-disabled`：名字里有 `argon`，
@@ -201,25 +309,34 @@ export function formatTierLabel(tier?: string | null): string {
 }
 
 /**
- * 卡片和抽屉共用的用量行。按 Gemini、Claude & GPT、Gemini 4 Argon 分组，百分比是已用，不是剩余。
+ * 卡片和抽屉共用的用量行。按 Gemini、Claude & GPT 分组（Ultra 拥有 Argon / Carbon 等前沿模型），百分比是已用，不是剩余。
  *
  * 窗口的说法和 ChatGPT 一样是「5 小时 / 7 天」（不写 Weekly / 5h），组内也是短窗口在前：
  * 先回答「眼下还能不能用」，再说这一周。
  */
 export function antigravityQuotaRows(usage: AntigravityUsage | null | undefined) {
-  return parseAntigravityCategories(usage).flatMap((group, gIdx) =>
-    [...group.items].sort((x, y) => Number(x.name === "Weekly") - Number(y.name === "Weekly")).map((item) => {
-      const windowLabel = item.name === "Weekly" ? "7 天" : "5 小时";
-      return {
-        key: `${group.category}-${gIdx}-${item.name}`,
-        group: group.title,
-        label: windowLabel,
-        hint: item.resetsInText ? `${group.title} · ${windowLabel} · ${item.resetsInText}` : `${group.title} · ${windowLabel}`,
-        percent: Math.max(0, Math.min(100, Math.round(100 - item.percentRemaining))),
-        resetText: item.resetsInText,
-      };
-    }),
-  );
+  const isUltra = isUltraTier(usage?.tier) || isUltraTier(usage?.tierName);
+  return parseAntigravityCategories(usage).flatMap((group, gIdx) => {
+    // 只有 Ultra 档位的 Gemini 桶才标注「含 Argon / Carbon」，
+    // 因为 Pro 档位若有 Argon 则单独列为第三桶，若无 Argon 则为纯双桶。
+    const isGeminiFrontier = isUltra && group.category === "gemini";
+    const groupTag = isGeminiFrontier ? "含 Argon / Carbon" : group.tag;
+    return [...group.items]
+      .sort((x, y) => Number(x.name === "Weekly") - Number(y.name === "Weekly"))
+      .map((item) => {
+        const windowLabel = item.name === "Weekly" ? "7 天" : "5 小时";
+        const hintPrefix = isGeminiFrontier ? `${group.title}（含 Argon / Carbon）` : group.title;
+        return {
+          key: `${group.category}-${gIdx}-${item.name}`,
+          group: group.title,
+          groupTag,
+          label: windowLabel,
+          hint: item.resetsInText ? `${hintPrefix} · ${windowLabel} · ${item.resetsInText}` : `${hintPrefix} · ${windowLabel}`,
+          percent: Math.max(0, Math.min(100, Math.round(100 - item.percentRemaining))),
+          resetText: item.resetsInText,
+        };
+      });
+  });
 }
 
 /** 档位徽章的样式类，档位见 `ui/tier`。读不到档位时是中性的（标签写「Google AI 订阅」）。 */

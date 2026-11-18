@@ -43,6 +43,7 @@ use std::time::SystemTime;
 use tokio::sync::oneshot;
 
 pub const SETTING_PORT: &str = "gateway.port";
+pub const SETTING_BIND_HOST: &str = "gateway.bind_host";
 pub const SETTING_AUTOSTART: &str = "gateway.autostart";
 pub const SETTING_FORCE_MODEL: &str = "gateway.force_model";
 pub const SETTING_DEFAULT_CHANNEL: &str = "gateway.default_channel";
@@ -51,9 +52,47 @@ pub const SETTING_PROXY_URL: &str = "gateway.proxy_url";
 pub const SETTING_CLIENT_ROUTES: &str = "gateway.client_routes";
 const SECRET_API_KEY: &str = "gateway/api_key";
 pub const DEFAULT_PORT: u16 = 8787;
+pub const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 /// 端口被占时往后最多试这么多个。端口不是用户该操心的事：占了就自动换一个，换到的那个
 /// **落库**成新设置——地址稳定下来，客户端里抄过的配置才不会每次开机都失效。
 const PORT_PROBE_SPAN: u16 = 40;
+
+fn default_bind_host() -> String {
+    DEFAULT_BIND_HOST.to_string()
+}
+
+/// 校验并规范化监听地址。空串回到默认 `127.0.0.1`；兼容 `[::1]` / `[::]` 方括号写法。
+pub fn normalize_bind_host(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(DEFAULT_BIND_HOST.to_string());
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let ip: std::net::IpAddr = unbracketed.parse().map_err(|_| {
+        format!(
+            "监听地址「{trimmed}」不是合法 IP（例如 127.0.0.1 仅本机、0.0.0.0 所有网卡或内网 IP）"
+        )
+    })?;
+    Ok(ip.to_string())
+}
+
+/// 把实际绑定的 `SocketAddr` 转成本机客户端（游乐场、测一下、一键接入）可直接连接的 HTTP 基地址。
+/// 当监听 `0.0.0.0` 或 `::` 时，客户端连接目标收敛到 `127.0.0.1` / `[::1]`。
+pub fn client_base_url(addr: SocketAddr) -> String {
+    let ip = match addr.ip() {
+        std::net::IpAddr::V4(v4) if v4.is_unspecified() => {
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        }
+        std::net::IpAddr::V6(v6) if v6.is_unspecified() => {
+            std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)
+        }
+        other => other,
+    };
+    format!("http://{}", SocketAddr::new(ip, addr.port()))
+}
 
 /// Cursor 通道打上游时贴的 `x-cursor-client-type`。**不是设置**：早先界面上有过 CLI / IDE / Sand
 /// 三选一，其中 `sand` 那一档实际是「换成 Grok Bot 凭证、旁路整个号池」，和 Sand 补丁同名却不是
@@ -65,6 +104,10 @@ pub const CLIENT_TYPE: &str = crate::inference::DEFAULT_CLIENT_TYPE;
 #[serde(rename_all = "camelCase")]
 pub struct GatewaySettings {
     pub port: u16,
+    /// 网关监听 IP：桌面端默认 `127.0.0.1`（仅本机），服务端可设 `0.0.0.0` 或内网网卡 IP。
+    /// 改动后重启网关生效。
+    #[serde(default = "default_bind_host")]
+    pub bind_host: String,
     /// 应用启动时自动开网关。
     pub autostart: bool,
     /// 强制所有请求发这个上游模型（空 = 不强制）。
@@ -85,6 +128,7 @@ impl Default for GatewaySettings {
     fn default() -> Self {
         Self {
             port: DEFAULT_PORT,
+            bind_host: default_bind_host(),
             autostart: false,
             force_model: None,
             default_channel: channel::CURSOR.to_string(),
@@ -97,6 +141,8 @@ impl Default for GatewaySettings {
 #[serde(rename_all = "camelCase")]
 pub struct SettingsPatch {
     pub port: Option<u16>,
+    /// `Some("")` = 恢复 `127.0.0.1`；`None` = 不动。
+    pub bind_host: Option<String>,
     pub autostart: Option<bool>,
     /// `Some("")` / `Some("  ")` = 清空；`None` = 不动。
     pub force_model: Option<String>,
@@ -1636,6 +1682,9 @@ impl GatewayService {
             }
             s.port = p;
         }
+        if let Some(raw_host) = patch.bind_host {
+            s.bind_host = normalize_bind_host(&raw_host).map_err(AppError::invalid)?;
+        }
         if let Some(a) = patch.autostart {
             s.autostart = a;
         }
@@ -1665,6 +1714,7 @@ impl GatewayService {
             s.proxy_url = next_proxy;
         }
         settings::set(&self.db, SETTING_PORT, &s.port)?;
+        settings::set(&self.db, SETTING_BIND_HOST, &s.bind_host)?;
         settings::set(&self.db, SETTING_AUTOSTART, &s.autostart)?;
         settings::set(
             &self.db,
@@ -1758,9 +1808,13 @@ impl GatewayService {
         // Cursor 通道按这次的设置装；通道表整张重装，正在听的网关和状态快照用同一张。
         *self.cursor_cfg.write().expect("cursor cfg") = cfg;
         self.rebuild();
+        let bind_ip: std::net::IpAddr = normalize_bind_host(&settings.bind_host)
+            .map_err(AppError::invalid)?
+            .parse()
+            .map_err(|e| AppError::invalid(format!("监听地址解析失败：{e}")))?;
         // 端口被占就往后找一个空的。找到的那个写回设置：下次开还是它，客户端里抄过的地址
         // 才不会失效。
-        let (listener, bound) = bind_near(settings.port).await?;
+        let (listener, bound) = bind_near(bind_ip, settings.port).await?;
         if bound.port() != settings.port && settings.port != 0 {
             tracing::warn!(
                 from = settings.port,
@@ -1782,17 +1836,20 @@ impl GatewayService {
             bound_port: Some(bound.port()),
         });
 
-        // 同时尝试绑定 IPv6 回环 `[::1]:port`（`--test-backend-url=http://localhost:<port>`
+        // 绑 `127.0.0.1` 时同时尝试绑定 IPv6 回环 `[::1]:port`（`--test-backend-url=http://localhost:<port>`
         // 在部分系统的 Node / Electron 里会优先解析到 `::1`，占住则跳过不报错）。
-        let v6_listener = if bound.port() > 0 {
+        let v6_listener = if bound.port() > 0
+            && bound.ip() == std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)
+        {
             let v6_addr = SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], bound.port()));
             server::bind(v6_addr).await.ok()
         } else {
             None
         };
 
+        let loopback_only = bound.ip().is_loopback();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let app_router = server::router(gw);
+        let app_router = server::router_for_bind(gw, loopback_only);
         let v6_router = app_router.clone();
         let task = tokio::spawn(async move {
             if let Some(v6) = v6_listener {
@@ -1895,7 +1952,7 @@ impl GatewayService {
             Some(r) => (
                 Some(RunningInfo {
                     addr: r.addr.to_string(),
-                    base_url: format!("http://{}", r.addr),
+                    base_url: client_base_url(r.addr),
                     started_at: nexus_core::clock::iso_from_millis(
                         r.started_at
                             .duration_since(SystemTime::UNIX_EPOCH)
@@ -1928,18 +1985,19 @@ impl GatewayService {
     }
 }
 
-/// 在 `preferred` 上监听；被占了就往后逐个试到 `preferred + PORT_PROBE_SPAN`。
+/// 在 `host:preferred` 上监听；被占了就往后逐个试到 `preferred + PORT_PROBE_SPAN`。
 /// `preferred == 0` 是「让系统挑」，不探。
-async fn bind_near(preferred: u16) -> Result<(tokio::net::TcpListener, SocketAddr)> {
+async fn bind_near(
+    host: std::net::IpAddr,
+    preferred: u16,
+) -> Result<(tokio::net::TcpListener, SocketAddr)> {
     let span = if preferred == 0 { 0 } else { PORT_PROBE_SPAN };
     let mut last_err: Option<std::io::Error> = None;
     for offset in 0..=span {
         let Some(port) = preferred.checked_add(offset) else {
             break;
         };
-        let addr: SocketAddr = format!("127.0.0.1:{port}")
-            .parse()
-            .map_err(|e| AppError::internal(format!("地址解析失败：{e}")))?;
+        let addr = SocketAddr::new(host, port);
         match server::bind(addr).await {
             Ok(listener) => {
                 let bound = listener
@@ -1954,19 +2012,21 @@ async fn bind_near(preferred: u16) -> Result<(tokio::net::TcpListener, SocketAdd
     Err(AppError::new(
         ErrorCode::InvalidInput,
         format!(
-            "从 {preferred} 起的 {} 个端口都被占了{detail}",
+            "监听地址 {host} 上从 {preferred} 起的 {} 个端口都被占了或无法绑定{detail}",
             u32::from(span) + 1
         ),
     )
-    .with_hint("关掉占着这些端口的程序，或在网关设置里换一个起始端口。"))
+    .with_hint("关掉占着这些端口的程序，确认监听 IP 属于本机网卡，或在网关设置里换一个端口。"))
 }
 
 fn read_settings(db: &Db) -> GatewaySettings {
     let d = GatewaySettings::default();
+    let host_raw: String = settings::get_or(db, SETTING_BIND_HOST, d.bind_host.clone());
     let force_raw: String = settings::get_or(db, SETTING_FORCE_MODEL, String::new());
     let proxy_raw: String = settings::get_or(db, SETTING_PROXY_URL, String::new());
     GatewaySettings {
         port: settings::get_or(db, SETTING_PORT, d.port),
+        bind_host: normalize_bind_host(&host_raw).unwrap_or(d.bind_host),
         autostart: settings::get_or(db, SETTING_AUTOSTART, d.autostart),
         force_model: {
             let t = force_raw.trim().to_string();
@@ -2645,5 +2705,89 @@ mod tests {
         let st = svc.unenroll("a@x.com").unwrap();
         assert!(st.lane.candidates.is_empty());
         assert_eq!(st.lane.available.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bind_host_validates_and_guards_non_loopback_cursor_routes() {
+        let svc = service();
+        assert_eq!(svc.settings().bind_host, "127.0.0.1");
+
+        assert!(
+            svc.update_settings(SettingsPatch {
+                bind_host: Some("not-an-ip.example.com".into()),
+                ..Default::default()
+            })
+            .is_err(),
+            "非 IP 监听地址必须拒绝"
+        );
+
+        let updated = svc
+            .update_settings(SettingsPatch {
+                bind_host: Some(" [::1] ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(updated.bind_host, "::1");
+
+        let reset = svc
+            .update_settings(SettingsPatch {
+                bind_host: Some("  ".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reset.bind_host, "127.0.0.1");
+
+        // 0.0.0.0 服务端监听模式：对外地址显示 0.0.0.0:port，本机 base_url 收敛为 127.0.0.1:port，
+        // 且 Cursor 专属 Connect 路由必须校验网关 api_key。
+        svc.update_settings(SettingsPatch {
+            bind_host: Some("0.0.0.0".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        settings::set(&svc.db, SETTING_PORT, &0u16).unwrap();
+
+        let st = svc.start().await.unwrap();
+        let info = st.running.expect("在跑");
+        assert!(info.addr.starts_with("0.0.0.0:"), "addr={}", info.addr);
+        assert!(
+            info.base_url.starts_with("http://127.0.0.1:"),
+            "base_url={}",
+            info.base_url
+        );
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let unauth_cursor = http
+            .post(format!(
+                "{}/cursor/mock/aiserver.v1.InferenceService/Stream",
+                info.base_url
+            ))
+            .header("connect-protocol-version", "1")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_cursor.status(),
+            401,
+            "非回环监听时 /cursor/* 未带网关口令必须 401"
+        );
+
+        let unauth_fallback = http
+            .post(format!(
+                "{}/aiserver.v1.InferenceService/Stream",
+                info.base_url
+            ))
+            .header("connect-protocol-version", "1")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            unauth_fallback.status(),
+            401,
+            "非回环监听时根路径 Connect 回退未带网关口令必须 401"
+        );
+
+        svc.stop().await.unwrap();
     }
 }

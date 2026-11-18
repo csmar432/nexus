@@ -41,14 +41,19 @@ pub fn is_statsig_bootstrap_path(path: &str) -> bool {
 /// 其余遥测、索引、更新检查等辅助请求直接透传给官方底座（用借用方本机或免鉴权直连），不占用出借号池并发。
 pub fn is_relay_target_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    lower.contains("agent")
-        || lower.contains("model")
-        || lower.contains("/run")
+    // 精确匹配需要出借方 Cursor 订阅凭证的核心能力：
+    // 1. Agent 运行流与规划流 (AgentService/Run / RunSSE)
+    // 2. 对话推理流 (InferenceService/Stream)
+    // 3. 全双工会话流 (BidiService/BidiAppend)
+    // 4. 会话服务 (ChatService)
+    // 5. 账号计划与额度查询 (DashboardService/GetPlanInfo, GetUserUsage)
+    lower.contains("agent.v1.agentservice/run")
         || lower.contains("runsse")
-        || lower.contains("bidi")
-        || lower.contains("privacymode")
-        || lower.contains("inferenceservice")
+        || lower.contains("inferenceservice/stream")
+        || lower.contains("bidiservice/bidiappend")
         || lower.contains("chatservice")
+        || lower.contains("dashboardservice/getplaninfo")
+        || lower.contains("dashboardservice/getuserusage")
 }
 
 /// 编码 `aiserver.v1.AgentUrlConfig { agent_url: base, agentn_url: base, local_loop_inference_url: base }`。

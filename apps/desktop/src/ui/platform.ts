@@ -19,6 +19,17 @@ export const PLATFORM: Platform = detectPlatform(
   typeof navigator === "undefined" ? "" : navigator.userAgent,
 );
 
+/** 是否运行在 `nexusd` 内嵌的浏览器 Web 管理控制台模式。 */
+export const IS_WEB_ADMIN: boolean =
+  typeof window !== "undefined" &&
+  Boolean((window as { __NEXUS_WEB_ADMIN__?: boolean }).__NEXUS_WEB_ADMIN__);
+
+/** Web 管理控制台主动退出当前浏览器登录会话。 */
+export function logoutWebAdmin(): void {
+  if (typeof window === "undefined") return;
+  window.dispatchEvent(new CustomEvent("nexus:admin-logout"));
+}
+
 /**
  * 把 `~/x/y` 这类路径写成当前系统看得懂的样子。
  *

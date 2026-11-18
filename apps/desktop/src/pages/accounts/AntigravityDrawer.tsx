@@ -26,7 +26,7 @@ import {
   type MeterRow,
 } from "./DeviceDrawer";
 import { deviceCanServe, stampText } from "./DeviceListParts";
-import { antigravityQuotaRows, formatTierLabel, planClassName } from "./antigravity";
+import { antigravityQuotaRows, formatTierLabel, isFrontierModel, planClassName } from "./antigravity";
 
 /** 切号前那一句后果。 */
 const SWITCH_WARNING =
@@ -121,18 +121,31 @@ export function AntigravityDrawer({
 
 /** 每个模型族一节，组内短窗口在前（先答「眼下还能不能用」）。没查到的窗口不补。 */
 function UsageSections({ usage, ctx }: { usage: AntigravityUsage | null; ctx: DeviceDrawerCtx }) {
-  const groups: Array<{ name: string; rows: MeterRow[] }> = [];
+  const groups: Array<{ name: string; tag?: string; rows: MeterRow[] }> = [];
   for (const r of antigravityQuotaRows(usage)) {
     const row: MeterRow = { key: r.key, label: r.label, detail: r.resetText, percent: r.percent, hint: r.hint };
     const last = groups.at(-1);
-    if (last && last.name === r.group) last.rows.push(row);
-    else groups.push({ name: r.group, rows: [row] });
+    if (last && last.name === r.group) {
+      last.rows.push(row);
+      if (r.groupTag && !last.tag) last.tag = r.groupTag;
+    } else {
+      groups.push({ name: r.group, tag: r.groupTag, rows: [row] });
+    }
   }
   if (groups.length === 0) return <UsageEmpty ctx={ctx} />;
   return (
     <>
       {groups.map((g, i) => (
-        <DrawerSection key={`${g.name}-${i}`} title={g.name}>
+        <DrawerSection
+          key={`${g.name}-${i}`}
+          title={
+            <span>
+              {g.tag ? <span className="qc-argon-star" style={{ marginRight: 4 }}>✦</span> : null}
+              {g.name}
+            </span>
+          }
+          aside={g.tag ? <span className="dd-frontier-badge">{g.tag} 等前沿模型</span> : undefined}
+        >
           <DrawerMeters rows={g.rows} />
         </DrawerSection>
       ))}
@@ -143,19 +156,24 @@ function UsageSections({ usage, ctx }: { usage: AntigravityUsage | null; ctx: De
 /** 上游这次给了额度的模型：就是这个号此刻能用的那些。只列出来，网关里怎么写见模型页。 */
 function ModelsSection({ usage }: { usage: AntigravityUsage | null }) {
   const seen = new Set<string>();
-  const models: Array<{ id: string; name: string }> = [];
+  const models: Array<{ id: string; name: string; frontier: boolean }> = [];
   for (const b of usage?.modelBuckets ?? []) {
     const id = b.modelId.trim();
     if (!id || seen.has(id)) continue;
     seen.add(id);
-    models.push({ id, name: b.displayName?.trim() || id });
+    models.push({ id, name: b.displayName?.trim() || id, frontier: isFrontierModel(id) });
   }
   if (models.length === 0) return null;
   return (
     <DrawerSection title={`模型 · ${models.length}`}>
       <div className="dd-models">
         {models.map((m) => (
-          <span key={m.id} className="dd-model mono" title={m.name !== m.id ? m.name : undefined}>
+          <span
+            key={m.id}
+            className={`dd-model mono${m.frontier ? " is-frontier" : ""}`}
+            title={m.name !== m.id ? (m.frontier ? `${m.name}（前沿旗舰）` : m.name) : (m.frontier ? "前沿旗舰模型" : undefined)}
+          >
+            {m.frontier ? <span className="qc-argon-star" style={{ marginRight: 3 }}>✦</span> : null}
             {m.id}
           </span>
         ))}

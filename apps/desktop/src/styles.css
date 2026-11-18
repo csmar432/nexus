@@ -3193,6 +3193,23 @@ kbd {
   gap: 4px;
 }
 
+.qc-group-tag {
+  font-size: 10px;
+  font-weight: 500;
+  color: var(--color-faint);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  padding: 0.5px 5px;
+  border-radius: 4px;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+[data-theme="light"] .qc-group-tag {
+  background: rgba(0, 0, 0, 0.04);
+  border-color: rgba(0, 0, 0, 0.06);
+}
+
 .qc-group-title.is-argon {
   color: #7c3aed;
 }
@@ -3241,14 +3258,18 @@ kbd {
   text-overflow: ellipsis;
   display: inline-flex;
   align-items: baseline;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .qc-sub {
-  margin-left: 6px;
+  margin-left: auto;
   font-size: 10.5px;
   font-weight: 400;
   color: var(--color-faint);
   letter-spacing: 0;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 /* 数字过了阈值才染色。 */
@@ -3263,6 +3284,7 @@ kbd {
   display: inline-flex;
   align-items: baseline;
   gap: 4px;
+  flex-shrink: 0;
 }
 
 .qc-used {

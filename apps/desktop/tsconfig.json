@@ -22,5 +22,5 @@
 
     "types": ["vite/client", "vitest/globals"]
   },
-  "include": ["src", "vite.config.ts", "ui-preview"]
+  "include": ["src", "vite.config.ts", "ui-preview", "web-admin"]
 }

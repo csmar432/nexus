@@ -205,6 +205,7 @@ fn find_frame_end(buf: &[u8]) -> Option<usize> {
     buf.windows(2).position(|w| w == b"\n\n")
 }
 
+#[cfg(test)]
 fn is_loopback(base_url: &str) -> bool {
     let u = base_url.to_ascii_lowercase();
     u.contains("127.0.0.1") || u.contains("localhost") || u.contains("[::1]")
@@ -213,12 +214,13 @@ fn is_loopback(base_url: &str) -> bool {
 /// 游乐场打的是本机网关时，必须绕过系统代理、且只用 HTTP/1.1。
 /// 这跟上游 api2 走 HTTP/2 无关：`127.0.0.1:8687` 是本机 axum，再被 Clash
 /// HTTP 代理拐走会回一页空/HTML 502，账本里一行都没有。
-fn http_client(base_url: &str) -> Result<reqwest::Client, AppError> {
-    let mut b = reqwest::Client::builder().connect_timeout(Duration::from_secs(5));
-    if is_loopback(base_url) {
-        b = b.http1_only().no_proxy();
-    }
-    b.build()
+/// 服务端模式下网关也可能绑在本机内网 IP 上，游乐场打本进程网关一律不走系统代理。
+fn http_client(_base_url: &str) -> Result<reqwest::Client, AppError> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .http1_only()
+        .no_proxy()
+        .build()
         .map_err(|e| AppError::internal(format!("http 客户端初始化失败：{e}")))
 }
 

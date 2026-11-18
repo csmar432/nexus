@@ -142,7 +142,7 @@ pub fn detect_system_proxy() -> Option<String> {
 }
 
 /// 对外目录。精选活跃与前沿旗舰模型：
-/// - 次世代前沿旗舰: gemini-4-argon, gemini-4-argon-thinking
+/// - 次世代前沿旗舰: gemini-4-carbon, gemini-4-carbon-thinking, gemini-4-argon, gemini-4-argon-thinking
 /// - 深度思考与推理: claude-opus-4-6-thinking, claude-sonnet-4-6-thinking
 /// - 高频编程主力: gemini-3.8-flash-high, claude-sonnet-4-6
 /// - 经济高吞吐: gemini-3.8-flash-medium, gemini-3.8-flash-low, gemini-3.1-flash-lite
@@ -150,6 +150,8 @@ pub fn detect_system_proxy() -> Option<String> {
 ///
 /// 生图模型不在这一张：它们走 `/v1/images`，见 [`ANTIGRAVITY_IMAGE_MODELS`]。
 pub const ANTIGRAVITY_MODELS: &[&str] = &[
+    "gemini-4-carbon",
+    "gemini-4-carbon-thinking",
     "gemini-4-argon",
     "gemini-4-argon-thinking",
     "claude-opus-4-6-thinking",
@@ -348,6 +350,11 @@ fn static_upstream(id: &str) -> Option<&'static str> {
         "gpt-4o" | "gpt-4o-mini" | "gpt-4-turbo" | "gpt-4" | "gpt-3.5-turbo" | "gpt-3.5" => {
             "gemini-3.8-flash-high"
         }
+
+        "gemini-4-carbon"
+        | "gemini-4-carbon-thinking"
+        | "gemini-4-carbon-high"
+        | "gemini-4-carbon-preview" => "gemini-4-carbon",
 
         "gemini-4-argon"
         | "gemini-4-argon-thinking"

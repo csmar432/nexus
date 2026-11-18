@@ -331,8 +331,11 @@ export function creditPoints(cents?: number | null): string {
 /* ── 花费节奏 ─────────────────────────────────────────────────────────────── */
 
 /**
- * 本账期的额度上限（美分）。口径是 `plan.limit`；缺它时用「花费 ÷ 已用比例」倒推 ——
- * 老档偶尔不给 limit，但百分比总是有的。
+ * 本账期的额度上限（美分）。口径是 `plan.limit`。
+ *
+ * **不凭空倒推**：以前没有 limit 时曾用「花费 ÷ 已用比例」倒推，但现在 Cursor 额度
+ * 已多次缩减与动态化，反推会导致算出一笔不复存在的虚假固定额度（如 400 刀），误导用户。
+ * 没有官方明确给出的 limit 时一律返回 null。
  *
  * **不用 `includedCents`**：`breakdown.included / bonus / total` 都是消费分量（含额度里
  * 花掉的、赠送里花掉的、两者之和），不是额度本身。拿它当额度，用满的号会显示成
@@ -342,9 +345,6 @@ export function planBudget(usage?: AccountUsage | null): number | null {
   if (!usage) return null;
   const limit = usage.planLimitCents;
   if (limit != null && Number.isFinite(limit) && limit > 0) return limit;
-  const spend = planSpend(usage);
-  const pct = usage.totalPercentUsed;
-  if (spend != null && pct != null && pct > 0 && spend > 0) return (spend / pct) * 100;
   return null;
 }
 

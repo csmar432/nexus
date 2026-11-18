@@ -15,6 +15,7 @@ import { go, NAV_GROUPS, navOwns, parseRoute, routeHash, sectionMeta, type Route
 import { ShellIcon } from "./shell/ShellIcon";
 import { installGroupArrows } from "./ui/a11y";
 import { ConfirmHost } from "./ui/confirm";
+import { IS_WEB_ADMIN } from "./ui/platform";
 import { Icon } from "./ui/primitives";
 import { ToastHost } from "./ui/toast";
 import { UpdateNotice } from "./UpdateNotice";
@@ -79,8 +80,9 @@ function Shell() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  // 只有「Cursor 都找不到」这一件事值得在导航上挂红点：它意味着切号和 Sand 都干不了活。
-  const broken = status != null && !status.cursor.dbPresent;
+  // 只有桌面模式下「Cursor 都找不到」才在导航上挂红点；无头服务端本来就不装 Cursor。
+  const isServer = IS_WEB_ADMIN || status?.runtimeMode === "server";
+  const broken = !isServer && status != null && !status.cursor.dbPresent;
   const settings = sectionMeta("settings");
 
   return (
@@ -154,9 +156,9 @@ function Shell() {
       {/* 全局 ⌘K 快速导航 */}
       <CommandPalette open={cmdOpen} onClose={() => setCmdOpen(false)} onGo={navigate} onOpenActivity={() => setActivityOpen(true)} />
 
-      {/* 首次启动把会弹系统窗的权限一次问完 */}
-      <PreflightModal />
-      <UpdateNotice />
+      {/* 首次启动把会弹系统窗的权限一次问完（仅桌面端） */}
+      {!isServer ? <PreflightModal /> : null}
+      {!isServer ? <UpdateNotice /> : null}
       {/* 所有「确认？」都从这里弹 */}
       <ConfirmHost />
       {/* 所有「做完了 / 没做成」的一句话反馈 */}

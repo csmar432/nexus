@@ -128,9 +128,11 @@ export function GatewayInspectorModal({
   onGo?: (r: Route) => void;
 }) {
   const savedPort = status?.settings.port ?? 8787;
+  const savedHost = status?.settings.bindHost ?? "127.0.0.1";
   const savedAutostart = status?.settings.autostart ?? false;
   const savedProxy = status?.settings.proxyUrl ?? "";
   const [portInput, setPortInput] = useState<string>(String(savedPort));
+  const [hostInput, setHostInput] = useState<string>(savedHost);
   const [autostart, setAutostart] = useState<boolean>(savedAutostart);
   const [proxyInput, setProxyInput] = useState<string>(savedProxy);
   const [testingProxy, setTestingProxy] = useState(false);
@@ -147,16 +149,18 @@ export function GatewayInspectorModal({
   useEffect(() => () => window.clearTimeout(copiedTimer.current), []);
 
   const running = Boolean(status?.running);
-  const addr = status?.running ? status.running.addr : `127.0.0.1:${savedPort}`;
+  const addr = status?.running ? status.running.addr : `${savedHost}:${savedPort}`;
   const port = Number.parseInt(portInput.trim(), 10);
   const portValid = Number.isInteger(port) && port >= 1024 && port <= 65535;
   const portChanged = portValid && port !== savedPort;
+  const cleanHost = hostInput.trim() || "127.0.0.1";
+  const hostChanged = cleanHost !== savedHost;
   const cleanProxy = proxyInput.trim();
   const proxyChanged = cleanProxy !== savedProxy.trim();
-  const settingsDirty = portChanged || autostart !== savedAutostart || proxyChanged;
+  const settingsDirty = portChanged || hostChanged || autostart !== savedAutostart || proxyChanged;
   const dirty = settingsDirty || rotate;
-  // 端口要重新绑定才算数：开着的网关改了端口，保存时顺手重启，用户不用再去找重启键；出站代理热生效无需重启。
-  const restartOnSave = running && portChanged;
+  // 端口或监听地址要重新绑定才算数：开着的网关改了它们，保存时顺手重启；出站代理热生效无需重启。
+  const restartOnSave = running && (portChanged || hostChanged);
 
   async function runProxyTest() {
     if (!cleanProxy) return;
@@ -217,6 +221,7 @@ export function GatewayInspectorModal({
       if (settingsDirty) {
         await gatewayApi.updateSettings({
           port,
+          bindHost: cleanHost,
           autostart,
           proxyUrl: cleanProxy,
         });
@@ -234,7 +239,7 @@ export function GatewayInspectorModal({
         setRotate(false);
         toast.ok("访问口令已更换");
       } else {
-        toast.ok(restartOnSave ? "已保存，网关已按新端口重启" : "已保存");
+        toast.ok(restartOnSave ? "已保存，网关已按新地址重启" : "已保存");
         onClose();
       }
     } catch (e) {
@@ -285,7 +290,7 @@ export function GatewayInspectorModal({
         <Opt
           icon="globe"
           title="端口"
-          desc={!portValid ? "1024 – 65535" : restartOnSave ? "保存后网关会重启一次" : "只监听本机 127.0.0.1"}
+          desc={!portValid ? "1024 – 65535" : restartOnSave ? "保存后网关会重启一次" : `当前监听 ${cleanHost}`}
           tone={!portValid ? "bad" : undefined}
         >
           <input
@@ -300,6 +305,43 @@ export function GatewayInspectorModal({
               setError(null);
             }}
           />
+        </Opt>
+        <Opt
+          icon="server"
+          title="监听地址"
+          desc={
+            cleanHost === "127.0.0.1" || cleanHost === "::1"
+              ? "仅本机回环访问"
+              : "对外提供网关服务，所有接口强制校验访问口令"
+          }
+          tone={cleanHost !== "127.0.0.1" && cleanHost !== "::1" ? "warn" : undefined}
+        >
+          <span className="opt-acts">
+            <input
+              className="input gw-modal-proxy mono"
+              aria-label="监听地址"
+              placeholder="127.0.0.1"
+              spellCheck={false}
+              disabled={Boolean(rotated)}
+              value={hostInput}
+              onChange={(e) => {
+                setHostInput(e.target.value);
+                setError(null);
+              }}
+            />
+            {!rotated ? (
+              <button
+                type="button"
+                className="btn btn-sm btn-quiet"
+                onClick={() => {
+                  setHostInput(cleanHost === "0.0.0.0" ? "127.0.0.1" : "0.0.0.0");
+                  setError(null);
+                }}
+              >
+                {cleanHost === "0.0.0.0" ? "仅本机" : "全网卡"}
+              </button>
+            ) : null}
+          </span>
         </Opt>
         <Opt icon="power" title="随应用启动" desc="打开 Nexus 时自动开启网关" tone={autostart ? "on" : undefined}>
           <Switch checked={autostart} disabled={Boolean(rotated)} label="随应用启动" onChange={setAutostart} />

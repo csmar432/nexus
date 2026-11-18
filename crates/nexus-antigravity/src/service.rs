@@ -1098,6 +1098,8 @@ fn model_buckets_from_catalog(val: &Value) -> Vec<ModelQuotaBucket> {
         let keep = name.starts_with("gemini")
             || name.starts_with("claude")
             || name.starts_with("gpt")
+            || name.starts_with("carbon")
+            || name.starts_with("argon")
             || name.starts_with("image")
             || name.starts_with("imagen");
         if !keep {
@@ -1186,6 +1188,10 @@ fn format_quota_model_name(model_id: &str) -> String {
         "Claude Opus".to_string()
     } else if lower.contains("claude-3-5-sonnet") || lower.contains("claude-3.5-sonnet") {
         "Claude 3.5 Sonnet".to_string()
+    } else if lower.contains("gemini-4-carbon") || lower.contains("gemini-carbon") {
+        "Gemini 4 Carbon".to_string()
+    } else if lower.contains("gemini-4-argon") || lower.contains("gemini-argon") {
+        "Gemini 4 Argon".to_string()
     } else if lower.contains("gemini-3.1-pro") || lower.contains("gemini-3-pro") {
         "Gemini 3.1 Pro".to_string()
     } else if lower.contains("gemini-3.8-flash") || lower.contains("gemini-3-flash") {

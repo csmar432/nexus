@@ -21,6 +21,7 @@ members = [
     "crates/nexus-playground",
     "crates/nexus-connect",
     "crates/nexus-mesh",
+    "crates/nexus-server",
     "apps/desktop/src-tauri",
 ]
 

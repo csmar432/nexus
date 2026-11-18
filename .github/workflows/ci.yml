@@ -44,8 +44,10 @@ jobs:
         working-directory: apps/desktop
 
       # 前端先构建：tauri.conf.json 的 frontendDist 指向 dist/，
-      # 少了它 cargo 侧的 clippy 会因为找不到产物而失败。
-      - run: npm run build:vite
+      # nexus-server 的内嵌管理台读取 dist-web/。
+      - run: |
+          npm run build:vite
+          npm run build:web
         working-directory: apps/desktop
 
       - name: 前端类型检查与单测
@@ -91,7 +93,9 @@ jobs:
       - run: npm ci
         working-directory: apps/desktop
 
-      - run: npm run build:vite
+      - run: |
+          npm run build:vite
+          npm run build:web
         working-directory: apps/desktop
 
       - name: cargo clippy

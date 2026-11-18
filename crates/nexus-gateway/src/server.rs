@@ -339,9 +339,50 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
 }
 
 pub fn router(gw: Shared) -> Router {
+    router_for_bind(gw, true)
+}
+
+/// 按监听范围装配路由。
+///
+/// 本机回环监听（`loopback_only = true`）时，保留零补丁 `--test-backend-url` 所需的免网关口令
+/// `/cursor/*` 与 Connect-RPC 根路径回退（Cursor IDE 发来的是它自己的 JWT）；
+/// 一旦网关监听到非回环地址（如服务器 `0.0.0.0` 或内网网卡），Cursor 专属路由也强制校验网关
+/// `api_key`，阻断外部未授权调用借 `/cursor/mock/*` 消耗号池额度。
+pub fn router_for_bind(gw: Shared, loopback_only: bool) -> Router {
     let v1 = v1_routes(gw.clone(), Scope(None));
-    let cursor = crate::cursor::cursor_routes(gw.clone());
-    let cursor_direct = crate::cursor::cursor_direct_fallback(gw.clone());
+    let mut cursor = crate::cursor::cursor_routes(gw.clone());
+    let mut cursor_direct = crate::cursor::cursor_direct_fallback(gw.clone());
+    if !loopback_only {
+        let gw_cursor = gw.clone();
+        cursor = cursor.layer(middleware::from_fn(move |req: Request, next: Next| {
+            let gw = gw_cursor.clone();
+            async move {
+                if !authorized(&gw, req.headers()) {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                next.run(req).await
+            }
+        }));
+        let gw_fallback = gw.clone();
+        cursor_direct =
+            cursor_direct.layer(middleware::from_fn(move |req: Request, next: Next| {
+                let gw = gw_fallback.clone();
+                async move {
+                    let p = req.uri().path();
+                    let headers = req.headers();
+                    let looks_cursor = p.starts_with("/aiserver.v1.")
+                        || p.starts_with("/agent.v1.")
+                        || p.starts_with("/auth/")
+                        || p.starts_with("/oauth/")
+                        || headers.contains_key("connect-protocol-version")
+                        || headers.keys().any(|k| k.as_str().starts_with("x-cursor-"));
+                    if looks_cursor && !authorized(&gw, headers) {
+                        return StatusCode::UNAUTHORIZED.into_response();
+                    }
+                    next.run(req).await
+                }
+            }));
+    }
     let mut app = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/cursor", cursor)
@@ -435,10 +476,22 @@ pub async fn serve(
         .await
 }
 
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
 fn authorized(gw: &Gateway, headers: &HeaderMap) -> bool {
     let Some(want) = gw.api_key.as_deref() else {
         return true;
     };
+    let want_bytes = want.as_bytes();
     let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::trim);
     let bearer = header("authorization")
         .and_then(|s| {
@@ -446,7 +499,8 @@ fn authorized(gw: &Gateway, headers: &HeaderMap) -> bool {
                 .or_else(|| s.strip_prefix("bearer "))
         })
         .map(str::trim);
-    bearer == Some(want) || header("x-api-key") == Some(want)
+    bearer.is_some_and(|b| constant_time_eq(b.as_bytes(), want_bytes))
+        || header("x-api-key").is_some_and(|k| constant_time_eq(k.as_bytes(), want_bytes))
 }
 
 fn err_json(dialect: Dialect, status: u16, message: &str) -> Response {

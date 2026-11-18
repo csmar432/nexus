@@ -51,7 +51,7 @@ import { VendorLogo } from "../relay/VendorLogo";
 import { CLIENT_IDS, go, type ClientId, type Route } from "../shell/nav";
 import { ShellIcon } from "../shell/ShellIcon";
 import { confirm } from "../ui/confirm";
-import { homePath } from "../ui/platform";
+import { homePath, IS_WEB_ADMIN } from "../ui/platform";
 import { Banner, Icon, Spinner } from "../ui/primitives";
 import { Segmented } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
@@ -286,7 +286,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
 
       {/* 客户端选择条：一项一颗状态点，右侧带刷新按钮；← → 切换（全局给 role=tablist 装了方向键）。 */}
       <div className="cstrip" role="tablist" aria-label="客户端">
-        {CLIENT_IDS.map((id) => {
+        {(IS_WEB_ADMIN ? CLIENT_IDS.filter((id) => id !== "cursor") : CLIENT_IDS).map((id) => {
           const meta = CLIENTS[id];
           const saved = relay.gateway?.routes?.[id] ?? null;
           const look = id === "cursor" ? cursorLook(cursorStatus, directStatus, saved) : clientLook(byTool.get(id), saved);
@@ -1089,8 +1089,24 @@ function useCopyWithKey() {
 }
 
 function gatewayEndpoint(gateway: GatewayStatus | null): Endpoint {
+  const port = gateway?.running
+    ? Number(gateway.running.addr.split(":").pop()) || gateway.settings.port
+    : (gateway?.settings.port ?? 8787);
+  const bindHost = gateway?.settings.bindHost ?? "127.0.0.1";
+  if (IS_WEB_ADMIN && bindHost !== "127.0.0.1" && bindHost !== "::1" && typeof window !== "undefined") {
+    const browserHost = window.location.hostname;
+    if (bindHost === "0.0.0.0" || bindHost === "::") {
+      if (browserHost && browserHost !== "localhost" && browserHost !== "127.0.0.1" && browserHost !== "[::1]") {
+        const formatted = browserHost.includes(":") && !browserHost.startsWith("[") ? `[${browserHost}]` : browserHost;
+        return endpointOf(`http://${formatted}:${port}`);
+      }
+    } else {
+      const formatted = bindHost.includes(":") && !bindHost.startsWith("[") ? `[${bindHost}]` : bindHost;
+      return endpointOf(`http://${formatted}:${port}`);
+    }
+  }
   if (gateway?.running) return endpointOf(gateway.running.baseUrl);
-  return endpointOf(`http://127.0.0.1:${gateway?.settings.port ?? 8787}`);
+  return endpointOf(`http://127.0.0.1:${port}`);
 }
 
 /** 预览里的一份文件。一键接入改几份文件就摆几块：Pi、DeepSeek Harness 的口令 / 默认模型在第二份里。 */

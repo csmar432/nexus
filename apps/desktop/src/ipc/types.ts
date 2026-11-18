@@ -69,6 +69,10 @@ export interface SchemaCheck {
 
 export interface AppStatus {
   version: string;
+  /** 运行形态：桌面客户端（默认）或无头服务端（`nexusd`）。 */
+  runtimeMode?: "desktop" | "server";
+  /** 服务端数据目录（仅 `server` 模式返回，供设置页展示）。 */
+  dataDir?: string | null;
   cursor: SchemaCheck;
   cursorUserDir: string;
   /** **生效的**安装目录。探不到、或者填的那个里面没有 Cursor，都是 null。 */
@@ -927,6 +931,8 @@ export interface RemoteOutcome {
 
 export interface GatewaySettings {
   port: number;
+  /** 监听 IP（默认 `127.0.0.1` 仅本机；服务端可设 `0.0.0.0` 或内网 IP）。 */
+  bindHost?: string;
   autostart: boolean;
   /** 强制上游模型；null/缺省 = 不强制。 */
   forceModel: string | null;

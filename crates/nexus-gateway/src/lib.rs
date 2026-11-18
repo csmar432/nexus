@@ -121,7 +121,7 @@ pub use normalized::{
 pub use outbound::ProxyTestOutcome;
 pub use server::Gateway;
 pub use service::{
-    ChannelInput, ChannelPatch, ChannelSnapshot, GatewayService, GatewaySettings, GatewayStatus,
-    PlatformAccountView, SettingsPatch, SubscriptionServices,
+    normalize_bind_host, ChannelInput, ChannelPatch, ChannelSnapshot, GatewayService,
+    GatewaySettings, GatewayStatus, PlatformAccountView, SettingsPatch, SubscriptionServices,
 };
 pub use upstream::{CursorUpstream, Upstream};

@@ -125,8 +125,8 @@ describe("spendPace / planBudget", () => {
   it("takes plan.limit as the budget, never the consumed 'included' amount", () => {
     // breakdown.included 是花掉的那部分，不是额度：拿它当额度，用满的号永远「刚好 100%」。
     expect(planBudget(usage({ planLimitCents: 2000, includedCents: 1800 }))).toBe(2000);
-    // 老档没有 limit：用花费 ÷ 已用比例倒推。
-    expect(planBudget(usage({ spendCents: 500, totalPercentUsed: 25 }))).toBe(2000);
+    // 没有官方 explicit planLimitCents 时不凭空倒推虚假额度（如旧逻辑倒推 400 刀）。
+    expect(planBudget(usage({ spendCents: 500, totalPercentUsed: 25 }))).toBeNull();
     expect(planBudget(usage({ includedCents: 1800 }))).toBeNull();
     expect(planBudget(null)).toBeNull();
   });

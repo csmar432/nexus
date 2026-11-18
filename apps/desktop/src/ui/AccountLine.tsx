@@ -225,6 +225,7 @@ export function QuotaRows({
     resetText?: string | null;
     resetAt?: number | null;
     group?: string;
+    groupTag?: string;
   }>;
   cols?: boolean;
 }) {
@@ -240,14 +241,15 @@ export function QuotaRows({
   }
 
   // 按连续 group 聚合分组
-  const grouped: Array<{ groupName: string; items: typeof rows }> = [];
+  const grouped: Array<{ groupName: string; groupTag?: string; items: typeof rows }> = [];
   for (const r of rows) {
     const gName = r.group ?? "";
     const last = grouped[grouped.length - 1];
     if (last && last.groupName === gName) {
       last.items.push(r);
+      if (r.groupTag && !last.groupTag) last.groupTag = r.groupTag;
     } else {
-      grouped.push({ groupName: gName, items: [r] });
+      grouped.push({ groupName: gName, groupTag: r.groupTag, items: [r] });
     }
   }
 
@@ -257,10 +259,15 @@ export function QuotaRows({
         <div key={g.groupName || gIdx} className="qc-group">
           {g.groupName ? (
             <div className="qc-group-head">
-              <span className={`qc-group-title${g.groupName.includes("Argon") ? " is-argon" : ""}`}>
-                {g.groupName.includes("Argon") ? <span className="qc-argon-star">✦</span> : null}
+              <span className={`qc-group-title${g.groupName.includes("Argon") || g.groupTag ? " is-argon" : ""}`}>
+                {g.groupName.includes("Argon") || g.groupTag ? <span className="qc-argon-star">✦</span> : null}
                 {g.groupName}
               </span>
+              {g.groupTag ? (
+                <span className="qc-group-tag" title={`${g.groupName} 配额包含 ${g.groupTag} 等前沿模型`}>
+                  {g.groupTag}
+                </span>
+              ) : null}
             </div>
           ) : null}
           <div className="qc-group-items">
@@ -334,10 +341,8 @@ function QuotaCell({
   return (
     <div className={`qc${tone}`} title={bucket.hint}>
       <div className="qc-head">
-        <span className="qc-k">
-          {labelNode}
-          {reset ? <span className="qc-sub">{reset}</span> : null}
-        </span>
+        <span className="qc-k">{labelNode}</span>
+        {reset ? <span className="qc-sub">{reset}</span> : null}
         <span className={bucket.note ? `qc-v is-note${tone}` : `qc-v${tone}`}>
           {bucket.note ?? (known ? `${Math.round(p!)}%` : "—")}
         </span>

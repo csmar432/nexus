@@ -398,6 +398,7 @@ export const gateway = {
   stop: () => call<GatewayStatus>("gateway_stop"),
   updateSettings: (patch: {
     port?: number;
+    bindHost?: string;
     autostart?: boolean;
     forceModel?: string | null;
     defaultChannel?: string;

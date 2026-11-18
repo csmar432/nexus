@@ -19,6 +19,8 @@ export type GatewayQuotaRow = {
   note?: string;
   resetText?: string | null;
   resetAt?: number | null;
+  group?: string;
+  groupTag?: string;
 };
 
 export type GatewayEmptyState = {

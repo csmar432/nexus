@@ -4,6 +4,7 @@ node_modules/
 /dist/
 /nexus-broker
 /apps/desktop/dist
+/apps/desktop/dist-web
 /apps/desktop/src-tauri/gen
 
 # 本地开发数据库与日志。真实数据在应用数据目录（见 README「数据在哪」）。

@@ -62,7 +62,6 @@ import {
   meterWidth,
   onDemandText,
   pctText,
-  planBudget,
   planLabel,
   planSpend,
   planTone,
@@ -806,44 +805,70 @@ function UsageTab({
   if (u.via === "apiKey") return <KeyUsage usage={u} />;
 
   const now = Date.now();
-  const budget = planBudget(u);
-  // 三本账分开说：订阅额度（included 对 limit）、免费加量（bonus）、按需（最后一段）。
-  // 以前把 included + bonus 的总数对着 limit 摆「已用 / 剩余」，18/70 个号被显示成
-  // 「剩余 $0 · 超出的走按需」，可它们按需是 $0 —— 超出的是白送的。
   const spend = planSpend(u);
   const bonus = bonusSpend(u);
-  const remaining = budget != null && spend != null ? Math.max(0, budget - spend) : null;
+  const bot = u.bot;
 
   return (
     <div className="cdr-pane">
       <DrawerSection
-        title="订阅额度"
-        aside={
-          u.cycleStart || u.cycleEnd ? (
-            <span className="mono">
-              {shortDateTime(u.cycleStart)} → {shortDateTime(u.cycleEnd)}
-            </span>
-          ) : undefined
-        }
+        title="额度使用情况"
+        aside={u.cycleEnd ? <span className="mono">{resetInShort(u.cycleEnd, now)}</span> : undefined}
       >
-        {/* 大数直接坐在分区里，不垫底、不描框：字号和字重把它立起来。 */}
-        <div className="cdr-hero">
-          <span className="cdr-hero-num mono">{money(remaining ?? spend)}</span>
-          <span className="cdr-hero-k">{remaining != null ? "剩余" : "本期已用"}</span>
-          {u.cycleEnd ? <span className="cdr-hero-aside">{resetInShort(u.cycleEnd, now)}</span> : null}
+        <div className="cgp-wins">
+          <MeterRow
+            label="总额度"
+            percent={u.totalPercentUsed ?? null}
+            detail={u.cycleEnd ? resetInShort(u.cycleEnd, now) : null}
+            hint="月账期总额度已用比例"
+          />
+          <MeterRow
+            label="Auto 模型"
+            percent={u.autoPercentUsed ?? null}
+            hint="Composer 等由 Cursor 调度的模型"
+          />
+          <MeterRow
+            label="API 模型"
+            percent={u.apiPercentUsed ?? null}
+            hint="Claude、GPT 等指定调用的模型"
+          />
+          {bot ? (
+            <MeterRow
+              label="Grok Bot 周额"
+              percent={bot.access === "blocked" ? null : bot.hasAvailable === false ? 100 : bot.percentUsed ?? null}
+              word={bot.access === "blocked" ? "无权限" : bot.hasAvailable === false ? "已耗尽" : undefined}
+              detail={
+                bot.access === "blocked"
+                  ? blockReasonText(bot.blockReason) || "无权限"
+                  : bot.resetAt
+                    ? resetInShort(bot.resetAt, now)
+                    : null
+              }
+              hint={bot.access === "blocked" ? (blockReasonText(bot.blockReason) || "无权限") : "按周重置，和月账期分开算"}
+            />
+          ) : null}
         </div>
-        {bonus != null ? (
-          <p className="cgp-none">
-            另有免费加量 <span className="mono cdr-ink">{money(bonus)}</span>，是 Cursor 和模型厂商补贴的，不占订阅额度，也不算按需。
-          </p>
-        ) : null}
       </DrawerSection>
 
-      <DrawerSection title="额度使用情况">
-        <div className="cdr-meters">
-          {quotaMeters(u, budget, spend, now).map((m) => (
-            <MeterRow key={m.key} meter={m} />
-          ))}
+      <DrawerSection title="账期与消费">
+        <div className="kv">
+          {u.cycleStart || u.cycleEnd ? (
+            <KvRow
+              label="当前账期"
+              value={`${shortDateTime(u.cycleStart)} → ${shortDateTime(u.cycleEnd)}`}
+              mono
+            />
+          ) : null}
+          <KvRow label="本期消费" value={money(spend)} mono />
+          {bonus != null && bonus > 0 ? (
+            <KvRow label="免费加量" value={money(bonus)} sub="平台补贴" mono />
+          ) : null}
+          {u.onDemandUsedCents != null && u.onDemandUsedCents > 0 ? (
+            <KvRow label="按需已用" value={money(u.onDemandUsedCents)} mono />
+          ) : null}
+          {u.planLimitCents != null && u.planLimitCents > 0 ? (
+            <KvRow label="额度上限" value={money(u.planLimitCents)} sub="官方上报" mono />
+          ) : null}
         </div>
       </DrawerSection>
 
@@ -892,67 +917,34 @@ function KeyUsage({ usage: u }: { usage: AccountUsage }) {
   );
 }
 
-/** 「额度使用情况」里的一行。 */
-interface Meter {
-  key: string;
+function MeterRow({
+  label,
+  percent,
+  detail,
+  word,
+  hint,
+}: {
   label: string;
-  /** 已用百分比；没有这个数时为 null —— 条不填，数写「—」。 */
   percent: number | null;
-  /** 数那一格要换成一个词时（无权限、已耗尽）。 */
+  detail?: string | null;
   word?: string;
-  sub: ReactNode;
-}
-
-/**
- * 四个桶：总额度 / Auto / API / Grok Bot 周额。Bot 的几种特殊状态和卡片的口径一致（`allBuckets`）：
- * 耗尽就是满格，没权限不画条、写一个词。
- */
-function quotaMeters(u: AccountUsage, budget: number | null, spend: number | null, now: number): Meter[] {
-  const bot = u.bot;
-  return [
-    {
-      key: "total",
-      label: "总额度",
-      percent: u.totalPercentUsed ?? null,
-      sub:
-        budget != null && spend != null ? (
-          <>
-            已用 <span className="mono">{money(spend)}</span> / <span className="mono">{money(budget)}</span>
-          </>
-        ) : (
-          "月账期的包含额度"
-        ),
-    },
-    { key: "auto", label: "Auto", percent: u.autoPercentUsed ?? null, sub: "Composer、Grok 等由 Cursor 调度的模型" },
-    { key: "api", label: "API", percent: u.apiPercentUsed ?? null, sub: "Claude、GPT 等点名调用的模型，打满后这类模型调不动" },
-    {
-      key: "bot",
-      label: "Grok Bot 周额",
-      percent: !bot || bot.access === "blocked" ? null : bot.hasAvailable === false ? 100 : bot.percentUsed ?? null,
-      word: bot?.access === "blocked" ? "无权限" : bot?.hasAvailable === false ? "已耗尽" : undefined,
-      sub: !bot
-        ? "这次没读到 Bot 周额"
-        : bot.access === "blocked"
-          ? // 上游给的原因是一串枚举：压成小写放在副行，不当标题。
-            ["这个号用不了 Bot 通道", blockReasonText(bot.blockReason)].filter(Boolean).join(" · ")
-          : bot.resetAt
-            ? resetInShort(bot.resetAt, now)
-            : "按周重置，和月账期分开算",
-    },
-  ];
-}
-
-function MeterRow({ meter: m }: { meter: Meter }) {
-  const p = m.percent;
+  hint?: string;
+}) {
   return (
-    <div className="cdr-meter">
-      <span className="cdr-meter-k">{m.label}</span>
-      {/* 数就在右边，条只给眼睛看长短：读屏器跳过它。 */}
-      <span className="cdr-meter-track" aria-hidden>
-        {p != null && Number.isFinite(p) ? <i style={{ width: `${meterWidth(p)}%`, background: meterColor(p) }} /> : null}
+    <div className="cgp-win" title={hint}>
+      <div className="cgp-win-head">
+        <span className="cgp-win-k">{label}</span>
+        {detail ? <span className="cgp-win-reset">{detail}</span> : null}
+        <span className={word ? "cgp-win-v" : "cgp-win-v mono"}>{word ?? pctText(percent)}</span>
+      </div>
+      <span className="gauge-track">
+        <i
+          style={{
+            width: `${meterWidth(percent)}%`,
+            background: percent != null ? meterColor(percent) : "transparent",
+          }}
+        />
       </span>
-      <span className={m.word ? "cdr-meter-v" : "cdr-meter-v mono"}>{m.word ?? pctText(p)}</span>
-      <span className="cdr-meter-sub">{m.sub}</span>
     </div>
   );
 }
@@ -1106,7 +1098,7 @@ function OnDemandEditor({ account, onReload }: { account: Account; onReload: () 
             已用 <span className="mono">{od.value}</span> · {od.sub}
           </>
         ) : (
-          "未开启，包含额度用完即停"
+          "未开启，用完即停"
         )
       }
     >

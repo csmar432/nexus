@@ -1,0 +1,26 @@
+[Unit]
+Description=Nexus Unified AI Gateway & Mesh Daemon (nexusd)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nexus
+Group=nexus
+StateDirectory=nexus
+StateDirectoryMode=0700
+Environment=NEXUS_DATA_DIR=/var/lib/nexus
+EnvironmentFile=-/etc/nexus/nexusd.env
+ExecStart=/opt/nexus/nexusd serve
+Restart=on-failure
+RestartSec=3
+
+# 安全加固
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/nexus
+
+[Install]
+WantedBy=multi-user.target
