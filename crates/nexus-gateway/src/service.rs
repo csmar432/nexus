@@ -407,14 +407,14 @@ impl GatewayService {
     /// 把出站代理同步给网关自己与全部 8 个上游账号/平台服务。
     fn propagate_proxy(&self, proxy: Option<String>) {
         let _ = crate::outbound::set_outbound_proxy(proxy.clone());
-        let _ = self.chatgpt.set_proxy(proxy.clone());
-        let _ = self.grok.set_proxy(proxy.clone());
-        let _ = self.kiro.set_proxy(proxy.clone());
-        let _ = self.antigravity.set_proxy(proxy.clone());
-        let _ = self.qoder.set_proxy(proxy.clone());
-        let _ = self.accounts.set_proxy(proxy.clone());
-        let _ = self.claude.set_proxy(proxy.clone());
-        let _ = nexus_gemini_web::set_outbound_proxy(proxy);
+        self.chatgpt.set_proxy(proxy.clone());
+        self.grok.set_proxy(proxy.clone());
+        self.kiro.set_proxy(proxy.clone());
+        self.antigravity.set_proxy(proxy.clone());
+        self.qoder.set_proxy(proxy.clone());
+        self.accounts.set_proxy(proxy.clone());
+        self.claude.set_proxy(proxy.clone());
+        nexus_gemini_web::set_outbound_proxy(proxy);
     }
 
     /// 当前的通道表。见 `channels` 字段。

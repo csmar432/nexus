@@ -217,7 +217,7 @@ pub fn run() {
             let _ = activity::prune(&state.db, ACTIVITY_KEEP);
             activity::info(&state.db, "app", None, "应用已启动");
 
-            let _ = nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
+            nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
 
             // 网关默认关着；只有用户在设置里开了「随应用启动」才自动起。
             let gateway = state.gateway.clone();

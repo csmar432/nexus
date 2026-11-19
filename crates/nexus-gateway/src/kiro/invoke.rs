@@ -275,12 +275,12 @@ fn coerce_param_value(raw: &str, prop_schema: Option<&serde_json::Value>) -> ser
         }
         return serde_json::Value::String(raw.to_string());
     }
-    let wants_num = types.iter().any(|&t| t == "number");
-    let wants_int = types.iter().any(|&t| t == "integer");
-    let wants_bool = types.iter().any(|&t| t == "boolean");
-    let wants_arr = types.iter().any(|&t| t == "array");
-    let wants_obj = types.iter().any(|&t| t == "object");
-    let wants_null = types.iter().any(|&t| t == "null");
+    let wants_num = types.contains(&"number");
+    let wants_int = types.contains(&"integer");
+    let wants_bool = types.contains(&"boolean");
+    let wants_arr = types.contains(&"array");
+    let wants_obj = types.contains(&"object");
+    let wants_null = types.contains(&"null");
     if !(wants_num || wants_int || wants_bool || wants_arr || wants_obj || wants_null) {
         return serde_json::Value::String(raw.to_string());
     }

@@ -881,6 +881,7 @@ impl Drop for DownstreamReportGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_monitored_downstream<S>(
     code_u16: u16,
     headers: Vec<(HeaderName, HeaderValue)>,

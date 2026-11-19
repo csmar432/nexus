@@ -203,7 +203,7 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
         "gateway_update_settings" => {
             let patch: SettingsPatch = arg(&args, "patch")?;
             let status = state.gateway.update_settings(patch)?;
-            let _ = state.playground.set_outbound_proxy(state.gateway.settings().proxy_url);
+            state.playground.set_outbound_proxy(state.gateway.settings().proxy_url);
             ok(status)
         }
         "gateway_test_proxy" => {

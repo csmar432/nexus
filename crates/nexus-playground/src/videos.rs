@@ -280,6 +280,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn loopback_video_gateway_bypasses_proxy_and_external_fallback_uses_proxy() {
         let _guard = crate::PROXY_TEST_LOCK
             .lock()

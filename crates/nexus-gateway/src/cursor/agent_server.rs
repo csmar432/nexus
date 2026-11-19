@@ -2243,7 +2243,7 @@ fn matches_single_glob(rel_path: &str, file_name: &str, pat: &str, anchored: boo
     if glob_segments_match(&path_segs, &pat_segs) {
         return true;
     }
-    if !anchored && !pat_segs.first().is_some_and(|s| *s == "**") {
+    if !anchored && pat_segs.first().is_none_or(|s| *s != "**") {
         for start_idx in 1..path_segs.len() {
             if glob_segments_match(&path_segs[start_idx..], &pat_segs) {
                 return true;

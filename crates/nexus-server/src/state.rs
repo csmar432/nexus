@@ -201,7 +201,7 @@ impl ServerState {
         ));
 
         let playground = Arc::new(PlaygroundService::new(db.clone(), data_dir));
-        let _ = playground.set_outbound_proxy(gateway.settings().proxy_url);
+        playground.set_outbound_proxy(gateway.settings().proxy_url);
 
         // 若通过环境变量显式指定了 NEXUS_ADMIN_TOKEN，启动时直接同步进秘密表。
         if let Ok(env_token) = std::env::var("NEXUS_ADMIN_TOKEN") {

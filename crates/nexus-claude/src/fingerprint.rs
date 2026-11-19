@@ -404,9 +404,9 @@ fn map_non_native_tool_name(name: &str, map: &mut ToolMap) -> String {
         let valid_as_is = !rest.is_empty()
             && name.len() <= MAX_TOOL_NAME_LEN
             && name.bytes().all(is_valid_tool_char)
-            && !map
+            && map
                 .mapped_original(name)
-                .is_some_and(|prev| prev != name);
+                .is_none_or(|prev| prev == name);
         if valid_as_is {
             return name.to_string();
         }

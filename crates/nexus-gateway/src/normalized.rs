@@ -453,7 +453,7 @@ impl ChatRequest {
         self.raw_inbound
             .as_ref()
             .map(|r| r.body.as_ref())
-            .or_else(|| self.raw_responses.as_deref())
+            .or(self.raw_responses.as_deref())
     }
 
     /// 请求里是否包含远程 `http(s)://` 媒体链接（消息级图片/PDF 或工具结果图片）。

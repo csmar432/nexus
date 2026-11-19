@@ -446,14 +446,13 @@ fn lookup_price(model: &str) -> Option<&'static PriceCard> {
         if cid == "*" {
             continue;
         }
-        if raw.starts_with(&cid)
+        if (raw.starts_with(&cid)
             || without_tier.starts_with(&cid)
             || tail.starts_with(&cid)
-            || tail_without_tier.starts_with(&cid)
+            || tail_without_tier.starts_with(&cid))
+            && best_curated.is_none_or(|b| cid.len() > b.id.len())
         {
-            if best_curated.is_none_or(|b| cid.len() > b.id.len()) {
-                best_curated = Some(card);
-            }
+            best_curated = Some(card);
         }
     }
     if best_curated.is_some() {

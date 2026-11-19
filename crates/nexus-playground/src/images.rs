@@ -502,6 +502,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn loopback_gateway_bypasses_proxy_while_external_cdn_uses_outbound_proxy() {
         let _guard = crate::PROXY_TEST_LOCK
             .lock()

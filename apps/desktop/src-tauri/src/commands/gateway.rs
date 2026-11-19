@@ -61,7 +61,7 @@ pub fn gateway_models(state: State<'_, AppState>) -> Vec<CatalogEntry> {
 
 #[tauri::command]
 pub async fn gateway_start(state: State<'_, AppState>) -> Result<GatewayStatus> {
-    let _ = nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
+    nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
     let status = state.gateway.start().await?;
     if let Some(r) = &status.running {
         activity::info(
@@ -87,7 +87,7 @@ pub fn gateway_update_settings(
     patch: SettingsPatch,
 ) -> Result<GatewaySettings> {
     let settings = state.gateway.update_settings(patch)?;
-    let _ = nexus_playground::set_outbound_proxy(settings.proxy_url.clone());
+    nexus_playground::set_outbound_proxy(settings.proxy_url.clone());
     Ok(settings)
 }
 

@@ -459,6 +459,7 @@ fn compute_and_charge_billing(
 }
 
 /// 一次请求收尾：先告诉 lane（它据此接力 / 冷却），再算价、扣子密钥额度、记账、记明细。
+#[allow(clippy::too_many_arguments)]
 fn settle(
     gw: &Gateway,
     channel: &Channel,
@@ -789,6 +790,7 @@ pub fn router(gw: Shared) -> Router {
     router_for_bind(gw, true)
 }
 
+#[allow(clippy::result_large_err)]
 fn verify_cursor_route_auth(
     gw: &Gateway,
     req: &mut Request,
@@ -1631,6 +1633,7 @@ pub(crate) fn reaches_the_client(d: &Delta) -> bool {
 
 /// 出图收尾：告诉 lane、记账。没有 token 用量（上游不报），账本上按「一次请求」记，
 /// `usage_measured = false` 说明那一列的零是「没有」而不是「量到零」。
+#[allow(clippy::too_many_arguments)]
 fn settle_media<T>(
     gw: &Gateway,
     channel: &Channel,
