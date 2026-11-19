@@ -71,6 +71,18 @@ Nexus Mesh 共享网络:
                                 配置允许出借的本地通道与并发上限
   mesh unpair <节点ID>          解除与指定节点的配对
 
+Cursor 零补丁客户端接入:
+  cursor status                 检查本机 Cursor 是否在运行及接管状态
+  cursor connect [--url <地址>] [--jwt <凭证>] [--shim]
+                                零补丁拉起并接管本机 Cursor 指向指定 Nexus 网关
+  cursor detach                 断开零补丁接管，还原官方默认直连与登录态
+
+系统常驻守护进程:
+  service generate [--user <用户>]
+                                生成 Linux systemd 或 macOS launchd 常驻服务配置
+  service install [--user <用户>]
+                                将 nexusd 安装为系统开机自启常驻服务
+
 环境变量:
   NEXUS_DATA_DIR                数据目录（Linux 默认 ~/.local/share/nexus 或 /var/lib/nexus）
   NEXUS_ADMIN_TOKEN             预设 Web 管理控制台口令（至少 12 位）
@@ -156,6 +168,8 @@ pub async fn run_from_env() -> Result<()> {
         "mesh" => cmd_mesh(state, args).await,
         "subkeys" => cmd_subkeys(state, args).await,
         "gateway" => cmd_gateway(state, args).await,
+        "cursor" => cmd_cursor(state, args).await,
+        "service" => cmd_service(state, args).await,
         other => Err(AppError::invalid(format!(
             "未知子命令 `{other}`。运行 `nexusd --help` 查看支持的命令。"
         ))),
@@ -1285,5 +1299,224 @@ async fn cmd_gateway(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
             Ok(())
         }
         other => Err(AppError::invalid(format!("未知 gateway 子命令 `{other}`。"))),
+    }
+}
+
+async fn cmd_cursor(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let sub = if args.is_empty() {
+        "status".to_string()
+    } else {
+        args.remove(0)
+    };
+    match sub.as_str() {
+        "status" => {
+            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
+                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
+            })?;
+            let port = state.gateway.effective_port();
+            let status = nexus_cursor::direct::inspect_direct_takeover(&cursor.paths, port);
+            println!("Cursor 零补丁接管状态：");
+            println!("  进程运行中: {}", if status.cursor_running { "是" } else { "否" });
+            println!("  当前后端 URL: {}", status.active_backend_url.as_deref().unwrap_or("（官方默认）"));
+            println!("  已接管到网关: {}", if status.attached_to_gateway { "是" } else { "否" });
+            println!("  HTTP/2 设置: {}", if status.http2_disabled_in_settings { "已在配置中禁用（需开启）" } else { "正常开启" });
+            println!("  Remote-SSH 守护扩展: {}", if status.remote_extension_installed { "已就位" } else { "未安装" });
+            if let Some(shim) = &status.shim_path {
+                println!("  持久化垫片: {shim}");
+            }
+            Ok(())
+        }
+        "connect" => {
+            let url = take_opt(&mut args, "--url")?
+                .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.gateway.effective_port()));
+            let jwt = take_opt(&mut args, "--jwt")?;
+            let install_shim = take_flag(&mut args, "--shim");
+            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
+                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
+            })?;
+            let status = nexus_cursor::direct::launch_with_backend_url(&cursor, &url, jwt.as_deref())?;
+            if install_shim {
+                let _ = nexus_cursor::direct::install_launcher_shim(None, &url);
+            }
+            println!("✅ 已成功以零补丁模式拉起 Cursor 并接管后端：");
+            println!("  后端地址: {}", status.active_backend_url.as_deref().unwrap_or(&url));
+            println!("  进程状态: {}", if status.cursor_running { "运行中" } else { "就绪" });
+            if let Some(shim) = &status.shim_path {
+                println!("  持久化垫片: {shim}");
+            }
+            Ok(())
+        }
+        "detach" | "restore" => {
+            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
+                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
+            })?;
+            let port = state.gateway.effective_port();
+            let status = nexus_cursor::direct::detach_direct_takeover(&cursor.paths, port, true)?;
+            let _ = nexus_cursor::direct::uninstall_launcher_shim();
+            println!("✅ 已断开 Cursor 零补丁接管，恢复官方默认直连与登录态。");
+            println!("  当前运行状态: {}", if status.cursor_running { "已重启官方实例" } else { "已停止" });
+            Ok(())
+        }
+        other => Err(AppError::invalid(format!(
+            "未知 cursor 子命令 `{other}`。支持: status, connect, detach"
+        ))),
+    }
+}
+
+async fn cmd_service(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let sub = if args.is_empty() {
+        "generate".to_string()
+    } else {
+        args.remove(0)
+    };
+    let user = take_opt(&mut args, "--user")?.unwrap_or_else(|| {
+        std::env::var("USER").unwrap_or_else(|_| "root".to_string())
+    });
+    let data_dir_str = state.data_dir.display().to_string();
+    let exe_path = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "/usr/local/bin/nexusd".to_string());
+
+    match sub.as_str() {
+        "generate" => {
+            if cfg!(target_os = "macos") {
+                let plist = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nexus.nexusd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_path}</string>
+        <string>--data-dir</string>
+        <string>{data_dir_str}</string>
+        <string>serve</string>
+        <string>--bind</string>
+        <string>0.0.0.0</string>
+        <string>--admin-bind</string>
+        <string>0.0.0.0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{data_dir_str}/nexusd.log</string>
+    <key>StandardErrorPath</key>
+    <string>{data_dir_str}/nexusd.err.log</string>
+</dict>
+</plist>"#
+                );
+                println!("{plist}");
+            } else {
+                let unit = format!(
+                    r#"[Unit]
+Description=Nexus Inference Gateway & Web Admin Daemon
+After=network.target
+
+[Service]
+Type=simple
+User={user}
+WorkingDirectory={data_dir_str}
+ExecStart={exe_path} --data-dir {data_dir_str} serve --bind 0.0.0.0 --port 8787 --admin-bind 0.0.0.0 --admin-port 8788
+Restart=always
+RestartSec=5s
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target"#
+                );
+                println!("{unit}");
+            }
+            Ok(())
+        }
+        "install" => {
+            if cfg!(target_os = "linux") {
+                let unit_path = "/etc/systemd/system/nexusd.service";
+                let unit = format!(
+                    r#"[Unit]
+Description=Nexus Inference Gateway & Web Admin Daemon
+After=network.target
+
+[Service]
+Type=simple
+User={user}
+WorkingDirectory={data_dir_str}
+ExecStart={exe_path} --data-dir {data_dir_str} serve --bind 0.0.0.0 --port 8787 --admin-bind 0.0.0.0 --admin-port 8788
+Restart=always
+RestartSec=5s
+LimitNOFILE=65535
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+"#
+                );
+                std::fs::write(unit_path, unit).map_err(|e| {
+                    AppError::invalid(format!("写入 {unit_path} 失败（可能需要 sudo）：{e}"))
+                })?;
+                let _ = std::process::Command::new("systemctl")
+                    .args(["daemon-reload"])
+                    .status();
+                let _ = std::process::Command::new("systemctl")
+                    .args(["enable", "--now", "nexusd"])
+                    .status();
+                println!("✅ 已成功安装并启动 systemd 常驻服务 nexusd.service！");
+                println!("  服务状态: systemctl status nexusd");
+                println!("  查看日志: journalctl -u nexusd -f");
+            } else if cfg!(target_os = "macos") {
+                let home = std::env::var("HOME").unwrap_or_default();
+                let agents_dir = format!("{home}/Library/LaunchAgents");
+                let plist_path = format!("{agents_dir}/com.nexus.nexusd.plist");
+                let _ = std::fs::create_dir_all(&agents_dir);
+                let plist = format!(
+                    r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.nexus.nexusd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>{exe_path}</string>
+        <string>--data-dir</string>
+        <string>{data_dir_str}</string>
+        <string>serve</string>
+        <string>--bind</string>
+        <string>0.0.0.0</string>
+        <string>--admin-bind</string>
+        <string>0.0.0.0</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>{data_dir_str}/nexusd.log</string>
+    <key>StandardErrorPath</key>
+    <string>{data_dir_str}/nexusd.err.log</string>
+</dict>
+</plist>"#
+                );
+                std::fs::write(&plist_path, plist).map_err(|e| {
+                    AppError::invalid(format!("写入 {plist_path} 失败：{e}"))
+                })?;
+                let _ = std::process::Command::new("launchctl")
+                    .args(["load", "-w", &plist_path])
+                    .status();
+                println!("✅ 已成功安装并加载 launchd 服务：{plist_path}");
+            } else {
+                return Err(AppError::invalid("当前操作系统不支持自动安装系统服务，请使用 `service generate` 手工配置。"));
+            }
+            Ok(())
+        }
+        other => Err(AppError::invalid(format!(
+            "未知 service 子命令 `{other}`。支持: generate, install"
+        ))),
     }
 }

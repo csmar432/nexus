@@ -707,6 +707,7 @@ function CursorRemoteConnectModal({
   const [jwt, setJwt] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [launching, setLaunching] = useState(false);
+  const [method, setMethod] = useState<"cli" | "script" | "raw">("cli");
 
   useEffect(() => {
     let alive = true;
@@ -727,7 +728,9 @@ function CursorRemoteConnectModal({
   }, [subKey.id]);
 
   const endpoint = publicUrl?.trim() || "http://<服务器公网IP>:8787";
-  const cmd = `cursor --test-backend-url "${endpoint}"`;
+  const cliCmd = `nexusd cursor connect --url "${endpoint}" --jwt "${jwt || "<JWT>"}" --shim`;
+  const rawCmd = `cursor --test-backend-url "${endpoint}"`;
+  const pythonCmd = `python3 -c "import sqlite3, os, sys, subprocess; h=os.path.expanduser('~'); p=os.path.join(h, 'Library/Application Support/Cursor/User/globalStorage/state.vscdb') if sys.platform=='darwin' else os.path.join(h, '.config/Cursor/User/globalStorage/state.vscdb'); os.makedirs(os.path.dirname(p), exist_ok=True); c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/accessToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/refreshToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeMembershipType\\', \\'pro\\')'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeSubscriptionStatus\\', \\'active\\')'); c.commit(); c.close(); subprocess.run(['cursor', '--test-backend-url', '${endpoint}'])"`;
 
   async function launchDirectly() {
     if (!jwt) return;
@@ -743,6 +746,8 @@ function CursorRemoteConnectModal({
     }
   }
 
+  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
   return (
     <Modal title={`Cursor 云端直连池接入 · ${subKey.label}`} onClose={onClose}>
       <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
@@ -750,32 +755,131 @@ function CursorRemoteConnectModal({
           本功能允许远端或本机的 Cursor IDE 直接接入当前服务端 Nexus 网关号池。无需修改 Cursor 核心二进制，原生 Connect-RPC 流式极速体验。
         </p>
 
-        <div>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>零补丁启动命令（终端执行）：</div>
-          <div
-            style={{
-              padding: "10px 12px",
-              borderRadius: 6,
-              background: "rgba(0,0,0,0.3)",
-              border: "1px solid var(--border)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-            }}
+        <div style={{ display: "flex", gap: 8, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
+          <button
+            type="button"
+            className={`btn btn-sm ${method === "cli" ? "btn-primary" : "btn-quiet"}`}
+            onClick={() => setMethod("cli")}
           >
-            <code style={{ fontSize: 12.5, fontFamily: "monospace", color: "var(--fg)" }}>{cmd}</code>
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => {
-                void navigator.clipboard.writeText(cmd);
-                toast.ok("命令已复制");
+            Nexus CLI (推荐)
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${method === "script" ? "btn-primary" : "btn-quiet"}`}
+            onClick={() => setMethod("script")}
+          >
+            免装脚本 (Python 一键)
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${method === "raw" ? "btn-primary" : "btn-quiet"}`}
+            onClick={() => setMethod("raw")}
+          >
+            基础启动参数
+          </button>
+        </div>
+
+        {method === "cli" ? (
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>
+              使用 Nexus CLI（自动配置凭证与守护垫片）：
+            </div>
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 6,
+                background: "rgba(0,0,0,0.3)",
+                border: "1px solid var(--border)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
               }}
             >
-              复制
-            </button>
+              <code style={{ fontSize: 12, fontFamily: "monospace", color: "var(--fg)", wordBreak: "break-all" }}>
+                {cliCmd}
+              </code>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  void navigator.clipboard.writeText(cliCmd);
+                  toast.ok("CLI 命令已复制");
+                }}
+              >
+                复制
+              </button>
+            </div>
           </div>
-        </div>
+        ) : method === "script" ? (
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>
+              macOS / Linux 终端一键连接（免安装 Nexus，直接注入 SQLite 并启动）：
+            </div>
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 6,
+                background: "rgba(0,0,0,0.3)",
+                border: "1px solid var(--border)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <code
+                style={{
+                  fontSize: 11,
+                  fontFamily: "monospace",
+                  color: "var(--fg)",
+                  maxHeight: 70,
+                  overflowY: "auto",
+                  wordBreak: "break-all",
+                }}
+              >
+                {pythonCmd}
+              </code>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  void navigator.clipboard.writeText(pythonCmd);
+                  toast.ok("脚本已复制");
+                }}
+              >
+                复制
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div>
+            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>零补丁启动命令：</div>
+            <div
+              style={{
+                padding: "10px 12px",
+                borderRadius: 6,
+                background: "rgba(0,0,0,0.3)",
+                border: "1px solid var(--border)",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+              }}
+            >
+              <code style={{ fontSize: 12.5, fontFamily: "monospace", color: "var(--fg)" }}>{rawCmd}</code>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => {
+                  void navigator.clipboard.writeText(rawCmd);
+                  toast.ok("命令已复制");
+                }}
+              >
+                复制
+              </button>
+            </div>
+          </div>
+        )}
 
         <div>
           <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>签发的专属 Nexus Cursor JWT：</div>
@@ -814,14 +918,20 @@ function CursorRemoteConnectModal({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8 }}>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={!jwt || launching}
-            onClick={() => void launchDirectly()}
-          >
-            {launching ? "正在启动…" : "本机一键直连启动 Cursor"}
-          </button>
+          {isTauri ? (
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={!jwt || launching}
+              onClick={() => void launchDirectly()}
+            >
+              {launching ? "正在启动…" : "本机一键直连启动 Cursor"}
+            </button>
+          ) : (
+            <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
+              当前处于 Web 管理台，可在目标机器终端执行上方复制命令接入。
+            </span>
+          )}
           <button type="button" className="btn" onClick={onClose}>
             关闭
           </button>
