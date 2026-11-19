@@ -14,6 +14,7 @@ use nexus_core::{
 };
 use nexus_gateway::playground::{self, TryEvent};
 use nexus_gateway::routes::ClientRoute;
+use nexus_gateway::sub_keys::{SubKeyInput, SubKeyPatch};
 use nexus_gateway::{ChannelInput, ChannelPatch, SettingsPatch};
 use nexus_mesh::{HostChannel, MeshConfig};
 use nexus_playground::{Attachment, Endpoint, ImageRequest, Kind, Source, VideoRequest};
@@ -201,7 +202,9 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
         }
         "gateway_update_settings" => {
             let patch: SettingsPatch = arg(&args, "patch")?;
-            ok(state.gateway.update_settings(patch)?)
+            let status = state.gateway.update_settings(patch)?;
+            let _ = state.playground.set_outbound_proxy(state.gateway.settings().proxy_url);
+            ok(status)
         }
         "gateway_test_proxy" => {
             let proxy_url: String = arg(&args, "proxyUrl")?;
@@ -364,6 +367,61 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             })
             .await?;
             Ok(Value::Null)
+        }
+
+        "gateway_sub_keys_list" => ok(state.gateway.sub_keys_list()?),
+        "gateway_sub_key_create" => {
+            let input: SubKeyInput = arg(&args, "input")?;
+            let created = state.gateway.sub_key_create(input)?;
+            activity::info(
+                &state.db,
+                "gateway",
+                Some(&created.sub_key.label),
+                format!("新建分发子密钥（{}）", created.sub_key.key_hint),
+            );
+            ok(created)
+        }
+        "gateway_sub_key_update" => {
+            let id: String = arg(&args, "id")?;
+            let patch: SubKeyPatch = arg(&args, "patch")?;
+            let updated = state.gateway.sub_key_update(&id, patch)?;
+            activity::info(
+                &state.db,
+                "gateway",
+                Some(&updated.label),
+                format!("修改了分发子密钥（{}）", updated.key_hint),
+            );
+            ok(updated)
+        }
+        "gateway_sub_key_delete" => {
+            let id: String = arg(&args, "id")?;
+            state.gateway.sub_key_delete(&id)?;
+            activity::info(&state.db, "gateway", None, format!("已删除子密钥 {id}"));
+            ok(())
+        }
+        "gateway_sub_key_reveal" => {
+            let id: String = arg(&args, "id")?;
+            ok(state.gateway.sub_key_reveal(&id)?)
+        }
+        "gateway_sub_key_settle_reset" => {
+            let id: String = arg(&args, "id")?;
+            let view = state.gateway.sub_key_settle_reset(&id)?;
+            activity::info(
+                &state.db,
+                "gateway",
+                Some(&view.label),
+                "已结清并重置子密钥当前计费周期",
+            );
+            ok(view)
+        }
+        "gateway_sub_key_statement" => {
+            let id: String = arg(&args, "id")?;
+            let cny_rate: Option<f64> = opt_arg(&args, "cnyRate")?;
+            ok(state.gateway.sub_key_statement(&id, cny_rate)?)
+        }
+        "gateway_mint_cursor_jwt" => {
+            let sub_key_id: Option<String> = opt_arg(&args, "subKeyId")?;
+            ok(state.gateway.mint_cursor_jwt(sub_key_id.as_deref())?)
         }
 
         // ── Cursor 账号池 ───────────────────────────────────────────────────
@@ -1682,11 +1740,19 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             state.mesh.update_config(config).await;
             ok(state.mesh.get_status().await)
         }
-        "mesh_generate_pairing_code" => ok(state
-            .mesh
-            .generate_pairing_code()
-            .await
-            .map_err(AppError::network)?),
+        "mesh_generate_pairing_code" => {
+            let max_uses: Option<u32> = opt_arg(&args, "maxUses")?;
+            let ttl_secs: Option<u64> = opt_arg(&args, "ttlSecs")?;
+            let res = if max_uses.is_some() || ttl_secs.is_some() {
+                state
+                    .mesh
+                    .generate_pairing_code_with_options(max_uses.unwrap_or(1), ttl_secs.unwrap_or(600))
+                    .await
+            } else {
+                state.mesh.generate_pairing_code().await
+            };
+            ok(res.map_err(AppError::network)?)
+        }
         "mesh_pair_device" => {
             let code: String = arg(&args, "code")?;
             let peer_name: Option<String> = opt_arg(&args, "peerName")?;
@@ -1885,6 +1951,16 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             "http2DisabledInSettings": false,
             "remoteExtensionInstalled": false,
         })),
+        "cursor_direct_launch_remote" => {
+            let backend_url: String = arg(&args, "backendUrl")?;
+            let access_jwt: Option<String> = opt_arg(&args, "accessJwt")?;
+            let res = nexus_cursor::launch_with_backend_url(
+                &state.cursor,
+                &backend_url,
+                access_jwt.as_deref(),
+            )?;
+            ok(res)
+        },
         "switcher_overview" => Ok(json!({
             "current": null,
             "machineIdShort": null,

@@ -152,6 +152,7 @@ impl AppState {
                 mesh: mesh.clone(),
             },
         ));
+        let _ = nexus_playground::set_outbound_proxy(gateway.settings().proxy_url);
 
         // 本机 Cursor 的 commit：远程往往堆着好几个 commit 的 server，只有和本机同 commit 的
         // 那一份是当前真正在用的。

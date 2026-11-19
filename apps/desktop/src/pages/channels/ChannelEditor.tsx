@@ -85,6 +85,9 @@ export function ChannelEditor({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [reloadKey, setReloadKey] = useState(0);
   const [picked, setPicked] = useState<Set<string>>(() => new Set(editing?.members.map((m) => m.id) ?? []));
+  const [multiplier, setMultiplier] = useState<number>(() =>
+    editing?.multiplierBps ? editing.multiplierBps / 10000 : 1.0,
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -157,13 +160,24 @@ export function ChannelEditor({
     setBusy(true);
     setError(null);
     try {
+      const multBps = Math.round((multiplier || 1.0) * 10000);
       if (editing) {
         const name = label.trim() || editing.id;
-        const status = await gatewayApi.updateChannel(editing.id, { label: name, members: [...picked] });
+        const status = await gatewayApi.updateChannel(editing.id, {
+          label: name,
+          members: [...picked],
+          multiplierBps: multBps,
+        });
         onDone(status, `已保存「${name}」`);
       } else {
         const id = normalizeSlug(slug);
-        const status = await gatewayApi.createChannel({ platform, id, label: label.trim() || null, members: [...picked] });
+        const status = await gatewayApi.createChannel({
+          platform,
+          id,
+          label: label.trim() || null,
+          members: [...picked],
+          multiplierBps: multBps,
+        });
         onDone(status, `已新建通道「${label.trim() || id}」`);
       }
     } catch (e) {
@@ -346,6 +360,26 @@ export function ChannelEditor({
                     ) : null}
                   </label>
                 )}
+
+                <label className="chn-field">
+                  <span className="chn-field-head">
+                    <span className="chn-field-k">计费倍率</span>
+                    <span className="chn-field-hint">跑付计费时的通道倍率基数（默认 1.00×）</span>
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0.1"
+                      max="100"
+                      className="chn-input mono"
+                      style={{ width: 100 }}
+                      value={multiplier}
+                      onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
+                    />
+                    <span style={{ fontSize: 13, color: "var(--fg-muted)" }}>×</span>
+                  </div>
+                </label>
 
                 <div className="chn-field">
                   <span className="chn-field-head">

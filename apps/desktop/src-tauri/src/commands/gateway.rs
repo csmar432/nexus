@@ -9,6 +9,9 @@ use nexus_core::{AppError, Result};
 use nexus_gateway::models::CatalogEntry;
 use nexus_gateway::playground::{self, TryEvent};
 use nexus_gateway::reqlog::LogEntry;
+use nexus_gateway::sub_keys::{
+    SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyView,
+};
 use nexus_gateway::{
     ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob, PlatformAccountView,
     ProxyTestOutcome, SettingsPatch, UsageSummary,
@@ -58,6 +61,7 @@ pub fn gateway_models(state: State<'_, AppState>) -> Vec<CatalogEntry> {
 
 #[tauri::command]
 pub async fn gateway_start(state: State<'_, AppState>) -> Result<GatewayStatus> {
+    let _ = nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
     let status = state.gateway.start().await?;
     if let Some(r) = &status.running {
         activity::info(
@@ -82,7 +86,9 @@ pub fn gateway_update_settings(
     state: State<'_, AppState>,
     patch: SettingsPatch,
 ) -> Result<GatewaySettings> {
-    state.gateway.update_settings(patch)
+    let settings = state.gateway.update_settings(patch)?;
+    let _ = nexus_playground::set_outbound_proxy(settings.proxy_url.clone());
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -297,6 +303,88 @@ pub fn gateway_reveal_key(state: State<'_, AppState>) -> Result<String> {
 pub fn gateway_rotate_key(state: State<'_, AppState>) -> Result<String> {
     activity::info(&state.db, "gateway", None, "更换网关口令");
     state.gateway.rotate_api_key()
+}
+
+// ── 分发子密钥（Sub-Keys）与三段式 Nexus Cursor JWT ──────────────────────────
+
+#[tauri::command(async)]
+pub fn gateway_sub_keys_list(state: State<'_, AppState>) -> Result<Vec<SubKeyView>> {
+    state.gateway.sub_keys_list()
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_create(
+    state: State<'_, AppState>,
+    input: SubKeyInput,
+) -> Result<SubKeyCreated> {
+    let created = state.gateway.sub_key_create(input)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        Some(&created.sub_key.label),
+        format!("新建分发子密钥（{}）", created.sub_key.key_hint),
+    );
+    Ok(created)
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_update(
+    state: State<'_, AppState>,
+    id: String,
+    patch: SubKeyPatch,
+) -> Result<SubKeyView> {
+    let updated = state.gateway.sub_key_update(&id, patch)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        Some(&updated.label),
+        format!("修改了分发子密钥（{}）", updated.key_hint),
+    );
+    Ok(updated)
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_delete(state: State<'_, AppState>, id: String) -> Result<()> {
+    state.gateway.sub_key_delete(&id)?;
+    activity::info(&state.db, "gateway", None, format!("已删除子密钥 {id}"));
+    Ok(())
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_reveal(state: State<'_, AppState>, id: String) -> Result<String> {
+    state.gateway.sub_key_reveal(&id)
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_settle_reset(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SubKeyView> {
+    let view = state.gateway.sub_key_settle_reset(&id)?;
+    activity::info(
+        &state.db,
+        "gateway",
+        Some(&view.label),
+        "已结清并重置子密钥当前计费周期",
+    );
+    Ok(view)
+}
+
+#[tauri::command(async)]
+pub fn gateway_sub_key_statement(
+    state: State<'_, AppState>,
+    id: String,
+    cny_rate: Option<f64>,
+) -> Result<SubKeyStatement> {
+    state.gateway.sub_key_statement(&id, cny_rate)
+}
+
+#[tauri::command(async)]
+pub fn gateway_mint_cursor_jwt(
+    state: State<'_, AppState>,
+    sub_key_id: Option<String>,
+) -> Result<String> {
+    state.gateway.mint_cursor_jwt(sub_key_id.as_deref())
 }
 
 /// 「试一下」推给前端的一帧：带上请求 id，同一页里连点两次也分得清。

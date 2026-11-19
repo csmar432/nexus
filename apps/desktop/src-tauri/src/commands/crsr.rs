@@ -149,6 +149,28 @@ pub async fn cursor_direct_launch(
     Ok(res)
 }
 
+/// 一键以零补丁模式将本机 Cursor 接入指定远端/云端 Nexus 网关池，可选注入签发的 Nexus Cursor JWT。
+#[tauri::command]
+pub async fn cursor_direct_launch_remote(
+    state: State<'_, AppState>,
+    backend_url: String,
+    access_jwt: Option<String>,
+) -> Result<nexus_cursor::DirectTakeoverStatus> {
+    let cursor = state.switcher.cursor();
+    let url_for_log = backend_url.trim().to_string();
+    let res = run_blocking(move || {
+        nexus_cursor::launch_with_backend_url(&cursor, &backend_url, access_jwt.as_deref())
+    })
+    .await?;
+    nexus_store::activity::info(
+        &state.db,
+        "cursor",
+        None,
+        format!("已通过零补丁云端直连池模式启动 Cursor（{url_for_log}）"),
+    );
+    Ok(res)
+}
+
 /// 断开零补丁接管并恢复官方直连。
 #[tauri::command]
 pub async fn cursor_direct_detach(

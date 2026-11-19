@@ -301,11 +301,16 @@ export function Workbench({
         : { text: "暂不能出图", hint: "需要接入可出图的账号：Cursor 或 ChatGPT", fixLabel: "去添加", fix: () => onGo(go("accounts")) };
     }
     if (!relay.gateway?.running) return { text: "本地网关未开启", fixLabel: T.gatewayStartNow, fix: startGateway };
-    if (!relay.gateway.lane.candidates.length) return { text: "号池里没有可用账号", fixLabel: "去通道", fix: () => onGo(go("channels")) };
+    const hasReadyChannel = Boolean(
+      relay.gateway.lane?.candidates?.length ||
+        relay.gateway.channels?.some((c) => c.ready) ||
+        (relay.local && relay.local.length > 0),
+    );
+    if (!hasReadyChannel) return { text: "号池里没有可用账号", fixLabel: "去通道", fix: () => onGo(go("channels")) };
     if (!ids.length && !relay.loading) return { text: kind === "chat" ? "没有可用的对话模型" : kind === "video" ? "没有可用的视频模型" : "没有可用的绘图模型", fixLabel: "去模型", fix: () => onGo(go("models")) };
     if (!target.model.trim()) return { text: "请先选择模型", fixLabel: "去模型", fix: () => onGo(go("models")) };
     return null;
-  }, [target, kind, localCanDo, relay.gateway, relay.loading, ids.length, onGo, startGateway]);
+  }, [target, kind, localCanDo, relay.gateway, relay.local, relay.loading, ids.length, onGo, startGateway]);
 
   // 已有会话的目标改动：本地先改、稍后落库。模型选择器支持手输，一个字一次 IPC 太吵。
   const persist = useRef<number | undefined>(undefined);
@@ -490,7 +495,8 @@ export function Workbench({
   const mainWidth = useWidth(mainCol);
   const viewport = useViewportWidth();
   const [artPref, setArtPref] = useState<number | null>(() => readArtWidth());
-  const compact = Boolean(currentArtifact) && railCollapsed(viewport);
+  const isMobile = viewport <= 768;
+  const compact = isMobile || (Boolean(currentArtifact) && railCollapsed(viewport));
   const cols = artLayout(pgWidth, viewport, artPref);
   /** 收起时会话列表是不是正以浮层叫出来。 */
   const [peekOn, setPeek] = useState(false);

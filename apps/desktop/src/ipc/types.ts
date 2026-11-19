@@ -211,6 +211,8 @@ export interface UsageWindow {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  baseCostMicros?: number;
+  billedMicros?: number;
   byModel: ModelUsage[];
 }
 
@@ -810,6 +812,7 @@ export interface DirectTakeoverStatus {
   attachedToGateway: boolean;
   http2DisabledInSettings: boolean;
   remoteExtensionInstalled: boolean;
+  shimPath?: string | null;
 }
 
 // ── 远程 Sand（remote SSH）─────────────────────────────────────────────────────
@@ -940,6 +943,18 @@ export interface GatewaySettings {
   defaultChannel: string;
   /** 可选出站本地代理（http:// / socks5:// / socks5h://）；null/缺省 = 直连。 */
   proxyUrl?: string | null;
+  /** 可选对外公网 / 局域网基地址（如 https://ai.example.com 或 http://192.168.1.10:8787）。 */
+  publicUrl?: string | null;
+}
+
+export interface GatewaySettingsPatch {
+  port?: number;
+  bindHost?: string;
+  autostart?: boolean;
+  forceModel?: string | null;
+  defaultChannel?: string;
+  proxyUrl?: string | null;
+  publicUrl?: string | null;
 }
 
 export interface ProxyTestOutcome {
@@ -1017,6 +1032,8 @@ export interface ChannelSnapshot {
   label: string;
   /** `/v1/models` 的 owned_by：openai / xai / aws。 */
   vendor: string;
+  /** 通道计费倍率基点（10000 = 1.00×）。 */
+  multiplierBps?: number;
   /** 挑进来的号，按加进来的顺序。它们此刻的状态在 `lane` 里。 */
   members: ChannelMember[];
   /** 有没有号能接聊天。 */
@@ -1034,6 +1051,8 @@ export interface ChannelSnapshot {
   prefixes: string[];
 }
 
+export type GatewayChannelView = ChannelSnapshot;
+
 /** 新建一条通道。与 Rust `service::ChannelInput` 对齐。 */
 export interface ChannelInput {
   platform: string;
@@ -1042,6 +1061,8 @@ export interface ChannelInput {
   label?: string | null;
   /** 挑进来的号（账号 id）。 */
   members: string[];
+  /** 通道计费倍率基点（10000 = 1.00×）。 */
+  multiplierBps?: number;
 }
 
 /** 改一条通道。前缀建好后不能改。与 Rust `service::ChannelPatch` 对齐。 */
@@ -1049,6 +1070,94 @@ export interface ChannelPatch {
   label?: string | null;
   /** 整份换掉成员；缺省 = 不动。 */
   members?: string[] | null;
+  /** 通道计费倍率基点（10000 = 1.00×）。 */
+  multiplierBps?: number | null;
+}
+
+// ── 分发子密钥（Sub-Keys）与先跑后付（Run-Pay）对账 ──────────────────────────
+
+export interface SubKeyView {
+  id: string;
+  label: string;
+  keyHint: string;
+  enabled: boolean;
+  multiplierBps: number;
+  perRequestMicros?: number | null;
+  allowedChannels?: string[] | null;
+  clientRoutes?: Record<string, ClientRoute> | null;
+  quotaMicros?: number | null;
+  usedMicros: number;
+  periodAnchorMs: number;
+  expiresAtMs?: number | null;
+  rpmLimit?: number | null;
+  note?: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SubKeyInput {
+  label: string;
+  enabled?: boolean | null;
+  multiplierBps?: number | null;
+  perRequestMicros?: number | null;
+  allowedChannels?: string[] | null;
+  clientRoutes?: Record<string, ClientRoute> | null;
+  quotaMicros?: number | null;
+  expiresAtMs?: number | null;
+  rpmLimit?: number | null;
+  note?: string | null;
+}
+
+export interface SubKeyPatch {
+  label?: string | null;
+  enabled?: boolean | null;
+  multiplierBps?: number | null;
+  perRequestMicros?: number | null;
+  allowedChannels?: string[] | null;
+  clientRoutes?: Record<string, ClientRoute> | null;
+  quotaMicros?: number | null;
+  expiresAtMs?: number | null;
+  rpmLimit?: number | null;
+  note?: string | null;
+}
+
+export interface SubKeyCreated {
+  key: string;
+  subKey: SubKeyView;
+  view?: SubKeyView;
+}
+
+export interface SubKeyModelBreakdown {
+  model: string;
+  calls: number;
+  okCalls: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  baseCostMicros: number;
+  billedMicros: number;
+}
+
+export interface SubKeyStatement {
+  subKeyId: string;
+  label: string;
+  periodStartMs: number;
+  periodEndMs: number;
+  calls: number;
+  okCalls: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  baseCostMicros: number;
+  billedMicros: number;
+  multiplierBps: number;
+  cnyRate: number;
+  payableUsd: number;
+  payableCny: number;
+  byModel: SubKeyModelBreakdown[];
+  receiptText: string;
 }
 
 /** 建通道、往通道里挑号时列的一个号。与 Rust `service::PlatformAccountView` 对齐。 */
@@ -1688,6 +1797,9 @@ export interface UsageTotals {
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
+  cacheWriteTokens?: number;
+  baseCostMicros?: number;
+  billedMicros?: number;
   /** 成功请求的首字中位数；一条成功的都没有时为 null。 */
   ttftP50Ms: number | null;
   durationP50Ms: number | null;
@@ -1699,7 +1811,12 @@ export interface UsageNamed {
   calls: number;
   errors: number;
   tokens: number;
+  cacheWriteTokens?: number;
+  baseCostMicros?: number;
+  billedMicros?: number;
 }
+
+export type ModelTokens = UsageNamed;
 
 export interface UsageRecent {
   at: string;
@@ -1711,9 +1828,17 @@ export interface UsageRecent {
   kind: string | null;
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   ttftMs: number | null;
   durationMs: number;
   channel: string;
+  dialect?: string;
+  subKeyId?: string | null;
+  subKeyLabel?: string | null;
+  client?: string | null;
+  baseCostMicros?: number;
+  billedMicros?: number;
 }
 
 export interface UsageSummary {
@@ -1757,6 +1882,9 @@ export interface PairingCodeInfo {
   code: string;
   created_at: number;
   expires_at: number;
+  max_uses?: number;
+  uses_remaining?: number;
+  ttl_secs?: number;
 }
 
 export interface MeshPeer {

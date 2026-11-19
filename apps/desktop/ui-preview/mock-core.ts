@@ -34,6 +34,10 @@ import type {
   RemoteOverview,
   SandStatus,
   CrsrStatus,
+  SubKeyInput,
+  SubKeyPatch,
+  SubKeyStatement,
+  SubKeyView,
   SwitchProfile,
   SwitchProgress,
   UsageDay,
@@ -823,7 +827,111 @@ const QODER_ACCOUNTS: DeviceAccount[] = EMPTY
 
 // ── 用户建的通道（预览里能建 / 改 / 删，刷新页面就复原）─────────────────────
 
-type MockChannel = { id: string; platform: string; label: string; members: ChannelMember[] };
+type MockChannel = { id: string; platform: string; label: string; members: ChannelMember[]; multiplierBps?: number };
+
+const SUB_KEYS: SubKeyView[] = EMPTY
+  ? []
+  : [
+      {
+        id: "sk-ajie",
+        label: "阿杰 · MacBook",
+        keyHint: "nxk-7f3a…91c2",
+        enabled: true,
+        multiplierBps: 3000,
+        perRequestMicros: null,
+        allowedChannels: null,
+        clientRoutes: null,
+        quotaMicros: null,
+        usedMicros: 12_410_000,
+        periodAnchorMs: NOW - 6 * D,
+        expiresAtMs: null,
+        rpmLimit: 30,
+        note: "主力写代码，纯跑付月结",
+        createdAt: iso(14 * D),
+        updatedAt: iso(12 * 60_000),
+      },
+      {
+        id: "sk-xiaochen",
+        label: "小陈 · 手机",
+        keyHint: "nxk-2b8e…44d0",
+        enabled: true,
+        multiplierBps: 5000,
+        perRequestMicros: null,
+        allowedChannels: ["chatgpt", "claude-work"],
+        clientRoutes: null,
+        quotaMicros: 20_000_000,
+        usedMicros: 8_650_000,
+        periodAnchorMs: NOW - 4 * D,
+        expiresAtMs: null,
+        rpmLimit: null,
+        note: "定额 $20 封顶",
+        createdAt: iso(7 * D),
+        updatedAt: iso(2 * H),
+      },
+    ];
+
+function buildMockStatement(sk: SubKeyView, cnyRate = 7.25): SubKeyStatement {
+  const rate = cnyRate > 0 ? cnyRate : 7.25;
+  const billedMicros = sk.usedMicros;
+  const mult = Math.max(0.01, sk.multiplierBps / 10000);
+  const baseCostMicros = Math.round(billedMicros / mult);
+  const payableUsd = Number((billedMicros / 1_000_000).toFixed(4));
+  const payableCny = Number((payableUsd * rate).toFixed(2));
+  const startStr = new Date(sk.periodAnchorMs).toISOString().slice(0, 16).replace("T", " ");
+  const endStr = new Date(NOW).toISOString().slice(0, 16).replace("T", " ");
+  const receiptText = [
+    `【Nexus 跑付对账单 · ${sk.label}】`,
+    `统计周期：${startStr} ~ ${endStr}`,
+    `调用次数：142 次（成功 140 次）`,
+    `Token 用量：输入 1.84M · 缓存命中 3.92M · 输出 412K`,
+    `官方 API 等价：$${(baseCostMicros / 1_000_000).toFixed(2)}`,
+    `计费倍率：${mult.toFixed(2)}×`,
+    `应付金额：$${payableUsd.toFixed(2)}（约 ¥${payableCny.toFixed(2)}，汇率 ${rate.toFixed(2)}）`,
+  ].join("\n");
+  return {
+    subKeyId: sk.id,
+    label: sk.label,
+    periodStartMs: sk.periodAnchorMs,
+    periodEndMs: NOW,
+    calls: 142,
+    okCalls: 140,
+    inputTokens: 1_840_000,
+    cacheReadTokens: 3_920_000,
+    cacheWriteTokens: 210_000,
+    outputTokens: 412_000,
+    baseCostMicros,
+    billedMicros,
+    multiplierBps: sk.multiplierBps,
+    cnyRate: rate,
+    payableUsd,
+    payableCny,
+    byModel: [
+      {
+        model: "claude-sonnet-4-6",
+        calls: 96,
+        okCalls: 95,
+        inputTokens: 1_240_000,
+        cacheReadTokens: 2_800_000,
+        cacheWriteTokens: 160_000,
+        outputTokens: 290_000,
+        baseCostMicros: Math.round(baseCostMicros * 0.72),
+        billedMicros: Math.round(billedMicros * 0.72),
+      },
+      {
+        model: "gpt-5.4",
+        calls: 46,
+        okCalls: 45,
+        inputTokens: 600_000,
+        cacheReadTokens: 1_120_000,
+        cacheWriteTokens: 50_000,
+        outputTokens: 122_000,
+        baseCostMicros: Math.round(baseCostMicros * 0.28),
+        billedMicros: Math.round(billedMicros * 0.28),
+      },
+    ],
+    receiptText,
+  };
+}
 
 const MOCK_PLATFORMS: Record<string, { vendor: string; prefixes: string[]; chat: string[]; image?: string[]; video?: string[] }> = {
   chatgpt: { vendor: "openai", prefixes: ["chatgpt/", "codex/", "openai-oauth/"], chat: ["gpt-5.4", "gpt-5.6-sol", "gpt-5.5"], image: ["gpt-image-2"] },
@@ -914,6 +1022,7 @@ function channelSnapshot(ch: MockChannel, first: boolean, taken: Set<string>): C
     platform: ch.platform,
     label: ch.label,
     vendor: info.vendor,
+    multiplierBps: ch.multiplierBps ?? 10000,
     members: ch.members,
     ready,
     mediaReady: ready && Boolean((info.image?.length ?? 0) + (info.video?.length ?? 0)),
@@ -1615,12 +1724,18 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       );
     }
     case "gateway_channel_create": {
-      const input = (args?.input ?? {}) as { platform: string; id?: string | null; label?: string | null; members?: string[] };
+      const input = (args?.input ?? {}) as { platform: string; id?: string | null; label?: string | null; members?: string[]; multiplierBps?: number };
       const store = channelStore();
       const id = String(input.id ?? input.platform).trim().toLowerCase();
       if (!/^[a-z0-9-]+$/.test(id)) throw { code: "invalid_input", message: "通道前缀只能用小写字母、数字和连字符（-）。" };
       if (store.some((c) => c.id === id)) throw { code: "invalid_input", message: `已经有一条叫「${id}」的通道了。` };
-      store.push({ id, platform: input.platform, label: input.label?.trim() || id, members: membersOf(input.platform, input.members ?? []) });
+      store.push({
+        id,
+        platform: input.platform,
+        label: input.label?.trim() || id,
+        members: membersOf(input.platform, input.members ?? []),
+        multiplierBps: input.multiplierBps ?? 10000,
+      });
       RETIRED.delete(id);
       if (store.length === 1 && GATEWAY.settings.defaultChannel === "cursor") GATEWAY.settings.defaultChannel = id;
       return delay(gatewayStatus() as T, 360);
@@ -1628,9 +1743,10 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "gateway_channel_update": {
       const ch = channelStore().find((c) => c.id === args?.id);
       if (!ch) throw { code: "invalid_input", message: `没有这条通道：${String(args?.id)}` };
-      const patch = (args?.patch ?? {}) as { label?: string | null; members?: string[] | null };
+      const patch = (args?.patch ?? {}) as { label?: string | null; members?: string[] | null; multiplierBps?: number | null };
       if (patch.label?.trim()) ch.label = patch.label.trim();
       if (patch.members) ch.members = membersOf(ch.platform, patch.members);
+      if (typeof patch.multiplierBps === "number") ch.multiplierBps = patch.multiplierBps;
       return delay(gatewayStatus() as T, 300);
     }
     case "gateway_channel_delete": {
@@ -1678,8 +1794,104 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       if (typeof patch.proxyUrl === "string") {
         patch.proxyUrl = patch.proxyUrl.trim() || null;
       }
+      if (typeof patch.publicUrl === "string") {
+        patch.publicUrl = patch.publicUrl.trim() || null;
+      }
       Object.assign(GATEWAY.settings, Object.fromEntries(Object.entries(patch).filter(([, val]) => val !== undefined)));
       return v({ ...GATEWAY.settings });
+    }
+    case "gateway_sub_keys_list":
+      return v(SUB_KEYS.map((s) => ({ ...s })));
+    case "gateway_sub_key_create": {
+      const input = (args?.input ?? {}) as SubKeyInput;
+      const hex = Math.random().toString(16).slice(2, 10) + Math.random().toString(16).slice(2, 10);
+      const rawKey = `nxk-${hex.padEnd(32, "a").slice(0, 32)}`;
+      const nowIso = new Date().toISOString();
+      const created: SubKeyView = {
+        id: `sk-${Math.random().toString(36).slice(2, 8)}`,
+        label: input.label?.trim() || "未命名子密钥",
+        keyHint: `${rawKey.slice(0, 8)}…${rawKey.slice(-4)}`,
+        enabled: input.enabled ?? true,
+        multiplierBps: input.multiplierBps ?? 10000,
+        perRequestMicros: input.perRequestMicros ?? null,
+        allowedChannels: input.allowedChannels?.length ? input.allowedChannels : null,
+        clientRoutes: input.clientRoutes ?? null,
+        quotaMicros: input.quotaMicros && input.quotaMicros > 0 ? input.quotaMicros : null,
+        usedMicros: 0,
+        periodAnchorMs: Date.now(),
+        expiresAtMs: input.expiresAtMs ?? null,
+        rpmLimit: input.rpmLimit && input.rpmLimit > 0 ? input.rpmLimit : null,
+        note: input.note?.trim() || null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      SUB_KEYS.unshift(created);
+      return delay({ key: rawKey, subKey: created, view: created } as T, 220);
+    }
+    case "gateway_sub_key_update": {
+      const sk = SUB_KEYS.find((s) => s.id === args?.id);
+      if (!sk) throw { code: "invalid_input", message: "找不到该子密钥。" };
+      const patch = (args?.patch ?? {}) as SubKeyPatch;
+      if (patch.label != null && patch.label.trim()) sk.label = patch.label.trim();
+      if (patch.enabled != null) sk.enabled = patch.enabled;
+      if (patch.multiplierBps != null) sk.multiplierBps = patch.multiplierBps;
+      if (patch.perRequestMicros !== undefined) {
+        sk.perRequestMicros = patch.perRequestMicros != null && patch.perRequestMicros >= 0 ? patch.perRequestMicros : null;
+      }
+      if (patch.allowedChannels !== undefined) {
+        sk.allowedChannels = patch.allowedChannels && patch.allowedChannels.length > 0 ? patch.allowedChannels : null;
+      }
+      if (patch.quotaMicros !== undefined) {
+        sk.quotaMicros = patch.quotaMicros != null && patch.quotaMicros > 0 ? patch.quotaMicros : null;
+      }
+      if (patch.rpmLimit !== undefined) {
+        sk.rpmLimit = patch.rpmLimit != null && patch.rpmLimit > 0 ? patch.rpmLimit : null;
+      }
+      if (patch.note !== undefined) {
+        sk.note = patch.note?.trim() || null;
+      }
+      sk.updatedAt = new Date().toISOString();
+      return delay({ ...sk } as T, 180);
+    }
+    case "gateway_sub_key_delete": {
+      const idx = SUB_KEYS.findIndex((s) => s.id === args?.id);
+      if (idx >= 0) SUB_KEYS.splice(idx, 1);
+      return delay(undefined as T, 180);
+    }
+    case "gateway_sub_key_reveal": {
+      const sk = SUB_KEYS.find((s) => s.id === args?.id);
+      return v(`nxk-${(sk?.id ?? "preview").replace(/[^a-z0-9]/gi, "").padEnd(32, "f").slice(0, 32)}`);
+    }
+    case "gateway_sub_key_settle_reset": {
+      const sk = SUB_KEYS.find((s) => s.id === args?.id);
+      if (!sk) throw { code: "invalid_input", message: "找不到该子密钥。" };
+      sk.usedMicros = 0;
+      sk.periodAnchorMs = Date.now();
+      sk.updatedAt = new Date().toISOString();
+      return delay({ ...sk } as T, 220);
+    }
+    case "gateway_sub_key_statement": {
+      const sk = SUB_KEYS.find((s) => s.id === args?.id) ?? SUB_KEYS[0];
+      if (!sk) throw { code: "invalid_input", message: "找不到该子密钥。" };
+      return delay(buildMockStatement(sk, Number(args?.cnyRate ?? 7.25)) as T, 180);
+    }
+    case "sub_key_self_statement": {
+      const sk = SUB_KEYS[0] ?? {
+        id: "sk-self",
+        label: "我的子密钥",
+        keyHint: "nxk-7f3a…91c2",
+        enabled: true,
+        multiplierBps: 3000,
+        usedMicros: 12_410_000,
+        periodAnchorMs: NOW - 6 * D,
+        createdAt: iso(14 * D),
+        updatedAt: iso(12 * 60_000),
+      };
+      return delay(buildMockStatement(sk, Number(args?.cnyRate ?? 7.25)) as T, 180);
+    }
+    case "gateway_mint_cursor_jwt": {
+      const sub = args?.subKeyId ? `nx_sub:${String(args.subKeyId)}` : "nx_master";
+      return v(`eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.${btoa(JSON.stringify({ iss: "nexus", sub }))}.mock_sig_nexus`);
     }
     case "gateway_test_proxy": {
       const proxyUrl = String(args?.proxyUrl ?? "").trim();
@@ -1898,9 +2110,24 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
           attachedToGateway: true,
           http2DisabledInSettings: false,
           remoteExtensionInstalled: true,
+          shimPath: "~/.nexus/bin/cursor",
         } as T,
         350,
       );
+    case "cursor_direct_launch_remote": {
+      const backendUrl = String(args?.backendUrl ?? "").trim() || "https://nexus.example.com";
+      return delay(
+        {
+          cursorRunning: true,
+          activeBackendUrl: backendUrl,
+          attachedToGateway: true,
+          http2DisabledInSettings: false,
+          remoteExtensionInstalled: true,
+          shimPath: "~/.nexus/bin/cursor",
+        } as T,
+        350,
+      );
+    }
     case "cursor_direct_detach":
       return delay(
         {
@@ -2080,12 +2307,19 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       });
     }
 
-    case "mesh_generate_pairing_code":
+    case "mesh_generate_pairing_code": {
+      const maxUses = typeof args?.maxUses === "number" && args.maxUses > 0 ? args.maxUses : 1;
+      const ttlSecs = typeof args?.ttlSecs === "number" && args.ttlSecs > 0 ? args.ttlSecs : 600;
+      const nowSec = Math.floor(Date.now() / 1000);
       return v({
         code: "NX-CFGH-JKMN-PQRT-VWXY",
-        created_at: Math.floor(Date.now() / 1000),
-        expires_at: Math.floor(Date.now() / 1000) + 600,
+        created_at: nowSec,
+        expires_at: nowSec + ttlSecs,
+        max_uses: maxUses,
+        uses_remaining: maxUses,
+        ttl_secs: ttlSecs,
       });
+    }
 
     case "mesh_pair_device": {
       const code = ((args?.code as string) || "CFGH").replace(/[^A-Za-z0-9]/g, "");

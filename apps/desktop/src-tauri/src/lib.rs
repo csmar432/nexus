@@ -115,23 +115,26 @@ fn init_macos_proxy() {
                 }
                 None
             };
-            if is_https {
+            let proxy_url = if is_https {
                 let host = extract("HTTPSProxy").or_else(|| extract("HTTPProxy"));
                 let port = extract("HTTPSPort").or_else(|| extract("HTTPPort"));
-                if let (Some(h), Some(p)) = (host, port) {
-                    let url = format!("http://{h}:{p}");
-                    std::env::set_var("https_proxy", &url);
-                    std::env::set_var("http_proxy", &url);
-                    std::env::set_var("all_proxy", &url);
-                }
+                host.zip(port).map(|(h, p)| format!("http://{h}:{p}"))
             } else if is_socks {
                 let host = extract("SOCKSProxy");
                 let port = extract("SOCKSPort");
-                if let (Some(h), Some(p)) = (host, port) {
-                    let url = format!("socks5://{h}:{p}");
-                    std::env::set_var("https_proxy", &url);
-                    std::env::set_var("http_proxy", &url);
-                    std::env::set_var("all_proxy", &url);
+                host.zip(port).map(|(h, p)| format!("socks5://{h}:{p}"))
+            } else {
+                None
+            };
+            if let Some(url) = proxy_url {
+                std::env::set_var("https_proxy", &url);
+                std::env::set_var("http_proxy", &url);
+                std::env::set_var("all_proxy", &url);
+                if std::env::var_os("NO_PROXY").is_none() {
+                    std::env::set_var("NO_PROXY", "127.0.0.1,localhost,::1");
+                }
+                if std::env::var_os("no_proxy").is_none() {
+                    std::env::set_var("no_proxy", "127.0.0.1,localhost,::1");
                 }
             }
         }
@@ -213,6 +216,8 @@ pub fn run() {
 
             let _ = activity::prune(&state.db, ACTIVITY_KEEP);
             activity::info(&state.db, "app", None, "应用已启动");
+
+            let _ = nexus_playground::set_outbound_proxy(state.gateway.settings().proxy_url);
 
             // 网关默认关着；只有用户在设置里开了「随应用启动」才自动起。
             let gateway = state.gateway.clone();
@@ -369,6 +374,7 @@ pub fn run() {
             commands::crsr::crsr_get_custom_models,
             commands::crsr::cursor_direct_status,
             commands::crsr::cursor_direct_launch,
+            commands::crsr::cursor_direct_launch_remote,
             commands::crsr::cursor_direct_detach,
             // Grok Bot 桥（Sand / 网关按需借额度；不是账号管理）
             commands::grokbot::grokbot_status,
@@ -425,6 +431,14 @@ pub fn run() {
             commands::gateway::gateway_clear_requests,
             commands::gateway::gateway_reveal_key,
             commands::gateway::gateway_rotate_key,
+            commands::gateway::gateway_sub_keys_list,
+            commands::gateway::gateway_sub_key_create,
+            commands::gateway::gateway_sub_key_update,
+            commands::gateway::gateway_sub_key_delete,
+            commands::gateway::gateway_sub_key_reveal,
+            commands::gateway::gateway_sub_key_settle_reset,
+            commands::gateway::gateway_sub_key_statement,
+            commands::gateway::gateway_mint_cursor_jwt,
             // 订阅通道的账号（ChatGPT / Grok / Kiro）：号在各自的表，接力队在网关里按通道分
             commands::chatgpt::chatgpt_list,
             commands::chatgpt::chatgpt_models,

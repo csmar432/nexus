@@ -131,10 +131,12 @@ export function GatewayInspectorModal({
   const savedHost = status?.settings.bindHost ?? "127.0.0.1";
   const savedAutostart = status?.settings.autostart ?? false;
   const savedProxy = status?.settings.proxyUrl ?? "";
+  const savedPublicUrl = status?.settings.publicUrl ?? "";
   const [portInput, setPortInput] = useState<string>(String(savedPort));
   const [hostInput, setHostInput] = useState<string>(savedHost);
   const [autostart, setAutostart] = useState<boolean>(savedAutostart);
   const [proxyInput, setProxyInput] = useState<string>(savedProxy);
+  const [publicUrlInput, setPublicUrlInput] = useState<string>(savedPublicUrl);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTest, setProxyTest] = useState<{ ok: boolean; message: string } | null>(null);
   const [key, setKey] = useState<string | null>(null);
@@ -157,7 +159,9 @@ export function GatewayInspectorModal({
   const hostChanged = cleanHost !== savedHost;
   const cleanProxy = proxyInput.trim();
   const proxyChanged = cleanProxy !== savedProxy.trim();
-  const settingsDirty = portChanged || hostChanged || autostart !== savedAutostart || proxyChanged;
+  const cleanPublicUrl = publicUrlInput.trim();
+  const publicUrlChanged = cleanPublicUrl !== savedPublicUrl.trim();
+  const settingsDirty = portChanged || hostChanged || autostart !== savedAutostart || proxyChanged || publicUrlChanged;
   const dirty = settingsDirty || rotate;
   // 端口或监听地址要重新绑定才算数：开着的网关改了它们，保存时顺手重启；出站代理热生效无需重启。
   const restartOnSave = running && (portChanged || hostChanged);
@@ -224,6 +228,7 @@ export function GatewayInspectorModal({
           bindHost: cleanHost,
           autostart,
           proxyUrl: cleanProxy,
+          publicUrl: cleanPublicUrl || null,
         });
       }
       if (restartOnSave) {
@@ -376,6 +381,26 @@ export function GatewayInspectorModal({
                 {testingProxy ? <Spinner /> : "测一下"}
               </button>
             ) : null}
+          </span>
+        </Opt>
+        <Opt
+          icon="globe"
+          title="公网 / 局域网接入地址"
+          desc="用于生成移动端接入二维码、云端 Cursor 直连与远端配置（留空则默认本机地址）"
+        >
+          <span className="opt-acts">
+            <input
+              className="input gw-modal-proxy mono"
+              aria-label="公网或局域网接入基地址"
+              placeholder="https://ai.example.com"
+              spellCheck={false}
+              disabled={Boolean(rotated)}
+              value={publicUrlInput}
+              onChange={(e) => {
+                setPublicUrlInput(e.target.value);
+                setError(null);
+              }}
+            />
           </span>
         </Opt>
         <Opt

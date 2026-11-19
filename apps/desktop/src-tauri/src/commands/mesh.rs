@@ -26,13 +26,21 @@ pub async fn mesh_update_config(
 }
 
 #[tauri::command]
-pub async fn mesh_generate_pairing_code(state: State<'_, AppState>) -> Result<PairingCodeInfo> {
+pub async fn mesh_generate_pairing_code(
+    state: State<'_, AppState>,
+    max_uses: Option<u32>,
+    ttl_secs: Option<u64>,
+) -> Result<PairingCodeInfo> {
     // 注册不成功就不给码：给用户一个没人能用的码比报错更糟。
-    state
-        .mesh
-        .generate_pairing_code()
-        .await
-        .map_err(nexus_core::AppError::network)
+    let res = if max_uses.is_some() || ttl_secs.is_some() {
+        state
+            .mesh
+            .generate_pairing_code_with_options(max_uses.unwrap_or(1), ttl_secs.unwrap_or(600))
+            .await
+    } else {
+        state.mesh.generate_pairing_code().await
+    };
+    res.map_err(nexus_core::AppError::network)
 }
 
 #[tauri::command]

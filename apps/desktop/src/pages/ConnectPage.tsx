@@ -52,7 +52,8 @@ import { CLIENT_IDS, go, type ClientId, type Route } from "../shell/nav";
 import { ShellIcon } from "../shell/ShellIcon";
 import { confirm } from "../ui/confirm";
 import { homePath, IS_WEB_ADMIN } from "../ui/platform";
-import { Banner, Icon, Spinner } from "../ui/primitives";
+import { Banner, Icon, Modal, Spinner } from "../ui/primitives";
+import { QrCodeSvg } from "../ui/QrCode";
 import { Segmented } from "../ui/Segmented";
 import { Select, type SelectOption } from "../ui/Select";
 import { T } from "../ui/terms";
@@ -215,6 +216,7 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
 
   const [cursorStatus, setCursorStatus] = useState<CrsrStatus | null>(null);
   const [directStatus, setDirectStatus] = useState<DirectTakeoverStatus | null>(null);
+  const [qrOpen, setQrOpen] = useState(false);
 
   const loadStates = useCallback(async () => {
     try {
@@ -312,6 +314,16 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         <span className="grow" />
         <button
           type="button"
+          className="ti-key"
+          onClick={() => setQrOpen(true)}
+          style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
+          title="手机或移动设备扫码接入"
+        >
+          <Icon name="device" size={13} />
+          <span>手机扫码</span>
+        </button>
+        <button
+          type="button"
           className="ti-key is-icon tip-end"
           onClick={() => void reloadAll()}
           disabled={relay.loading}
@@ -352,6 +364,8 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
           onGo={onGo}
         />
       )}
+
+      {qrOpen ? <MobileQrModal gateway={relay.gateway} onClose={() => setQrOpen(false)} /> : null}
     </div>
   );
 }
@@ -1089,6 +1103,10 @@ function useCopyWithKey() {
 }
 
 function gatewayEndpoint(gateway: GatewayStatus | null): Endpoint {
+  const publicUrl = gateway?.settings.publicUrl?.trim();
+  if (publicUrl) {
+    return endpointOf(publicUrl);
+  }
   const port = gateway?.running
     ? Number(gateway.running.addr.split(":").pop()) || gateway.settings.port
     : (gateway?.settings.port ?? 8787);
@@ -1867,5 +1885,58 @@ function FieldRow({ label, value, copied, onCopy }: { label: string; value: stri
         <Icon name={copied ? "check" : "copy"} size={13} />
       </button>
     </div>
+  );
+}
+
+function MobileQrModal({
+  gateway,
+  onClose,
+}: {
+  gateway: GatewayStatus | null;
+  onClose: () => void;
+}) {
+  const publicUrl = gateway?.settings.publicUrl?.trim();
+  const currentHost = typeof window !== "undefined" ? window.location.host : "";
+  const fallbackUrl = currentHost ? `${window.location.protocol}//${currentHost}` : "http://127.0.0.1:8788";
+  const targetUrl = publicUrl || fallbackUrl;
+
+  return (
+    <Modal title="📱 手机 / 远程移动端扫码接入" onClose={onClose}>
+      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16, textAlign: "center" }}>
+        <QrCodeSvg text={targetUrl} size={180} />
+        <div>
+          <div style={{ fontSize: 13, fontWeight: 600, color: "var(--fg)" }}>使用手机相机或扫一扫</div>
+          <div style={{ fontSize: 12, color: "var(--fg-muted)", marginTop: 4, maxWidth: 300, lineHeight: 1.5 }}>
+            手机连入同一局域网或公网后扫码，即可在移动端随时随地使用 Nexus 纯净游乐场与管理控制台。
+          </div>
+        </div>
+        <div
+          style={{
+            width: "100%",
+            padding: "8px 12px",
+            background: "rgba(0,0,0,0.3)",
+            borderRadius: 6,
+            border: "1px solid var(--border)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            fontSize: 12,
+            fontFamily: "monospace",
+          }}
+        >
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{targetUrl}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-quiet"
+            onClick={() => {
+              void navigator.clipboard.writeText(targetUrl);
+              toast.ok("地址已复制");
+            }}
+          >
+            复制
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }

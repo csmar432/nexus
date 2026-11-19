@@ -104,7 +104,7 @@ pub struct BillingMeta<'a> {
     pub billed_micros: i64,
 }
 
-pub(crate) fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     let sys = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

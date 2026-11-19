@@ -1919,6 +1919,10 @@ impl GatewayService {
         self.sub_keys.mint_cursor_jwt(sub_key_id, &master)
     }
 
+    pub fn keyring(&self) -> std::sync::Arc<std::sync::RwLock<crate::sub_keys::KeyRing>> {
+        self.keyring.clone()
+    }
+
     pub fn is_running(&self) -> bool {
         self.running.lock().expect("running").is_some()
     }

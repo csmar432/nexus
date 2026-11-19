@@ -99,6 +99,11 @@ import type {
   PairingCodeInfo,
   MeshPeer,
   HostChannel,
+  SubKeyCreated,
+  SubKeyInput,
+  SubKeyPatch,
+  SubKeyStatement,
+  SubKeyView,
 } from "./types";
 
 /** Rust 侧返回的错误都是 `AppError`；这里把它认出来，别让界面显示 `[object Object]`。 */
@@ -320,6 +325,8 @@ export const crsr = {
   /** 零补丁 `--test-backend-url` 原生协议中继接管状态 / 一键启动 / 断开 */
   directStatus: () => call<DirectTakeoverStatus>("cursor_direct_status"),
   directLaunch: () => call<DirectTakeoverStatus>("cursor_direct_launch"),
+  directLaunchRemote: (backendUrl: string, accessJwt: string) =>
+    call<DirectTakeoverStatus>("cursor_direct_launch_remote", { backendUrl, accessJwt }),
   directDetach: (relaunch = true) => call<DirectTakeoverStatus>("cursor_direct_detach", { relaunch }),
 };
 
@@ -403,6 +410,7 @@ export const gateway = {
     forceModel?: string | null;
     defaultChannel?: string;
     proxyUrl?: string | null;
+    publicUrl?: string | null;
   }) => call<GatewaySettings>("gateway_update_settings", { patch }),
   /** 测试可选出站代理是否可达。 */
   testProxy: (proxyUrl: string) => call<ProxyTestOutcome>("gateway_test_proxy", { proxyUrl }),
@@ -442,6 +450,20 @@ export const gateway = {
   /** 口令的唯一出口。用户显式点「显示 / 复制」才调。 */
   revealKey: () => call<string>("gateway_reveal_key"),
   rotateKey: () => call<string>("gateway_rotate_key"),
+  /** 分发子密钥（Sub-Keys）与先跑后付（Run-Pay）对账单。 */
+  subKeysList: () => call<SubKeyView[]>("gateway_sub_keys_list"),
+  subKeyCreate: (input: SubKeyInput) => call<SubKeyCreated>("gateway_sub_key_create", { input }),
+  subKeyUpdate: (id: string, patch: SubKeyPatch) =>
+    call<SubKeyView>("gateway_sub_key_update", { id, patch }),
+  subKeyDelete: (id: string) => call<void>("gateway_sub_key_delete", { id }),
+  subKeyReveal: (id: string) => call<string>("gateway_sub_key_reveal", { id }),
+  subKeySettleReset: (id: string) => call<SubKeyView>("gateway_sub_key_settle_reset", { id }),
+  subKeyStatement: (id: string, cnyRate?: number | null) =>
+    call<SubKeyStatement>("gateway_sub_key_statement", { id, cnyRate: cnyRate ?? null }),
+  subKeySelfStatement: (cnyRate?: number | null) =>
+    call<SubKeyStatement>("sub_key_self_statement", { cnyRate: cnyRate ?? null }),
+  mintCursorJwt: (subKeyId?: string | null) =>
+    call<string>("gateway_mint_cursor_jwt", { subKeyId: subKeyId ?? null }),
 };
 
 // ── 订阅通道的账号（ChatGPT / Grok / Kiro）──────────────────────────────────────
@@ -774,8 +796,14 @@ export async function meshUpdateConfig(config: MeshConfig): Promise<MeshStatus> 
   return invoke<MeshStatus>("mesh_update_config", { config });
 }
 
-export async function meshGeneratePairingCode(): Promise<PairingCodeInfo> {
-  return invoke<PairingCodeInfo>("mesh_generate_pairing_code");
+export async function meshGeneratePairingCode(opts?: {
+  maxUses?: number;
+  ttlSecs?: number;
+}): Promise<PairingCodeInfo> {
+  return invoke<PairingCodeInfo>("mesh_generate_pairing_code", {
+    maxUses: opts?.maxUses,
+    ttlSecs: opts?.ttlSecs,
+  });
 }
 
 export async function meshPairDevice(code: string, peerName?: string): Promise<MeshPeer> {

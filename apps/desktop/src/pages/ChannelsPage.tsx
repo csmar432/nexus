@@ -40,9 +40,10 @@ import { Banner, Icon, Modal } from "../ui/primitives";
 import { Segmented } from "../ui/Segmented";
 import { toast } from "../ui/toast";
 import { ChannelEditor, platformLabel, type EditorTarget } from "./channels/ChannelEditor";
+import { SubKeysSection } from "./channels/SubKeysSection";
 import "./channels/channels.css";
 
-type Filter = "all" | "local" | "remote" | "shared";
+type Filter = "all" | "local" | "remote" | "shared" | "subkeys";
 
 export function ChannelsPage({
   route,
@@ -383,6 +384,7 @@ function ChannelsMainView({
             { value: "local", label: "本地", count: searchLocals.length },
             { value: "remote", label: "远端", count: searchPeers.length },
             { value: "shared", label: "出借中", count: sharedMatchesCount },
+            { value: "subkeys", label: "子密钥 / 跑付" },
           ]}
         />
         {/* 右边这一组整体换行：窗口窄到放不下时一起掉到第二行、仍然靠右，不会拆成两截。 */}
@@ -429,7 +431,11 @@ function ChannelsMainView({
         </div>
       </div>
 
-      {/* 默认通道被删了、或还是停用了的 Cursor：没写前缀的请求会被拒，提醒一句去另设一条。
+      {filter === "subkeys" ? (
+        <SubKeysSection publicUrl={relay.gateway?.settings.publicUrl} />
+      ) : (
+        <>
+          {/* 默认通道被删了、或还是停用了的 Cursor：没写前缀的请求会被拒，提醒一句去另设一条。
           一条通道都没有时不提：下面的空状态就是让人去建，建好的第一条自动成为默认。 */}
       {relay.gateway && !defaultInfo.channel && defaultId !== "mesh" && userChannelCount > 0 ? (
         <Banner
@@ -699,6 +705,8 @@ function ChannelsMainView({
           onConnect={openConnect}
         />
       ) : null}
+        </>
+      )}
 
       {lending ? (
         <LendDialog
@@ -895,6 +903,8 @@ function LendDialog({
   const [initial] = useState(() => host?.max_concurrency ?? 2);
   const choices = useMemo(() => concurrencyChoices(initial), [initial]);
   const [concurrency, setConcurrency] = useState(initial);
+  const [maxUses, setMaxUses] = useState(1);
+  const [ttlMinutes, setTtlMinutes] = useState(10);
   const [invite, setInvite] = useState<PairingCodeInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -915,7 +925,7 @@ function LendDialog({
   async function generate() {
     setBusy(true);
     try {
-      const code = await meshGeneratePairingCode();
+      const code = await meshGeneratePairingCode({ maxUses, ttlSecs: ttlMinutes * 60 });
       // 和新码一起对一下表：停在上一个码过期那一刻的 now 会让新码头一帧多出几十秒。
       setNow(Math.floor(Date.now() / 1000));
       setInvite(code);
@@ -1074,6 +1084,40 @@ function LendDialog({
               onChange={(v) => setConcurrency(Number(v))}
             />
           </div>
+          <div className="chn-field">
+            <div className="chn-field-head">
+              <span className="chn-field-k">配对码有效时长</span>
+              <span className="chn-field-hint">过期前必须完成配对</span>
+            </div>
+            <Segmented
+              label="有效时长"
+              value={String(ttlMinutes)}
+              items={[
+                { value: "10", label: "10 分钟" },
+                { value: "60", label: "1 小时" },
+                { value: "1440", label: "24 小时" },
+                { value: "10080", label: "7 天" },
+              ]}
+              onChange={(v) => setTtlMinutes(Number(v))}
+            />
+          </div>
+          <div className="chn-field">
+            <div className="chn-field-head">
+              <span className="chn-field-k">最大可用次数</span>
+              <span className="chn-field-hint">允许多台朋友设备使用同一个配对码</span>
+            </div>
+            <Segmented
+              label="最大可用次数"
+              value={String(maxUses)}
+              items={[
+                { value: "1", label: "单次使用" },
+                { value: "5", label: "5 次" },
+                { value: "10", label: "10 次" },
+                { value: "100", label: "100 次" },
+              ]}
+              onChange={(v) => setMaxUses(Number(v))}
+            />
+          </div>
         </div>
       ) : (
         <div className="chn-dialog">
@@ -1099,6 +1143,14 @@ function LendDialog({
               并发上限
               <b className="mono">{concurrency} 路</b>
             </span>
+            {invite.max_uses && invite.max_uses > 1 ? (
+              <span>
+                剩余次数
+                <b className="mono">
+                  {invite.uses_remaining ?? invite.max_uses} / {invite.max_uses}
+                </b>
+              </span>
+            ) : null}
           </div>
           <p className="chn-dialog-lead">
             {expired

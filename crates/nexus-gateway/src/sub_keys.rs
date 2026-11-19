@@ -599,6 +599,17 @@ impl KeyRing {
         self.by_id.get(id).cloned()
     }
 
+    /// 根据用户输入的子密钥明文（`sk-nx-…`）查找有效子密钥。
+    pub fn resolve_sub_key_token(&self, token: &str) -> Option<Arc<RuntimeSubKey>> {
+        let digest = sha256(token.trim().as_bytes());
+        let sk = self.by_hash.get(&digest)?;
+        if crate::server::constant_time_eq(&digest, &sk.key_hash) {
+            Some(sk.clone())
+        } else {
+            None
+        }
+    }
+
     pub fn upsert_sub_key(&mut self, sk: Arc<RuntimeSubKey>) {
         if let Some(old) = self.by_id.remove(&sk.id) {
             self.by_hash.remove(&old.key_hash);

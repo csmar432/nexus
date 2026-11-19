@@ -22,6 +22,7 @@ import { UpdateNotice } from "./UpdateNotice";
 import { GatewayPod } from "./shell/GatewayPod";
 import { LiveActivityDrawer } from "./shell/LiveActivityDrawer";
 import { CommandPalette } from "./shell/CommandPalette";
+import { Mark } from "./ui/Mark";
 
 export function App() {
   return <Shell />;
@@ -51,6 +52,15 @@ function useRoute(): [Route, (r: Route) => void] {
 function Shell() {
   const [route, navigate] = useRoute();
   const [status, setStatus] = useState<AppStatus | null>(null);
+  const [viewportWidth, setViewportWidth] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth : 1200,
+  );
+  useEffect(() => {
+    const onResize = () => setViewportWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  const isMobile = viewportWidth <= 768;
   const [activityOpen, setActivityOpen] = useState(() => {
     return typeof window !== "undefined" && new URLSearchParams(window.location.search).get("drawer") === "activity";
   });
@@ -86,8 +96,47 @@ function Shell() {
   const settings = sectionMeta("settings");
 
   return (
-    <div className="shell">
+    <div className={`shell${isMobile ? " is-mobile" : ""}`}>
       <div className="drag-region" data-tauri-drag-region />
+
+      {isMobile ? (
+        <header className="mobile-header">
+          <div className="mobile-header-brand" onClick={() => navigate(go("playground"))}>
+            <Mark size={20} />
+            <span className="mobile-header-title">Nexus</span>
+          </div>
+          <div className="mobile-header-nav">
+            <button
+              type="button"
+              className={`mobile-nav-btn${route.section === "playground" ? " is-active" : ""}`}
+              onClick={() => navigate(go("playground"))}
+            >
+              游乐场
+            </button>
+            <button
+              type="button"
+              className={`mobile-nav-btn${route.section === "channels" ? " is-active" : ""}`}
+              onClick={() => navigate(go("channels"))}
+            >
+              通道
+            </button>
+            <button
+              type="button"
+              className={`mobile-nav-btn${route.section === "connect" ? " is-active" : ""}`}
+              onClick={() => navigate(go("connect"))}
+            >
+              接入
+            </button>
+            <button
+              type="button"
+              className={`mobile-nav-btn${route.section === "overview" ? " is-active" : ""}`}
+              onClick={() => navigate(go("overview"))}
+            >
+              概览
+            </button>
+          </div>
+        </header>
+      ) : null}
 
       {/* 侧栏 */}
       <nav className="sidebar" data-tauri-drag-region>

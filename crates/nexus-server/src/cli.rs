@@ -154,6 +154,8 @@ pub async fn run_from_env() -> Result<()> {
         "channels" => cmd_channels(state, args).await,
         "connect" => cmd_connect(state, args).await,
         "mesh" => cmd_mesh(state, args).await,
+        "subkeys" => cmd_subkeys(state, args).await,
+        "gateway" => cmd_gateway(state, args).await,
         other => Err(AppError::invalid(format!(
             "未知子命令 `{other}`。运行 `nexusd --help` 查看支持的命令。"
         ))),
@@ -902,6 +904,7 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                 id,
                 label,
                 members,
+                multiplier_bps: 10_000,
             })?;
             if let Some(created) = st.channels.last() {
                 println!(
@@ -1073,12 +1076,20 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
             Ok(())
         }
         "code" => {
+            let max_uses: Option<u32> = take_opt(&mut args, "--max-uses")?
+                .and_then(|v| v.parse().ok());
+            let ttl_secs: Option<u64> = take_opt(&mut args, "--ttl")?
+                .and_then(|v| v.parse().ok());
             state.mesh.ensure_worker_started().await;
-            let info = state
-                .mesh
-                .generate_pairing_code()
-                .await
-                .map_err(AppError::network)?;
+            let info = if max_uses.is_some() || ttl_secs.is_some() {
+                state
+                    .mesh
+                    .generate_pairing_code_with_options(max_uses.unwrap_or(1), ttl_secs.unwrap_or(600))
+                    .await
+            } else {
+                state.mesh.generate_pairing_code().await
+            }
+            .map_err(AppError::network)?;
             println!("{}", info.code);
             Ok(())
         }
@@ -1093,12 +1104,16 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
                     "用法: nexusd mesh allow <通道ID> [--concurrency 2] [--models *] [--off]",
                 ));
             };
-            let allowed_models: Vec<String> = models_raw
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
+            let allowed_models: Vec<String> = if models_raw.trim() == "*" {
+                Vec::new()
+            } else {
+                models_raw
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            };
             state
                 .mesh
                 .update_host_channel(HostChannel {
@@ -1125,5 +1140,150 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
             Ok(())
         }
         other => Err(AppError::invalid(format!("未知 mesh 子命令 `{other}`。"))),
+    }
+}
+
+async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let sub = if args.is_empty() {
+        "list".to_string()
+    } else {
+        args.remove(0)
+    };
+    match sub.as_str() {
+        "list" => {
+            let as_json = take_flag(&mut args, "--json");
+            let keys = state.gateway.sub_keys_list()?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&keys).unwrap());
+                return Ok(());
+            }
+            if keys.is_empty() {
+                println!("暂无子密钥。使用 `nexusd subkeys create --label <名称>` 创建。");
+                return Ok(());
+            }
+            println!("{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}", "ID", "备注", "Key", "倍率", "已用额度", "状态");
+            println!("{:-<72}", "");
+            for k in &keys {
+                let status = if k.enabled { "启用" } else { "暂停" };
+                let mult = format!("{:.2}x", k.multiplier_bps as f64 / 10000.0);
+                let used = format!("${:.4}", k.used_micros as f64 / 1_000_000.0);
+                println!("{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}", k.id, k.label, k.key_hint, mult, used, status);
+            }
+            Ok(())
+        }
+        "create" => {
+            let label = take_opt(&mut args, "--label")?
+                .unwrap_or_else(|| "默认子密钥".to_string());
+            let mult_bps: Option<u32> = take_opt(&mut args, "--multiplier")?
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|f| (f * 10000.0).round() as u32);
+            let quota_micros: Option<i64> = take_opt(&mut args, "--quota")?
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|f| (f * 1_000_000.0).round() as i64);
+            let rpm: Option<u32> = take_opt(&mut args, "--rpm")?
+                .and_then(|v| v.parse().ok());
+            let channels: Option<Vec<String>> = take_opt(&mut args, "--channels")?
+                .map(|c| c.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect());
+
+            let created = state.gateway.sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
+                label,
+                multiplier_bps: mult_bps,
+                quota_micros,
+                rpm_limit: rpm,
+                allowed_channels: channels,
+                ..Default::default()
+            })?;
+            println!("子密钥创建成功！");
+            println!("ID:       {}", created.sub_key.id);
+            println!("备注:     {}", created.sub_key.label);
+            println!("明文Key:  {} (仅展示一次，请妥善保管)", created.key);
+            println!("倍率:     {:.2}x", created.sub_key.multiplier_bps as f64 / 10000.0);
+            Ok(())
+        }
+        "statement" => {
+            let Some(id) = args.first().cloned() else {
+                return Err(AppError::invalid("用法: nexusd subkeys statement <ID> [--cny-rate 7.2]"));
+            };
+            let cny_rate: Option<f64> = take_opt(&mut args, "--cny-rate")?
+                .and_then(|v| v.parse().ok());
+            let stmt = state.gateway.sub_key_statement(&id, cny_rate)?;
+            println!("── 子密钥跑付对账单 ──");
+            println!("ID:         {}", stmt.sub_key_id);
+            println!("标签:       {}", stmt.label);
+            println!("账期开始:   {}", stmt.period_start_ms);
+            println!("总请求数:   {} 次", stmt.calls);
+            println!("应结金额:   ${:.4} (¥{:.2})", stmt.payable_usd, stmt.payable_cny);
+            if !stmt.by_model.is_empty() {
+                println!("\n模型明细:");
+                for m in &stmt.by_model {
+                    println!("  - {:<28} {} 次  ${:.4}", m.model, m.calls, m.billed_micros as f64 / 1_000_000.0);
+                }
+            }
+            if !stmt.receipt_text.is_empty() {
+                println!("\n微信结账文案:\n----------------\n{}\n----------------", stmt.receipt_text);
+            }
+            Ok(())
+        }
+        "settle" => {
+            let Some(id) = args.first().cloned() else {
+                return Err(AppError::invalid("用法: nexusd subkeys settle <ID>"));
+            };
+            let view = state.gateway.sub_key_settle_reset(&id)?;
+            println!("子密钥 `{}` ({}) 已结清归零！当前账期累计消费: ${:.4}", view.id, view.label, view.used_micros as f64 / 1_000_000.0);
+            Ok(())
+        }
+        "delete" => {
+            let Some(id) = args.first().cloned() else {
+                return Err(AppError::invalid("用法: nexusd subkeys delete <ID>"));
+            };
+            state.gateway.sub_key_delete(&id)?;
+            println!("子密钥 `{id}` 已删除。");
+            Ok(())
+        }
+        "cursor-jwt" => {
+            let sub_key_id = args.first().map(String::as_str);
+            let jwt = state.gateway.mint_cursor_jwt(sub_key_id)?;
+            println!("{jwt}");
+            Ok(())
+        }
+        other => Err(AppError::invalid(format!("未知 subkeys 子命令 `{other}`。"))),
+    }
+}
+
+async fn cmd_gateway(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let sub = if args.is_empty() {
+        "status".to_string()
+    } else {
+        args.remove(0)
+    };
+    match sub.as_str() {
+        "status" => {
+            let st = state.gateway.status()?;
+            let run_desc = match &st.running {
+                Some(r) => format!("运行中 ({})", r.addr),
+                None => "未启动".to_string(),
+            };
+            println!("网关状态: {run_desc}");
+            println!("主通道:   {}", st.settings.default_channel);
+            println!("号池数量: {}", st.lane.candidates.len());
+            Ok(())
+        }
+        "enroll" => {
+            if args.is_empty() {
+                return Err(AppError::invalid("用法: nexusd gateway enroll <账号Label1> [账号Label2...]"));
+            }
+            let st = state.gateway.enroll(&args)?;
+            println!("已挑入 {} 个账号至网关号池（当前号池共 {} 个号）", args.len(), st.lane.candidates.len());
+            Ok(())
+        }
+        "unenroll" => {
+            let Some(label) = args.first() else {
+                return Err(AppError::invalid("用法: nexusd gateway unenroll <账号Label>"));
+            };
+            let st = state.gateway.unenroll(label)?;
+            println!("已从网关号池移出 `{label}`（当前号池共 {} 个号）", st.lane.candidates.len());
+            Ok(())
+        }
+        other => Err(AppError::invalid(format!("未知 gateway 子命令 `{other}`。"))),
     }
 }

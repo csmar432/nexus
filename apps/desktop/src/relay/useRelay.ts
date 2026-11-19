@@ -66,13 +66,20 @@ export function useRelay(opts: UseRelayOptions = {}): RelayState {
   }, [pollMs, gateway?.running, reloadLocal]);
 
   return useMemo<RelayState>(
-    () => ({
-      gateway,
-      local,
-      loading,
-      reload,
-      localReady: Boolean(gateway?.running && gateway.lane.candidates.length > 0),
-    }),
+    () => {
+      const hasReadyChannel = Boolean(
+        gateway?.lane?.candidates?.length ||
+          gateway?.channels?.some((c) => c.ready) ||
+          (local && local.length > 0),
+      );
+      return {
+        gateway,
+        local,
+        loading,
+        reload,
+        localReady: Boolean(gateway?.running && hasReadyChannel),
+      };
+    },
     [gateway, local, loading, reload],
   );
 }

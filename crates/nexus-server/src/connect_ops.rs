@@ -79,24 +79,76 @@ pub struct ConnectTest {
     pub error: Option<String>,
 }
 
-fn classify(base_url: Option<&str>) -> PointsTo {
+fn host_of(url: &str) -> Option<String> {
+    let (_, rest) = url.trim().split_once("://")?;
+    let hostport = rest.split(['/', '?', '#']).next()?.trim();
+    if hostport.is_empty() {
+        return None;
+    }
+    if hostport.starts_with('[') {
+        let end = hostport.find(']')?;
+        let host = &hostport[1..end];
+        return (!host.is_empty()).then(|| host.to_ascii_lowercase());
+    }
+    let host = hostport.split(':').next().unwrap_or(hostport).trim();
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+fn classify_for_gateway(
+    base_url: Option<&str>,
+    bind_host: Option<&str>,
+    public_url: Option<&str>,
+) -> PointsTo {
     let Some(url) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return PointsTo::None;
     };
-    let lower = url.to_ascii_lowercase();
-    if lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("http://[::1]")
-    {
+    let Some(host) = host_of(url) else {
+        return PointsTo::Other;
+    };
+    if host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return PointsTo::Local;
+    }
+    if let Some(bh) = bind_host.map(str::trim).filter(|s| !s.is_empty()) {
+        let bh_clean = bh.trim_start_matches('[').trim_end_matches(']');
+        if bh_clean != "0.0.0.0" && bh_clean != "::" && host.eq_ignore_ascii_case(bh_clean) {
+            return PointsTo::Local;
+        }
+    }
+    if let Some(pub_host) = public_url.and_then(host_of) {
+        if host.eq_ignore_ascii_case(&pub_host) {
+            return PointsTo::Local;
+        }
     }
     PointsTo::Other
 }
 
+#[allow(dead_code)]
+fn classify(base_url: Option<&str>) -> PointsTo {
+    classify_for_gateway(base_url, None, None)
+}
+
 fn port_of(url: &str) -> Option<u16> {
-    let rest = url.split_once("://")?.1;
-    let hostport = rest.split('/').next()?;
-    hostport.rsplit_once(':')?.1.parse().ok()
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let hostport = rest.split(['/', '?', '#']).next()?.trim();
+    if hostport.is_empty() {
+        return None;
+    }
+    if hostport.starts_with('[') {
+        let end = hostport.find(']')?;
+        let after = &hostport[end + 1..];
+        if let Some(p_str) = after.strip_prefix(':') {
+            return p_str.parse().ok();
+        }
+    } else if let Some((_, p_str)) = hostport.rsplit_once(':') {
+        return p_str.parse().ok();
+    }
+    if scheme.eq_ignore_ascii_case("https") {
+        Some(443)
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some(80)
+    } else {
+        None
+    }
 }
 
 fn is_scoped(url: &str, tool: Tool) -> bool {
@@ -112,15 +164,33 @@ fn inspect_one(
     port: u16,
 ) -> Result<ClientState> {
     let inspection = nexus_connect::inspect(&layout(state), tool)?;
-    let points_to = classify(inspection.base_url.as_deref());
+    let settings = state.gateway.settings();
+    let points_to = classify_for_gateway(
+        inspection.base_url.as_deref(),
+        Some(settings.bind_host.as_str()),
+        settings.public_url.as_deref(),
+    );
     let local = points_to == PointsTo::Local;
     let url = inspection.base_url.clone().unwrap_or_default();
+    let url_port = port_of(&url);
+    let matches_public_port = settings
+        .public_url
+        .as_deref()
+        .and_then(|pu| {
+            let pub_host = host_of(pu)?;
+            let url_host = host_of(&url)?;
+            pub_host
+                .eq_ignore_ascii_case(&url_host)
+                .then(|| port_of(pu))
+                .flatten()
+        })
+        .is_some_and(|pub_port| url_port == Some(pub_port));
     Ok(ClientState {
         tool: tool.id(),
         points_to,
         scoped: local && is_scoped(&url, tool),
         key_ok: local.then(|| key.is_some() && inspection.api_key.as_deref() == key),
-        port_ok: local.then(|| port_of(&url) == Some(port)),
+        port_ok: local.then(|| url_port == Some(port) || matches_public_port),
         env: nexus_connect::env_conflicts(tool, &state.home_dir),
         inspection,
     })

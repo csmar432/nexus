@@ -3,9 +3,6 @@
  * 将 `invoke(cmd, args)` 映射为 `POST ./api/rpc/{cmd}`，返回与 Tauri 完全一致的数据与 `AppError` 契约。
  */
 
-function isLoopbackHost(host: string): boolean {
-  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
-}
 
 /** 桌面端由 Rust 直接拉起系统浏览器的授权命令；Web 模式下改为由浏览器打开新标签页。 */
 const AUTO_OPEN_OAUTH_CMDS = new Set([
@@ -83,7 +80,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
 
   const data = body?.data as Record<string, unknown> | null | undefined;
   if (data && typeof data === "object") {
-    if (LOCAL_CALLBACK_CMDS.has(cmd) && !isLoopbackHost(window.location.hostname)) {
+    if (LOCAL_CALLBACK_CMDS.has(cmd)) {
       data.callbackListening = false;
     }
     if (AUTO_OPEN_OAUTH_CMDS.has(cmd)) {

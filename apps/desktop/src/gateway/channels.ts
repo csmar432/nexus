@@ -42,6 +42,8 @@ export interface LocalChannel {
   imageModels: string[];
   videoModels: string[];
   prefixes: string[];
+  /** 通道计费倍率基点（10000 = 1.00×）。 */
+  multiplierBps?: number;
   /** 通道类型：本机（local），或 Mesh 远端节点（mesh）。 */
   kind?: "local" | "mesh";
   /** 到远端节点的延迟(ms)；0 / 缺省 = 没量过，界面不要显示。 */
@@ -186,6 +188,7 @@ export function localChannels(
       imageModels: ch.imageModels,
       videoModels: ch.videoModels,
       prefixes: ch.prefixes,
+      multiplierBps: ch.multiplierBps,
       kind: "local" as const,
     }));
 

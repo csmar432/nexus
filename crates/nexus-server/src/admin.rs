@@ -46,6 +46,26 @@ fn derive_session_cookie(admin_token: &str) -> String {
     out
 }
 
+fn derive_sub_key_cookie(admin_token: &str, sub_key_id: &str) -> String {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, admin_token.as_bytes());
+    let mut msg = Vec::with_capacity(SESSION_MSG.len() + 1 + sub_key_id.len());
+    msg.extend_from_slice(SESSION_MSG);
+    msg.push(b':');
+    msg.extend_from_slice(sub_key_id.as_bytes());
+    let tag = hmac::sign(&key, &msg);
+    let mut out = String::with_capacity(64);
+    for b in tag.as_ref() {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AuthIdentity {
+    Admin,
+    SubKey { id: String, label: String },
+}
+
 fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else { continue };
@@ -73,22 +93,54 @@ fn extract_bearer(headers: &HeaderMap) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-fn is_authenticated(state: &ServerState, headers: &HeaderMap) -> bool {
+fn resolve_identity(state: &ServerState, headers: &HeaderMap) -> Option<AuthIdentity> {
     let Ok((admin_token, _)) = state.ensure_admin_token() else {
-        return false;
+        return None;
     };
+    let keyring = state.gateway.keyring();
     if let Some(bearer) = extract_bearer(headers) {
         if constant_time_eq(bearer.as_bytes(), admin_token.as_bytes()) {
-            return true;
+            return Some(AuthIdentity::Admin);
+        }
+        if let Ok(kr) = keyring.read() {
+            if let Some(sub) = kr.resolve_sub_key_token(bearer) {
+                if sub.check_active(nexus_gateway::ledger::now_ms()).is_ok() {
+                    return Some(AuthIdentity::SubKey {
+                        id: sub.id.clone(),
+                        label: sub.label.clone(),
+                    });
+                }
+            }
         }
     }
     if let Some(cookie_val) = extract_cookie(headers, COOKIE_NAME) {
-        let expected = derive_session_cookie(&admin_token);
-        if constant_time_eq(cookie_val.as_bytes(), expected.as_bytes()) {
-            return true;
+        let expected_admin = derive_session_cookie(&admin_token);
+        if constant_time_eq(cookie_val.as_bytes(), expected_admin.as_bytes()) {
+            return Some(AuthIdentity::Admin);
+        }
+        if let Some(rest) = cookie_val.strip_prefix("user:") {
+            if let Some((id, tag)) = rest.split_once(':') {
+                let expected_tag = derive_sub_key_cookie(&admin_token, id);
+                if constant_time_eq(tag.as_bytes(), expected_tag.as_bytes()) {
+                    if let Ok(kr) = keyring.read() {
+                        if let Some(sub) = kr.sub_key_by_id(id) {
+                            if sub.check_active(nexus_gateway::ledger::now_ms()).is_ok() {
+                                return Some(AuthIdentity::SubKey {
+                                    id: sub.id.clone(),
+                                    label: sub.label.clone(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    false
+    None
+}
+
+fn is_authenticated(state: &ServerState, headers: &HeaderMap) -> bool {
+    resolve_identity(state, headers).is_some()
 }
 
 /// 防御跨站 POST 请求：使用 Cookie 鉴权时必须携带前端脚本设置的 `X-Nexus-Admin: 1`。
@@ -147,10 +199,28 @@ pub async fn bind_and_serve(
 }
 
 async fn auth_session(State(srv): State<AdminServer>, headers: HeaderMap) -> impl IntoResponse {
-    Json(json!({
-        "authenticated": is_authenticated(&srv.state, &headers),
-        "version": env!("CARGO_PKG_VERSION"),
-    }))
+    let identity = resolve_identity(&srv.state, &headers);
+    match identity {
+        Some(AuthIdentity::Admin) => Json(json!({
+            "authenticated": true,
+            "role": "admin",
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+        Some(AuthIdentity::SubKey { id, label }) => Json(json!({
+            "authenticated": true,
+            "role": "user",
+            "subKey": {
+                "id": id,
+                "label": label,
+            },
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+        None => Json(json!({
+            "authenticated": false,
+            "role": null,
+            "version": env!("CARGO_PKG_VERSION"),
+        })),
+    }
 }
 
 #[derive(Deserialize)]
@@ -178,29 +248,62 @@ async fn auth_login(
             .into_response();
     };
     let candidate = req.token.trim();
-    if !constant_time_eq(candidate.as_bytes(), want.as_bytes()) {
-        // 轻微延迟减缓暴力猜测速率
-        tokio::time::sleep(Duration::from_millis(250)).await;
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({ "ok": false, "message": "管理口令不正确" })),
-        )
-            .into_response();
+    if constant_time_eq(candidate.as_bytes(), want.as_bytes()) {
+        let session = derive_session_cookie(&want);
+        let secure = if is_https_request(&headers) {
+            "; Secure"
+        } else {
+            ""
+        };
+        let cookie = format!(
+            "{COOKIE_NAME}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}"
+        );
+        let mut res = Json(json!({ "ok": true, "role": "admin" })).into_response();
+        if let Ok(val) = HeaderValue::from_str(&cookie) {
+            res.headers_mut().insert(header::SET_COOKIE, val);
+        }
+        return res;
     }
-    let session = derive_session_cookie(&want);
-    let secure = if is_https_request(&headers) {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
-        "{COOKIE_NAME}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}"
-    );
-    let mut res = Json(json!({ "ok": true })).into_response();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        res.headers_mut().insert(header::SET_COOKIE, val);
+
+    // 检查是否为合法的 Sub-Key
+    let keyring = srv.state.gateway.keyring();
+    if let Ok(kr) = keyring.read() {
+        if let Some(sub) = kr.resolve_sub_key_token(candidate) {
+            if sub.check_active(nexus_gateway::ledger::now_ms()).is_ok() {
+                let tag = derive_sub_key_cookie(&want, &sub.id);
+                let session = format!("user:{}:{tag}", sub.id);
+                let secure = if is_https_request(&headers) {
+                    "; Secure"
+                } else {
+                    ""
+                };
+                let cookie = format!(
+                    "{COOKIE_NAME}={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}"
+                );
+                let mut resp = Json(json!({
+                    "ok": true,
+                    "role": "user",
+                    "subKey": {
+                        "id": sub.id,
+                        "label": sub.label,
+                    }
+                }))
+                .into_response();
+                if let Ok(val) = HeaderValue::from_str(&cookie) {
+                    resp.headers_mut().insert(header::SET_COOKIE, val);
+                }
+                return resp;
+            }
+        }
     }
-    res
+
+    // 轻微延迟减缓暴力猜测速率
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "ok": false, "message": "口令或子密钥不正确" })),
+    )
+        .into_response()
 }
 
 async fn auth_logout(headers: HeaderMap) -> Response {
@@ -221,19 +324,22 @@ async fn handle_rpc(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if !is_authenticated(&srv.state, &headers) {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "ok": false,
-                "error": {
-                    "code": "unauthorized",
-                    "message": "管理后台未登录或口令无效。"
-                }
-            })),
-        )
-            .into_response();
-    }
+    let identity = match resolve_identity(&srv.state, &headers) {
+        Some(id) => id,
+        None => {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "unauthorized",
+                        "message": "管理后台未登录或口令无效。"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    };
     if !passes_csrf_check(&headers) {
         return (
             StatusCode::FORBIDDEN,
@@ -248,7 +354,29 @@ async fn handle_rpc(
             .into_response();
     }
 
-    let args: Value = if body.is_empty() {
+    // 普通用户（通过子密钥登录）仅允许访问游乐场、模型列表与自身账单查询
+    if let AuthIdentity::SubKey { .. } = identity {
+        let is_allowed = cmd.starts_with("playground_")
+            || cmd == "api_models"
+            || cmd == "gateway_status"
+            || cmd == "gateway_sub_key_statement"
+            || cmd == "auth_logout";
+        if !is_allowed {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(json!({
+                    "ok": false,
+                    "error": {
+                        "code": "forbidden",
+                        "message": "子密钥用户无权调用管理端命令。"
+                    }
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    let mut args: Value = if body.is_empty() {
         Value::Object(Default::default())
     } else {
         match serde_json::from_slice(&body) {
@@ -268,6 +396,20 @@ async fn handle_rpc(
             }
         }
     };
+
+    if let AuthIdentity::SubKey { ref id, .. } = identity {
+        if cmd == "gateway_sub_key_statement" {
+            if let Value::Object(ref mut map) = args {
+                map.insert("id".to_string(), Value::String(id.clone()));
+            }
+        } else if cmd == "playground_chat_send" {
+            if let Value::Object(ref mut map) = args {
+                if !map.contains_key("subKeyId") {
+                    map.insert("subKeyId".to_string(), Value::String(id.clone()));
+                }
+            }
+        }
+    }
 
     match rpc::dispatch(srv.state.clone(), &cmd, args).await {
         Ok(data) => (StatusCode::OK, Json(json!({ "ok": true, "data": data }))).into_response(),
