@@ -341,6 +341,13 @@
   color: var(--color-faint);
 }
 
+.connect .cenv-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
 .connect .cenv-row {
   padding: 8px 0 0 16px;
   border-top: 1px solid var(--color-line);
@@ -410,4 +417,32 @@
 .connect .cfg-empty-line .linkish {
   margin-left: 6px;
   font-size: inherit;
+}
+
+/* ── 扫码接入弹窗（挂在 body 下，不带 .connect 前缀）────────────────────── */
+
+.cqr {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0 2px;
+}
+
+.cqr-frame {
+  display: inline-flex;
+  padding: 12px;
+  border-radius: 12px;
+  background: #ffffff;
+  box-shadow: 0 0 0 1px var(--color-line);
+}
+
+.cqr-url {
+  max-width: 100%;
+  padding: 6px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--color-canvas);
+  color: var(--color-ink-2);
+  font-size: 12px;
 }

@@ -65,11 +65,15 @@ type AddTarget = { mode: Mode; reauth?: ChatGptAccount };
 /** 一张只有两个 Codex 窗口的 ChatGPT 卡的高度（带 Spark 的约 294）。骨架照它画，加载完不跳。 */
 const CARD_HEIGHT = 200;
 
+let cachedChatGptAccounts: ChatGptAccount[] | null = null;
+let cachedChatGptManifest: ChatGptManifestModel[] = [];
+let cachedChatGptStatus: GatewayStatus | null = null;
+
 export function ChatGptAccounts(_props: { tabs: ReactNode }) {
   const [masked] = useEmailMask();
-  const [accounts, setAccounts] = useState<ChatGptAccount[] | null>(null);
-  const [manifest, setManifest] = useState<ChatGptManifestModel[]>([]);
-  const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const [accounts, setAccounts] = useState<ChatGptAccount[] | null>(() => cachedChatGptAccounts);
+  const [manifest, setManifest] = useState<ChatGptManifestModel[]>(() => cachedChatGptManifest);
+  const [status, setStatus] = useState<GatewayStatus | null>(() => cachedChatGptStatus);
   const [error, setError] = useState<unknown>(null);
   const [adding, setAdding] = useState<AddTarget | null>(null);
   const [openId, setOpenId] = useState<string | null>(null);
@@ -83,7 +87,9 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
   const reloadStatus = useCallback(async () => {
     // 网关状态只为拿通道和接力位置；网关模块坏了不该把账号列表一起拖倒。
     try {
-      setStatus(await gateway.status());
+      const next = await gateway.status();
+      cachedChatGptStatus = next;
+      setStatus(next);
     } catch {
       setStatus(null);
     }
@@ -94,14 +100,19 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
     if (list.status === "fulfilled") {
       // 拷一份再放：同一个数组原地改过再递回来时（预览里的假后端就这样），下面那串 useMemo
       // 认不出变化，胶囊上的数会停在旧值。
-      setAccounts([...list.value]);
+      const next = [...list.value];
+      cachedChatGptAccounts = next;
+      setAccounts(next);
       setError(null);
     } else {
       setError(list.reason);
       setAccounts((prev) => prev ?? []);
     }
     // 模型目录只给「更多」里那一句提示用，读不到不算列表出错。
-    if (models.status === "fulfilled" && Array.isArray(models.value)) setManifest(models.value);
+    if (models.status === "fulfilled" && Array.isArray(models.value)) {
+      cachedChatGptManifest = models.value;
+      setManifest(models.value);
+    }
     await reloadStatus();
   }, [reloadStatus]);
 

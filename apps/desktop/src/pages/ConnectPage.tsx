@@ -192,10 +192,17 @@ function channelById(channels: LocalChannel[], id: string | null | undefined): L
   return channels.find((c) => c.id.toLowerCase() === lower) ?? null;
 }
 
+let cachedConnectStates: ClientState[] | null = null;
+let cachedConnectMesh: MeshStatus | null = null;
+let cachedCursorStatus: CrsrStatus | null = null;
+let cachedDirectStatus: DirectTakeoverStatus | null = null;
+let cachedConnectCursorAccounts: Account[] = [];
+let cachedConnectCustomModels: string[] = [];
+
 export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const relay = useRelay({ catalogs: true });
-  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(null);
-  const [states, setStates] = useState<ClientState[] | null>(null);
+  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedConnectMesh);
+  const [states, setStates] = useState<ClientState[] | null>(() => cachedConnectStates);
   const [stateError, setStateError] = useState<string | null>(null);
   const [pane, setPane] = useState<Pane>(route.client ?? "claude");
   const [starting, setStarting] = useState(false);
@@ -205,17 +212,22 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
   }, [route.client]);
 
   useEffect(() => {
-    void meshGetStatus().then(setMeshStatus).catch(() => {});
-    const timer = setInterval(() => {
-      void meshGetStatus().then(setMeshStatus).catch(() => {});
-    }, 5000);
+    const syncMesh = () =>
+      void meshGetStatus()
+        .then((m) => {
+          cachedConnectMesh = m;
+          setMeshStatus(m);
+        })
+        .catch(() => {});
+    syncMesh();
+    const timer = setInterval(syncMesh, 5000);
     return () => clearInterval(timer);
   }, []);
 
   const peers: MeshPeer[] = useMemo(() => meshStatus?.peers ?? [], [meshStatus?.peers]);
 
-  const [cursorStatus, setCursorStatus] = useState<CrsrStatus | null>(null);
-  const [directStatus, setDirectStatus] = useState<DirectTakeoverStatus | null>(null);
+  const [cursorStatus, setCursorStatus] = useState<CrsrStatus | null>(() => cachedCursorStatus);
+  const [directStatus, setDirectStatus] = useState<DirectTakeoverStatus | null>(() => cachedDirectStatus);
   const [qrOpen, setQrOpen] = useState(false);
 
   const loadStates = useCallback(async () => {
@@ -225,6 +237,9 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         crsrApi.status().catch(() => null),
         crsrApi.directStatus().catch(() => null),
       ]);
+      cachedConnectStates = cStates;
+      cachedCursorStatus = cStatus;
+      cachedDirectStatus = dStatus;
       setStates(cStates);
       setCursorStatus(cStatus);
       setDirectStatus(dStatus);
@@ -314,13 +329,12 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         <span className="grow" />
         <button
           type="button"
-          className="ti-key"
+          className="ti-key is-quiet"
           onClick={() => setQrOpen(true)}
-          style={{ display: "inline-flex", alignItems: "center", gap: 5 }}
-          title="手机或移动设备扫码接入"
+          title="手机或平板扫码接入"
         >
           <Icon name="device" size={13} />
-          <span>手机扫码</span>
+          <span>扫码接入</span>
         </button>
         <button
           type="button"
@@ -773,7 +787,6 @@ function ClientPanel({
         <header className="cfg-head">
           <div className="cfg-identity">
             <strong className="cfg-client">{meta.label}</strong>
-            <span className="cfg-proto">{meta.dialect}</span>
             <span className="cfg-state">
               <span className={`ctile-dot is-${HEALTH_TEXT[health].tone}`} aria-hidden />
               {HEALTH_TEXT[health].label}
@@ -786,12 +799,12 @@ function ClientPanel({
           </div>
           <div className="cfg-acts">
             {state?.revertible || live ? (
-              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；Nexus 建的文件会删掉">
+              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void revert()} data-tip="按接入前的备份恢复；Nexus 建的文件会删掉">
                 {T.disconnect}
               </button>
             ) : null}
             {live ? (
-              <button type="button" className="btn btn-sm" disabled={testing || busy} onClick={() => void runTest()}>
+              <button type="button" className="ti-key is-sm" disabled={testing || busy} onClick={() => void runTest()}>
                 {testing ? <Spinner /> : <ShellIcon name="play" size={12} />}
                 测一下
               </button>
@@ -799,7 +812,7 @@ function ClientPanel({
             {primary ? (
               <button
                 type="button"
-                className="btn btn-sm btn-primary"
+                className="ti-key is-sm is-ink"
                 disabled={busy || !draft.model.trim() || routeBlocked}
                 onClick={() => void apply()}
               >
@@ -922,34 +935,36 @@ function ClaudeRoles({
         />
       </div>
 
-      {open ? (
-        <div className="croute-tiers-grid">
-          <div className="crole-grid-item">
-            <span className="crole-title">Opus</span>
-            <ModelPicker value={draft.opus ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ opus: v || null })} />
-          </div>
+      <div className={`fold${open ? " is-open" : ""}`}>
+        <div className="fold-in">
+          <div className="croute-tiers-grid">
+            <div className="crole-grid-item">
+              <span className="crole-title">Opus</span>
+              <ModelPicker value={draft.opus ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ opus: v || null })} />
+            </div>
 
-          <div className="crole-grid-item">
-            <span className="crole-title">Haiku</span>
-            <ModelPicker value={draft.haiku ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ haiku: v || null })} />
-          </div>
+            <div className="crole-grid-item">
+              <span className="crole-title">Haiku</span>
+              <ModelPicker value={draft.haiku ?? ""} options={options} placeholder="留空则跟主模型" onChange={(v) => onChange({ haiku: v || null })} />
+            </div>
 
-          <div className="crole-grid-item">
-            <span className="crole-title">Fable</span>
-            <ModelPicker value={draft.fable ?? ""} options={options} placeholder="留空则跟随 Opus" onChange={(v) => onChange({ fable: v || null })} />
-          </div>
+            <div className="crole-grid-item">
+              <span className="crole-title">Fable</span>
+              <ModelPicker value={draft.fable ?? ""} options={options} placeholder="留空则跟随 Opus" onChange={(v) => onChange({ fable: v || null })} />
+            </div>
 
-          <div className="crole-extra-item">
-            <label className="crole-check-label">
-              <input type="checkbox" className="tick" checked={Boolean(draft.context1m)} onChange={(e) => onChange({ context1m: e.target.checked })} />
-              <span>1M 上下文</span>
-            </label>
-            <button type="button" className="btn btn-xs btn-quiet" onClick={onSuggest}>
-              自动分配
-            </button>
+            <div className="crole-extra-item">
+              <label className="crole-check-label">
+                <input type="checkbox" className="tick" checked={Boolean(draft.context1m)} onChange={(e) => onChange({ context1m: e.target.checked })} />
+                <span>1M 上下文</span>
+              </label>
+              <button type="button" className="btn btn-xs btn-quiet" onClick={onSuggest}>
+                自动分配
+              </button>
+            </div>
           </div>
         </div>
-      ) : null}
+      </div>
     </div>
   );
 }
@@ -1012,17 +1027,21 @@ function EnvWarnings({ env }: { env: ClientState["env"] }) {
         <span className="cenv-more">{open ? "收起" : "详情"}</span>
         <Icon name="chevron" size={12} className={`opt-chev${open ? " is-open" : ""}`} />
       </button>
-      {open
-        ? env.map((e) => (
-            <div key={`${e.name}@${e.source}`} className="cenv-row">
-              <code className="mono">
-                {e.name}={e.value}
-              </code>
-              <span className="faint tiny mono">{e.source}</span>
-              <span className="cenv-effect">{e.effect}</span>
-            </div>
-          ))
-        : null}
+      <div className={`fold${open ? " is-open" : ""}`}>
+        <div className="fold-in">
+          <div className="cenv-list">
+            {env.map((e) => (
+              <div key={`${e.name}@${e.source}`} className="cenv-row">
+                <code className="mono">
+                  {e.name}={e.value}
+                </code>
+                <span className="faint tiny mono">{e.source}</span>
+                <span className="cenv-effect">{e.effect}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
     </div>
   );
 }
@@ -1283,11 +1302,11 @@ function CursorClientPanel({
   onChanged: () => Promise<void>;
   onGo: (r: Route) => void;
 }) {
-  const [cursorAccounts, setCursorAccounts] = useState<Account[]>([]);
+  const [cursorAccounts, setCursorAccounts] = useState<Account[]>(() => cachedConnectCursorAccounts);
   const [busy, setBusy] = useState(false);
   const [testing, setTesting] = useState(false);
   const [copiedModel, setCopiedModel] = useState(false);
-  const [customModels, setCustomModels] = useState<string[]>([]);
+  const [customModels, setCustomModels] = useState<string[]>(() => cachedConnectCustomModels);
   const [syncingModel, setSyncingModel] = useState(false);
   const [testResult, setTestResult] = useState<{
     ok: boolean;
@@ -1299,12 +1318,19 @@ function CursorClientPanel({
   const refreshCustomModels = useCallback(async () => {
     try {
       const list = await crsrApi.getCustomModels();
+      cachedConnectCustomModels = list;
       setCustomModels(list);
     } catch {}
   }, []);
 
   useEffect(() => {
-    void accountsApi.list().then(setCursorAccounts).catch(() => {});
+    void accountsApi
+      .list()
+      .then((list) => {
+        cachedConnectCursorAccounts = list;
+        setCursorAccounts(list);
+      })
+      .catch(() => {});
     void refreshCustomModels();
   }, [refreshCustomModels]);
 
@@ -1556,18 +1582,18 @@ function CursorClientPanel({
     }
   }
 
-  const primaryBtn = !isLive ? "零补丁接管 Cursor" : dirty ? "保存路由" : null;
+  const primaryBtn = !isLive ? "接管并启动 Cursor" : dirty ? "保存路由" : null;
 
   const stateLook = cursorLook(status, direct, savedRoute);
   const hint = !isLive
-    ? "零二进制补丁（不改 Cursor.app 任何文件，升级永不失配）：点击右侧按钮自动以原生 h2c 中继拉起 Cursor"
+    ? "免修改安装包，升级 Cursor 不失效；点击右侧即可拉起并接管"
     : dirty
-      ? "有未保存的路由改动，保存后即时生效，不用重启 Cursor"
+      ? "有未保存的路由改动，保存后下一轮对话立即生效"
       : isSelectedMock
         ? `官方模型照常直通；选「${cursorDisplayName}」时由 Nexus 转给${targetChannelLabel ? ` ${targetChannelLabel}` : "对应通道"}`
         : isSelectedMeshCursor
-          ? "Connect-RPC 双向流经端到端加密 Mesh 隧道中继，算力来自远端出借节点的 Cursor 号池"
-          : "Connect-RPC 原样全双工转发，算力与指纹归一化来自本机 Cursor 号池";
+          ? "算力来自远端共享设备的 Cursor 号池（端到端加密）"
+          : "请求经本机 Cursor 号池自动调度与接力";
 
   return (
     <section className="connect-section">
@@ -1576,7 +1602,6 @@ function CursorClientPanel({
         <header className="cfg-head">
           <div className="cfg-identity">
             <strong className="cfg-client">Cursor IDE</strong>
-            <span className="cfg-proto">Connect-RPC</span>
             <span className="cfg-state">
               <span className={`ctile-dot is-${stateLook.tone}`} aria-hidden />
               {stateLook.label}
@@ -1588,18 +1613,18 @@ function CursorClientPanel({
 
           <div className="cfg-acts">
             {isLive ? (
-              <button type="button" className="btn btn-sm btn-danger" disabled={busy} onClick={() => void handleRevert()} data-tip="恢复官方直连">
+              <button type="button" className="ti-key is-sm is-quiet is-danger" disabled={busy} onClick={() => void handleRevert()} data-tip="恢复官方直连">
                 {T.disconnect}
               </button>
             ) : null}
             {isLive ? (
-              <button type="button" className="btn btn-sm" disabled={testing || busy} onClick={() => void runTest()}>
+              <button type="button" className="ti-key is-sm" disabled={testing || busy} onClick={() => void runTest()}>
                 {testing ? <Spinner /> : <ShellIcon name="play" size={12} />}
                 测一下
               </button>
             ) : null}
             {primaryBtn ? (
-              <button type="button" className="btn btn-sm btn-primary" disabled={busy} onClick={() => void handleApply()}>
+              <button type="button" className="ti-key is-sm is-ink" disabled={busy} onClick={() => void handleApply()}>
                 {busy ? <Spinner /> : null}
                 {primaryBtn}
               </button>
@@ -1899,43 +1924,41 @@ function MobileQrModal({
   const currentHost = typeof window !== "undefined" ? window.location.host : "";
   const fallbackUrl = currentHost ? `${window.location.protocol}//${currentHost}` : "http://127.0.0.1:8788";
   const targetUrl = publicUrl || fallbackUrl;
+  const { copied, mark } = useCopied();
 
   return (
-    <Modal title="📱 手机 / 远程移动端扫码接入" onClose={onClose}>
-      <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 16, textAlign: "center" }}>
-        <QrCodeSvg text={targetUrl} size={180} />
-        <div>
-          <div style={{ fontSize: 13, fontWeight: 600, color: "var(--fg)" }}>使用手机相机或扫一扫</div>
-          <div style={{ fontSize: 12, color: "var(--fg-muted)", marginTop: 4, maxWidth: 300, lineHeight: 1.5 }}>
-            手机连入同一局域网或公网后扫码，即可在移动端随时随地使用 Nexus 纯净游乐场与管理控制台。
-          </div>
-        </div>
-        <div
-          style={{
-            width: "100%",
-            padding: "8px 12px",
-            background: "rgba(0,0,0,0.3)",
-            borderRadius: 6,
-            border: "1px solid var(--border)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            fontSize: 12,
-            fontFamily: "monospace",
-          }}
-        >
-          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{targetUrl}</span>
+    <Modal
+      compact
+      title="扫码接入"
+      subtitle="手机或平板连入同一网络后扫码，即可随时访问工作台与管理端。"
+      onClose={onClose}
+      footer={
+        <>
           <button
             type="button"
-            className="btn btn-sm btn-quiet"
+            className="ti-key"
             onClick={() => {
               void navigator.clipboard.writeText(targetUrl);
-              toast.ok("地址已复制");
+              mark("qr");
+              toast.ok("接入地址已复制");
             }}
           >
-            复制
+            <Icon name={copied === "qr" ? "check" : "copy"} size={13} />
+            {copied === "qr" ? "已复制" : "复制地址"}
           </button>
+          <button type="button" className="ti-key is-ink" onClick={onClose}>
+            完成
+          </button>
+        </>
+      }
+    >
+      <div className="cqr">
+        <div className="cqr-frame">
+          <QrCodeSvg text={targetUrl} size={172} />
         </div>
+        <code className="cqr-url mono selectable truncate" title={targetUrl}>
+          {targetUrl}
+        </code>
       </div>
     </Modal>
   );

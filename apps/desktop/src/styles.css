@@ -217,7 +217,8 @@ button {
 .mobile-header {
   display: flex;
   align-items: center;
-  justifyContent: space-between;
+  justify-content: space-between;
+  gap: 8px;
   padding: 8px 12px;
   background: var(--color-sidebar);
   border-bottom: 1px solid var(--color-line);
@@ -228,37 +229,58 @@ button {
 .mobile-header-brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   font-weight: 600;
   font-size: 14px;
   color: var(--color-ink);
   cursor: pointer;
+  flex-shrink: 0;
 }
 
 .mobile-header-title {
-  letter-spacing: -0.01em;
+  letter-spacing: -0.015em;
 }
 
 .mobile-header-nav {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 2px;
+  min-width: 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.mobile-header-nav::-webkit-scrollbar {
+  display: none;
 }
 
 .mobile-nav-btn {
-  padding: 4px 8px;
-  border-radius: 6px;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 7px;
   border: 0;
   background: transparent;
   color: var(--color-muted);
   font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
   cursor: pointer;
+  transition:
+    background var(--dur-fast, 120ms) ease,
+    box-shadow var(--dur-fast, 120ms) ease,
+    color var(--dur-fast, 120ms) ease;
+}
+
+.mobile-nav-btn:hover:not(.is-active) {
+  background: var(--ti-wash);
+  color: var(--color-ink);
 }
 
 .mobile-nav-btn.is-active {
-  background: var(--color-surface);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
   color: var(--color-ink);
-  font-weight: 600;
 }
 
 /* 无边框窗口要有地方能拖。盖住顶部一条，但让按钮区可点。
@@ -318,46 +340,58 @@ button {
   color: var(--color-ink);
 }
 
-/* 导航项做成有底的按钮而不是一行光秃的文字 —— 导航是点击率最高的元素，
-   得让人一眼看出它可以按。 */
+/* 导航项：选中态与内页一致收敛为纯净钛白键帽（--ti-face + --ti-raise），颜色严格留给状态点。 */
 .nav-item {
   display: flex;
   align-items: center;
   gap: 9px;
   width: 100%;
-  padding: 7px 10px;
+  height: 32px;
+  padding: 0 10px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   color: var(--color-muted);
-  font-size: 13.5px;
+  font-size: 13px;
   font-weight: 500;
   text-align: left;
   transition:
-    background 0.12s ease,
-    color 0.12s ease;
+    background var(--dur-fast, 120ms) var(--ease-spring, ease),
+    box-shadow var(--dur-fast, 120ms) var(--ease-spring, ease),
+    color var(--dur-fast, 120ms) ease,
+    transform 80ms ease;
 }
 
 .nav-item + .nav-item {
-  margin-top: 1px;
+  margin-top: 2px;
 }
 
-.nav-item:hover {
-  background: var(--wash-2);
+.nav-item:hover:not([aria-current="page"]) {
+  background: var(--ti-wash);
   color: var(--color-ink);
 }
 
+.nav-item:active {
+  transform: translateY(0.5px);
+}
+
 .nav-item[aria-current="page"] {
-  color: var(--accent);
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 1px var(--nav-ring);
+  color: var(--color-ink);
+  background: var(--ti-face);
+  box-shadow: var(--ti-raise);
 }
 
 .nav-icon {
   flex: none;
-  width: 16px;
-  height: 16px;
-  opacity: 0.9;
+  width: 15px;
+  height: 15px;
+  opacity: 0.78;
+  transition: opacity var(--dur-fast, 120ms) ease;
+}
+
+.nav-item:hover .nav-icon,
+.nav-item[aria-current="page"] .nav-icon {
+  opacity: 1;
 }
 
 .nav-badge {
@@ -418,14 +452,14 @@ button {
 .main > * {
   position: relative;
   z-index: 1;
-  /* 换页时整页轻轻浮上来。整个应用只有这一个「登场」动效，所以它可以稍慢一点、被记住。 */
-  animation: page-in 0.24s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+  /* 换页时极轻柔渐入，消除高频切页的上下跳动感。 */
+  animation: page-in 0.15s var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)) both;
 }
 
 @keyframes page-in {
   from {
     opacity: 0;
-    transform: translateY(6px);
+    transform: translateY(2px);
   }
 }
 
@@ -1067,11 +1101,7 @@ kbd {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-}
-
-:root[data-theme="dark"] .tabs,
-:root:not([data-theme="light"]) .tabs {
-  background: var(--color-surface);
+  background: transparent;
 }
 
 .tab {
@@ -1200,8 +1230,8 @@ kbd {
   border: 1px solid var(--color-line);
   background: var(--switch-off);
   transition:
-    background 0.16s ease,
-    border-color 0.16s ease;
+    background var(--dur-base, 180ms) var(--ease-spring, ease),
+    border-color var(--dur-base, 180ms) ease;
 }
 
 .switch::after {
@@ -1215,8 +1245,13 @@ kbd {
   background: var(--knob);
   box-shadow: var(--knob-shadow);
   transition:
-    transform 0.16s ease,
-    background 0.16s ease;
+    transform var(--dur-base, 180ms) var(--ease-spring, ease),
+    width 120ms var(--ease-spring, ease),
+    background var(--dur-base, 180ms) ease;
+}
+
+.switch:active:not(:disabled)::after {
+  width: 16px;
 }
 
 .switch[aria-checked="true"] {
@@ -1227,6 +1262,11 @@ kbd {
 .switch[aria-checked="true"]::after {
   transform: translateX(14px);
   background: var(--accent-ink);
+}
+
+.switch[aria-checked="true"]:active:not(:disabled)::after {
+  width: 16px;
+  transform: translateX(12px);
 }
 
 .switch:disabled {
@@ -4572,8 +4612,8 @@ kbd {
   width: min(520px, 100%);
   background: var(--color-surface);
   border-left: 1px solid var(--pop-line);
-  box-shadow: var(--lift-3);
-  animation: slide-in 0.18s ease-out;
+  box-shadow: inset 0 1px 0 var(--hi), var(--lift-3);
+  animation: slide-in 0.22s var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
 /* 抽屉、弹窗本身拿焦点只是为了把键盘焦点收进来（里面没有可聚焦的控件时落在它身上），不画焦点框。 */
@@ -4584,7 +4624,7 @@ kbd {
 @keyframes slide-in {
   from {
     opacity: 0;
-    transform: translateX(28px);
+    transform: translateX(20px);
   }
 }
 
@@ -6222,8 +6262,8 @@ kbd {
   background: var(--color-surface);
   border: 1px solid var(--pop-line);
   border-radius: 14px;
-  box-shadow: var(--lift-3);
-  animation: rise 0.16s ease-out;
+  box-shadow: inset 0 1px 0 var(--hi), var(--lift-3);
+  animation: rise 0.2s var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
 }
 
 .modal:focus {
@@ -6304,7 +6344,7 @@ kbd {
 @keyframes rise {
   from {
     opacity: 0;
-    transform: translateY(6px) scale(0.99);
+    transform: translateY(4px) scale(0.985);
   }
 }
 

@@ -11,6 +11,159 @@
  * 原则：做减法、压对比。颜色只留给状态和数据；层级靠字重和 1px 发丝线，不垫灰底、不套框。
  */
 
+/* ── Web 管理端登录视图 ─────────────────────────────────────────────────── */
+
+.wadmin-boot,
+.wadmin-screen {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  min-height: 100dvh;
+  padding: 24px;
+  background: var(--ambient), var(--color-paper);
+  color: var(--color-ink);
+}
+
+.wadmin-boot {
+  gap: 10px;
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+.wadmin-card {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  width: 100%;
+  max-width: 392px;
+  padding: 28px 26px 24px;
+  border: 1px solid var(--pop-line);
+  border-radius: 14px;
+  background: var(--color-surface);
+  box-shadow: inset 0 1px 0 var(--hi), var(--lift-3);
+  animation: rise 0.22s var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1));
+}
+
+.wadmin-brand {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+}
+
+.wadmin-title {
+  margin: 0;
+  color: var(--color-ink);
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.wadmin-sub {
+  margin: 2px 0 0;
+  color: var(--color-faint);
+  font-size: 12px;
+}
+
+.wadmin-desc {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+  line-height: 1.6;
+}
+
+.wadmin-field {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wadmin-input {
+  height: 36px;
+  font-size: 13px;
+}
+
+.wadmin-err {
+  margin: 0;
+  color: var(--bad);
+  font-size: 12px;
+}
+
+.wadmin-submit {
+  width: 100%;
+  height: 36px;
+}
+
+/* ── 侧栏快速搜索触发键（⌘K） ───────────────────────────────────────────── */
+
+.sidebar-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 30px;
+  margin: 0 0 12px;
+  padding: 0 7px 0 9px;
+  border: 1px solid var(--ti-line);
+  border-radius: 8px;
+  background: var(--wash-1);
+  color: var(--color-faint);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition:
+    border-color var(--dur-fast, 120ms) ease,
+    background var(--dur-fast, 120ms) ease,
+    color var(--dur-fast, 120ms) ease;
+}
+
+.sidebar-search:hover {
+  border-color: var(--line-strong);
+  background: var(--ti-wash);
+  color: var(--color-muted);
+}
+
+.sidebar-search-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 平滑折叠容器（0fr → 1fr 阻尼过渡） ────────────────────────────────── */
+
+.fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    grid-template-rows var(--dur-slow, 240ms) var(--ease-out, cubic-bezier(0.16, 1, 0.3, 1)),
+    opacity var(--dur-base, 180ms) ease;
+}
+
+.fold.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.fold-in {
+  min-height: 0;
+  margin: -4px;
+  padding: 4px;
+  overflow: hidden;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fold {
+    transition: none;
+  }
+}
+
 /* ── Toast ─────────────────────────────────────────────────────────────── */
 
 .toasts {

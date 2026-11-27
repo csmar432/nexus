@@ -3,6 +3,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
 import { App } from "../src/App";
 import { Mark } from "../src/ui/Mark";
+import { Spinner } from "../src/ui/primitives";
 import { initTheme } from "../src/ui/theme";
 import { startEventStream, stopEventStream } from "./web-event";
 import "../src/styles.css";
@@ -110,91 +111,53 @@ function AdminRoot() {
 
   if (auth === "checking") {
     return (
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          minHeight: "100vh",
-          background: "var(--bg-canvas, #0d0f12)",
-          color: "var(--fg-muted, #8b949e)",
-          fontSize: 13,
-        }}
-      >
-        正在连接 Nexus 管理控制台…
+      <div className="wadmin-boot">
+        <Spinner />
+        <span>正在连接 Nexus 管理端…</span>
       </div>
     );
   }
 
   if (auth === "unauthenticated") {
     return (
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          minHeight: "100vh",
-          padding: 24,
-          background: "var(--bg-canvas, #0d0f12)",
-          color: "var(--fg, #e6edf3)",
-        }}
-      >
-        <form
-          onSubmit={(e) => void onSubmit(e)}
-          style={{
-            width: "100%",
-            maxWidth: 400,
-            padding: "28px 26px",
-            borderRadius: 14,
-            background: "var(--bg-surface, #161b22)",
-            border: "1px solid var(--border, rgba(255,255,255,0.09))",
-            boxShadow: "0 16px 40px rgba(0, 0, 0, 0.28)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 16,
-          }}
-        >
-          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+      <div className="wadmin-screen">
+        <form className="wadmin-card" onSubmit={(e) => void onSubmit(e)}>
+          <div className="wadmin-brand">
             <Mark size={28} />
             <div>
-              <div style={{ fontSize: 16, fontWeight: 600, lineHeight: 1.25 }}>Nexus 管理控制台</div>
-              <div style={{ fontSize: 12, color: "var(--fg-muted, #8b949e)", marginTop: 2 }}>
-                服务端守护模式{version ? ` · v${version}` : ""}
-              </div>
+              <h1 className="wadmin-title">Nexus 管理端</h1>
+              <p className="wadmin-sub">服务端守护模式{version ? ` · v${version}` : ""}</p>
             </div>
           </div>
 
-          <p style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55, color: "var(--fg-muted, #8b949e)" }}>
-            请输入服务端管理口令（Admin Token）。忘记口令可在服务器上运行{" "}
-            <code className="mono">nexusd admin-token</code> 查看或重置。
+          <p className="wadmin-desc">
+            输入管理口令以进入控制台。若忘记口令，可在服务器终端运行 <code className="mono">nexusd admin-token</code> 查看或重置。
           </p>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div className="wadmin-field">
             <input
-              className="input mono"
+              className="input mono wadmin-input"
               type="password"
               autoFocus
               autoComplete="current-password"
               placeholder="nxa-..."
+              aria-label="管理口令"
               value={token}
               disabled={submitting}
               onChange={(e) => {
                 setToken(e.target.value);
                 setError(null);
               }}
-              style={{ width: "100%", height: 36 }}
             />
-            {error ? (
-              <div style={{ fontSize: 12, color: "var(--danger, #ff6b6b)" }}>{error}</div>
-            ) : null}
+            {error ? <p className="wadmin-err">{error}</p> : null}
           </div>
 
           <button
             type="submit"
-            className="btn btn-primary"
+            className="ti-key is-ink wadmin-submit"
             disabled={submitting || !token.trim()}
-            style={{ width: "100%", height: 36, justifyContent: "center" }}
           >
+            {submitting ? <Spinner /> : null}
             {submitting ? "验证中…" : "进入控制台"}
           </button>
         </form>

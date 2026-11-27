@@ -90,7 +90,9 @@ import { Banner, Empty, ErrorNote, Icon, Spinner } from "../ui/primitives";
 import { Select } from "../ui/Select";
 import { toast } from "../ui/toast";
 import { gatewayChanged } from "../relay/gatewayBus";
+import { ChannelLogo } from "../relay/ChannelPicker";
 import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "./accounts/AccountsToolbar";
+import { Popover } from "./accounts/Popover";
 import { SkeletonCards } from "./accounts/ChatGptProviderParts";
 import { CursorSaveViewModal } from "./accounts/CursorSaveViewModal";
 import { AddAccountModal } from "./accounts/AddAccountModal";
@@ -111,29 +113,91 @@ import "./accounts/acct-cursor.css";
 const SORTS: AccountSort[] = ["added", "reset", "botReset", "checked"];
 
 /**
- * 页头只有一行：平台页签站在标题的位置，每枚带着这个平台有几个号（`usePlatformCounts`）；
- * 右上角是全应用共用的那枚「隐藏邮箱」眼睛。这一页叫什么侧栏里已经写着，页签本身就是名字。
- *
- * 页头由这里画一次，九个平台共用；各平台自己只画下面那行工具栏（`AccountsToolbar`）和内容，
- * 所以传给它们的 `tabs` 是空的（参数留着只为兼容）。
+ * 页头只有一行：平台页签站在标题的位置，每枚只在该平台有号时显示计数（消除满排 0 的视觉噪音）；
+ * 一旦用户已在至少一个平台绑了号，主栏只摆「已有号的平台 + 当前选中的平台」，其余空平台收拢进
+ * 「其他平台」轻菜单，一眼聚焦常用号源，同时任意平台一键可达。
  */
 export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const platform: AccountPlatform = route.platform ?? "cursor";
   const counts = usePlatformCounts();
   const [masked, setMasked] = useEmailMask();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const moreBtn = useRef<HTMLButtonElement | null>(null);
   const tabs = null;
+
+  const hasAny = ACCOUNT_PLATFORMS.some((p) => (counts[p.id] ?? 0) > 0);
+  const visiblePlatforms = hasAny
+    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) > 0 || p.id === platform)
+    : ACCOUNT_PLATFORMS;
+  const collapsedPlatforms = hasAny
+    ? ACCOUNT_PLATFORMS.filter((p) => (counts[p.id] ?? 0) === 0 && p.id !== platform)
+    : [];
+
   return (
     <div className="acct-page">
       <div className="page-head acct-head">
-        <Tabs<AccountPlatform>
-          value={platform}
-          label="账号平台"
-          items={ACCOUNT_PLATFORMS.map((p) => ({ value: p.id, label: p.label, count: counts[p.id] ?? null }))}
-          onChange={(id) => onGo(go("accounts", { platform: id === "cursor" ? undefined : id }))}
-        />
+        <div className="acct-tabs-row">
+          <Tabs<AccountPlatform>
+            value={platform}
+            label="账号平台"
+            items={visiblePlatforms.map((p) => {
+              const n = counts[p.id];
+              return { value: p.id, label: p.label, count: n && n > 0 ? n : null };
+            })}
+            onChange={(id) => onGo(go("accounts", { platform: id === "cursor" ? undefined : id }))}
+          />
+          {collapsedPlatforms.length > 0 ? (
+            <>
+              <span className="ti-tabs-sep" aria-hidden />
+              <button
+                ref={moreBtn}
+                type="button"
+                className={`ti-tab acct-more-tab${moreOpen ? " is-open" : ""}`}
+                aria-haspopup="menu"
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen((v) => !v)}
+              >
+                <span>其他平台</span>
+                <span className="ti-tab-n">{collapsedPlatforms.length}</span>
+                <Icon name="chevron" size={11} className="acct-more-chev" />
+              </button>
+              <Popover
+                anchor={moreBtn}
+                open={moreOpen}
+                onClose={() => setMoreOpen(false)}
+                align="start"
+                width={200}
+                role="menu"
+                label="其他平台"
+              >
+                <div className="acct-menu">
+                  {collapsedPlatforms.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="menuitem"
+                      className="acct-menu-item acct-platform-opt"
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onGo(go("accounts", { platform: p.id === "cursor" ? undefined : p.id }));
+                      }}
+                    >
+                      <span className="acct-menu-ico">
+                        <ChannelLogo id={p.id} size={14} />
+                      </span>
+                      <span className="acct-menu-text">
+                        <span className="truncate">{p.label}</span>
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </Popover>
+            </>
+          ) : null}
+        </div>
         <button
           type="button"
-          className="ti-key is-icon acct-mask"
+          className="ti-key is-icon acct-mask tip-end"
           aria-pressed={masked}
           data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
           aria-label={masked ? "显示邮箱" : "隐藏邮箱"}

@@ -1,12 +1,11 @@
 /**
  * 导航模型。外壳、各页的跳转、预览脚手架的 `?route=` 都读这一份。
  *
- * 侧栏三组：
+ * 侧栏三组（按用户真实心智顺排：先看全局 → 准备弹药 → 接入使用）：
  *
  * - **概览**：默认首页。
- * - **路由与网关**：接入（怎么配客户端）· 通道（号怎么组织成路由）· 模型（能调什么）·
- *   体验（本机直接用起来：对话、绘图、视频、作品库）。
- * - **号源**：账号（9 个平台的号与供应商）。
+ * - **号源与通道**：账号（9 个平台的号与供应商）· 通道（号怎么组织成路由，以及分发子密钥）。
+ * - **接入与使用**：接入（怎么配客户端）· 模型（能调什么）· 体验（本机直接用起来：对话、绘图、视频、作品库）。
  *
  * 底部常驻本地网关底座（开关、设置、实时请求流）和设置。
  *
@@ -61,7 +60,7 @@ export type PanelMode = "native" | "crsr" | "sand";
  * 号池有完整的宽度摆卡、有自己的动作行，地址栏也能直达。
  */
 export type GatewaySub = "pool" | AccountPlatform;
-export type ChannelSub = "pool" | "models";
+export type ChannelSub = "pool" | "models" | "subkeys" | "new" | "edit";
 
 export interface Route {
   section: Section;
@@ -102,11 +101,11 @@ export interface SectionMeta {
 
 export const SECTIONS: SectionMeta[] = [
   { id: "overview", label: "概览", icon: "grid" },
-  { id: "connect", label: "接入", icon: "plug" },
+  { id: "accounts", label: "账号", icon: "accounts" },
   { id: "channels", label: "通道", icon: "channels" },
+  { id: "connect", label: "接入", icon: "plug" },
   { id: "models", label: "模型", icon: "layers" },
   { id: "playground", label: "体验", icon: "flask" },
-  { id: "accounts", label: "账号", icon: "accounts" },
   { id: "switcher", label: "Cursor 专属", icon: "switcher" },
   { id: "settings", label: "设置", icon: "settings" },
 ];
@@ -123,11 +122,11 @@ export interface NavGroup {
   items: Section[];
 }
 
-/** 侧栏的分组。概览单独置顶作为首页菜单，设置固定在侧栏底部，网关常驻左下角底座。 */
+/** 侧栏的分组。概览单独置顶，中间按「供给（账号→通道）→ 消费（接入→模型→体验）」顺排，设置与网关固定在底部。 */
 export const NAV_GROUPS: NavGroup[] = [
   { id: "home", label: null, items: ["overview"] },
-  { id: "relay", label: "路由与网关", items: ["connect", "channels", "models", "playground"] },
-  { id: "tools", label: "号源", items: ["accounts"] },
+  { id: "sources", label: "号源与通道", items: ["accounts", "channels"] },
+  { id: "use", label: "接入与使用", items: ["connect", "models", "playground"] },
 ];
 
 export interface PlaygroundViewMeta {

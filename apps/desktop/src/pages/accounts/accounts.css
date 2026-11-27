@@ -7,18 +7,44 @@
 
 /* ── 页头：平台页签 + 隐藏邮箱 ───────────────────────────────────────────── */
 
-/* 九枚页签放不下时折行，眼睛那枚键始终贴在第一行右边（页头不折行，否则窄窗口里它会掉到第三行）。 */
+/* 平台页签优先展示已有号的平台，其余收进「其他平台」轻菜单；眼睛按钮始终钉在右端。 */
 .page-head.acct-head {
   flex-wrap: nowrap;
-  align-items: flex-start;
+  align-items: center;
   margin-bottom: 14px;
 }
 
-.page-head.acct-head > .ti-tabs {
+.acct-tabs-row {
+  display: flex;
   flex: 1 1 auto;
   flex-wrap: wrap;
+  align-items: center;
+  gap: 2px;
   min-width: 0;
   margin-right: auto;
+}
+
+.acct-tabs-row > .ti-tabs {
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.acct-more-tab {
+  gap: 5px;
+}
+
+.acct-more-chev {
+  color: var(--color-dim);
+  transform: rotate(90deg);
+  transition: transform var(--dur-fast, 120ms) ease;
+}
+
+.acct-more-tab.is-open .acct-more-chev {
+  transform: rotate(-90deg);
+}
+
+.acct-platform-opt {
+  align-items: center;
 }
 
 .page-head.acct-head > .acct-mask {

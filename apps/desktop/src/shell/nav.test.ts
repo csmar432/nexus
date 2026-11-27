@@ -82,6 +82,13 @@ describe("route ⇄ hash", () => {
       channel: "cursor",
       sub: "models",
     });
+
+    const rSubKeys = go("channels", { sub: "subkeys" });
+    expect(routeHash(rSubKeys)).toBe("#channels?sub=subkeys");
+    expect(parseRoute(routeHash(rSubKeys))).toEqual({
+      section: "channels",
+      sub: "subkeys",
+    });
   });
 
   it("ignores params on pages that do not take them", () => {
@@ -153,16 +160,16 @@ describe("route ⇄ hash", () => {
 });
 
 describe("sidebar groups", () => {
-  it("organizes into three clear groups for Nexus 2.0 IA", () => {
+  it("organizes into three clear groups following mental flow (overview → supply → use)", () => {
     const placed = NAV_GROUPS.flatMap((g) => g.items);
     expect(new Set(placed).size).toBe(placed.length);
     expect(placed).toEqual([
       "overview",
-      "connect",
+      "accounts",
       "channels",
+      "connect",
       "models",
       "playground",
-      "accounts",
     ]);
   });
 
@@ -174,10 +181,10 @@ describe("sidebar groups", () => {
     expect(parseRoute("#panel/sand")).toEqual({ section: "panel", mode: "sand" });
   });
 
-  it("organizes relay group", () => {
-    const relay = NAV_GROUPS.find((g) => g.id === "relay")!;
-    expect(relay.label).toBe("路由与网关");
-    expect(relay.items).toEqual(["connect", "channels", "models", "playground"]);
+  it("organizes sources group", () => {
+    const sources = NAV_GROUPS.find((g) => g.id === "sources")!;
+    expect(sources.label).toBe("号源与通道");
+    expect(sources.items).toEqual(["accounts", "channels"]);
   });
 
   it("organizes home group for overview", () => {
@@ -186,10 +193,10 @@ describe("sidebar groups", () => {
     expect(home.items).toEqual(["overview"]);
   });
 
-  it("organizes the sources group", () => {
-    const tools = NAV_GROUPS.find((g) => g.id === "tools")!;
-    expect(tools.label).toBe("号源");
-    expect(tools.items).toEqual(["accounts"]);
+  it("organizes use group", () => {
+    const use = NAV_GROUPS.find((g) => g.id === "use")!;
+    expect(use.label).toBe("接入与使用");
+    expect(use.items).toEqual(["connect", "models", "playground"]);
   });
 });
 

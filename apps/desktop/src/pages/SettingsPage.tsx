@@ -38,9 +38,19 @@ type SettingsPatch = Parameters<typeof app.updateSettings>[0];
 /** 存一项设置；`ok` / `okDetail` 是成功那条 toast 的话，缺省「已保存」。 */
 type SaveFn = (patch: SettingsPatch, ok?: string, okDetail?: string) => Promise<boolean>;
 
+let cachedAppStatus: AppStatus | null = null;
+
+export function getCachedAppStatus(): AppStatus | null {
+  return cachedAppStatus;
+}
+
+export function setCachedAppStatus(next: AppStatus | null): void {
+  if (next) cachedAppStatus = next;
+}
+
 export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const tab: SettingsTab = route.tab ?? "general";
-  const [status, setStatus] = useState<AppStatus | null>(null);
+  const [status, setStatus] = useState<AppStatus | null>(() => cachedAppStatus);
   const [error, setError] = useState<unknown>(null);
   const [busy, setBusy] = useState(false);
   // 权限提在页面这一层：页签上的角标和页签里的清单是同一份数据。
@@ -49,7 +59,9 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
 
   const reload = useCallback(async () => {
     try {
-      setStatus(await app.status());
+      const next = await app.status();
+      cachedAppStatus = next;
+      setStatus(next);
       setError(null);
     } catch (err) {
       setError(err);
@@ -63,7 +75,9 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
   const save: SaveFn = async (patch, ok = "已保存", okDetail) => {
     setBusy(true);
     try {
-      setStatus(await app.updateSettings(patch));
+      const next = await app.updateSettings(patch);
+      cachedAppStatus = next;
+      setStatus(next);
       toast.ok(ok, okDetail ? { detail: okDetail } : undefined);
       return true;
     } catch (err) {

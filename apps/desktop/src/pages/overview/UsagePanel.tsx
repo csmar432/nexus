@@ -27,6 +27,8 @@ const RANGES: { id: UsageRange; label: string }[] = [
   { id: 30, label: "30 天" },
 ];
 
+const usageCache = new Map<UsageRange, UsageSummary>();
+
 export function UsagePanel({
   range,
   onRange,
@@ -50,13 +52,14 @@ export function UsagePanel({
   reloadKey: number;
   onDataLoaded?: (data: UsageSummary) => void;
 }) {
-  const [data, setData] = useState<UsageSummary | null>(null);
+  const [data, setData] = useState<UsageSummary | null>(() => usageCache.get(range) ?? null);
   const [failed, setFailed] = useState(false);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     try {
       const res = await gateway.usage(range);
+      usageCache.set(range, res);
       setData(res);
       setFailed(false);
       onDataLoaded?.(res);
@@ -66,8 +69,10 @@ export function UsagePanel({
   }, [range, onDataLoaded]);
 
   useEffect(() => {
+    const cached = usageCache.get(range);
+    if (cached) setData(cached);
     void load();
-  }, [load, reloadKey]);
+  }, [range, load, reloadKey]);
 
   // 网关开启时每 15 秒更新一次
   useEffect(() => {

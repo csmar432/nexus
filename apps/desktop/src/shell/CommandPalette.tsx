@@ -72,12 +72,13 @@ function Palette({ onClose, onGo, onOpenActivity }: { onClose: () => void; onGo:
     });
     const pages: Command[] = [
       nav("overview", "概览", go("overview"), "grid", undefined, "首页 用量 请求 gateway"),
+      ...ACCOUNT_PLATFORMS.map((p) => nav(`accounts-${p.id}`, `账号 · ${p.label}`, go("accounts", { platform: p.id === "cursor" ? undefined : p.id }), "accounts", undefined, "号池 号源")),
+      nav("channels", "通道", go("channels"), "channels", undefined, "路由 前缀 mesh 出借"),
+      nav("channels-subkeys", "通道 · 子密钥与跑付对账", go("channels", { sub: "subkeys" }), "key", undefined, "subkey 子密钥 分发 跑付 账单 结清"),
       nav("connect", "接入", go("connect"), "plug", undefined, "客户端 配置 client"),
       ...CLIENTS.map((c) => nav(`connect-${c.id}`, `接入 · ${c.label}`, go("connect", { client: c.id }), "plug")),
-      nav("channels", "通道", go("channels"), "channels", undefined, "路由 前缀 mesh 出借"),
       nav("models", "模型", go("models"), "layers", undefined, "模型广场 试一下 价格"),
       ...PLAYGROUND_VIEWS.map((v) => nav(`playground-${v.id}`, `${T.playground} · ${v.label}`, go("playground", { view: v.id }), v.icon, undefined, "游乐场 playground")),
-      ...ACCOUNT_PLATFORMS.map((p) => nav(`accounts-${p.id}`, `账号 · ${p.label}`, go("accounts", { platform: p.id === "cursor" ? undefined : p.id }), "accounts", undefined, "号池 号源")),
       ...SETTINGS_TABS.map((t) => nav(`settings-${t.id}`, `设置 · ${t.label}`, go("settings", { tab: t.id }), t.icon)),
     ];
     const actions: Command[] = [

@@ -1,38 +1,106 @@
-import { useEffect, useState } from "react";
+/**
+ * 分发子密钥与跑付对账（Sub-Keys & Run-Pay）。
+ *
+ * 与通道页、概览页完全共享同一套视觉语法：去框发丝线表、钛白键帽、状态只着一颗点，
+ * 所有色值一律引用 tokens.css，亮色与暗色同样干净通透。
+ */
+import { useCallback, useEffect, useRef, useState } from "react";
 import { crsr, errorText, gateway as gatewayApi } from "../../ipc/api";
 import type { SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyView } from "../../ipc/types";
 import { confirm } from "../../ui/confirm";
-import { Icon, Modal } from "../../ui/primitives";
+import { Banner, Empty, Icon, Modal, Opt, Spinner, Switch } from "../../ui/primitives";
+import { Segmented } from "../../ui/Segmented";
 import { toast } from "../../ui/toast";
 
-export function SubKeysSection({ publicUrl }: { publicUrl?: string | null }) {
-  const [subKeys, setSubKeys] = useState<SubKeyView[] | null>(null);
-  const [loading, setLoading] = useState(false);
+const SUBKEYS_EVENT = "nexus:subkeys-changed";
+let cachedSubKeys: SubKeyView[] | null = null;
+
+function notifySubKeysChanged() {
+  window.dispatchEvent(new Event(SUBKEYS_EVENT));
+}
+
+/** 供通道页顶栏页签读取子密钥数量，缓存优先、零闪烁。 */
+export function useSubKeysCount(): number | null {
+  const [count, setCount] = useState<number | null>(() => (cachedSubKeys ? cachedSubKeys.length : null));
+  useEffect(() => {
+    let alive = true;
+    const sync = () => {
+      if (cachedSubKeys && alive) setCount(cachedSubKeys.length);
+    };
+    if (!cachedSubKeys) {
+      void gatewayApi
+        .subKeysList()
+        .then((list) => {
+          cachedSubKeys = list;
+          if (alive) setCount(list.length);
+        })
+        .catch(() => {});
+    }
+    window.addEventListener(SUBKEYS_EVENT, sync);
+    return () => {
+      alive = false;
+      window.removeEventListener(SUBKEYS_EVENT, sync);
+    };
+  }, []);
+  return count;
+}
+
+export function SubKeysSection({
+  publicUrl,
+  createSignal = 0,
+  reloadSignal = 0,
+}: {
+  publicUrl?: string | null;
+  /** 顶栏点击「新建子密钥」时递增。 */
+  createSignal?: number;
+  /** 顶栏点击「刷新」时递增。 */
+  reloadSignal?: number;
+}) {
+  const [subKeys, setSubKeys] = useState<SubKeyView[] | null>(() => cachedSubKeys);
+  const [loading, setLoading] = useState(() => cachedSubKeys === null);
   const [createOpen, setCreateOpen] = useState(false);
   const [createdResult, setCreatedResult] = useState<SubKeyCreated | null>(null);
   const [editingKey, setEditingKey] = useState<SubKeyView | null>(null);
   const [statementKeyId, setStatementKeyId] = useState<string | null>(null);
   const [cursorJwtTarget, setCursorJwtTarget] = useState<SubKeyView | null>(null);
 
-  async function load() {
-    setLoading(true);
+  const load = useCallback(async (manual = false) => {
+    if (!cachedSubKeys) setLoading(true);
     try {
       const list = await gatewayApi.subKeysList();
+      cachedSubKeys = list;
       setSubKeys(list);
+      notifySubKeysChanged();
     } catch (e) {
-      toast.error("读取子密钥失败", { detail: e });
+      if (manual || !cachedSubKeys) toast.error("读取子密钥失败", { detail: e });
     } finally {
       setLoading(false);
     }
-  }
+  }, []);
 
   useEffect(() => {
     void load();
-  }, []);
+  }, [load]);
+
+  const prevCreate = useRef(createSignal);
+  useEffect(() => {
+    if (createSignal !== prevCreate.current) {
+      prevCreate.current = createSignal;
+      setCreateOpen(true);
+    }
+  }, [createSignal]);
+
+  const prevReload = useRef(reloadSignal);
+  useEffect(() => {
+    if (reloadSignal !== prevReload.current) {
+      prevReload.current = reloadSignal;
+      void load(true);
+    }
+  }, [reloadSignal, load]);
 
   async function handleDelete(key: SubKeyView) {
-    const ok = await confirm(`确定删除分发子密钥「${key.label}」（${key.keyHint}）吗？删除后接在此 Key 上的所有客户端与远端 IDE 将立即无法访问。`, {
-      title: "删除子密钥？",
+    const ok = await confirm(`删除后，接在「${key.label}」（${key.keyHint}）上的客户端与远端 IDE 将立即无法访问。`, {
+      title: `删除子密钥「${key.label}」？`,
       okLabel: "删除",
       danger: true,
     });
@@ -50,136 +118,110 @@ export function SubKeysSection({ publicUrl }: { publicUrl?: string | null }) {
     try {
       const fullKey = await gatewayApi.subKeyReveal(key.id);
       await navigator.clipboard.writeText(fullKey);
-      toast.ok("子密钥已复制到剪贴板", { detail: fullKey });
+      toast.ok(`已复制「${key.label}」的密钥`);
     } catch (e) {
-      toast.error("获取子密钥明文失败", { detail: e });
+      toast.error("复制子密钥失败", { detail: e });
     }
   }
 
   const keys = subKeys ?? [];
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 12 }}>
-        <div>
-          <div style={{ fontSize: 15, fontWeight: 600, display: "flex", alignItems: "center", gap: 8 }}>
-            <Icon name="key" size={16} />
-            分发子密钥与跑付对账（Sub-Keys & Run-Pay）
-          </div>
-          <div style={{ fontSize: 12.5, color: "var(--fg-muted, #8b949e)", marginTop: 4 }}>
-            为朋友、远程开发机或团队成员分发独立 Key；支持设置专属倍率、用量限额，以及一键生成微信结清对账单。
-          </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <button type="button" className="btn btn-sm" onClick={() => void load()} disabled={loading}>
-            <Icon name="refresh" size={13} />
-            刷新
-          </button>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => setCreateOpen(true)}>
-            <Icon name="plus" size={13} />
-            新建子密钥
-          </button>
-        </div>
-      </div>
+    <div className="sk-wrap">
+      <p className="sk-lead">
+        为朋友、团队伙伴或远端开发机签发独立访问密钥，支持单独设置消费限额、计费倍率与微信对账单结清。
+      </p>
 
-      {keys.length === 0 && !loading ? (
-        <div
-          style={{
-            padding: "36px 20px",
-            textAlign: "center",
-            background: "var(--bg-surface, #161b22)",
-            borderRadius: 10,
-            border: "1px dashed var(--border, rgba(255,255,255,0.1))",
-            color: "var(--fg-muted, #8b949e)",
-          }}
+      {loading && keys.length === 0 ? (
+        <div className="skeleton sk-skel" />
+      ) : keys.length === 0 ? (
+        <Empty
+          icon="key"
+          title="还没有分发子密钥"
+          action={
+            <button type="button" className="ti-key is-sm" onClick={() => setCreateOpen(true)}>
+              <Icon name="plus" size={13} />
+              新建子密钥
+            </button>
+          }
         >
-          暂无分发子密钥。点击上方「新建子密钥」为朋友或远端 Cursor IDE 分配访问密钥。
-        </div>
+          签发独立密钥后，对方可在任意 OpenAI / Anthropic 客户端或远端 Cursor 中直接接入，互不暴露主口令。
+        </Empty>
       ) : (
-        <div
-          style={{
-            background: "var(--bg-surface, #161b22)",
-            borderRadius: 10,
-            border: "1px solid var(--border, rgba(255,255,255,0.08))",
-            overflowX: "auto",
-          }}
-        >
-          <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, textAlign: "left" }}>
-            <thead>
-              <tr style={{ borderBottom: "1px solid var(--border, rgba(255,255,255,0.08))", color: "var(--fg-muted, #8b949e)" }}>
-                <th style={{ padding: "10px 14px", fontWeight: 500 }}>备注标签</th>
-                <th style={{ padding: "10px 14px", fontWeight: 500 }}>Key 掩码</th>
-                <th style={{ padding: "10px 14px", fontWeight: 500 }}>倍率</th>
-                <th style={{ padding: "10px 14px", fontWeight: 500 }}>已用额度 / 限额</th>
-                <th style={{ padding: "10px 14px", fontWeight: 500 }}>状态</th>
-                <th style={{ padding: "10px 14px", fontWeight: 500, textAlign: "right" }}>操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {keys.map((k) => {
-                const usedUsd = (k.usedMicros / 1_000_000).toFixed(4);
-                const limitUsd = k.quotaMicros ? `$${(k.quotaMicros / 1_000_000).toFixed(2)}` : "不限额";
-                const mult = `${(k.multiplierBps / 10000).toFixed(2)}×`;
-                return (
-                  <tr key={k.id} style={{ borderBottom: "1px solid var(--border, rgba(255,255,255,0.05))" }}>
-                    <td style={{ padding: "10px 14px", fontWeight: 500 }}>
-                      <div>{k.label}</div>
-                      <div style={{ fontSize: 11, color: "var(--fg-muted)", fontFamily: "monospace" }}>{k.id}</div>
-                    </td>
-                    <td style={{ padding: "10px 14px", fontFamily: "monospace" }}>{k.keyHint}</td>
-                    <td style={{ padding: "10px 14px" }}>
-                      <span style={{ padding: "2px 6px", borderRadius: 4, background: "rgba(255,255,255,0.06)", fontSize: 12 }}>{mult}</span>
-                    </td>
-                    <td style={{ padding: "10px 14px" }}>
-                      <span style={{ color: k.usedMicros > 0 ? "var(--fg, #e6edf3)" : "var(--fg-muted)" }}>${usedUsd}</span>
-                      <span style={{ color: "var(--fg-muted)", fontSize: 12 }}> / {limitUsd}</span>
-                    </td>
-                    <td style={{ padding: "10px 14px" }}>
-                      <span
-                        style={{
-                          display: "inline-flex",
-                          alignItems: "center",
-                          gap: 5,
-                          fontSize: 12,
-                          color: k.enabled ? "var(--ok, #3fb950)" : "var(--fg-muted)",
-                        }}
-                      >
-                        <span
-                          style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: "50%",
-                            background: k.enabled ? "var(--ok, #3fb950)" : "var(--fg-muted)",
-                          }}
-                        />
-                        {k.enabled ? "正常" : "暂停"}
-                      </span>
-                    </td>
-                    <td style={{ padding: "10px 14px", textAlign: "right" }}>
-                      <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                        <button type="button" className="btn btn-sm btn-quiet" onClick={() => void handleReveal(k)} title="复制完整 Key">
-                          复制 Key
-                        </button>
-                        <button type="button" className="btn btn-sm btn-quiet" onClick={() => setCursorJwtTarget(k)} title="生成 Cursor 直连 JWT">
-                          Cursor 接入
-                        </button>
-                        <button type="button" className="btn btn-sm btn-quiet" onClick={() => setStatementKeyId(k.id)} title="查看对账单与结清">
-                          对账单
-                        </button>
-                        <button type="button" className="btn btn-sm btn-quiet" onClick={() => setEditingKey(k)} title="编辑">
-                          编辑
-                        </button>
-                        <button type="button" className="btn btn-sm btn-quiet" style={{ color: "var(--danger, #ff6b6b)" }} onClick={() => void handleDelete(k)} title="删除">
-                          删除
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <section className="sk-card" aria-label="子密钥列表">
+          <div className="sk-table-scroll">
+            <table className="sk-table">
+              <thead>
+                <tr>
+                  <th scope="col">备注标签</th>
+                  <th scope="col">密钥掩码</th>
+                  <th scope="col">状态</th>
+                  <th scope="col" className="is-num">倍率</th>
+                  <th scope="col" className="is-num">已用 / 限额</th>
+                  <th scope="col" className="is-end">操作</th>
+                </tr>
+              </thead>
+              <tbody>
+                {keys.map((k) => {
+                  const usedUsd = (k.usedMicros / 1_000_000).toFixed(4);
+                  const limitUsd = k.quotaMicros ? `$${(k.quotaMicros / 1_000_000).toFixed(2)}` : "不限额";
+                  const mult = `${(k.multiplierBps / 10000).toFixed(2)}×`;
+                  return (
+                    <tr key={k.id} className={k.enabled ? undefined : "is-paused"}>
+                      <td>
+                        <div className="sk-name">{k.label}</div>
+                        <div className="sk-id mono">{k.id}</div>
+                      </td>
+                      <td className="mono sk-mask">{k.keyHint}</td>
+                      <td>
+                        <span className="sk-state">
+                          <i className={`chn-dot ${k.enabled ? "is-ok" : "is-off"}`} aria-hidden />
+                          {k.enabled ? "正常" : "已暂停"}
+                        </span>
+                      </td>
+                      <td className="is-num mono sk-mult">{mult}</td>
+                      <td className="is-num mono">
+                        <span className={k.usedMicros > 0 ? "sk-used" : "sk-zero"}>${usedUsd}</span>
+                        <span className="sk-limit"> / {limitUsd}</span>
+                      </td>
+                      <td className="is-end">
+                        <div className="sk-row-acts">
+                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => void handleReveal(k)} title="复制完整密钥">
+                            复制
+                          </button>
+                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setCursorJwtTarget(k)} title="生成远端或本机 Cursor 直连配置">
+                            Cursor 直连
+                          </button>
+                          <button type="button" className="ti-key is-sm is-quiet" onClick={() => setStatementKeyId(k.id)}>
+                            对账单
+                          </button>
+                          <button
+                            type="button"
+                            className="ti-key is-sm is-icon is-quiet"
+                            onClick={() => setEditingKey(k)}
+                            aria-label={`编辑 ${k.label}`}
+                            data-tip="编辑"
+                          >
+                            <Icon name="pencil" size={12} />
+                          </button>
+                          <button
+                            type="button"
+                            className="ti-key is-sm is-icon is-quiet is-danger tip-end"
+                            onClick={() => void handleDelete(k)}
+                            aria-label={`删除 ${k.label}`}
+                            data-tip="删除"
+                          >
+                            <Icon name="trash" size={12} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </section>
       )}
 
       {createOpen ? (
@@ -193,9 +235,7 @@ export function SubKeysSection({ publicUrl }: { publicUrl?: string | null }) {
         />
       ) : null}
 
-      {createdResult ? (
-        <KeyRevealModal result={createdResult} onClose={() => setCreatedResult(null)} />
-      ) : null}
+      {createdResult ? <KeyRevealModal result={createdResult} onClose={() => setCreatedResult(null)} /> : null}
 
       {editingKey ? (
         <EditSubKeyModal
@@ -219,11 +259,7 @@ export function SubKeysSection({ publicUrl }: { publicUrl?: string | null }) {
       ) : null}
 
       {cursorJwtTarget ? (
-        <CursorRemoteConnectModal
-          subKey={cursorJwtTarget}
-          publicUrl={publicUrl}
-          onClose={() => setCursorJwtTarget(null)}
-        />
+        <CursorRemoteConnectModal subKey={cursorJwtTarget} publicUrl={publicUrl} onClose={() => setCursorJwtTarget(null)} />
       ) : null}
     </div>
   );
@@ -243,8 +279,7 @@ function CreateSubKeyModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submit() {
     if (!label.trim()) return;
     setBusy(true);
     setError(null);
@@ -264,26 +299,54 @@ function CreateSubKeyModal({
   }
 
   return (
-    <Modal title="新建分发子密钥" onClose={onClose}>
-      <form onSubmit={(e) => void submit(e)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <label>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>使用者备注 / 标签 *</div>
+    <Modal
+      compact
+      title="新建分发子密钥"
+      subtitle="签发独立密钥给亲友或远端设备，用量单独记账。"
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="ti-key" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button type="button" className="ti-key is-ink" disabled={busy || !label.trim()} onClick={() => void submit()}>
+            {busy ? <Spinner /> : null}
+            {busy ? "创建中…" : "创建密钥"}
+          </button>
+        </>
+      }
+    >
+      <form
+        className="chn-dialog"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">使用者名称</span>
+            <span className="chn-field-hint">用于列表与对账单识别</span>
+          </span>
           <input
-            className="input"
+            className="chn-input"
             autoFocus
             required
-            placeholder="如：张三、朋友A、远程开发机"
+            placeholder="例如：阿泽、家庭工作站"
             value={label}
             onChange={(e) => setLabel(e.target.value)}
           />
         </label>
 
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-          <label>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>计费倍率 (Multiplier)</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div className="sk-form-grid">
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">计费倍率</span>
+              <span className="chn-field-hint">1.00× 为原价</span>
+            </span>
+            <div className="chn-mult-row">
               <input
-                className="input mono"
+                className="chn-input mono"
                 type="number"
                 step="0.05"
                 min="0.1"
@@ -291,14 +354,17 @@ function CreateSubKeyModal({
                 value={multiplier}
                 onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
               />
-              <span style={{ color: "var(--fg-muted)" }}>×</span>
+              <span className="chn-mult-unit">×</span>
             </div>
           </label>
 
-          <label>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>消费限额 (USD, 可选)</div>
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">消费限额 (USD)</span>
+              <span className="chn-field-hint">可选</span>
+            </span>
             <input
-              className="input mono"
+              className="chn-input mono"
               type="number"
               step="1"
               min="0"
@@ -309,10 +375,13 @@ function CreateSubKeyModal({
           </label>
         </div>
 
-        <label>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>RPM 速率限制 (每分钟请求数, 可选)</div>
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">每分钟请求上限 (RPM)</span>
+            <span className="chn-field-hint">可选</span>
+          </span>
           <input
-            className="input mono"
+            className="chn-input mono"
             type="number"
             step="5"
             min="1"
@@ -322,16 +391,7 @@ function CreateSubKeyModal({
           />
         </label>
 
-        {error ? <div style={{ fontSize: 12, color: "var(--danger, #ff6b6b)" }}>{error}</div> : null}
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !label.trim()}>
-            {busy ? "创建中…" : "立即创建"}
-          </button>
-        </div>
+        {error ? <p className="chn-dialog-err">{error}</p> : null}
       </form>
     </Modal>
   );
@@ -349,45 +409,35 @@ function KeyRevealModal({
   async function copy() {
     await navigator.clipboard.writeText(result.key);
     setCopied(true);
-    toast.ok("Key 已复制到剪贴板");
+    toast.ok("子密钥已复制到剪贴板");
   }
 
   return (
-    <Modal title="子密钥创建成功" onClose={onClose}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <p style={{ margin: 0, fontSize: 13, lineHeight: 1.5, color: "var(--fg-muted, #8b949e)" }}>
-          已为「<strong>{result.subKey.label}</strong>」生成独立分发 Key。<strong>明文 Key 仅展示这一次</strong>，关闭后将无法再次查看完整明文。
+    <Modal
+      compact
+      title="子密钥已生成"
+      subtitle={`使用者：${result.subKey.label}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="ti-key" onClick={() => void copy()}>
+            <Icon name={copied ? "check" : "copy"} size={13} />
+            {copied ? "已复制" : "复制密钥"}
+          </button>
+          <button type="button" className="ti-key is-ink" onClick={onClose}>
+            完成
+          </button>
+        </>
+      }
+    >
+      <div className="chn-dialog">
+        <button type="button" className={`chn-code sk-key-box${copied ? " is-copied" : ""}`} onClick={() => void copy()}>
+          <code className="sk-key-full mono">{result.key}</code>
+          <span className="chn-code-hint">{copied ? "已复制到剪贴板" : "点击复制完整密钥"}</span>
+        </button>
+        <p className="chn-dialog-lead">
+          在客户端填入此密钥作为 <code className="mono">Bearer Token</code> 即可调用网关；随时可在列表里再次复制或暂停。
         </p>
-
-        <div
-          style={{
-            padding: "12px 14px",
-            borderRadius: 8,
-            background: "rgba(0,0,0,0.3)",
-            border: "1px solid var(--border, rgba(255,255,255,0.1))",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 10,
-          }}
-        >
-          <code style={{ fontSize: 13.5, color: "var(--accent, #58a6ff)", wordBreak: "break-all" }}>
-            {result.key}
-          </code>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => void copy()}>
-            {copied ? "已复制" : "复制"}
-          </button>
-        </div>
-
-        <div style={{ fontSize: 12, color: "var(--fg-muted, #8b949e)", lineHeight: 1.55 }}>
-          使用者可在各种标准 OpenAI / Anthropic 客户端里填入该 Key 作为 <code>Authorization: Bearer</code>，或在 Web 管理后台直接用此 Key 登录进入纯净游乐场与自查对账单。
-        </div>
-
-        <div style={{ display: "flex", justifyContent: "flex-end", marginTop: 8 }}>
-          <button type="button" className="btn btn-primary" onClick={onClose}>
-            我已妥善保存，关闭
-          </button>
-        </div>
       </div>
     </Modal>
   );
@@ -410,8 +460,7 @@ function EditSubKeyModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  async function submit(e: React.FormEvent) {
-    e.preventDefault();
+  async function submit() {
     if (!label.trim()) return;
     setBusy(true);
     setError(null);
@@ -424,7 +473,7 @@ function EditSubKeyModal({
         rpmLimit: rpm ? parseInt(rpm, 10) : 0,
       };
       await gatewayApi.subKeyUpdate(subKey.id, patch);
-      toast.ok("子密钥配置已更新");
+      toast.ok("子密钥已更新");
       onSaved();
     } catch (err) {
       setError(errorText(err));
@@ -433,24 +482,50 @@ function EditSubKeyModal({
   }
 
   return (
-    <Modal title={`编辑子密钥 · ${subKey.label}`} onClose={onClose}>
-      <form onSubmit={(e) => void submit(e)} style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <label>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>使用者备注 / 标签 *</div>
-          <input className="input" required value={label} onChange={(e) => setLabel(e.target.value)} />
+    <Modal
+      compact
+      title={`编辑子密钥 · ${subKey.label}`}
+      onClose={onClose}
+      footer={
+        <>
+          <button type="button" className="ti-key" onClick={onClose} disabled={busy}>
+            取消
+          </button>
+          <button type="button" className="ti-key is-ink" disabled={busy || !label.trim()} onClick={() => void submit()}>
+            {busy ? <Spinner /> : null}
+            {busy ? "保存中…" : "保存"}
+          </button>
+        </>
+      }
+    >
+      <form
+        className="chn-dialog"
+        onSubmit={(e) => {
+          e.preventDefault();
+          void submit();
+        }}
+      >
+        <div className="opts is-flush">
+          <Opt icon="power" title="启用状态" desc={enabled ? "允许此密钥正常调用网关" : "已暂停，所有请求立即拒绝"} tone={enabled ? "on" : undefined}>
+            <Switch checked={enabled} label="启用该子密钥" onChange={setEnabled} />
+          </Opt>
+        </div>
+
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">使用者名称</span>
+          </span>
+          <input className="chn-input" required value={label} onChange={(e) => setLabel(e.target.value)} />
         </label>
 
-        <label style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
-          <input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />
-          <span style={{ fontSize: 13 }}>启用该子密钥（取消勾选将立刻拒绝此 Key 的全部请求）</span>
-        </label>
-
-        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
-          <label>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>计费倍率 (Multiplier)</div>
-            <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+        <div className="sk-form-grid">
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">计费倍率</span>
+            </span>
+            <div className="chn-mult-row">
               <input
-                className="input mono"
+                className="chn-input mono"
                 type="number"
                 step="0.05"
                 min="0.1"
@@ -458,14 +533,16 @@ function EditSubKeyModal({
                 value={multiplier}
                 onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
               />
-              <span style={{ color: "var(--fg-muted)" }}>×</span>
+              <span className="chn-mult-unit">×</span>
             </div>
           </label>
 
-          <label>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>消费限额 (USD)</div>
+          <label className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">消费限额 (USD)</span>
+            </span>
             <input
-              className="input mono"
+              className="chn-input mono"
               type="number"
               step="1"
               min="0"
@@ -476,10 +553,12 @@ function EditSubKeyModal({
           </label>
         </div>
 
-        <label>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>RPM 速率限制</div>
+        <label className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">每分钟请求上限 (RPM)</span>
+          </span>
           <input
-            className="input mono"
+            className="chn-input mono"
             type="number"
             step="5"
             min="1"
@@ -489,16 +568,7 @@ function EditSubKeyModal({
           />
         </label>
 
-        {error ? <div style={{ fontSize: 12, color: "var(--danger, #ff6b6b)" }}>{error}</div> : null}
-
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 8 }}>
-          <button type="button" className="btn" onClick={onClose} disabled={busy}>
-            取消
-          </button>
-          <button type="submit" className="btn btn-primary" disabled={busy || !label.trim()}>
-            {busy ? "保存中…" : "保存修改"}
-          </button>
-        </div>
+        {error ? <p className="chn-dialog-err">{error}</p> : null}
       </form>
     </Modal>
   );
@@ -518,33 +588,37 @@ function SubKeyStatementModal({
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
 
-  async function load(rate: number) {
-    setLoading(true);
-    try {
-      const res = await gatewayApi.subKeyStatement(subKeyId, rate);
-      setStatement(res);
-    } catch (err) {
-      toast.error("读取对账单失败", { detail: err });
-    } finally {
-      setLoading(false);
-    }
-  }
+  const load = useCallback(
+    async (rate: number) => {
+      setLoading(true);
+      try {
+        const res = await gatewayApi.subKeyStatement(subKeyId, rate);
+        setStatement(res);
+      } catch (err) {
+        toast.error("读取对账单失败", { detail: err });
+      } finally {
+        setLoading(false);
+      }
+    },
+    [subKeyId],
+  );
 
   useEffect(() => {
     void load(cnyRate);
-  }, [subKeyId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [load]);
 
   async function copyWeChat() {
     if (!statement?.receiptText) return;
     await navigator.clipboard.writeText(statement.receiptText);
-    toast.ok("微信结账单文案已复制到剪贴板");
+    toast.ok("微信对账文案已复制");
   }
 
   async function handleSettleReset() {
     const ok = await confirm(
-      `确定结清「${statement?.label || subKeyId}」的当前账期吗？\n\n结清后，该子密钥已累计的 $${statement?.payableUsd.toFixed(4)} 将归零，并立即开始记录全新的计费账期。`,
+      `结清后，「${statement?.label || subKeyId}」当前累计的 $${statement?.payableUsd.toFixed(4)} 将归零，并开启新账期。`,
       {
-        title: "结清并重置账期？",
+        title: "结清并重置当前账期？",
         okLabel: "结清归零",
         danger: true,
       },
@@ -553,7 +627,7 @@ function SubKeyStatementModal({
     setBusy(true);
     try {
       await gatewayApi.subKeySettleReset(subKeyId);
-      toast.ok("账期已结清归零！");
+      toast.ok("账期已结清归零");
       onSettled();
       void load(cnyRate);
     } catch (err) {
@@ -566,129 +640,112 @@ function SubKeyStatementModal({
   const s = statement;
 
   return (
-    <Modal title={s ? `跑付对账单 · ${s.label}` : "正在生成账单…"} onClose={onClose}>
+    <Modal
+      title={s ? `跑付对账单 · ${s.label}` : "正在读取对账单…"}
+      onClose={onClose}
+      footer={
+        s ? (
+          <>
+            <button
+              type="button"
+              className="ti-key is-quiet is-danger"
+              disabled={busy || s.payableUsd === 0}
+              onClick={() => void handleSettleReset()}
+            >
+              结清归零
+            </button>
+            <span className="grow" />
+            {s.receiptText ? (
+              <button type="button" className="ti-key" onClick={() => void copyWeChat()}>
+                <Icon name="copy" size={13} />
+                复制微信账单
+              </button>
+            ) : null}
+            <button type="button" className="ti-key is-ink" onClick={onClose}>
+              完成
+            </button>
+          </>
+        ) : undefined
+      }
+    >
       {loading || !s ? (
-        <div style={{ padding: "40px 0", textAlign: "center", color: "var(--fg-muted)" }}>
-          正在聚合账单明细…
-        </div>
+        <div className="skeleton" style={{ height: 220, borderRadius: 12 }} />
       ) : (
-        <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(3, 1fr)",
-              gap: 12,
-              padding: "14px 16px",
-              background: "rgba(0,0,0,0.25)",
-              borderRadius: 8,
-              border: "1px solid var(--border, rgba(255,255,255,0.08))",
-            }}
-          >
-            <div>
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>应结总额 (USD / CNY)</div>
-              <div style={{ fontSize: 18, fontWeight: 700, color: "var(--accent, #58a6ff)", marginTop: 2 }}>
+        <div className="chn-dialog">
+          <div className="sk-stat-strip">
+            <div className="sk-stat-cell">
+              <span className="sk-stat-k">应结总额</span>
+              <span className="sk-stat-v mono">
                 ${s.payableUsd.toFixed(4)}
-                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--fg-muted)", marginLeft: 6 }}>
-                  (¥{s.payableCny.toFixed(2)})
-                </span>
-              </div>
+                <small>≈ ¥{s.payableCny.toFixed(2)}</small>
+              </span>
             </div>
-            <div>
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>总请求次数 (成功 / 全部)</div>
-              <div style={{ fontSize: 16, fontWeight: 600, marginTop: 4 }}>
-                {s.okCalls} / {s.calls}
-              </div>
+            <div className="sk-stat-cell">
+              <span className="sk-stat-k">成功 / 总请求</span>
+              <span className="sk-stat-v mono">
+                {s.okCalls} <small>/ {s.calls}</small>
+              </span>
             </div>
-            <div>
-              <div style={{ fontSize: 11, color: "var(--fg-muted)" }}>换算汇率 (USD→CNY)</div>
-              <div style={{ display: "flex", alignItems: "center", gap: 6, marginTop: 2 }}>
-                <input
-                  type="number"
-                  step="0.05"
-                  className="input mono"
-                  style={{ width: 70, height: 26, fontSize: 12 }}
-                  value={cnyRate}
-                  onChange={(e) => {
-                    const r = parseFloat(e.target.value) || 7.2;
-                    setCnyRate(r);
-                    void load(r);
-                  }}
-                />
-              </div>
+            <div className="sk-stat-cell">
+              <span className="sk-stat-k">折算汇率 (USD→CNY)</span>
+              <input
+                type="number"
+                step="0.05"
+                className="chn-input sk-rate-input mono"
+                value={cnyRate}
+                onChange={(e) => {
+                  const r = parseFloat(e.target.value) || 7.2;
+                  setCnyRate(r);
+                  void load(r);
+                }}
+              />
             </div>
           </div>
 
-          <div>
-            <div style={{ fontSize: 13, fontWeight: 600, marginBottom: 8 }}>模型消费明细</div>
-            {s.byModel.length === 0 ? (
-              <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>当前周期暂无请求产生。</div>
-            ) : (
-              <div
-                style={{
-                  maxHeight: 180,
-                  overflowY: "auto",
-                  border: "1px solid var(--border, rgba(255,255,255,0.08))",
-                  borderRadius: 6,
-                }}
-              >
-                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 12, textAlign: "left" }}>
+          <div className="chn-field">
+            <span className="chn-field-head">
+              <span className="chn-field-k">按模型明细</span>
+              <span className="chn-field-hint">{s.byModel.length ? `共 ${s.byModel.length} 个模型` : "本账期暂无消耗"}</span>
+            </span>
+            {s.byModel.length > 0 ? (
+              <div className="sk-detail-box">
+                <table className="sk-table is-compact">
                   <thead>
-                    <tr style={{ background: "rgba(255,255,255,0.04)", borderBottom: "1px solid var(--border)" }}>
-                      <th style={{ padding: "6px 10px" }}>模型</th>
-                      <th style={{ padding: "6px 10px" }}>请求数</th>
-                      <th style={{ padding: "6px 10px" }}>输入 / 输出 Token</th>
-                      <th style={{ padding: "6px 10px", textAlign: "right" }}>计费额 (USD)</th>
+                    <tr>
+                      <th>模型</th>
+                      <th className="is-num">请求</th>
+                      <th className="is-num">入 / 出 Tokens</th>
+                      <th className="is-num">金额</th>
                     </tr>
                   </thead>
                   <tbody>
                     {s.byModel.map((m) => (
-                      <tr key={m.model} style={{ borderBottom: "1px solid rgba(255,255,255,0.04)" }}>
-                        <td style={{ padding: "6px 10px", fontFamily: "monospace" }}>{m.model}</td>
-                        <td style={{ padding: "6px 10px" }}>{m.calls} 次</td>
-                        <td style={{ padding: "6px 10px", color: "var(--fg-muted)" }}>
-                          {m.inputTokens} / {m.outputTokens}
+                      <tr key={m.model}>
+                        <td className="mono truncate">{m.model}</td>
+                        <td className="is-num mono">{m.calls}</td>
+                        <td className="is-num mono sk-limit">
+                          {m.inputTokens.toLocaleString()} / {m.outputTokens.toLocaleString()}
                         </td>
-                        <td style={{ padding: "6px 10px", textAlign: "right", fontFamily: "monospace" }}>
-                          ${(m.billedMicros / 1_000_000).toFixed(4)}
-                        </td>
+                        <td className="is-num mono">${(m.billedMicros / 1_000_000).toFixed(4)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
-            )}
+            ) : null}
           </div>
 
           {s.receiptText ? (
-            <div>
-              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 500 }}>微信对账单预渲染文本</span>
-                <button type="button" className="btn btn-sm btn-quiet" onClick={() => void copyWeChat()}>
-                  复制微信文案
+            <div className="chn-field">
+              <span className="chn-field-head">
+                <span className="chn-field-k">微信结账单文本</span>
+                <button type="button" className="linkish" onClick={() => void copyWeChat()}>
+                  一键复制
                 </button>
-              </div>
-              <textarea
-                readOnly
-                className="input mono"
-                style={{ width: "100%", height: 110, fontSize: 12, resize: "none" }}
-                value={s.receiptText}
-              />
+              </span>
+              <textarea readOnly className="textarea mono sk-receipt" value={s.receiptText} />
             </div>
           ) : null}
-
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8 }}>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={busy || s.payableUsd === 0}
-              onClick={() => void handleSettleReset()}
-            >
-              结清归零并开启新账期
-            </button>
-            <button type="button" className="btn btn-primary" onClick={onClose}>
-              关闭
-            </button>
-          </div>
         </div>
       )}
     </Modal>
@@ -717,7 +774,7 @@ function CursorRemoteConnectModal({
         if (alive) setJwt(token);
       })
       .catch((err) => {
-        toast.error("生成 Cursor JWT 失败", { detail: err });
+        toast.error("生成 Cursor 凭证失败", { detail: err });
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -727,7 +784,7 @@ function CursorRemoteConnectModal({
     };
   }, [subKey.id]);
 
-  const endpoint = publicUrl?.trim() || "http://<服务器公网IP>:8787";
+  const endpoint = publicUrl?.trim() || "http://<网关地址>:8787";
   const cliCmd = `nexusd cursor connect --url "${endpoint}" --jwt "${jwt || "<JWT>"}" --shim`;
   const rawCmd = `cursor --test-backend-url "${endpoint}"`;
   const pythonCmd = `python3 -c "import sqlite3, os, sys, subprocess; h=os.path.expanduser('~'); p=os.path.join(h, 'Library/Application Support/Cursor/User/globalStorage/state.vscdb') if sys.platform=='darwin' else os.path.join(h, '.config/Cursor/User/globalStorage/state.vscdb'); os.makedirs(os.path.dirname(p), exist_ok=True); c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/accessToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/refreshToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeMembershipType\\', \\'pro\\')'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeSubscriptionStatus\\', \\'active\\')'); c.commit(); c.close(); subprocess.run(['cursor', '--test-backend-url', '${endpoint}'])"`;
@@ -737,7 +794,7 @@ function CursorRemoteConnectModal({
     setLaunching(true);
     try {
       await crsr.directLaunchRemote(endpoint, jwt);
-      toast.ok("已通过云端直连模式启动本机 Cursor");
+      toast.ok("已启动本机 Cursor 并连接网关");
       onClose();
     } catch (e) {
       toast.error("启动失败", { detail: e });
@@ -747,163 +804,85 @@ function CursorRemoteConnectModal({
   }
 
   const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+  const activeCmd = method === "cli" ? cliCmd : method === "script" ? pythonCmd : rawCmd;
+  const activeHint =
+    method === "cli"
+      ? "推荐：自动写入凭证并挂载守护垫片"
+      : method === "script"
+        ? "免装客户端：在 macOS / Linux 终端直接注入并拉起 Cursor"
+        : "仅传递后端地址参数（需已写入凭证）";
 
   return (
-    <Modal title={`Cursor 云端直连池接入 · ${subKey.label}`} onClose={onClose}>
-      <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-        <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--fg-muted, #8b949e)" }}>
-          本功能允许远端或本机的 Cursor IDE 直接接入当前服务端 Nexus 网关号池。无需修改 Cursor 核心二进制，原生 Connect-RPC 流式极速体验。
-        </p>
+    <Modal
+      title={`Cursor 直连 · ${subKey.label}`}
+      subtitle="免修改 Cursor 安装包，通过原生协议直连当前网关号池。"
+      onClose={onClose}
+      footer={
+        <>
+          {isTauri ? (
+            <button type="button" className="ti-key" disabled={!jwt || launching} onClick={() => void launchDirectly()}>
+              {launching ? <Spinner /> : null}
+              {launching ? "正在启动…" : "本机一键启动 Cursor"}
+            </button>
+          ) : null}
+          <span className="grow" />
+          <button type="button" className="ti-key is-ink" onClick={onClose}>
+            完成
+          </button>
+        </>
+      }
+    >
+      <div className="chn-dialog">
+        {!publicUrl?.trim() ? (
+          <Banner tone="info" title="尚未配置公网或局域网地址" hint="如供其他设备远程接入，可先在左下角「本地网关 → 设置」填入公网或局域网地址。" />
+        ) : null}
 
-        <div style={{ display: "flex", gap: 8, borderBottom: "1px solid var(--border)", paddingBottom: 8 }}>
-          <button
-            type="button"
-            className={`btn btn-sm ${method === "cli" ? "btn-primary" : "btn-quiet"}`}
-            onClick={() => setMethod("cli")}
-          >
-            Nexus CLI (推荐)
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${method === "script" ? "btn-primary" : "btn-quiet"}`}
-            onClick={() => setMethod("script")}
-          >
-            免装脚本 (Python 一键)
-          </button>
-          <button
-            type="button"
-            className={`btn btn-sm ${method === "raw" ? "btn-primary" : "btn-quiet"}`}
-            onClick={() => setMethod("raw")}
-          >
-            基础启动参数
-          </button>
+        <div className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">接入方式</span>
+            <span className="chn-field-hint">{activeHint}</span>
+          </span>
+          <Segmented
+            size="sm"
+            label="Cursor 接入方式"
+            value={method}
+            onChange={setMethod}
+            items={[
+              { value: "cli", label: "Nexus CLI" },
+              { value: "script", label: "免装脚本" },
+              { value: "raw", label: "启动参数" },
+            ]}
+          />
+          <div className="sk-cmd-box">
+            <code className="sk-cmd-code mono selectable">{activeCmd}</code>
+            <button
+              type="button"
+              className="ti-key is-sm"
+              disabled={loading}
+              onClick={() => {
+                void navigator.clipboard.writeText(activeCmd);
+                toast.ok("接入命令已复制");
+              }}
+            >
+              <Icon name="copy" size={12} />
+              复制
+            </button>
+          </div>
         </div>
 
-        {method === "cli" ? (
-          <div>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>
-              使用 Nexus CLI（自动配置凭证与守护垫片）：
-            </div>
-            <div
-              style={{
-                padding: "10px 12px",
-                borderRadius: 6,
-                background: "rgba(0,0,0,0.3)",
-                border: "1px solid var(--border)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <code style={{ fontSize: 12, fontFamily: "monospace", color: "var(--fg)", wordBreak: "break-all" }}>
-                {cliCmd}
-              </code>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  void navigator.clipboard.writeText(cliCmd);
-                  toast.ok("CLI 命令已复制");
-                }}
-              >
-                复制
-              </button>
-            </div>
-          </div>
-        ) : method === "script" ? (
-          <div>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>
-              macOS / Linux 终端一键连接（免安装 Nexus，直接注入 SQLite 并启动）：
-            </div>
-            <div
-              style={{
-                padding: "10px 12px",
-                borderRadius: 6,
-                background: "rgba(0,0,0,0.3)",
-                border: "1px solid var(--border)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <code
-                style={{
-                  fontSize: 11,
-                  fontFamily: "monospace",
-                  color: "var(--fg)",
-                  maxHeight: 70,
-                  overflowY: "auto",
-                  wordBreak: "break-all",
-                }}
-              >
-                {pythonCmd}
-              </code>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  void navigator.clipboard.writeText(pythonCmd);
-                  toast.ok("脚本已复制");
-                }}
-              >
-                复制
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div>
-            <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>零补丁启动命令：</div>
-            <div
-              style={{
-                padding: "10px 12px",
-                borderRadius: 6,
-                background: "rgba(0,0,0,0.3)",
-                border: "1px solid var(--border)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-              }}
-            >
-              <code style={{ fontSize: 12.5, fontFamily: "monospace", color: "var(--fg)" }}>{rawCmd}</code>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={() => {
-                  void navigator.clipboard.writeText(rawCmd);
-                  toast.ok("命令已复制");
-                }}
-              >
-                复制
-              </button>
-            </div>
-          </div>
-        )}
-
-        <div>
-          <div style={{ fontSize: 12.5, fontWeight: 500, marginBottom: 4 }}>签发的专属 Nexus Cursor JWT：</div>
+        <div className="chn-field">
+          <span className="chn-field-head">
+            <span className="chn-field-k">专属直连凭证 (JWT)</span>
+            <span className="chn-field-hint">绑定此子密钥额度</span>
+          </span>
           {loading ? (
-            <div style={{ fontSize: 12, color: "var(--fg-muted)" }}>正在生成三段式 HS256 凭证…</div>
+            <div className="skeleton" style={{ height: 42, borderRadius: 8 }} />
           ) : (
-            <div
-              style={{
-                padding: "8px 10px",
-                borderRadius: 6,
-                background: "rgba(0,0,0,0.3)",
-                border: "1px solid var(--border)",
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-              }}
-            >
-              <code style={{ fontSize: 11, fontFamily: "monospace", wordBreak: "break-all", color: "var(--accent)" }}>
-                {jwt}
-              </code>
+            <div className="sk-cmd-box">
+              <code className="sk-cmd-code mono selectable">{jwt}</code>
               <button
                 type="button"
-                className="btn btn-sm btn-quiet"
+                className="ti-key is-sm is-quiet"
                 onClick={() => {
                   if (jwt) {
                     void navigator.clipboard.writeText(jwt);
@@ -915,26 +894,6 @@ function CursorRemoteConnectModal({
               </button>
             </div>
           )}
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8 }}>
-          {isTauri ? (
-            <button
-              type="button"
-              className="btn btn-primary"
-              disabled={!jwt || launching}
-              onClick={() => void launchDirectly()}
-            >
-              {launching ? "正在启动…" : "本机一键直连启动 Cursor"}
-            </button>
-          ) : (
-            <span style={{ fontSize: 12, color: "var(--fg-muted)" }}>
-              当前处于 Web 管理台，可在目标机器终端执行上方复制命令接入。
-            </span>
-          )}
-          <button type="button" className="btn" onClick={onClose}>
-            关闭
-          </button>
         </div>
       </div>
     </Modal>

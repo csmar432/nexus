@@ -88,6 +88,9 @@ export function ChannelEditor({
   const [multiplier, setMultiplier] = useState<number>(() =>
     editing?.multiplierBps ? editing.multiplierBps / 10000 : 1.0,
   );
+  const [advOpen, setAdvOpen] = useState<boolean>(() =>
+    Boolean(editing?.multiplierBps && editing.multiplierBps !== 10000),
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -361,26 +364,6 @@ export function ChannelEditor({
                   </label>
                 )}
 
-                <label className="chn-field">
-                  <span className="chn-field-head">
-                    <span className="chn-field-k">计费倍率</span>
-                    <span className="chn-field-hint">跑付计费时的通道倍率基数（默认 1.00×）</span>
-                  </span>
-                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0.1"
-                      max="100"
-                      className="chn-input mono"
-                      style={{ width: 100 }}
-                      value={multiplier}
-                      onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
-                    />
-                    <span style={{ fontSize: 13, color: "var(--fg-muted)" }}>×</span>
-                  </div>
-                </label>
-
                 <div className="chn-field">
                   <span className="chn-field-head">
                     <span className="chn-field-k">
@@ -477,6 +460,50 @@ export function ChannelEditor({
                   {pickedCount === 0 && list.length > 0 ? (
                     <span className="chn-field-note is-warn">一个号都不选，这条通道就接不了请求。</span>
                   ) : null}
+                </div>
+
+                {/* 低频计费配置默认收起：本机自用零打扰，跑付分发按需展开；改过倍率时自动露面。 */}
+                <div className="chn-adv">
+                  <button
+                    type="button"
+                    className="chn-adv-toggle"
+                    aria-expanded={advOpen}
+                    onClick={() => setAdvOpen((v) => !v)}
+                  >
+                    <Icon name="chevron" size={11} className={`chn-adv-chev${advOpen ? " is-open" : ""}`} />
+                    <span>高级选项</span>
+                    <span className="chn-adv-meta">
+                      {Math.abs(multiplier - 1) > 0.001 ? (
+                        <>
+                          计费倍率 <span className="mono">{multiplier.toFixed(2)}×</span>
+                        </>
+                      ) : (
+                        "子密钥跑付倍率"
+                      )}
+                    </span>
+                  </button>
+                  <div className={`fold${advOpen ? " is-open" : ""}`}>
+                    <div className="fold-in">
+                      <label className="chn-field chn-adv-body">
+                        <span className="chn-field-head">
+                          <span className="chn-field-k">通道计费倍率</span>
+                          <span className="chn-field-hint">仅对分发子密钥跑付对账生效，本机自用不计费</span>
+                        </span>
+                        <div className="chn-mult-row">
+                          <input
+                            type="number"
+                            step="0.05"
+                            min="0.1"
+                            max="100"
+                            className="chn-input chn-mult-input mono"
+                            value={multiplier}
+                            onChange={(e) => setMultiplier(parseFloat(e.target.value) || 1.0)}
+                          />
+                          <span className="chn-mult-unit">×</span>
+                        </div>
+                      </label>
+                    </div>
+                  </div>
                 </div>
 
                 {error ? <p className="chn-dialog-err">{error}</p> : null}

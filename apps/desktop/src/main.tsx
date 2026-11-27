@@ -15,15 +15,14 @@ function renderFatalScreen(title: string, error: unknown) {
     return;
   }
   root.innerHTML = `
-    <div class="fatal-error-card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;background:#0d0f12;color:#e6edf3;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:32px;text-align:center;">
-      <div style="max-width:540px;background:#161b22;border:1px solid #30363d;border-radius:12px;padding:28px 24px;box-shadow:0 8px 24px rgba(0,0,0,0.5);">
-        <div style="font-size:36px;margin-bottom:12px;">⚠️</div>
-        <h2 style="margin:0 0 8px 0;font-size:18px;font-weight:600;color:#f0f6fc;">${title}</h2>
-        <p style="margin:0 0 16px 0;font-size:13px;color:#8b949e;line-height:1.5;">应用界面初始化遇到异常，您可以尝试直接刷新或重置前端本地缓存。</p>
-        <pre style="margin:0 0 20px 0;padding:12px;background:#0d1117;border:1px solid #21262d;border-radius:6px;color:#ff7b72;font-size:12px;text-align:left;white-space:pre-wrap;word-break:break-all;max-height:160px;overflow-y:auto;">${String(error instanceof Error ? error.stack || error.message : error)}</pre>
-        <div style="display:flex;gap:12px;justify-content:center;">
-          <button id="btn-reload" style="background:#238636;color:#fff;border:none;padding:8px 18px;border-radius:6px;font-size:13px;font-weight:500;cursor:pointer;">重试刷新</button>
-          <button id="btn-reset" style="background:#21262d;color:#c9d1d9;border:1px solid #30363d;padding:8px 18px;border-radius:6px;font-size:13px;cursor:pointer;">清空缓存并刷新</button>
+    <div class="fatal-error-card" style="display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;background:var(--color-paper,#090a0c);color:var(--color-ink,#f0f3f5);font-family:var(--font-sans,-apple-system,BlinkMacSystemFont,sans-serif);padding:32px;text-align:center;">
+      <div style="max-width:500px;width:100%;background:var(--color-surface,#111316);border:1px solid var(--pop-line,rgba(255,255,255,0.11));border-radius:14px;padding:26px 24px;box-shadow:var(--lift-3,0 24px 64px rgba(0,0,0,0.45));">
+        <h2 style="margin:0 0 6px 0;font-size:16px;font-weight:600;color:var(--color-ink,#f0f3f5);letter-spacing:-0.015em;">${title}</h2>
+        <p style="margin:0 0 16px 0;font-size:12.5px;color:var(--color-muted,#8c979e);line-height:1.55;">应用界面初始化遇到异常，可以刷新重试或清空本地界面缓存。</p>
+        <pre style="margin:0 0 18px 0;padding:12px;background:var(--code-bg,#0c1114);border:1px solid var(--color-line,rgba(255,255,255,0.07));border-radius:8px;color:var(--bad,#ef4444);font-family:var(--font-mono,monospace);font-size:11.5px;text-align:left;white-space:pre-wrap;word-break:break-all;max-height:160px;overflow-y:auto;">${String(error instanceof Error ? error.stack || error.message : error)}</pre>
+        <div style="display:flex;gap:8px;justify-content:flex-end;">
+          <button id="btn-reset" class="ti-key">清空缓存并刷新</button>
+          <button id="btn-reload" class="ti-key is-ink">重试刷新</button>
         </div>
       </div>
     </div>
@@ -127,17 +126,21 @@ class RootErrorBoundary extends React.Component<
   render() {
     if (this.state.hasError) {
       return (
-        <div style={{ padding: 32, color: "#fff", background: "#111", fontFamily: "system-ui" }}>
-          <h2>应用渲染遇到错误</h2>
-          <pre style={{ color: "#ff6b6b", whiteSpace: "pre-wrap", marginTop: 12 }}>
-            {String(this.state.error?.stack || this.state.error?.message)}
-          </pre>
-          <button
-            onClick={() => window.location.reload()}
-            style={{ padding: "8px 16px", marginTop: 16, cursor: "pointer" }}
-          >
-            重试刷新
-          </button>
+        <div className="empty" style={{ minHeight: "100vh", justifyContent: "center" }}>
+          <div className="card" style={{ maxWidth: 500, width: "100%", textAlign: "left" }}>
+            <h2 style={{ marginBottom: 6 }}>界面渲染遇到错误</h2>
+            <p className="muted small" style={{ margin: "0 0 12px" }}>
+              可以点击刷新恢复当前会话，本地数据不受影响。
+            </p>
+            <pre className="codeblock-pre mono text-bad" style={{ maxHeight: 180, overflow: "auto", padding: 10, borderRadius: 8, background: "var(--code-bg)" }}>
+              {String(this.state.error?.stack || this.state.error?.message)}
+            </pre>
+            <div className="row" style={{ justifyContent: "flex-end", marginTop: 14 }}>
+              <button type="button" className="ti-key is-ink" onClick={() => window.location.reload()}>
+                重试刷新
+              </button>
+            </div>
+          </div>
         </div>
       );
     }

@@ -46,10 +46,12 @@ function listed(c: LocalChannel): boolean {
   return c.lane.candidates.length > 0 && (c.chatModels.length > 0 || Boolean(c.unavailableReason));
 }
 
+let cachedModelsMesh: MeshStatus | null = null;
+
 export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => void }) {
   const relay = useRelay({ catalogs: true });
   const { reload } = relay;
-  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(null);
+  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedModelsMesh);
   /** 选中的来源：通道 id、Mesh 设备名或节点 id；"all" = 全部。 */
   const [sourceFilter, setSourceFilter] = useState<string>(route.channel ?? ALL_SOURCES);
   const [filter, setFilter] = useState<CardFilter>(NO_FILTER);
@@ -61,7 +63,14 @@ export function ModelsPage({ route, onGo }: { route: Route; onGo: (r: Route) => 
     if (route.channel) setSourceFilter(route.channel);
   }, [route.channel]);
 
-  const loadMesh = useCallback(() => meshGetStatus().then(setMeshStatus), []);
+  const loadMesh = useCallback(
+    () =>
+      meshGetStatus().then((m) => {
+        cachedModelsMesh = m;
+        setMeshStatus(m);
+      }),
+    [],
+  );
 
   useEffect(() => {
     void loadMesh().catch(() => {});

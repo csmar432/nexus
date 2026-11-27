@@ -30,13 +30,16 @@ interface Snapshot {
 
 const RECENT_ROWS = 8;
 
+let cachedOverviewSnap: Snapshot | null = null;
+let cachedOverviewUsage: UsageSummary | null = null;
+
 export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
-  const [snap, setSnap] = useState<Snapshot | null>(null);
+  const [snap, setSnap] = useState<Snapshot | null>(() => cachedOverviewSnap);
   const [busy, setBusy] = useState(false);
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false);
   const [range, setRange] = useState<UsageRange>(7);
   const [tick, setTick] = useState(0);
-  const [usageData, setUsageData] = useState<UsageSummary | null>(null);
+  const [usageData, setUsageData] = useState<UsageSummary | null>(() => cachedOverviewUsage);
   const relay = useRelay({ catalogs: true, pollMs: 8000 });
 
   const reload = useCallback(async () => {
@@ -47,13 +50,15 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
       app.activity(RECENT_ROWS),
       meshGetStatus(),
     ]);
-    setSnap({
+    const next: Snapshot = {
       app: a.status === "fulfilled" ? a.value : null,
       overview: o.status === "fulfilled" ? o.value : null,
       accounts: l.status === "fulfilled" ? l.value : [],
       activity: act.status === "fulfilled" ? act.value : [],
       mesh: m.status === "fulfilled" ? m.value : null,
-    });
+    };
+    cachedOverviewSnap = next;
+    setSnap(next);
   }, []);
 
   useEffect(() => {
@@ -187,7 +192,10 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
         startingGateway={busy}
         onStartGateway={() => void toggleGateway(true)}
         onGo={onGo}
-        onDataLoaded={setUsageData}
+        onDataLoaded={(u) => {
+          cachedOverviewUsage = u;
+          setUsageData(u);
+        }}
       />
 
       <RequestStreamTable requests={usageData?.recent ?? []} channelLabel={channelLabel} />

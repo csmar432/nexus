@@ -79,11 +79,10 @@
   --wash-1: rgba(255, 255, 255, 0.025);
   --wash-2: rgba(255, 255, 255, 0.045);
   --wash-3: rgba(255, 255, 255, 0.07);
-  --ambient:
-    radial-gradient(900px 380px at 42% -12%, rgba(45, 212, 160, 0.08), transparent 64%),
-    radial-gradient(620px 300px at 92% -6%, rgba(99, 102, 241, 0.06), transparent 62%);
-  --ambient-small: radial-gradient(620px 200px at 50% -55%, rgba(45, 212, 160, 0.06), transparent 70%);
-  --main-top: rgba(255, 255, 255, 0.015);
+  /* 纯净钛白受光：收敛双色彩雾，仅在视窗顶缘保留一层极其克制的冷白微光，色彩严格留给状态与指标 */
+  --ambient: radial-gradient(960px 340px at 50% -18%, rgba(255, 255, 255, 0.032), transparent 68%);
+  --ambient-small: radial-gradient(620px 180px at 50% -60%, rgba(255, 255, 255, 0.024), transparent 70%);
+  --main-top: rgba(255, 255, 255, 0.014);
 
   /* ── 控件 ───────────────────────────────────────────────────────────── */
   --field-bg: #15181c;
@@ -194,13 +193,20 @@
    *   --ti-line   输入框这类「凹进去」的东西的描边；focus 时深一档
    *   --ti-float  浮在内容上的大块（输入区）的远影
    */
-  --ti-face: linear-gradient(180deg, #1c1f24, #16181c);
-  --ti-raise: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 0 0 1px rgba(255, 255, 255, 0.07), 0 1px 2px rgba(0, 0, 0, 0.5);
-  --ti-raise-hover: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 0 0 1px rgba(255, 255, 255, 0.11), 0 2px 6px -1px rgba(0, 0, 0, 0.55);
-  --ti-wash: rgba(255, 255, 255, 0.04);
+  --ti-face: linear-gradient(180deg, #1d2026, #17191e);
+  --ti-raise: inset 0 1px 0 rgba(255, 255, 255, 0.065), 0 0 0 1px rgba(255, 255, 255, 0.075), 0 1px 2px rgba(0, 0, 0, 0.48);
+  --ti-raise-hover: inset 0 1px 0 rgba(255, 255, 255, 0.085), 0 0 0 1px rgba(255, 255, 255, 0.115), 0 2px 6px -1px rgba(0, 0, 0, 0.55);
+  --ti-wash: rgba(255, 255, 255, 0.042);
   --ti-line: rgba(255, 255, 255, 0.08);
   --ti-line-focus: rgba(255, 255, 255, 0.2);
-  --ti-float: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.85);
+  --ti-float: inset 0 1px 0 rgba(255, 255, 255, 0.045), 0 1px 2px rgba(0, 0, 0, 0.4), 0 18px 40px -20px rgba(0, 0, 0, 0.85);
+
+  /* ── 物理阻尼与时序 ───────────────────────────────────────────────────── */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-slow: 240ms;
 
   /**
    * 字体栈的顺序**很要紧，别照「中文优先」的直觉排**。

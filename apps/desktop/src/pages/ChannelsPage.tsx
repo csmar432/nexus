@@ -37,13 +37,16 @@ import { useRelay } from "../relay/useRelay";
 import { go, type AccountPlatform, type Route } from "../shell/nav";
 import { confirm } from "../ui/confirm";
 import { Banner, Icon, Modal } from "../ui/primitives";
-import { Segmented } from "../ui/Segmented";
+import { Segmented, Tabs } from "../ui/Segmented";
 import { toast } from "../ui/toast";
 import { ChannelEditor, platformLabel, type EditorTarget } from "./channels/ChannelEditor";
-import { SubKeysSection } from "./channels/SubKeysSection";
+import { SubKeysSection, useSubKeysCount } from "./channels/SubKeysSection";
 import "./channels/channels.css";
 
-type Filter = "all" | "local" | "remote" | "shared" | "subkeys";
+type ChannelTab = "routes" | "subkeys";
+type Filter = "all" | "local" | "remote" | "shared";
+
+let cachedMeshStatus: MeshStatus | null = null;
 
 export function ChannelsPage({
   route,
@@ -73,14 +76,26 @@ function ChannelsMainView({
   onGo: (r: Route) => void;
 }) {
   const relay = useRelay({ catalogs: true });
-  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(null);
-  /** Mesh 状态头一回读完了（成没成都算）。之前不下「没有通道」的结论，空态不会先闪一下。 */
-  const [meshReady, setMeshReady] = useState(false);
+  const [meshStatus, setMeshStatus] = useState<MeshStatus | null>(() => cachedMeshStatus);
+  /** Mesh 状态头一回读完了（成没成都算）。有缓存时直接视为就绪，切页零闪烁。 */
+  const [meshReady, setMeshReady] = useState(() => cachedMeshStatus !== null);
   /** 用户手动点了刷新、还没回来。后台每 6 秒的轮询不碰它：刷新键不该自己转圈、变灰。 */
   const [refreshing, setRefreshing] = useState(false);
   const meshFailing = useRef(false);
+  const [tab, setTab] = useState<ChannelTab>(() => (route.sub === "subkeys" ? "subkeys" : "routes"));
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState<string>(route.sub ? "" : route.channel ?? "");
+  const [subKeyCreateSignal, setSubKeyCreateSignal] = useState(0);
+  const [subKeyReloadSignal, setSubKeyReloadSignal] = useState(0);
+  const subKeysCount = useSubKeysCount();
+
+  useEffect(() => {
+    if (route.sub === "subkeys") {
+      setTab("subkeys");
+    } else if (route.sub === "new" || route.sub === "edit" || route.sub === "pool" || route.channel) {
+      setTab("routes");
+    }
+  }, [route.sub, route.channel]);
 
   useEffect(() => {
     if (route.channel && !route.sub) {
@@ -107,7 +122,9 @@ function ChannelsMainView({
   /** 读一次 Mesh 状态。`manual` = 用户点的刷新：失败每次都说；轮询失败只在「由好变坏」那一下说一次。 */
   async function loadMesh(manual = false) {
     try {
-      setMeshStatus(await meshGetStatus());
+      const next = await meshGetStatus();
+      cachedMeshStatus = next;
+      setMeshStatus(next);
       meshFailing.current = false;
     } catch (e) {
       if (manual || !meshFailing.current) toast.error("没读到 Mesh 状态", { detail: e });
@@ -371,70 +388,115 @@ function ChannelsMainView({
     setConnectModalOpen(true);
   };
 
+  function switchTab(next: ChannelTab) {
+    setTab(next);
+    onGo(go("channels", next === "subkeys" ? { sub: "subkeys" } : {}));
+  }
+
+  const totalChannels = actualLocals.length + peers.length;
+  const showFilterBar = totalChannels > 0 || Boolean(query) || filter !== "all";
+
   return (
     <div className="chn">
-      {/* 一行：筛选在左，搜索与动作在右。主动作只有「新建通道」一枚墨色键。 */}
-      <div className="chn-bar">
-        <Segmented<Filter>
-          label="筛选通道"
-          value={filter}
-          onChange={setFilter}
+      {/* 顶栏：左侧一级模块切换（路由通道 / 分发密钥），右侧对应当前视图的主次操作，窄窗也不挤成两截。 */}
+      <div className="chn-top">
+        <Tabs<ChannelTab>
+          label="通道与密钥"
+          value={tab}
+          onChange={switchTab}
           items={[
-            { value: "all", label: "全部", count: searchLocals.length + searchPeers.length },
-            { value: "local", label: "本地", count: searchLocals.length },
-            { value: "remote", label: "远端", count: searchPeers.length },
-            { value: "shared", label: "出借中", count: sharedMatchesCount },
-            { value: "subkeys", label: "子密钥 / 跑付" },
+            { value: "routes", label: "路由通道", count: settled ? totalChannels : null },
+            { value: "subkeys", label: "分发密钥", count: subKeysCount && subKeysCount > 0 ? subKeysCount : null },
           ]}
         />
-        {/* 右边这一组整体换行：窗口窄到放不下时一起掉到第二行、仍然靠右，不会拆成两截。 */}
         <div className="chn-actions">
-          <label className="ti-search chn-search">
-            <Icon name="search" size={13} />
-            <input
-              value={search}
-              placeholder="搜索通道或模型"
-              spellCheck={false}
-              onChange={(e) => setSearch(e.target.value)}
-              onKeyDown={(e) => {
-                // 有字时 Esc 只清空搜索；吃掉这一下，外面的浮层不跟着关。
-                if (e.key === "Escape" && search) {
-                  e.preventDefault();
-                  setSearch("");
-                }
-              }}
-            />
-            {search ? (
-              <button type="button" className="ti-search-x" onClick={() => setSearch("")} aria-label="清空">
-                <Icon name="close" size={10} />
+          {tab === "routes" ? (
+            <>
+              <button type="button" className="ti-key" onClick={openConnect}>
+                <Icon name="mesh" size={14} />
+                接入 Mesh
               </button>
-            ) : null}
-          </label>
-          <button type="button" className="ti-key" onClick={openConnect}>
-            <Icon name="mesh" size={14} />
-            接入 Mesh
-          </button>
-          <button type="button" className="ti-key is-ink" onClick={openCreate}>
-            <Icon name="plus" size={14} />
-            新建通道
-          </button>
-          <button
-            type="button"
-            className="ti-key is-icon tip-end"
-            disabled={refreshing}
-            onClick={() => void refresh()}
-            aria-label="刷新"
-            data-tip="刷新"
-          >
-            <Icon name="refresh" size={14} className={refreshing ? "is-spinning" : undefined} />
-          </button>
+              <button type="button" className="ti-key is-ink" onClick={openCreate}>
+                <Icon name="plus" size={14} />
+                新建通道
+              </button>
+              <button
+                type="button"
+                className="ti-key is-icon tip-end"
+                disabled={refreshing}
+                onClick={() => void refresh()}
+                aria-label="刷新"
+                data-tip="刷新"
+              >
+                <Icon name="refresh" size={14} className={refreshing ? "is-spinning" : undefined} />
+              </button>
+            </>
+          ) : (
+            <>
+              <button type="button" className="ti-key is-ink" onClick={() => setSubKeyCreateSignal((n) => n + 1)}>
+                <Icon name="plus" size={14} />
+                新建子密钥
+              </button>
+              <button
+                type="button"
+                className="ti-key is-icon tip-end"
+                onClick={() => setSubKeyReloadSignal((n) => n + 1)}
+                aria-label="刷新"
+                data-tip="刷新"
+              >
+                <Icon name="refresh" size={14} />
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {filter === "subkeys" ? (
-        <SubKeysSection publicUrl={relay.gateway?.settings.publicUrl} />
+      {tab === "subkeys" ? (
+        <SubKeysSection
+          publicUrl={relay.gateway?.settings.publicUrl}
+          createSignal={subKeyCreateSignal}
+          reloadSignal={subKeyReloadSignal}
+        />
       ) : (
         <>
+          {showFilterBar ? (
+            <div className="chn-bar">
+              <Segmented<Filter>
+                label="筛选通道"
+                value={filter}
+                onChange={setFilter}
+                items={[
+                  { value: "all", label: "全部", count: searchLocals.length + searchPeers.length },
+                  { value: "local", label: "本地", count: searchLocals.length },
+                  { value: "remote", label: "远端", count: searchPeers.length },
+                  ...(sharedHostChannels.length > 0 || filter === "shared"
+                    ? [{ value: "shared" as Filter, label: "出借中", count: sharedMatchesCount }]
+                    : []),
+                ]}
+              />
+              <label className="ti-search chn-search">
+                <Icon name="search" size={13} />
+                <input
+                  value={search}
+                  placeholder="搜索通道或模型"
+                  spellCheck={false}
+                  onChange={(e) => setSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && search) {
+                      e.preventDefault();
+                      setSearch("");
+                    }
+                  }}
+                />
+                {search ? (
+                  <button type="button" className="ti-search-x" onClick={() => setSearch("")} aria-label="清空">
+                    <Icon name="close" size={10} />
+                  </button>
+                ) : null}
+              </label>
+            </div>
+          ) : null}
+
           {/* 默认通道被删了、或还是停用了的 Cursor：没写前缀的请求会被拒，提醒一句去另设一条。
           一条通道都没有时不提：下面的空状态就是让人去建，建好的第一条自动成为默认。 */}
       {relay.gateway && !defaultInfo.channel && defaultId !== "mesh" && userChannelCount > 0 ? (
@@ -1219,33 +1281,24 @@ function PeerChannelsDialog({
     >
       <div className="chn-dialog">
         <p className="chn-dialog-lead">勾选允许这台设备调用的本机出借通道，保存后立即生效，无需对方重新输入配对码。</p>
-        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+        <ul className="chn-picks" aria-label="可调用的出借通道">
           {sharedChannels.map((hc) => {
             const id = hc.channel_id.toLowerCase();
             const checked = selected.includes(id);
             const display = channelNames([hc.channel_id], locals)[0] ?? hc.label ?? hc.channel_id;
             return (
-              <label
-                key={hc.channel_id}
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  gap: 10,
-                  padding: "8px 10px",
-                  borderRadius: "var(--radius-control)",
-                  background: "var(--well-bg)",
-                  cursor: "pointer",
-                }}
-              >
-                <input type="checkbox" checked={checked} onChange={() => toggle(hc.channel_id)} />
-                <span style={{ fontWeight: 500 }}>{display}</span>
-                <span className="mono" style={{ fontSize: 12, color: "var(--color-faint)", marginLeft: "auto" }}>
-                  {hc.channel_id}/* · {hc.max_concurrency} 路
-                </span>
-              </label>
+              <li key={hc.channel_id}>
+                <label className="chn-pick">
+                  <input type="checkbox" checked={checked} onChange={() => toggle(hc.channel_id)} />
+                  <span className="chn-pick-name truncate">{display}</span>
+                  <span className="chn-pick-also mono">
+                    {hc.channel_id}/* · {hc.max_concurrency} 路
+                  </span>
+                </label>
+              </li>
             );
           })}
-        </div>
+        </ul>
       </div>
     </Modal>
   );

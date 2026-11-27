@@ -16,11 +16,21 @@
   padding-bottom: 40px;
 }
 
+.chn-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  min-width: 0;
+}
+
 .chn-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 8px 12px;
   min-width: 0;
 }
 
@@ -33,7 +43,8 @@
 }
 
 .chn-search {
-  width: 200px;
+  width: 220px;
+  margin-left: auto;
 }
 
 /* ── Mesh 出借：一行状态 + 一张只有横线的设备表，不套卡片 ───────────────── */
@@ -925,4 +936,305 @@
   padding-left: 18px;
   line-height: 1.7;
   white-space: normal;
+}
+
+/* ── 通道编辑器 · 渐进式高级选项 ────────────────────────────────────────── */
+
+.chn-adv {
+  display: flex;
+  flex-direction: column;
+  padding-top: 8px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.chn-adv-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-muted);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color var(--dur-fast, 120ms) ease;
+}
+
+.chn-adv-toggle:hover {
+  color: var(--color-ink);
+}
+
+.chn-adv-chev {
+  flex: none;
+  color: var(--color-faint);
+  transition: transform var(--dur-base, 180ms) var(--ease-out, ease);
+}
+
+.chn-adv-chev.is-open {
+  transform: rotate(90deg);
+}
+
+.chn-adv-meta {
+  margin-left: auto;
+  color: var(--color-faint);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.chn-adv-body {
+  padding-top: 10px;
+}
+
+.chn-mult-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.chn-mult-input {
+  width: 108px;
+}
+
+.chn-mult-unit {
+  color: var(--color-muted);
+  font-size: 13px;
+}
+
+/* ── 分发子密钥与跑付对账（SubKeysSection）───────────────────────────────── */
+
+.sk-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.sk-lead {
+  margin: 0;
+  color: var(--color-muted);
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+
+.sk-skel {
+  height: 180px;
+  border-radius: 12px;
+}
+
+.sk-card {
+  border: 1px solid var(--color-line);
+  border-radius: 12px;
+  background: var(--color-surface);
+  overflow: hidden;
+}
+
+.sk-table-scroll {
+  overflow-x: auto;
+}
+
+.sk-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.sk-table th {
+  height: 36px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--color-faint);
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.sk-table td {
+  padding: 11px 16px;
+  border-bottom: 1px solid var(--line-soft);
+  color: var(--color-ink);
+  vertical-align: middle;
+}
+
+.sk-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.sk-table tbody tr {
+  transition: background var(--dur-fast, 120ms) ease;
+}
+
+.sk-table tbody tr:hover td {
+  background: var(--ti-wash);
+}
+
+.sk-table tbody tr.is-paused td {
+  color: var(--color-muted);
+}
+
+.sk-table.is-compact th {
+  height: 30px;
+  padding: 0 12px;
+}
+
+.sk-table.is-compact td {
+  padding: 7px 12px;
+  font-size: 12px;
+}
+
+.sk-table .is-num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.sk-table .is-end {
+  text-align: right;
+}
+
+.sk-name {
+  font-weight: 500;
+  color: var(--color-ink);
+}
+
+.sk-id {
+  margin-top: 1px;
+  color: var(--color-faint);
+  font-size: 11px;
+}
+
+.sk-mask {
+  color: var(--color-ink-2);
+  font-size: 12px;
+}
+
+.sk-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-ink-2);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.sk-mult {
+  color: var(--color-ink-2);
+}
+
+.sk-used {
+  color: var(--color-ink);
+  font-weight: 500;
+}
+
+.sk-zero,
+.sk-limit {
+  color: var(--color-faint);
+}
+
+.sk-row-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.sk-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sk-key-box {
+  padding: 16px 14px;
+}
+
+.sk-key-full {
+  font-size: 13px;
+  color: var(--color-ink);
+  word-break: break-all;
+  text-align: center;
+}
+
+.sk-stat-strip {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-canvas);
+}
+
+.sk-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 11px 14px;
+  min-width: 0;
+}
+
+.sk-stat-cell + .sk-stat-cell {
+  border-left: 1px solid var(--line-soft);
+}
+
+.sk-stat-k {
+  color: var(--color-faint);
+  font-size: 11px;
+}
+
+.sk-stat-v {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--color-ink);
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.sk-stat-v small {
+  color: var(--color-muted);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.sk-rate-input {
+  width: 82px;
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+}
+
+.sk-detail-box {
+  max-height: 200px;
+  overflow-y: auto;
+  border: 1px solid var(--color-line);
+  border-radius: 10px;
+  background: var(--color-surface);
+}
+
+.sk-receipt {
+  min-height: 108px;
+  max-height: 160px;
+}
+
+.sk-cmd-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px 9px 12px;
+  border: 1px solid var(--color-line);
+  border-radius: 8px;
+  background: var(--code-bg);
+}
+
+.sk-cmd-code {
+  flex: 1;
+  min-width: 0;
+  max-height: 72px;
+  overflow-y: auto;
+  color: var(--color-ink-2);
+  font-size: 11.5px;
+  line-height: 1.5;
+  word-break: break-all;
 }

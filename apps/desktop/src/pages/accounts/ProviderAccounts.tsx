@@ -43,9 +43,12 @@ type FormatFilter = "all" | ApiFormat;
 /** 一张供应商卡的高度（量过：没有提示行时 166）。骨架照它画，加载完不跳。 */
 const CARD_HEIGHT = 166;
 
+let cachedProviders: KeyProvider[] | null = null;
+let cachedProviderStatus: GatewayStatus | null = null;
+
 export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) => void }) {
-  const [list, setList] = useState<KeyProvider[] | null>(null);
-  const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const [list, setList] = useState<KeyProvider[] | null>(() => cachedProviders);
+  const [status, setStatus] = useState<GatewayStatus | null>(() => cachedProviderStatus);
   const [error, setError] = useState<unknown>(null);
   const [view, setView] = useState<View>("all");
   const [query, setQuery] = useState("");
@@ -59,7 +62,9 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
   const reloadStatus = useCallback(async () => {
     // 网关状态只为拿通道和接力位置；读不到不该把供应商列表一起拖倒。
     try {
-      setStatus(await gateway.status());
+      const next = await gateway.status();
+      cachedProviderStatus = next;
+      setStatus(next);
     } catch {
       setStatus(null);
     }
@@ -68,7 +73,9 @@ export function ProviderAccounts({ onGo }: { tabs: ReactNode; onGo: (r: Route) =
   const load = useCallback(async () => {
     const [p] = await Promise.allSettled([keyProviders.list(), reloadStatus()]);
     if (p.status === "fulfilled") {
-      setList(p.value);
+      const next = [...p.value];
+      cachedProviders = next;
+      setList(next);
       setError(null);
     } else {
       setError(p.reason);

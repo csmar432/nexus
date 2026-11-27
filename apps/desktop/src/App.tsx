@@ -9,13 +9,14 @@ import { PlaygroundPage } from "./pages/PlaygroundPage";
 import { CursorPanelPage } from "./pages/CursorPanelPage";
 import { ChannelsPage } from "./pages/ChannelsPage";
 import { PreflightModal } from "./pages/settings/PreflightModal";
-import { SettingsPage } from "./pages/SettingsPage";
+import { getCachedAppStatus, setCachedAppStatus, SettingsPage } from "./pages/SettingsPage";
 import { SwitcherPage } from "./pages/SwitcherPage";
 import { go, NAV_GROUPS, navOwns, parseRoute, routeHash, sectionMeta, type Route } from "./shell/nav";
 import { ShellIcon } from "./shell/ShellIcon";
 import { installGroupArrows } from "./ui/a11y";
 import { ConfirmHost } from "./ui/confirm";
 import { IS_WEB_ADMIN } from "./ui/platform";
+import { Kbd } from "./ui/kbd";
 import { Icon } from "./ui/primitives";
 import { ToastHost } from "./ui/toast";
 import { UpdateNotice } from "./UpdateNotice";
@@ -51,7 +52,7 @@ function useRoute(): [Route, (r: Route) => void] {
 
 function Shell() {
   const [route, navigate] = useRoute();
-  const [status, setStatus] = useState<AppStatus | null>(null);
+  const [status, setStatus] = useState<AppStatus | null>(() => getCachedAppStatus());
   const [viewportWidth, setViewportWidth] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth : 1200,
   );
@@ -71,7 +72,10 @@ function Shell() {
   useEffect(() => {
     void app
       .status()
-      .then(setStatus)
+      .then((s) => {
+        setCachedAppStatus(s);
+        setStatus(s);
+      })
       .catch(() => setStatus(null));
   }, [route.section]);
 
@@ -101,38 +105,37 @@ function Shell() {
 
       {isMobile ? (
         <header className="mobile-header">
-          <div className="mobile-header-brand" onClick={() => navigate(go("playground"))}>
-            <Mark size={20} />
+          <div className="mobile-header-brand" onClick={() => navigate(go("overview"))}>
+            <Mark size={19} />
             <span className="mobile-header-title">Nexus</span>
           </div>
           <div className="mobile-header-nav">
+            {(
+              [
+                ["overview", "概览"],
+                ["accounts", "账号"],
+                ["channels", "通道"],
+                ["connect", "接入"],
+                ["playground", "体验"],
+                ["settings", "设置"],
+              ] as const
+            ).map(([sec, label]) => (
+              <button
+                key={sec}
+                type="button"
+                className={`mobile-nav-btn${route.section === sec ? " is-active" : ""}`}
+                onClick={() => navigate(go(sec))}
+              >
+                {label}
+              </button>
+            ))}
             <button
               type="button"
-              className={`mobile-nav-btn${route.section === "playground" ? " is-active" : ""}`}
-              onClick={() => navigate(go("playground"))}
+              className="ti-key is-sm is-icon is-quiet"
+              aria-label="快速导航"
+              onClick={() => setCmdOpen(true)}
             >
-              游乐场
-            </button>
-            <button
-              type="button"
-              className={`mobile-nav-btn${route.section === "channels" ? " is-active" : ""}`}
-              onClick={() => navigate(go("channels"))}
-            >
-              通道
-            </button>
-            <button
-              type="button"
-              className={`mobile-nav-btn${route.section === "connect" ? " is-active" : ""}`}
-              onClick={() => navigate(go("connect"))}
-            >
-              接入
-            </button>
-            <button
-              type="button"
-              className={`mobile-nav-btn${route.section === "overview" ? " is-active" : ""}`}
-              onClick={() => navigate(go("overview"))}
-            >
-              概览
+              <Icon name="search" size={13} />
             </button>
           </div>
         </header>
@@ -142,6 +145,17 @@ function Shell() {
       <nav className="sidebar" data-tauri-drag-region>
         {/* 顶部自适应呼吸与拖拽带（macOS 留出红绿灯位，全屏/Win 自动收敛） */}
         <div className="sidebar-head" data-tauri-drag-region />
+
+        <button
+          type="button"
+          className="sidebar-search"
+          onClick={() => setCmdOpen(true)}
+          aria-label="搜索页面、通道或模型 (⌘K)"
+        >
+          <Icon name="search" size={13} />
+          <span className="sidebar-search-label">搜索或跳转…</span>
+          <Kbd keys={["mod", "K"]} />
+        </button>
 
         <div className="nav-scroll">
           {NAV_GROUPS.map((g) => (
