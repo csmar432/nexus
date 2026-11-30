@@ -1143,7 +1143,7 @@ impl GatewayService {
                         hint.unwrap_or("unknown"),
                         format!(
                             "无法识别该行凭证格式：{}",
-                            &trimmed.chars().take(28).collect::<String>()
+                            trimmed.chars().take(28).collect::<String>()
                         ),
                     );
                     continue;

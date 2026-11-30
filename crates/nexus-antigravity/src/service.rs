@@ -616,7 +616,7 @@ impl AntigravityService {
                                 .unwrap_or_else(|| {
                                     format!(
                                         "antigravity_{}",
-                                        &rt.chars().rev().take(8).collect::<String>()
+                                        rt.chars().rev().take(8).collect::<String>()
                                     )
                                 });
                             let fallback_tokens = TokenSet {
