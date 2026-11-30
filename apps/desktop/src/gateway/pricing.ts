@@ -90,6 +90,12 @@ export const CURATED_PRICES: PriceCard[] = [
   { id: "claude-4.5-opus", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
 
   // ── OpenAI ──
+  { id: "gpt-6.2-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gpt-6.2-astra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gpt-6.2", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gpt-6.1-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gpt-6.1-terra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gpt-6.1", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
   { id: "gpt-6-astra", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
   { id: "gpt-6-sol", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },
   { id: "gpt-6-luna", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.625, cacheWriteUsdPerMtok: 1.25 },

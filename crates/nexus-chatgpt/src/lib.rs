@@ -35,6 +35,6 @@ pub use protocol::{
 };
 pub use repo::{ChatGptAccounts, Upserted};
 pub use service::{
-    parse_import_entries, parse_import_text, ChatGptService, ImportOutcome, LoginHandle,
-    LoginState, SETTING_MODELS,
+    parse_import_entries, parse_import_text, plan_tier_rank, ChatGptService, ImportOutcome,
+    LoginHandle, LoginState, SETTING_MODELS,
 };

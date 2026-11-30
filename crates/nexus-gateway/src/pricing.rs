@@ -194,6 +194,9 @@ fn curated_cards() -> Vec<PriceCard> {
         token_card("claude-4.6-opus", 15.0, 75.0, 1.5, 18.75, true),
         token_card("claude-4.5-opus", 15.0, 75.0, 1.5, 18.75, true),
         // ── OpenAI ──
+        token_card("gpt-6.2-sol", 1.25, 10.0, 0.625, 1.25, false),
+        token_card("gpt-6.2-astra", 1.25, 10.0, 0.625, 1.25, false),
+        token_card("gpt-6.2", 1.25, 10.0, 0.625, 1.25, false),
         token_card("gpt-6.1-sol", 1.25, 10.0, 0.625, 1.25, false),
         token_card("gpt-6.1-terra", 1.25, 10.0, 0.625, 1.25, false),
         token_card("gpt-6.1-luna", 1.25, 10.0, 0.625, 1.25, false),

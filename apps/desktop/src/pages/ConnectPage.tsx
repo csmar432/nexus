@@ -98,11 +98,11 @@ const PREFERRED: Record<ClientId, string[]> = {
     "gemini-4-argon",
     "gemini-3.8-flash-high",
   ],
-  codex: ["gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6"],
-  opencode: ["gpt-6.1-sol", "gpt-6-astra", "claude-sonnet-5", "gpt-5.6-sol", "gemini-4-argon", "grok-4.7"],
+  codex: ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-5.6-sol"],
+  opencode: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "claude-sonnet-5", "gemini-4-argon", "grok-4.7"],
   grok: ["grok-4.7", "grok-4.6", "grok-4.5", "grok-4-fast"],
-  pi: ["claude-sonnet-5", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol", "gemini-4-argon", "grok-4.7"],
-  dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon"],
+  pi: ["claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-astra", "gemini-4-argon", "grok-4.7"],
+  dsh: ["deepseek-v4-pro", "deepseek-v4-flash", "claude-sonnet-5", "gpt-6.2-sol", "gpt-6.1-sol", "gemini-4-argon"],
 };
 
 /**

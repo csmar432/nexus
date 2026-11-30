@@ -98,10 +98,19 @@ impl SubscriptionAccounts for ChatGptService {
                 return Vec::new();
             }
         };
-        list.into_iter()
+        let mut active: Vec<_> = list
+            .into_iter()
             .filter(|a| {
                 a.enabled && a.status == nexus_chatgpt::ChatGptStatus::Active && a.has_refresh
             })
+            .collect();
+        // 混合号池里优先排付费套餐（Pro / ProLite / Team / Plus），免费号殿后兜底。
+        active.sort_by(|a, b| {
+            nexus_chatgpt::plan_tier_rank(b.plan_type.as_deref())
+                .cmp(&nexus_chatgpt::plan_tier_rank(a.plan_type.as_deref()))
+        });
+        active
+            .into_iter()
             .map(|a| SubscriptionCandidate {
                 label: a.label(),
                 quota: chatgpt_quota_hint(a.usage.as_ref()),
@@ -133,7 +142,8 @@ pub struct ChatGptGate {
     pub accounts: Arc<ChatGptService>,
 }
 
-/// 这个号实际能用的对话模型。上游目录拉到过就以它为准（有 `gpt-6-astra` 就排第一）；
+/// 这个号实际能用的对话模型。上游目录拉到过就以它为准（若首位已是 `gpt-6*` 系列如 `gpt-6.2-sol`，
+/// 原样保持上游最新旗舰排序；若首位仍是 `gpt-5*`，则将 `gpt-6-astra` 提至首位）；
 /// 还没拉到则用静态表，且不把 Astra 排在默认位——很多号对它 400。
 pub fn merge_chatgpt_chat_models(live: &[String]) -> Vec<String> {
     if live.is_empty() {
@@ -144,12 +154,17 @@ pub fn merge_chatgpt_chat_models(live: &[String]) -> Vec<String> {
             .collect();
     }
     let mut out = live.to_vec();
-    if let Some(i) = out
-        .iter()
-        .position(|m| m.eq_ignore_ascii_case(crate::codex::protocol::PREFERRED_CHAT_MODEL))
-    {
-        let preferred = out.remove(i);
-        out.insert(0, preferred);
+    let top_is_gpt6_family = out
+        .first()
+        .is_some_and(|m| m.trim().to_ascii_lowercase().starts_with("gpt-6"));
+    if !top_is_gpt6_family {
+        if let Some(i) = out
+            .iter()
+            .position(|m| m.eq_ignore_ascii_case(crate::codex::protocol::PREFERRED_CHAT_MODEL))
+        {
+            let preferred = out.remove(i);
+            out.insert(0, preferred);
+        }
     }
     out
 }

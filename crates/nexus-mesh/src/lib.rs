@@ -861,44 +861,74 @@ impl MeshService {
 
         let secret = e2e::generate_pairing_secret().map_err(|e| e.to_string())?;
         let keys = e2e::derive_pairing_keys(&secret);
-        let now = now_secs();
-        let expires_at = now + (ttl_secs as i64);
         let pubkey = self.identity.public_hex();
         let node_id = self.identity.node_id();
-        let reg_mac = e2e::registration_mac(
-            &keys,
-            &Registration {
-                lookup_id: &keys.lookup_id,
-                node_id: &node_id,
-                pubkey_hex: &pubkey,
-                device_name: &device_name,
-                channels: &channels,
-                models: &models,
-                expires_at,
-            },
-        );
-        self.tunnel_client
-            .register_pairing(TunnelFrame::PairRegister {
+
+        let sign_and_build = |now_ts: i64, eff_ttl: u64, eff_uses: u32| {
+            let exp = now_ts + (eff_ttl as i64);
+            let mac = e2e::registration_mac(
+                &keys,
+                &Registration {
+                    lookup_id: &keys.lookup_id,
+                    node_id: &node_id,
+                    pubkey_hex: &pubkey,
+                    device_name: &device_name,
+                    channels: &channels,
+                    models: &models,
+                    expires_at: exp,
+                },
+            );
+            let frame = TunnelFrame::PairRegister {
                 lookup_id: keys.lookup_id.clone(),
-                pubkey,
+                pubkey: pubkey.clone(),
                 device_name: device_name.clone(),
                 channels: channels.clone(),
                 models: models.clone(),
-                expires_at,
-                reg_mac: reg_mac.clone(),
-                max_uses: Some(max_uses),
-                ttl_secs: Some(ttl_secs),
-            })
-            .await
-            .map_err(|e| format!("协调服务器拒绝了这个配对码：{e}"))?;
+                expires_at: exp,
+                reg_mac: mac.clone(),
+                max_uses: Some(eff_uses),
+                ttl_secs: Some(eff_ttl),
+            };
+            (exp, mac, frame)
+        };
+
+        let mut now = now_secs();
+        let (mut effective_ttl, mut effective_uses) = (ttl_secs, max_uses);
+        let (mut expires_at, mut reg_mac, first_frame) =
+            sign_and_build(now, effective_ttl, effective_uses);
+
+        if let Err(err) = self.tunnel_client.register_pairing(first_frame).await {
+            // 兼容仍运行 v0.9.x（硬编码 10 分钟单次配对码上限）的线上协调 Broker：
+            // 当用户选了 >10 分钟时长被旧版 Broker 拒为「配对码有效期不合法」时，自动回退 10 分钟单次码重签登记。
+            if effective_ttl > DEFAULT_PAIRING_TTL_SECS && err.contains("配对码有效期不合法") {
+                tracing::info!(
+                    requested_ttl = effective_ttl,
+                    fallback_ttl = DEFAULT_PAIRING_TTL_SECS,
+                    "协调服务器暂未启用长效配对码，自动降级为 10 分钟有效期重新登记"
+                );
+                now = now_secs();
+                effective_ttl = DEFAULT_PAIRING_TTL_SECS;
+                effective_uses = DEFAULT_PAIRING_MAX_USES;
+                let (fb_exp, fb_mac, fb_frame) =
+                    sign_and_build(now, effective_ttl, effective_uses);
+                self.tunnel_client
+                    .register_pairing(fb_frame)
+                    .await
+                    .map_err(|e| format!("协调服务器拒绝了这个配对码：{e}"))?;
+                expires_at = fb_exp;
+                reg_mac = fb_mac;
+            } else {
+                return Err(format!("协调服务器拒绝了这个配对码：{err}"));
+            }
+        }
 
         let info = PairingCodeInfo {
             code: e2e::format_pairing_code(&secret),
             created_at: now,
             expires_at,
-            max_uses,
-            uses_remaining: max_uses,
-            ttl_secs,
+            max_uses: effective_uses,
+            uses_remaining: effective_uses,
+            ttl_secs: effective_ttl,
         };
         {
             let mut list = self.pairing.lock().await;

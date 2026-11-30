@@ -77,6 +77,7 @@ pub const PREFERRED_CHAT_MODEL: &str = "gpt-6-astra";
 
 /// 短名 → 上游 slug。只做显式别名，不按家族猜。
 const CODEX_ALIASES: &[(&str, &str)] = &[
+    ("gpt-6.2", "gpt-6.2-astra"),
     ("gpt-6.1", "gpt-6.1-sol"),
     ("gpt-6", PREFERRED_CHAT_MODEL),
     ("gpt-6-0-astra", PREFERRED_CHAT_MODEL),
@@ -92,6 +93,7 @@ const CODEX_ALIASES: &[(&str, &str)] = &[
 
 /// 本地目录里的 Codex 模型。只在**拉不到**上游实时目录时兜底展示；有号时 `/codex/models`
 /// 返回的真实清单覆盖它（见 `merge_chatgpt_chat_models`）。精选当前前沿活跃梯队：
+/// - GPT-6.2 最新旗舰: gpt-6.2-sol, gpt-6.2-astra
 /// - GPT-6.1 现役新锐: gpt-6.1-sol, gpt-6.1-terra
 /// - GPT-6 旗舰: gpt-6-astra, gpt-6-sol, gpt-6-luna
 /// - GPT-5.6 主力: gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-5.6
@@ -103,6 +105,8 @@ const CODEX_ALIASES: &[(&str, &str)] = &[
 pub const CODEX_MODELS: &[&str] = &[
     DEFAULT_CHAT_MODEL,
     PREFERRED_CHAT_MODEL,
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
     "gpt-6.1-sol",
     "gpt-6.1-terra",
     "gpt-6-sol",
@@ -2037,13 +2041,19 @@ pub fn classify_http_error(
             }
             let ck = format!("{} {}", e.code, e.kind).to_ascii_lowercase();
             let m = e.message.to_ascii_lowercase();
-            if ck.contains("model")
+            let model_rejected = (ck.contains("model")
                 && (m.contains("not found")
                     || m.contains("not_found")
+                    || m.contains("not supported")
                     || m.contains("unsupported")
                     || m.contains("does not exist")
-                    || m.contains("invalid"))
-            {
+                    || m.contains("invalid")))
+                || (m.contains("model")
+                    && (m.contains("not supported")
+                        || m.contains("unsupported")
+                        || m.contains("not available")
+                        || m.contains("does not exist")));
+            if model_rejected {
                 return verdict(UpstreamKind::ModelUnsupported, detail);
             }
             verdict(UpstreamKind::BadRequest, detail)

@@ -987,9 +987,15 @@ function LendDialog({
   async function generate() {
     setBusy(true);
     try {
-      const code = await meshGeneratePairingCode({ maxUses, ttlSecs: ttlMinutes * 60 });
+      const requestedSecs = ttlMinutes * 60;
+      const code = await meshGeneratePairingCode({ maxUses, ttlSecs: requestedSecs });
       // 和新码一起对一下表：停在上一个码过期那一刻的 now 会让新码头一帧多出几十秒。
       setNow(Math.floor(Date.now() / 1000));
+      if (code.ttl_secs && code.ttl_secs < requestedSecs) {
+        setTtlMinutes(Math.max(1, Math.round(code.ttl_secs / 60)));
+        if (code.max_uses != null && code.max_uses < maxUses) setMaxUses(code.max_uses);
+        toast.info("当前协调服务器仅支持 10 分钟单次配对码，已自动按 10 分钟生成");
+      }
       setInvite(code);
       setCopied(false);
     } catch (e) {

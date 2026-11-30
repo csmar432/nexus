@@ -405,6 +405,61 @@ fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
         .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
 }
 
+/// 按订阅档位排序权重（付费高阶号优先于免费号，确保混合号池拉目录与选路优先使用全量旗舰池）。
+pub fn plan_tier_rank(plan_type: Option<&str>) -> u8 {
+    let Some(raw) = plan_type.map(str::trim).filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "free" | "free_workspace" => 0,
+        "promax" | "pro" | "edu_pro" => 4,
+        "prolite"
+        | "self_serve_business_prolite"
+        | "enterprise"
+        | "ent26"
+        | "enterprise_cbp_automation"
+        | "enterprise_cbp_usage_based"
+        | "enterprise_cbp_trial"
+        | "business"
+        | "self_serve_business_usage_based"
+        | "team"
+        | "finserv"
+        | "hc"
+        | "hc_consumption"
+        | "law"
+        | "sci"
+        | "quorum"
+        | "rosalind_academic" => 3,
+        _ => 2,
+    }
+}
+
+fn merge_manifest_models(
+    mut primary: Vec<ManifestModel>,
+    extra: Vec<ManifestModel>,
+) -> Vec<ManifestModel> {
+    for item in extra {
+        if let Some(existing) = primary
+            .iter_mut()
+            .find(|m| m.slug.eq_ignore_ascii_case(&item.slug))
+        {
+            for lvl in item.reasoning_levels {
+                if !existing
+                    .reasoning_levels
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&lvl))
+                {
+                    existing.reasoning_levels.push(lvl);
+                }
+            }
+            existing.prefer_websockets |= item.prefer_websockets;
+        } else {
+            primary.push(item);
+        }
+    }
+    primary
+}
+
 impl ChatGptService {
     pub fn new(db: Arc<Db>, secrets: Arc<dyn SecretStore>) -> Self {
         let http = build_http_client(None);
@@ -463,9 +518,10 @@ impl ChatGptService {
         self.models.read().expect("models").clone()
     }
 
-    /// 用一个号的凭证拉一次目录 `GET /codex/models?client_version=…`，筛完落库。
-    /// 它和推理端点同一路径族，不在被挑战的 web 面上。拿不到就保留上一次的。
-    pub async fn refresh_models(&self, id: &ChatGptAccountId) -> Result<Vec<ManifestModel>> {
+    async fn fetch_account_models(
+        &self,
+        id: &ChatGptAccountId,
+    ) -> Result<(Option<String>, Vec<ManifestModel>)> {
         let access = self.access_token(id).await?;
         let account = self.repo.get(id)?;
         let http = self.http_client();
@@ -501,21 +557,89 @@ impl ChatGptService {
                 "模型目录里没有一个能用的模型，保留上一次的清单",
             ));
         }
-        nexus_store::settings::set(&self.db, SETTING_MODELS, &selected)?;
-        *self.models.write().expect("models") = selected.clone();
-        Ok(selected)
+        Ok((account.plan_type, selected))
     }
 
-    /// 挑一个能用的号刷目录。给「加了号 / 起网关」这种不知道该用谁刷的时刻。
-    pub async fn refresh_models_any(&self) -> Result<Vec<ManifestModel>> {
-        let list = self.repo.list()?;
-        let Some(a) = list
+    /// 用一个号的凭证拉一次目录 `GET /codex/models?client_version=…`，筛完落库。
+    /// 若号池中同时存在更高档位的可用订阅号（如 `prolite` / `plus` / `pro`），刷新 `free` 号时
+    /// 只做并集补充而不覆盖高阶模型目录，彻底避免免费号把旗舰模型清掉。
+    pub async fn refresh_models(&self, id: &ChatGptAccountId) -> Result<Vec<ManifestModel>> {
+        let (plan_type, selected) = self.fetch_account_models(id).await?;
+        let my_rank = plan_tier_rank(plan_type.as_deref());
+        let has_higher_usable_account = self
+            .repo
+            .list()
+            .unwrap_or_default()
             .into_iter()
-            .find(|a| a.enabled && a.status == ChatGptStatus::Active && a.has_refresh)
-        else {
-            return Err(AppError::invalid("没有可用的 ChatGPT 账号。"));
+            .any(|a| {
+                a.id != *id
+                    && a.enabled
+                    && a.status == ChatGptStatus::Active
+                    && a.has_refresh
+                    && plan_tier_rank(a.plan_type.as_deref()) > my_rank
+            });
+        let final_models = if has_higher_usable_account {
+            let current = self.models();
+            if current.is_empty() {
+                selected
+            } else {
+                merge_manifest_models(current, selected)
+            }
+        } else {
+            selected
         };
-        self.refresh_models(&a.id).await
+        nexus_store::settings::set(&self.db, SETTING_MODELS, &final_models)?;
+        *self.models.write().expect("models") = final_models.clone();
+        Ok(final_models)
+    }
+
+    /// 按档位从高到低遍历各档可用账号拉取并合并目录（每个不同 `plan_type` 取一个代表号），
+    /// 确保混合 `free` + `plus/prolite/pro` 号池始终展示全部已解锁的最新旗舰模型。
+    pub async fn refresh_models_any(&self) -> Result<Vec<ManifestModel>> {
+        let mut usable: Vec<ChatGptAccount> = self
+            .repo
+            .list()?
+            .into_iter()
+            .filter(|a| a.enabled && a.status == ChatGptStatus::Active && a.has_refresh)
+            .collect();
+        if usable.is_empty() {
+            return Err(AppError::invalid("没有可用的 ChatGPT 账号。"));
+        }
+        usable.sort_by(|a, b| {
+            plan_tier_rank(b.plan_type.as_deref()).cmp(&plan_tier_rank(a.plan_type.as_deref()))
+        });
+
+        let mut seen_plans: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut combined: Vec<ManifestModel> = Vec::new();
+        let mut last_err: Option<AppError> = None;
+
+        for acct in usable {
+            let plan_key = acct
+                .plan_type
+                .as_deref()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if seen_plans.contains(&plan_key) {
+                continue;
+            }
+            match self.fetch_account_models(&acct.id).await {
+                Ok((_, list)) => {
+                    seen_plans.insert(plan_key);
+                    combined = merge_manifest_models(combined, list);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+
+        if combined.is_empty() {
+            return Err(last_err.unwrap_or_else(|| AppError::invalid("没有可用的 ChatGPT 账号。")));
+        }
+        nexus_store::settings::set(&self.db, SETTING_MODELS, &combined)?;
+        *self.models.write().expect("models") = combined.clone();
+        Ok(combined)
     }
 
     /// 底下那个库（网关侧要用同一份设置时拿它）。
@@ -2028,5 +2152,36 @@ mod tests {
 
         svc.set_proxy(Some("   ".into()));
         assert!(svc.proxy_url.read().unwrap().is_none());
+    }
+
+    #[test]
+    fn plan_tier_rank_orders_paid_plans_above_free_and_merges_manifests_without_shrinking() {
+        assert!(plan_tier_rank(Some("pro")) > plan_tier_rank(Some("prolite")));
+        assert!(plan_tier_rank(Some("prolite")) > plan_tier_rank(Some("plus")));
+        assert!(plan_tier_rank(Some("plus")) > plan_tier_rank(Some("free")));
+        assert_eq!(plan_tier_rank(Some("free")), 0);
+        assert_eq!(plan_tier_rank(None), 0);
+
+        let paid = vec![
+            ManifestModel {
+                slug: "gpt-6.2-sol".into(),
+                reasoning_levels: vec!["high".into()],
+                prefer_websockets: true,
+            },
+            ManifestModel {
+                slug: "gpt-6-luna".into(),
+                reasoning_levels: vec!["medium".into()],
+                prefer_websockets: true,
+            },
+        ];
+        let free = vec![ManifestModel {
+            slug: "gpt-6-luna".into(),
+            reasoning_levels: vec!["medium".into(), "high".into()],
+            prefer_websockets: true,
+        }];
+        let merged = merge_manifest_models(paid, free);
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].slug, "gpt-6.2-sol");
+        assert_eq!(merged[1].reasoning_levels, vec!["medium", "high"]);
     }
 }
