@@ -38,6 +38,8 @@ regexes = [
   '''eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.nexus_local_relay_placeholder''',
   # ChatGPT 夹具里的假 refresh token，前缀写死 `rt-` 加场景名。
   '''rt-[a-z0-9]+-0123456789abcdef''',
+  # bundle.rs 单测里的合成供应商 API Key 占位（固定顺排数字，非真实密钥）。
+  '''sk-ds-1234567890''',
 ]
 
 [[allowlists]]
