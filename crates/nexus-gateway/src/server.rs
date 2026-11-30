@@ -1176,7 +1176,7 @@ async fn responses_compact(
         .to_string();
     let target = gw.scoped_model_for(&principal, client, &requested);
     let reg = gw.registry();
-    let (route, _, did_fallback) =
+    let (route, resolved_base_model, did_fallback) =
         resolve_for_capability(&reg, &target, &requested, Capability::Chat);
     if let Some(sk) = principal.sub_key() {
         if !sk.allows_channel(route.id) {
@@ -1194,6 +1194,17 @@ async fn responses_compact(
     } else {
         target
     };
+    // 当客户端走专属口（如 `/client/codex/v1/responses/compact`）把裸模型名映射到 `mesh/<peer>/<model>` 时，
+    // 需要把解析后的 `resolved_base_model` 写进 `compact_body["model"]`，否则 `MeshUpstream` 拿不到对端节点前缀。
+    let mut compact_body = raw_body;
+    if !resolved_base_model.trim().is_empty() {
+        if let Some(obj) = compact_body.as_object_mut() {
+            obj.insert(
+                "model".to_string(),
+                Value::String(resolved_base_model.clone()),
+            );
+        }
+    }
     let client_headers = pick_client_headers(&headers);
     let mut last_err: Option<UpstreamError> = None;
     let mut tried: Vec<String> = Vec::new();
@@ -1208,7 +1219,7 @@ async fn responses_compact(
         tried.push(cred.label.clone());
         match route
             .upstream
-            .compact_responses(&cred, &raw_body, &client_headers)
+            .compact_responses(&cred, &compact_body, &client_headers)
             .await
         {
             Ok((json_out, relayed_headers)) => {

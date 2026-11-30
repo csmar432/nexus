@@ -154,7 +154,11 @@ pub async fn run_from_env() -> Result<()> {
         return Ok(());
     }
 
-    let state = ServerState::open(&data_dir)?;
+    let state = if cmd == "serve" {
+        ServerState::open(&data_dir)?
+    } else {
+        ServerState::open_cli(&data_dir)?
+    };
 
     match cmd.as_str() {
         "serve" => cmd_serve(state, args).await,
@@ -996,8 +1000,22 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                 context1m,
                 aliases: Vec::new(),
             };
-            // CLI 模式下仅写入配置文件与路由，不临时起短命网关
             let _ = connect_ops::tool_of(&tool)?;
+            if let Some(val) = try_daemon_rpc(
+                &state,
+                "connect_apply",
+                json!({ "tool": tool, "route": route }),
+            )
+            .await?
+            {
+                let base_url = val
+                    .get("baseUrl")
+                    .and_then(Value::as_str)
+                    .unwrap_or("-");
+                println!("已实时生效并写入 {tool} 配置 -> {base_url}");
+                return Ok(());
+            }
+            // 常驻进程未运行时，离线写入配置文件与路由，不临时起短命网关
             state.gateway.set_route(&tool, Some(route.clone()), None)?;
             let res = connect_ops::apply(&state, &tool, route).await?;
             if res.gateway_started {
@@ -1013,6 +1031,27 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
             let Some(tool) = args.first().cloned() else {
                 return Err(AppError::invalid("用法: nexusd connect revert <工具>"));
             };
+            if let Some(val) =
+                try_daemon_rpc(&state, "connect_revert", json!({ "tool": tool })).await?
+            {
+                let restored = val
+                    .get("restored")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let removed = val
+                    .get("removed")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                let stripped = val
+                    .get("stripped")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or(0);
+                println!("已还原 {tool}（还原 {restored} · 删除 {removed} · 剔键 {stripped}）");
+                return Ok(());
+            }
             let r = connect_ops::revert(&state, &tool)?;
             println!(
                 "已还原 {}（还原 {} · 删除 {} · 剔键 {}）",
@@ -1029,6 +1068,65 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
     }
 }
 
+/// 若本机已有常驻 `nexusd serve` 管理端口在线（`127.0.0.1:<admin_port>`），
+/// 通过管理口 RPC 在常驻守护进程内存态中执行（防止短命 CLI 进程抢隧道或退出即丢 `PendingPairing`）；
+/// 若常驻进程未运行，则返回 `Ok(None)` 回退本地直接执行。
+async fn try_daemon_rpc(state: &ServerState, cmd: &str, args: Value) -> Result<Option<Value>> {
+    let bind = env_nonempty("NEXUS_ADMIN_BIND").unwrap_or_else(|| DEFAULT_ADMIN_BIND.to_string());
+    let connect_host = if bind == "0.0.0.0" {
+        "127.0.0.1".to_string()
+    } else if bind == "::" {
+        "::1".to_string()
+    } else {
+        bind
+    };
+    let port: u16 = env_nonempty("NEXUS_ADMIN_PORT")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(DEFAULT_ADMIN_PORT);
+    let addr = if connect_host.contains(':') && !connect_host.starts_with('[') {
+        format!("[{connect_host}]:{port}")
+    } else {
+        format!("{connect_host}:{port}")
+    };
+    if tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+    {
+        let (admin_token, _) = state.ensure_admin_token()?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(25))
+            .build()
+            .map_err(|e| AppError::internal(format!("构造本地管理客户端失败: {e}")))?;
+        let url = format!("http://{addr}/api/rpc/{cmd}");
+        let resp = client
+            .post(&url)
+            .bearer_auth(&admin_token)
+            .header("X-Nexus-Admin", "1")
+            .json(&args)
+            .send()
+            .await;
+        if let Ok(r) = resp {
+            let body: Value = r.json().await.unwrap_or(Value::Null);
+            if body.get("ok").and_then(Value::as_bool) == Some(true) {
+                return Ok(Some(body.get("data").cloned().unwrap_or(Value::Null)));
+            }
+            if let Some(err_val) = body.get("error") {
+                let msg = err_val
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("守护进程 RPC 调用失败");
+                return Err(AppError::network(msg.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
 async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
     let sub = if args.is_empty() {
         "status".to_string()
@@ -1038,7 +1136,12 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
     match sub.as_str() {
         "status" => {
             let as_json = take_flag(&mut args, "--json");
-            let st = state.mesh.get_status().await;
+            let st: nexus_mesh::MeshStatus =
+                if let Some(val) = try_daemon_rpc(&state, "mesh_get_status", json!({})).await? {
+                    serde_json::from_value(val).unwrap_or(state.mesh.get_status().await)
+                } else {
+                    state.mesh.get_status().await
+                };
             if as_json {
                 println!("{}", serde_json::to_string_pretty(&st).unwrap());
                 return Ok(());
@@ -1067,11 +1170,22 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
                     "用法: nexusd mesh pair <16位配对码> [--name 备注名]",
                 ));
             };
-            let peer = state
-                .mesh
-                .pair_device(&code, name)
-                .await
-                .map_err(AppError::invalid)?;
+            let peer: nexus_mesh::MeshPeer = if let Some(val) = try_daemon_rpc(
+                &state,
+                "mesh_pair_device",
+                json!({ "code": code, "peerName": name }),
+            )
+            .await?
+            {
+                serde_json::from_value(val)
+                    .map_err(|e| AppError::internal(format!("解析配对结果失败: {e}")))?
+            } else {
+                state
+                    .mesh
+                    .pair_device(&code, name)
+                    .await
+                    .map_err(AppError::invalid)?
+            };
             println!(
                 "配对成功: {} ({})\n  指纹 : {}\n  开放通道 : {:?}\n  可用模型 : {} 个",
                 peer.device_name,
@@ -1085,7 +1199,12 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
         "share" => {
             let mode = args.first().map(String::as_str).unwrap_or("on");
             let enabled = matches!(mode, "on" | "1" | "true");
-            state.mesh.set_sharing_enabled(enabled).await;
+            if try_daemon_rpc(&state, "mesh_set_sharing", json!({ "enabled": enabled }))
+                .await?
+                .is_none()
+            {
+                state.mesh.set_sharing_enabled(enabled).await;
+            }
             println!("Mesh 出借共享已{}", if enabled { "开启" } else { "关闭" });
             Ok(())
         }
@@ -1093,6 +1212,18 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
             let max_uses: Option<u32> =
                 take_opt(&mut args, "--max-uses")?.and_then(|v| v.parse().ok());
             let ttl_secs: Option<u64> = take_opt(&mut args, "--ttl")?.and_then(|v| v.parse().ok());
+            if let Some(val) = try_daemon_rpc(
+                &state,
+                "mesh_generate_pairing_code",
+                json!({ "maxUses": max_uses, "ttlSecs": ttl_secs }),
+            )
+            .await?
+            {
+                let info: nexus_mesh::PairingCodeInfo = serde_json::from_value(val)
+                    .map_err(|e| AppError::internal(format!("解析配对码失败: {e}")))?;
+                println!("{}", info.code);
+                return Ok(());
+            }
             state.mesh.ensure_worker_started().await;
             let info = if max_uses.is_some() || ttl_secs.is_some() {
                 state
@@ -1130,17 +1261,24 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
                     .map(str::to_string)
                     .collect()
             };
-            state
-                .mesh
-                .update_host_channel(HostChannel {
-                    channel_id: channel_id.clone(),
-                    label: channel_id.clone(),
-                    tier: "tier2_byok".into(),
-                    enabled: !off,
-                    max_concurrency: conc.clamp(1, 16),
-                    allowed_models,
-                })
-                .await;
+            let host_ch = HostChannel {
+                channel_id: channel_id.clone(),
+                label: channel_id.clone(),
+                tier: "tier2_byok".into(),
+                enabled: !off,
+                max_concurrency: conc.clamp(1, 16),
+                allowed_models,
+            };
+            if try_daemon_rpc(
+                &state,
+                "mesh_update_host_channel",
+                json!({ "channel": host_ch }),
+            )
+            .await?
+            .is_none()
+            {
+                state.mesh.update_host_channel(host_ch).await;
+            }
             println!(
                 "通道 `{channel_id}` 出借已{}（并发上限 {conc}）",
                 if off { "关闭" } else { "开启" }
@@ -1151,7 +1289,17 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
             let Some(node_id) = args.first().cloned() else {
                 return Err(AppError::invalid("用法: nexusd mesh unpair <节点ID>"));
             };
-            let ok = state.mesh.unpair_device(&node_id).await;
+            let ok = if let Some(val) = try_daemon_rpc(
+                &state,
+                "mesh_unpair_device",
+                json!({ "peerNodeId": node_id }),
+            )
+            .await?
+            {
+                val.as_bool().unwrap_or(true)
+            } else {
+                state.mesh.unpair_device(&node_id).await
+            };
             println!("解除配对 {node_id}: {ok}");
             Ok(())
         }

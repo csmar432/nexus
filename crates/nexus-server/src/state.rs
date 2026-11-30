@@ -130,6 +130,15 @@ pub struct ServerState {
 
 impl ServerState {
     pub fn open(data_dir: &Path) -> Result<Arc<Self>> {
+        Self::open_with_workers(data_dir, true)
+    }
+
+    /// 供短命 CLI 子命令打开状态：不自动拉起 Mesh 常驻反向隧道，避免顶掉正在运行的 `nexusd serve`。
+    pub fn open_cli(data_dir: &Path) -> Result<Arc<Self>> {
+        Self::open_with_workers(data_dir, false)
+    }
+
+    pub fn open_with_workers(data_dir: &Path, spawn_mesh_workers: bool) -> Result<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
         restrict_dir(data_dir);
 
@@ -177,9 +186,10 @@ impl ServerState {
                 tracing::warn!(error = ?e, "保存 mesh.config 失败");
             }
         });
-        let mesh = Arc::new(nexus_mesh::MeshService::with_persistence(
+        let mesh = Arc::new(nexus_mesh::MeshService::with_persistence_and_workers(
             mesh_cfg,
             Some(on_mesh_save),
+            spawn_mesh_workers,
         ));
 
         let gateway = Arc::new(GatewayService::with_services(

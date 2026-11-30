@@ -211,6 +211,12 @@ pub fn connect_inspect_all(state: State<'_, AppState>) -> Result<Vec<ClientState
 fn written_model(model: &str, is_channel: impl Fn(&str) -> bool) -> String {
     let m = model.trim();
     match m.split_once('/') {
+        Some((head, rest)) if head.eq_ignore_ascii_case("mesh") => rest
+            .split_once('/')
+            .map(|(_, inner)| inner.trim())
+            .filter(|inner| !inner.is_empty())
+            .unwrap_or(rest.trim())
+            .to_string(),
         Some((head, rest))
             if is_channel(head)
                 || nexus_gateway::channel::parse_id(head).is_some()
@@ -562,6 +568,10 @@ mod tests {
     fn written_model_drops_only_channel_prefixes() {
         let none = |_: &str| false;
         assert_eq!(written_model("chatgpt/gpt-5.4", none), "gpt-5.4");
+        assert_eq!(
+            written_model("mesh/mac-studio/gpt-6.2-sol", none),
+            "gpt-6.2-sol"
+        );
         assert_eq!(
             written_model("provider/deepseek-v4-pro", none),
             "deepseek-v4-pro"

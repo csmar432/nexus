@@ -39,6 +39,9 @@ fn now_secs() -> i64 {
 /// 配置变动保存回调钩子。
 pub type MeshSaveHook = Arc<dyn Fn(&MeshConfig) + Send + Sync>;
 
+/// 查询本机某条通道当前实时可用模型清单的回调钩子（当通道设置 `allowed_models = ["*"]` 或空列表放行全部模型时动态补齐）。
+pub type MeshCatalogHook = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
+
 /// 把配置里的并发规则同步给限流器：每条出借通道一个上限，其余走默认值。
 fn apply_limits(limiter: &ConcurrencyLimiter, cfg: &MeshConfig) {
     limiter.set_limits(
@@ -133,11 +136,24 @@ fn channel_allows_all_models(allowed_models: &[String], channel_id: &str) -> boo
 }
 
 /// 当前开放共享的通道所提供的裸模型清单（去重）。
-/// 若某条通道配置为空或包含 `"*"`（代表放行该通道全部模型），不会把字面量 `"*"` 混入模型清单。
+/// 若某条通道配置为空或包含 `"*"`（代表放行该通道全部模型），优先经 `catalog_hook` 动态拉取实时模型列表，不会把字面量 `"*"` 混入模型清单。
+#[cfg(test)]
 fn shared_models(cfg: &MeshConfig) -> Vec<String> {
+    shared_models_with_hook(cfg, None)
+}
+
+fn shared_models_with_hook(cfg: &MeshConfig, catalog_hook: Option<&MeshCatalogHook>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in cfg.host_channels.iter().filter(|c| c.enabled) {
         if channel_allows_all_models(&c.allowed_models, &c.channel_id) {
+            if let Some(hook) = catalog_hook {
+                for m in hook(&c.channel_id) {
+                    let clean = bare_model(&c.channel_id, &m);
+                    if !clean.is_empty() && clean != "*" && !out.contains(&clean) {
+                        out.push(clean);
+                    }
+                }
+            }
             continue;
         }
         for m in &c.allowed_models {
@@ -174,7 +190,11 @@ pub fn guess_channel(shared_channels: &[String], model: &str) -> String {
         Some("kiro")
     } else if m.contains("claude") {
         Some("claude")
-    } else if m.contains("gpt") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")
+    } else if m.contains("gpt")
+        || m.contains("codex")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
     {
         Some("chatgpt")
     } else if m.contains("gemini") {
@@ -248,9 +268,10 @@ fn check_channel_and_model(cfg: &MeshConfig, channel_id: &str, model: &str) -> R
     Ok(())
 }
 
-fn peer_catalog_from_config(
+fn peer_catalog_from_config_with_hook(
     cfg: &MeshConfig,
     sender_pubkey: &str,
+    catalog_hook: Option<&MeshCatalogHook>,
 ) -> Result<(Vec<String>, Vec<String>), (String, String)> {
     if cfg.role != MeshRole::Provider {
         return Err((
@@ -277,7 +298,16 @@ fn peer_catalog_from_config(
             .any(|c| c.eq_ignore_ascii_case(&host.channel_id))
         {
             channels.push(host.channel_id.clone());
-            if !channel_allows_all_models(&host.allowed_models, &host.channel_id) {
+            if channel_allows_all_models(&host.allowed_models, &host.channel_id) {
+                if let Some(hook) = catalog_hook {
+                    for m in hook(&host.channel_id) {
+                        let clean = bare_model(&host.channel_id, &m);
+                        if !clean.is_empty() && clean != "*" && !models.contains(&clean) {
+                            models.push(clean);
+                        }
+                    }
+                }
+            } else {
                 for m in &host.allowed_models {
                     let clean = bare_model(&host.channel_id, m);
                     if !clean.is_empty() && clean != "*" && !models.contains(&clean) {
@@ -353,6 +383,7 @@ struct HostCore {
     last_seen: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     last_persisted: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     on_save: Option<MeshSaveHook>,
+    catalog_hook: Arc<std::sync::RwLock<Option<MeshCatalogHook>>>,
 }
 
 impl HostCore {
@@ -414,6 +445,7 @@ impl ProviderHost for HostCore {
         let on_save = self.on_save.clone();
         let identity = Arc::clone(&self.identity);
         let pairing = Arc::clone(&self.pairing);
+        let catalog_hook = Arc::clone(&self.catalog_hook);
         Box::pin(async move {
             let verdict = {
                 let cfg = config.read().await;
@@ -429,6 +461,7 @@ impl ProviderHost for HostCore {
                     last_seen,
                     last_persisted,
                     on_save,
+                    catalog_hook,
                 };
                 helper.touch_peer_seen(&sender_pubkey);
             }
@@ -540,10 +573,12 @@ impl ProviderHost for HostCore {
         let on_save = self.on_save.clone();
         let identity = Arc::clone(&self.identity);
         let pairing = Arc::clone(&self.pairing);
+        let catalog_hook = Arc::clone(&self.catalog_hook);
         Box::pin(async move {
             let res = {
                 let cfg = config.read().await;
-                peer_catalog_from_config(&cfg, &sender_pubkey)
+                let hook_guard = catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+                peer_catalog_from_config_with_hook(&cfg, &sender_pubkey, hook_guard.as_ref())
             };
             if res.is_ok() {
                 let helper = HostCore {
@@ -553,6 +588,7 @@ impl ProviderHost for HostCore {
                     last_seen,
                     last_persisted,
                     on_save,
+                    catalog_hook,
                 };
                 helper.touch_peer_seen(&sender_pubkey);
             }
@@ -575,6 +611,7 @@ pub struct MeshService {
     consumer_client: Arc<RwLock<MeshConsumerClient>>,
     pairing: Arc<Mutex<Vec<PendingPairing>>>,
     on_save: Option<MeshSaveHook>,
+    catalog_hook: Arc<std::sync::RwLock<Option<MeshCatalogHook>>>,
     tunnel_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     catalog_sync_handle: Arc<RwLock<Option<tokio::task::JoinHandle<()>>>>,
     stop_signal: Arc<AtomicBool>,
@@ -585,7 +622,16 @@ impl MeshService {
         Self::with_persistence(config, None)
     }
 
-    pub fn with_persistence(mut config: MeshConfig, on_save: Option<MeshSaveHook>) -> Self {
+    pub fn with_persistence(config: MeshConfig, on_save: Option<MeshSaveHook>) -> Self {
+        Self::with_persistence_and_workers(config, on_save, true)
+    }
+
+    /// 构造 `MeshService`，可按需关闭后台常驻隧道与目录同步任务（供短命 CLI 子命令打开数据库而不抢占守护进程隧道）。
+    pub fn with_persistence_and_workers(
+        mut config: MeshConfig,
+        on_save: Option<MeshSaveHook>,
+        spawn_workers: bool,
+    ) -> Self {
         let mut modified = false;
 
         // 本机身份：没有就生成；有但坏了（被手改 / 损坏）就重新生成，之前的配对一并作废——
@@ -662,6 +708,7 @@ impl MeshService {
         let peer_last_persisted = Arc::new(std::sync::Mutex::new(initial_seen));
         let config = Arc::new(RwLock::new(config));
         let pairing = Arc::new(Mutex::new(Vec::new()));
+        let catalog_hook = Arc::new(std::sync::RwLock::new(None));
 
         let host: Arc<dyn ProviderHost> = Arc::new(HostCore {
             config: Arc::clone(&config),
@@ -670,6 +717,7 @@ impl MeshService {
             last_seen: Arc::clone(&peer_last_seen),
             last_persisted: Arc::clone(&peer_last_persisted),
             on_save: on_save.clone(),
+            catalog_hook: Arc::clone(&catalog_hook),
         });
         let tunnel_client = Arc::new(tunnel::TunnelClient::new(Arc::clone(&limiter), host));
 
@@ -685,23 +733,26 @@ impl MeshService {
             consumer_client,
             pairing,
             on_save,
+            catalog_hook,
             tunnel_handle,
             catalog_sync_handle,
             stop_signal,
         };
 
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            if is_provider {
-                let svc_clone = svc.clone();
-                handle.spawn(async move {
-                    svc_clone.start_tunnel_worker().await;
-                });
-            }
-            if has_peers {
-                let svc_clone = svc.clone();
-                handle.spawn(async move {
-                    svc_clone.start_catalog_sync_worker().await;
-                });
+        if spawn_workers {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                if is_provider {
+                    let svc_clone = svc.clone();
+                    handle.spawn(async move {
+                        svc_clone.start_tunnel_worker().await;
+                    });
+                }
+                if has_peers {
+                    let svc_clone = svc.clone();
+                    handle.spawn(async move {
+                        svc_clone.start_catalog_sync_worker().await;
+                    });
+                }
             }
         }
 
@@ -842,6 +893,7 @@ impl MeshService {
             if !cfg.host_channels.iter().any(|c| c.enabled) {
                 return Err("还没有开启共享的通道，先在通道卡片上点「出借」。".to_string());
             }
+            let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
             (
                 clean_name(&cfg.device_name),
                 cfg.host_channels
@@ -850,7 +902,7 @@ impl MeshService {
                     .map(|c| c.channel_id.clone())
                     .take(32)
                     .collect::<Vec<_>>(),
-                shared_models(&cfg)
+                shared_models_with_hook(&cfg, hook_guard.as_ref())
                     .into_iter()
                     .take(512)
                     .collect::<Vec<_>>(),
@@ -1046,7 +1098,8 @@ impl MeshService {
             // 绝不再按通道类型塞入过时的占位名。
             let mut remote_models = reg.models.clone();
             if remote_models.is_empty() && is_self {
-                remote_models = shared_models(&cfg);
+                let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+                remote_models = shared_models_with_hook(&cfg, hook_guard.as_ref());
             }
             remote_models.dedup();
 
@@ -1159,7 +1212,8 @@ impl MeshService {
         sender_pubkey: &str,
     ) -> Result<(Vec<String>, Vec<String>), (String, String)> {
         let cfg = self.config.read().await;
-        peer_catalog_from_config(&cfg, sender_pubkey)
+        let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+        peer_catalog_from_config_with_hook(&cfg, sender_pubkey, hook_guard.as_ref())
     }
 
     /// 更新本地 Host 通道共享配置。
@@ -1187,7 +1241,8 @@ impl MeshService {
                     .filter(|c| c.enabled)
                     .map(|c| c.channel_id.clone())
                     .collect();
-                let mods = shared_models(&cfg);
+                let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+                let mods = shared_models_with_hook(&cfg, hook_guard.as_ref());
                 for p in cfg.peers.iter_mut().filter(|p| p.is_self) {
                     p.shared_channels = chans.clone();
                     p.remote_models = mods.clone();
@@ -1266,7 +1321,8 @@ impl MeshService {
                 .filter(|c| c.enabled)
                 .map(|c| c.channel_id.clone())
                 .collect();
-            let mods = shared_models(&cfg);
+                let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+                let mods = shared_models_with_hook(&cfg, hook_guard.as_ref());
             Ok((chans, mods, 1u32))
         } else {
             let started = Instant::now();
@@ -1688,6 +1744,11 @@ impl MeshService {
 
     pub fn get_bidi_hook(&self) -> Option<tunnel::MeshBidiHook> {
         self.tunnel_client.get_bidi_hook()
+    }
+
+    /// 注册本地通道实时模型清单查询钩子（供 `allowed_models = ["*"]` 通道动态生成配对与对端同步目录）。
+    pub fn set_catalog_hook(&self, hook: Option<MeshCatalogHook>) {
+        *self.catalog_hook.write().unwrap_or_else(|p| p.into_inner()) = hook;
     }
 
     /// 获取消费方客户端。
@@ -2243,6 +2304,7 @@ mod tests {
             last_seen: Arc::clone(&svc.peer_last_seen),
             last_persisted: Arc::clone(&svc.peer_last_persisted),
             on_save: svc.on_save.clone(),
+            catalog_hook: Arc::clone(&svc.catalog_hook),
         }
     }
 

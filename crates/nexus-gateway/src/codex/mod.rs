@@ -682,13 +682,22 @@ impl CodexUpstream {
         outcome
     }
 
-    /// `/v1/responses/compact`：透传给上游 `POST /codex/responses/compact`（非流式 JSON）。
+    /// `/v1/responses/compact`：
+    /// - 对官方 `chatgpt.com`（已下线旧 `/codex/responses/compact` 端点），直接走 `remote_compaction_v2`
+    ///   （在 `/codex/responses` 注入 `{"type":"compaction_trigger"}` 与 `x-codex-beta-features: remote_compaction_v2`），
+    ///   返回官方签发的加密 `compaction` 胶囊；
+    /// - 对自定义后端或测试桩，优先走 `POST {base}/codex/responses/compact`，若返回 404 再自动回退 `remote_compaction_v2`。
     async fn run_compact(
         &self,
         credential: &Credential,
         raw_body: &Value,
         client_headers: &HashMap<String, String>,
     ) -> Result<(Value, Vec<(String, String)>), UpstreamError> {
+        if self.is_official_chatgpt_https() {
+            return self
+                .run_compact_via_v2_trigger(credential, raw_body, client_headers)
+                .await;
+        }
         let account_ref = account_ref_from_token(&credential.access_token).ok_or_else(|| {
             UpstreamError::new(
                 UpstreamKind::Auth,
@@ -773,6 +782,11 @@ impl CodexUpstream {
         let res_headers = res.headers().clone();
         let text = res.text().await.unwrap_or_default();
         self.note_usage(&account_ref, &res_headers);
+        if status == 404 {
+            return self
+                .run_compact_via_v2_trigger(credential, raw_body, client_headers)
+                .await;
+        }
         if !(200..300).contains(&status) {
             let verdict = protocol::classify_http_error(status, &text, &res_headers, now_ms());
             self.note_verdict(&account_ref, &verdict);
@@ -787,6 +801,107 @@ impl CodexUpstream {
         })?;
         let relayed = protocol::relay_response_headers(&res_headers, &namespace);
         Ok((parsed, relayed))
+    }
+
+    async fn run_compact_via_v2_trigger(
+        &self,
+        credential: &Credential,
+        raw_body: &Value,
+        client_headers: &HashMap<String, String>,
+    ) -> Result<(Value, Vec<(String, String)>), UpstreamError> {
+        let raw_obj = raw_body.as_object().ok_or_else(|| {
+            UpstreamError::new(UpstreamKind::BadRequest, 400, "compact 请求体必须是 JSON 对象")
+        })?;
+        let mut body_map = raw_obj.clone();
+        let model = body_map
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(protocol::DEFAULT_CHAT_MODEL)
+            .to_string();
+        body_map.remove("tools");
+        body_map.remove("tool_choice");
+        body_map.remove("previous_response_id");
+
+        let mut items = protocol::sanitize_input_items(body_map.get("input"));
+        let has_trigger = items.iter().any(|it| {
+            it.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|t| t == "compaction_trigger")
+        });
+        if !has_trigger {
+            items.push(serde_json::json!({ "type": "compaction_trigger" }));
+        }
+        body_map.insert("input".to_string(), Value::Array(items));
+
+        let mut merged_headers = client_headers.clone();
+        let existing_betas = merged_headers
+            .get("x-codex-beta-features")
+            .cloned()
+            .unwrap_or_default();
+        if !existing_betas
+            .split(',')
+            .any(|b| b.trim() == "remote_compaction_v2")
+        {
+            let next = if existing_betas.trim().is_empty() {
+                "remote_compaction_v2".to_string()
+            } else {
+                format!("{},remote_compaction_v2", existing_betas.trim())
+            };
+            merged_headers.insert("x-codex-beta-features".to_string(), next);
+        }
+
+        let conversation_id = merged_headers
+            .get("session-id")
+            .or_else(|| merged_headers.get("session_id"))
+            .cloned();
+        let chat_req = ChatRequest {
+            model,
+            conversation_id,
+            client_headers: merged_headers,
+            raw_responses: Some(Arc::new(Value::Object(body_map))),
+            ..Default::default()
+        };
+
+        let mut relayed_headers: Vec<(String, String)> = Vec::new();
+        let mut output_items: Vec<Value> = Vec::new();
+        let mut completed_resp: Option<Value> = None;
+
+        let mut sink = |d: Delta| match d {
+            Delta::Headers(h) => {
+                relayed_headers = h;
+            }
+            Delta::Raw { event, data } => {
+                if let Ok(ev) = serde_json::from_str::<Value>(&data) {
+                    let ev_type = ev
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or(event.as_str());
+                    if ev_type == "response.output_item.done" {
+                        if let Some(it) = ev.get("item").cloned() {
+                            output_items.push(it);
+                        }
+                    } else if ev_type == "response.completed" {
+                        completed_resp = ev.get("response").cloned();
+                    }
+                }
+            }
+            _ => {}
+        };
+
+        let completion = self.run(credential, &chat_req, &mut sink).await?;
+        let mut resp_json = completed_resp
+            .or(completion.raw_response)
+            .unwrap_or_else(|| serde_json::json!({ "object": "response.compaction", "output": output_items }));
+        if let Some(obj) = resp_json.as_object_mut() {
+            let empty_out = obj
+                .get("output")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty);
+            if empty_out && !output_items.is_empty() {
+                obj.insert("output".to_string(), Value::Array(output_items));
+            }
+        }
+        Ok((resp_json, relayed_headers))
     }
 }
 

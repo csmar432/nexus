@@ -268,6 +268,23 @@ impl MeshUpstream {
                 }
             }
         }
+        // 当出借方以 `allowed_models = ["*"]` 共享整条通道且远端刚新增模型尚未同步进 `remote_models` 时，
+        // 按模型家族匹配共享了对应平台通道的已配对节点兜底。
+        if target_peer.is_none() {
+            for peer in &peers {
+                if !peer.shared_channels.is_empty() {
+                    let guessed = nexus_mesh::guess_channel(&peer.shared_channels, stripped);
+                    if peer
+                        .shared_channels
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&guessed))
+                    {
+                        target_peer = Some(peer.clone());
+                        break;
+                    }
+                }
+            }
+        }
 
         let Some(peer) = target_peer else {
             return Err(UpstreamError::new(
@@ -311,16 +328,30 @@ fn parse_finish(reason: &str) -> crate::normalized::FinishReason {
 /// 不能把 401 / 403 原样往外传：Claude Code 见到 401 就让人 `/login`，而这里的问题是 Mesh 的
 /// 授权，跟 Claude 登录毫无关系。一律是 502。
 pub(crate) fn remote_error(code: &str, message: &str) -> UpstreamError {
-    let text = match code {
-        "UNAUTHORIZED" | "CHANNEL_DENIED" | "FORBIDDEN" => {
-            format!("出借方拒绝了这次调用：{message}")
-        }
-        "CONCURRENCY_LIMIT" | "BUSY" => format!("出借方的这条通道正忙：{message}"),
-        "CLOCK_SKEW" | "TRUNCATED" | "E2E_FAILED" | "INCOMPLETE" | "REPLAY" => message.to_string(),
-        "PROVIDER_DISCONNECTED" | "TIMEOUT" => message.to_string(),
-        _ => format!("Mesh 对端出错：{message}"),
-    };
-    UpstreamError::new(crate::error::UpstreamKind::Upstream, 502, text)
+    match code {
+        "CONCURRENCY_LIMIT" | "BUSY" | "CHANNEL_BUSY" => UpstreamError::new(
+            crate::error::UpstreamKind::RateLimit,
+            429,
+            format!("出借方的这条通道正忙：{message}"),
+        )
+        .with_reset_at_ms(crate::ledger::now_ms() + 2_000),
+        "UNAUTHORIZED" | "CHANNEL_DENIED" | "FORBIDDEN" => UpstreamError::new(
+            crate::error::UpstreamKind::Upstream,
+            502,
+            format!("出借方拒绝了这次调用：{message}"),
+        ),
+        "CLOCK_SKEW" | "TRUNCATED" | "E2E_FAILED" | "INCOMPLETE" | "REPLAY"
+        | "PROVIDER_DISCONNECTED" | "TIMEOUT" => UpstreamError::new(
+            crate::error::UpstreamKind::Upstream,
+            502,
+            message.to_string(),
+        ),
+        _ => UpstreamError::new(
+            crate::error::UpstreamKind::Upstream,
+            502,
+            format!("Mesh 对端出错：{message}"),
+        ),
+    }
 }
 
 /// 发起调用本身就失败了（还没有任何事件）。
@@ -345,39 +376,84 @@ impl Upstream for MeshUpstream {
             let raw_m = request.model.trim();
             let (peer, sub_model, channel_id) = self.resolve_peer_and_channel(raw_m)?;
 
-            // 原生 Codex Responses 隧道：当入站携带 `raw_responses`（或 Responses 原始体）且目标为
-            // ChatGPT 通道时，优先走 E2EE `SealedStream` 原生 SSE 通道以无损保留 encrypted_content / apply_patch。
+            // 原生 Codex Responses 隧道：只要目标为远端 ChatGPT 通道（无论借用方客户端使用
+            // `/v1/responses`、Claude Code `/v1/messages` 还是 OpenAI Chat `/v1/chat/completions`），
+            // 统一优先走 E2EE `SealedStream` 原生 Codex 通道：
+            // - 原生 Responses 入站：无损保留 `encrypted_content` / `apply_patch`；
+            // - Messages / Chat 入站：由 `build_bridge_body` 无损携带 `reasoning_effort`、`tool_choice`、
+            //   PDF/图片附件与会话缓存键，并拿回精确测量的 `input_tokens` / `cached_tokens` / `reasoning_tokens`。
             // 若对端为旧版本未注册原生钩子，自动无缝回退至下方 `invoke_remote`。
-            let raw_responses_body = request.raw_responses.as_deref().or_else(|| {
-                request
-                    .raw_inbound
-                    .as_ref()
-                    .filter(|r| r.dialect == crate::inbound::Dialect::OpenAiResponses)
-                    .map(|r| r.body.as_ref())
-            });
-            if let Some(raw_body) = raw_responses_body {
-                if codex_bidi::is_chatgpt_mesh_channel(&channel_id, &sub_model) {
-                    let emit_raw = request
+            if !peer.is_self && codex_bidi::is_chatgpt_mesh_channel(&channel_id, &sub_model) {
+                let raw_responses_body = request.raw_responses.as_deref().or_else(|| {
+                    request
+                        .raw_inbound
+                        .as_ref()
+                        .filter(|r| r.dialect == crate::inbound::Dialect::OpenAiResponses)
+                        .map(|r| r.body.as_ref())
+                });
+                let emit_raw = raw_responses_body.is_some()
+                    && request
                         .raw_inbound
                         .as_ref()
                         .is_none_or(|r| r.dialect == crate::inbound::Dialect::OpenAiResponses);
-                    match codex_bidi::stream_codex_via_bidi(
-                        &self.service,
-                        &peer.node_id,
-                        &channel_id,
-                        &sub_model,
-                        raw_m,
-                        request,
-                        raw_body,
-                        emit_raw,
-                        started,
-                        &mut *on_delta,
-                    )
-                    .await?
-                    {
-                        codex_bidi::BidiStreamAttempt::Completed(done) => return Ok(*done),
-                        codex_bidi::BidiStreamAttempt::FallbackLegacy => {}
+
+                let mut bridged_aliases: HashMap<String, String> = HashMap::new();
+                let mut synthesized_req: Option<ChatRequest> = None;
+                let synthesized_body: Option<serde_json::Value> = if raw_responses_body.is_none() {
+                    let sess_key = request
+                        .conversation_id
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(&peer.node_id);
+                    let opts = crate::codex::protocol::PrepareOptions {
+                        model: &sub_model,
+                        session_key: sess_key,
+                        namespace: "mesh-borrower",
+                        client_headers: &request.client_headers,
+                        identity_mode: crate::codex::protocol::IdentityMode::Scope,
+                    };
+                    let prep = crate::codex::protocol::build_bridge_body(request, &opts);
+                    bridged_aliases = prep.tool_aliases;
+                    let mut req_copy = request.clone();
+                    for (k, v) in prep.headers {
+                        req_copy.client_headers.entry(k).or_insert(v);
                     }
+                    synthesized_req = Some(req_copy);
+                    Some(serde_json::Value::Object(prep.body))
+                } else {
+                    None
+                };
+
+                let body_ref = raw_responses_body
+                    .or(synthesized_body.as_ref())
+                    .expect("either raw or synthesized");
+                let req_ref = synthesized_req.as_ref().unwrap_or(request);
+
+                match codex_bidi::stream_codex_via_bidi(
+                    &self.service,
+                    &peer.node_id,
+                    &channel_id,
+                    &sub_model,
+                    raw_m,
+                    req_ref,
+                    body_ref,
+                    emit_raw,
+                    started,
+                    &mut *on_delta,
+                )
+                .await?
+                {
+                    codex_bidi::BidiStreamAttempt::Completed(mut done) => {
+                        if !bridged_aliases.is_empty() {
+                            for tc in &mut done.tool_calls {
+                                if let Some(orig) = bridged_aliases.get(&tc.name) {
+                                    tc.name = orig.clone();
+                                }
+                            }
+                        }
+                        return Ok(*done);
+                    }
+                    codex_bidi::BidiStreamAttempt::FallbackLegacy => {}
                 }
             }
 
@@ -1203,13 +1279,11 @@ mod tests {
     }
 
     #[test]
-    fn remote_errors_are_always_502_and_say_what_happened() {
+    fn remote_errors_map_auth_to_502_and_busy_to_429() {
         for code in [
             "UNAUTHORIZED",
             "CHANNEL_DENIED",
             "FORBIDDEN",
-            "CONCURRENCY_LIMIT",
-            "BUSY",
             "CLOCK_SKEW",
             "TRUNCATED",
             "E2E_FAILED",
@@ -1217,6 +1291,13 @@ mod tests {
         ] {
             let e = remote_error(code, "原因");
             assert_eq!(e.status, 502, "{code}");
+            assert!(e.message.contains("原因"), "{code}: {}", e.message);
+        }
+        for code in ["CONCURRENCY_LIMIT", "BUSY", "CHANNEL_BUSY"] {
+            let e = remote_error(code, "原因");
+            assert_eq!(e.status, 429, "{code}");
+            assert_eq!(e.kind, crate::error::UpstreamKind::RateLimit, "{code}");
+            assert!(e.retry_after_secs().is_some(), "{code} 应附带短退避秒数");
             assert!(e.message.contains("原因"), "{code}: {}", e.message);
         }
         assert_eq!(invoke_error("出借节点当前离线，无法中继推理").status, 503);

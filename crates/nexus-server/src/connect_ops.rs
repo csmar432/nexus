@@ -214,6 +214,12 @@ pub fn inspect_all(state: &ServerState) -> Result<Vec<ClientState>> {
 fn written_model(model: &str, is_channel: impl Fn(&str) -> bool) -> String {
     let m = model.trim();
     match m.split_once('/') {
+        Some((head, rest)) if head.eq_ignore_ascii_case("mesh") => rest
+            .split_once('/')
+            .map(|(_, inner)| inner.trim())
+            .filter(|inner| !inner.is_empty())
+            .unwrap_or(rest.trim())
+            .to_string(),
         Some((head, rest))
             if is_channel(head)
                 || nexus_gateway::channel::parse_id(head).is_some()

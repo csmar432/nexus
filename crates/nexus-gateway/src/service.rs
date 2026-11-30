@@ -1004,8 +1004,27 @@ impl GatewayService {
                 })
             });
 
+        let channels_for_catalog = channels.clone();
+        let chatgpt_for_catalog = chatgpt.clone();
+        let mesh_catalog_hook: nexus_mesh::MeshCatalogHook = Arc::new(move |channel_id| {
+            let cid = channel_id.trim().to_ascii_lowercase();
+            if let Some(reg) = channels_for_catalog.get().map(Channels::load) {
+                if let Some(ch) = reg.get(&cid) {
+                    let models = ch.gate.models(channel::Capability::Chat);
+                    if !models.is_empty() {
+                        return models;
+                    }
+                }
+            }
+            if cid == channel::CHATGPT {
+                return subscriptions::chatgpt_chat_models(&chatgpt_for_catalog);
+            }
+            Vec::new()
+        });
+
         mesh.set_invoke_hook(Some(mesh_invoke_hook));
         mesh.set_bidi_hook(Some(mesh_bidi_hook));
+        mesh.set_catalog_hook(Some(mesh_catalog_hook));
 
         let svc = Self {
             db,

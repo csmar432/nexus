@@ -1023,7 +1023,8 @@ function LendDialog({
         tier: channel.id === "cursor" ? "tier3_residential" : "tier1_local",
         enabled: true,
         max_concurrency: concurrency,
-        allowed_models: channel.id === "cursor" ? [] : models,
+        // 整条通道出借统一使用通配动态放行（由网关实时解析该通道最新可用模型，避免新刷出的模型被旧快照拦住）。
+        allowed_models: channel.id === "cursor" ? [] : ["*"],
       });
       await meshSetSharing(true);
     } catch (e) {
