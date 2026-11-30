@@ -290,7 +290,11 @@ async fn spawn_with_models(ready: bool, extra_models: Vec<String>) -> Harness {
     spawn_with_lane(ready, extra_models, Box::new(StaticLane::new(credential))).await
 }
 
-async fn responses_compact(State(f): State<Arc<Fake>>, headers: HeaderMap, body: Bytes) -> Response {
+async fn responses_compact(
+    State(f): State<Arc<Fake>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let hs: HashMap<String, String> = headers
         .iter()
@@ -1548,7 +1552,11 @@ async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_st
 
         let f1 = read_ws_json(&mut sock1).await;
         observed_clone.lock().unwrap().push(f1);
-        write_ws_json(&mut sock1, &json!({ "type": "response.output_text.delta", "delta": "A1" })).await;
+        write_ws_json(
+            &mut sock1,
+            &json!({ "type": "response.output_text.delta", "delta": "A1" }),
+        )
+        .await;
         write_ws_json(
             &mut sock1,
             &json!({
@@ -1573,7 +1581,11 @@ async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_st
         // 第 2 轮直接复用同一条 sock1，无需重新 accept！
         let f2 = read_ws_json(&mut sock1).await;
         observed_clone.lock().unwrap().push(f2);
-        write_ws_json(&mut sock1, &json!({ "type": "response.output_text.delta", "delta": "A2" })).await;
+        write_ws_json(
+            &mut sock1,
+            &json!({ "type": "response.output_text.delta", "delta": "A2" }),
+        )
+        .await;
         write_ws_json(
             &mut sock1,
             &json!({
@@ -1610,7 +1622,11 @@ async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_st
         let mut sock2 = accept_plain_ws(&listener).await;
         let f3_fresh = read_ws_json(&mut sock2).await;
         observed_clone.lock().unwrap().push(f3_fresh);
-        write_ws_json(&mut sock2, &json!({ "type": "response.output_text.delta", "delta": "A3" })).await;
+        write_ws_json(
+            &mut sock2,
+            &json!({ "type": "response.output_text.delta", "delta": "A3" }),
+        )
+        .await;
         write_ws_json(
             &mut sock2,
             &json!({
@@ -1707,12 +1723,19 @@ async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_st
     assert_eq!(frames[0]["input"].as_array().unwrap().len(), 1);
 
     assert_eq!(frames[1]["previous_response_id"], "resp_turn_1");
-    assert_eq!(frames[1]["input"].as_array().unwrap().len(), 1, "第 2 轮仅发增量 Q2");
+    assert_eq!(
+        frames[1]["input"].as_array().unwrap().len(),
+        1,
+        "第 2 轮仅发增量 Q2"
+    );
     assert_eq!(frames[1]["input"][0]["content"], "Q2");
 
     assert_eq!(frames[2]["previous_response_id"], "resp_turn_2");
     assert_eq!(frames[2]["input"].as_array().unwrap().len(), 1);
 
-    assert!(frames[3].get("previous_response_id").is_none(), "自愈重连必须发送全量请求");
+    assert!(
+        frames[3].get("previous_response_id").is_none(),
+        "自愈重连必须发送全量请求"
+    );
     assert_eq!(frames[3]["input"].as_array().unwrap().len(), 5);
 }

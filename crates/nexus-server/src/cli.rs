@@ -531,9 +531,8 @@ fn read_import_source(
             }
             let mut items = Vec::with_capacity(entries.len());
             for f in entries {
-                let raw = std::fs::read_to_string(&f).map_err(|e| {
-                    AppError::invalid(format!("读取 {} 失败：{e}", f.display()))
-                })?;
+                let raw = std::fs::read_to_string(&f)
+                    .map_err(|e| AppError::invalid(format!("读取 {} 失败：{e}", f.display())))?;
                 if let Ok(v) = serde_json::from_str::<Value>(&raw) {
                     items.push(v);
                 }
@@ -669,7 +668,10 @@ async fn cmd_export_bundle(state: Arc<ServerState>, mut args: Vec<String>) -> Re
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
         }
-        eprintln!("✅ 已导出 {} 个账号至 {path}（权限 0600，内含明文凭证请妥善保管）", res.total);
+        eprintln!(
+            "✅ 已导出 {} 个账号至 {path}（权限 0600，内含明文凭证请妥善保管）",
+            res.total
+        );
     } else {
         // 纯净 JSON 打到 stdout，方便 `nexusd export | ssh server "nexusd import -"`
         println!("{}", res.json);
@@ -687,14 +689,15 @@ async fn cmd_export_bundle(state: Arc<ServerState>, mut args: Vec<String>) -> Re
 }
 
 async fn cmd_test(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
-    let prompt = take_opt(&mut args, "--prompt")?
-        .unwrap_or_else(|| "请只回复 OK 两个字母。".to_string());
+    let prompt =
+        take_opt(&mut args, "--prompt")?.unwrap_or_else(|| "请只回复 OK 两个字母。".to_string());
     let model_opt = take_opt(&mut args, "--model")?.or_else(|| args.first().cloned());
 
     let (gw, _) = fetch_gateway_status(&state).await?;
 
     let running = gw.running.ok_or_else(|| {
-        AppError::invalid("常驻网关尚未启动。").with_hint("先启动 `nexusd serve`，再运行 `nexusd test`。")
+        AppError::invalid("常驻网关尚未启动。")
+            .with_hint("先启动 `nexusd serve`，再运行 `nexusd test`。")
     })?;
 
     let chosen_model = match model_opt {
@@ -705,7 +708,11 @@ async fn cmd_test(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
                 .channels
                 .iter()
                 .find(|c| c.id == def && c.ready && !c.chat_models.is_empty())
-                .or_else(|| gw.channels.iter().find(|c| c.ready && !c.chat_models.is_empty()))
+                .or_else(|| {
+                    gw.channels
+                        .iter()
+                        .find(|c| c.ready && !c.chat_models.is_empty())
+                })
             {
                 format!("{}/{}", ch.id, ch.chat_models[0])
             } else {
@@ -715,7 +722,11 @@ async fn cmd_test(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
                     .iter()
                     .find(|p| !p.is_self && !p.remote_models.is_empty())
                 {
-                    let alias = peer.device_name.trim().to_ascii_lowercase().replace(' ', "-");
+                    let alias = peer
+                        .device_name
+                        .trim()
+                        .to_ascii_lowercase()
+                        .replace(' ', "-");
                     format!("mesh/{alias}/{}", peer.remote_models[0])
                 } else {
                     return Err(AppError::invalid("当前没有任何就绪通道或远端 Mesh 模型可测。")
@@ -1328,10 +1339,7 @@ async fn cmd_connect(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
             )
             .await?
             {
-                let base_url = val
-                    .get("baseUrl")
-                    .and_then(Value::as_str)
-                    .unwrap_or("-");
+                let base_url = val.get("baseUrl").and_then(Value::as_str).unwrap_or("-");
                 println!("已实时生效并写入 {tool} 配置 -> {base_url}");
                 return Ok(());
             }
@@ -1685,8 +1693,12 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                 "rpmLimit": rpm,
                 "allowedChannels": channels,
             });
-            let (sk_id, sk_label, sk_key, sk_mult) = if let Some(val) =
-                try_daemon_rpc(&state, "gateway_sub_key_create", json!({ "input": rpc_input })).await?
+            let (sk_id, sk_label, sk_key, sk_mult) = if let Some(val) = try_daemon_rpc(
+                &state,
+                "gateway_sub_key_create",
+                json!({ "input": rpc_input }),
+            )
+            .await?
             {
                 let sub = &val["subKey"];
                 (
@@ -1696,14 +1708,17 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                     sub["multiplierBps"].as_u64().unwrap_or(10_000) as u32,
                 )
             } else {
-                let created = state.gateway.sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
-                    label,
-                    multiplier_bps: mult_bps,
-                    quota_micros,
-                    rpm_limit: rpm,
-                    allowed_channels: channels,
-                    ..Default::default()
-                })?;
+                let created =
+                    state
+                        .gateway
+                        .sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
+                            label,
+                            multiplier_bps: mult_bps,
+                            quota_micros,
+                            rpm_limit: rpm,
+                            allowed_channels: channels,
+                            ..Default::default()
+                        })?;
                 (
                     created.sub_key.id,
                     created.sub_key.label,

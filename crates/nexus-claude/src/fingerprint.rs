@@ -1186,10 +1186,7 @@ mod tests {
             .unwrap();
         let count_pos = list.iter().position(|b| *b == BETA_THINKING_COUNT).unwrap();
         assert!(advisor_pos < count_pos);
-        assert_eq!(
-            sandy_plover_header(&body).as_deref(),
-            Some("Read,mcp,Bash")
-        );
+        assert_eq!(sandy_plover_header(&body).as_deref(), Some("Read,mcp,Bash"));
     }
 
     #[test]

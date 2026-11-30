@@ -103,7 +103,9 @@ impl CodexUpstream {
             return true;
         }
         let lower = self.cfg.backend_url.trim().to_ascii_lowercase();
-        lower.starts_with("ws://") || lower.starts_with("wss://") || self.is_official_chatgpt_https()
+        lower.starts_with("ws://")
+            || lower.starts_with("wss://")
+            || self.is_official_chatgpt_https()
     }
 
     fn should_compress_http(&self) -> bool {
@@ -710,7 +712,11 @@ impl CodexUpstream {
         })?;
         let namespace = protocol::identity_namespace(&account_ref);
         let raw_obj = raw_body.as_object().ok_or_else(|| {
-            UpstreamError::new(UpstreamKind::BadRequest, 400, "compact 请求体必须是 JSON 对象")
+            UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                "compact 请求体必须是 JSON 对象",
+            )
         })?;
         let model = raw_obj
             .get("model")
@@ -810,7 +816,11 @@ impl CodexUpstream {
         client_headers: &HashMap<String, String>,
     ) -> Result<(Value, Vec<(String, String)>), UpstreamError> {
         let raw_obj = raw_body.as_object().ok_or_else(|| {
-            UpstreamError::new(UpstreamKind::BadRequest, 400, "compact 请求体必须是 JSON 对象")
+            UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                "compact 请求体必须是 JSON 对象",
+            )
         })?;
         let mut body_map = raw_obj.clone();
         let model = body_map
@@ -889,9 +899,9 @@ impl CodexUpstream {
         };
 
         let completion = self.run(credential, &chat_req, &mut sink).await?;
-        let mut resp_json = completed_resp
-            .or(completion.raw_response)
-            .unwrap_or_else(|| serde_json::json!({ "object": "response.compaction", "output": output_items }));
+        let mut resp_json = completed_resp.or(completion.raw_response).unwrap_or_else(
+            || serde_json::json!({ "object": "response.compaction", "output": output_items }),
+        );
         if let Some(obj) = resp_json.as_object_mut() {
             let empty_out = obj
                 .get("output")
@@ -1308,12 +1318,10 @@ impl StreamReader {
                     "codex.rate_limits" => {
                         if let (Some(svc), Some(usage)) = (
                             accounts,
-                            ws::usage_from_ws_rate_limits(
-                                &parsed,
-                                time::OffsetDateTime::now_utc(),
-                            ),
+                            ws::usage_from_ws_rate_limits(&parsed, time::OffsetDateTime::now_utc()),
                         ) {
-                            if let Some(id) = svc.repo.by_ref(account_ref).ok().flatten().map(|a| a.id)
+                            if let Some(id) =
+                                svc.repo.by_ref(account_ref).ok().flatten().map(|a| a.id)
                             {
                                 let _ = svc.record_usage(&id, &usage);
                             }
@@ -1326,8 +1334,9 @@ impl StreamReader {
                                 self.note_server_model(account_ref, m);
                             }
                             if self.passthrough && !self.forwarded {
-                                if let Some(ts) =
-                                    hdrs.get(protocol::TURN_STATE_HEADER).and_then(Value::as_str)
+                                if let Some(ts) = hdrs
+                                    .get(protocol::TURN_STATE_HEADER)
+                                    .and_then(Value::as_str)
                                 {
                                     if !ts.trim().is_empty() {
                                         on_delta(Delta::Headers(vec![(

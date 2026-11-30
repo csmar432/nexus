@@ -142,7 +142,10 @@ fn shared_models(cfg: &MeshConfig) -> Vec<String> {
     shared_models_with_hook(cfg, None)
 }
 
-fn shared_models_with_hook(cfg: &MeshConfig, catalog_hook: Option<&MeshCatalogHook>) -> Vec<String> {
+fn shared_models_with_hook(
+    cfg: &MeshConfig,
+    catalog_hook: Option<&MeshCatalogHook>,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for c in cfg.host_channels.iter().filter(|c| c.enabled) {
         if channel_allows_all_models(&c.allowed_models, &c.channel_id) {
@@ -952,7 +955,8 @@ impl MeshService {
         if let Err(err) = self.tunnel_client.register_pairing(first_frame).await {
             // 兼容仍运行 v0.9.x（硬编码 10 分钟单次配对码上限）的线上协调 Broker：
             // 当用户选了 >10 分钟时长被旧版 Broker 拒为「配对码有效期不合法」时，自动回退 10 分钟单次码重签登记。
-            if effective_ttl > DEFAULT_PAIRING_TTL_SECS && err.contains("配对码有效期不合法") {
+            if effective_ttl > DEFAULT_PAIRING_TTL_SECS && err.contains("配对码有效期不合法")
+            {
                 tracing::info!(
                     requested_ttl = effective_ttl,
                     fallback_ttl = DEFAULT_PAIRING_TTL_SECS,
@@ -961,8 +965,7 @@ impl MeshService {
                 now = now_secs();
                 effective_ttl = DEFAULT_PAIRING_TTL_SECS;
                 effective_uses = DEFAULT_PAIRING_MAX_USES;
-                let (fb_exp, fb_mac, fb_frame) =
-                    sign_and_build(now, effective_ttl, effective_uses);
+                let (fb_exp, fb_mac, fb_frame) = sign_and_build(now, effective_ttl, effective_uses);
                 self.tunnel_client
                     .register_pairing(fb_frame)
                     .await
@@ -1321,8 +1324,8 @@ impl MeshService {
                 .filter(|c| c.enabled)
                 .map(|c| c.channel_id.clone())
                 .collect();
-                let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
-                let mods = shared_models_with_hook(&cfg, hook_guard.as_ref());
+            let hook_guard = self.catalog_hook.read().unwrap_or_else(|p| p.into_inner());
+            let mods = shared_models_with_hook(&cfg, hook_guard.as_ref());
             Ok((chans, mods, 1u32))
         } else {
             let started = Instant::now();

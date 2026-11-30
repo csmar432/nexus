@@ -31,8 +31,9 @@ struct WarmAppEntry {
     bl: String,
 }
 
-static WARM_APP_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<WarmAppEntry>>> =
-    std::sync::OnceLock::new();
+static WARM_APP_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::VecDeque<WarmAppEntry>>,
+> = std::sync::OnceLock::new();
 
 fn cookie_cache_key(cookie: &str) -> String {
     let norm = normalize_cookie(cookie);
@@ -49,7 +50,8 @@ fn cookie_cache_key(cookie: &str) -> String {
 
 fn warm_app_get(cookie: &str) -> Option<(String, String, String)> {
     let key = cookie_cache_key(cookie);
-    let lock = WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let lock =
+        WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
     guard.retain(|e| now.saturating_duration_since(e.fetched_at) < WARM_APP_TTL);
@@ -60,10 +62,14 @@ fn warm_app_get(cookie: &str) -> Option<(String, String, String)> {
 }
 
 fn warm_app_put(raw_cookie: &str, merged_cookie: &str, xsrf: &str, bl: &str) {
-    let lock = WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let lock =
+        WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     let now = std::time::Instant::now();
-    for key in [cookie_cache_key(raw_cookie), cookie_cache_key(merged_cookie)] {
+    for key in [
+        cookie_cache_key(raw_cookie),
+        cookie_cache_key(merged_cookie),
+    ] {
         guard.retain(|e| e.key != key);
         if guard.len() >= MAX_WARM_SESSIONS {
             guard.pop_front();

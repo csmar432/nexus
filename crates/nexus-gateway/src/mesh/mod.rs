@@ -340,8 +340,13 @@ pub(crate) fn remote_error(code: &str, message: &str) -> UpstreamError {
             502,
             format!("出借方拒绝了这次调用：{message}"),
         ),
-        "CLOCK_SKEW" | "TRUNCATED" | "E2E_FAILED" | "INCOMPLETE" | "REPLAY"
-        | "PROVIDER_DISCONNECTED" | "TIMEOUT" => UpstreamError::new(
+        "CLOCK_SKEW"
+        | "TRUNCATED"
+        | "E2E_FAILED"
+        | "INCOMPLETE"
+        | "REPLAY"
+        | "PROVIDER_DISCONNECTED"
+        | "TIMEOUT" => UpstreamError::new(
             crate::error::UpstreamKind::Upstream,
             502,
             message.to_string(),

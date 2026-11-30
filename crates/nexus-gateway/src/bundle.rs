@@ -18,9 +18,8 @@ use nexus_qoder::QoderBackend;
 use nexus_store::key_providers::{self, ApiFormat, AuthField, KeyProviderInput};
 use nexus_store::keys::{
     account_secret, antigravity_secret, chatgpt_secret, claude_secret, grok_secret,
-    key_provider_secret, kiro_secret, qoder_secret, zcode_secret, AccountSecret,
-    AntigravitySecret, ChatGptSecret, ClaudeSecret, GrokSecret, KiroSecret, QoderSecret,
-    ZcodeSecret,
+    key_provider_secret, kiro_secret, qoder_secret, zcode_secret, AccountSecret, AntigravitySecret,
+    ChatGptSecret, ClaudeSecret, GrokSecret, KiroSecret, QoderSecret, ZcodeSecret,
 };
 use nexus_zcode::ZcodeProvider;
 use serde::{Deserialize, Serialize};
@@ -196,7 +195,10 @@ fn detect_jwt_platform(jwt: &str) -> Option<&'static str> {
     if iss.contains("x.ai") || iss.contains("grok.com") {
         return Some("grok");
     }
-    if iss.contains("cursor") || iss.contains("workos") || claims.get("type").and_then(Value::as_str) == Some("session") {
+    if iss.contains("cursor")
+        || iss.contains("workos")
+        || claims.get("type").and_then(Value::as_str) == Some("session")
+    {
         return Some("cursor");
     }
     if iss.contains("z.ai") || iss.contains("bigmodel") || iss.contains("zhipu") {
@@ -222,9 +224,12 @@ fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&'sta
     let has_base_url = str_field(creds, &["base_url", "baseUrl"])
         .or_else(|| str_field(item, &["base_url", "baseUrl"]))
         .is_some();
-    let item_type = str_field(item, &["type", "auth_mode", "authMode", "auth_kind", "authKind"])
-        .unwrap_or("")
-        .to_ascii_lowercase();
+    let item_type = str_field(
+        item,
+        &["type", "auth_mode", "authMode", "auth_kind", "authKind"],
+    )
+    .unwrap_or("")
+    .to_ascii_lowercase();
 
     if let Some(raw_plat) = str_field(item, &["platform", "vendor"]) {
         if let Some(mapped) = canonical_platform_name(raw_plat) {
@@ -251,7 +256,10 @@ fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&'sta
     // CLIProxyAPI auth-dir/*.json 用顶层 `type: "codex" | "claude" | "antigravity" | "kiro"`
     if !item_type.is_empty() {
         if let Some(mapped) = canonical_platform_name(&item_type) {
-            if mapped != "provider" && mapped != "openai_ambiguous" && mapped != "anthropic_ambiguous" {
+            if mapped != "provider"
+                && mapped != "openai_ambiguous"
+                && mapped != "anthropic_ambiguous"
+            {
                 return Some(mapped);
             }
         }
@@ -324,8 +332,16 @@ fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&'sta
         }
         if rt.starts_with("rt_") {
             // Codex OAuth refresh_token 常见 `rt_...`；若有 profileArn / clientId 则为 Kiro
-            if str_field(creds, &["profileArn", "profile_arn", "clientId", "client_id"]).is_some()
-                || str_field(item, &["profileArn", "profile_arn", "clientId", "client_id"]).is_some()
+            if str_field(
+                creds,
+                &["profileArn", "profile_arn", "clientId", "client_id"],
+            )
+            .is_some()
+                || str_field(
+                    item,
+                    &["profileArn", "profile_arn", "clientId", "client_id"],
+                )
+                .is_some()
             {
                 return Some("kiro");
             }
@@ -364,7 +380,16 @@ fn classify_json_item(item: &Value, explicit_hint: Option<&str>) -> Option<&'sta
         }
     }
 
-    if str_field(creds, &["cursor_password", "cursorPassword", "workos_cursor_session_token"]).is_some() {
+    if str_field(
+        creds,
+        &[
+            "cursor_password",
+            "cursorPassword",
+            "workos_cursor_session_token",
+        ],
+    )
+    .is_some()
+    {
         return Some("cursor");
     }
 
@@ -460,9 +485,8 @@ impl GatewayService {
                     .iter()
                     .any(|w| canonical_platform_name(w).unwrap_or(w.trim()) == p)
         };
-        let want_id = |id: &str| -> bool {
-            opts.ids.is_empty() || opts.ids.iter().any(|w| w.trim() == id)
-        };
+        let want_id =
+            |id: &str| -> bool { opts.ids.is_empty() || opts.ids.iter().any(|w| w.trim() == id) };
 
         let mut accounts_json: Vec<Value> = Vec::new();
         let mut by_platform: BTreeMap<String, usize> = BTreeMap::new();
@@ -508,7 +532,10 @@ impl GatewayService {
                 if let Some(v) = id_token {
                     creds.insert("id_token".into(), Value::String(v));
                 }
-                creds.insert("chatgpt_account_id".into(), Value::String(a.account_ref.clone()));
+                creds.insert(
+                    "chatgpt_account_id".into(),
+                    Value::String(a.account_ref.clone()),
+                );
 
                 let name = a.email.clone().unwrap_or_else(|| a.account_ref.clone());
                 if is_sub2api {
@@ -1070,9 +1097,7 @@ impl GatewayService {
                 };
                 let item_note = global_note
                     .map(str::to_string)
-                    .or_else(|| {
-                        str_field(&item, &["note", "notes"]).map(str::to_string)
-                    });
+                    .or_else(|| str_field(&item, &["note", "notes"]).map(str::to_string));
                 match self
                     .import_one_json_item(plat, &item, item_note.as_deref())
                     .await
@@ -1099,10 +1124,7 @@ impl GatewayService {
                         flatten_json_entries(v, &mut sub);
                         for item in sub {
                             if let Some(plat) = classify_json_item(&item, hint) {
-                                match self
-                                    .import_one_json_item(plat, &item, global_note)
-                                    .await
-                                {
+                                match self.import_one_json_item(plat, &item, global_note).await {
                                     Ok(n) if n > 0 => {
                                         Self::record_import_ok(&mut result, plat, n);
                                         touched_platforms.insert(plat.to_string());
@@ -1119,7 +1141,10 @@ impl GatewayService {
                     Self::record_import_err(
                         &mut result,
                         hint.unwrap_or("unknown"),
-                        format!("无法识别该行凭证格式：{}", &trimmed.chars().take(28).collect::<String>()),
+                        format!(
+                            "无法识别该行凭证格式：{}",
+                            &trimmed.chars().take(28).collect::<String>()
+                        ),
                     );
                     continue;
                 };
@@ -1162,7 +1187,10 @@ impl GatewayService {
 
     fn record_import_ok(res: &mut BundleImportResult, plat: &str, count: usize) {
         res.accepted += count;
-        res.by_platform.entry(plat.to_string()).or_default().accepted += count;
+        res.by_platform
+            .entry(plat.to_string())
+            .or_default()
+            .accepted += count;
     }
 
     fn record_import_err(res: &mut BundleImportResult, plat: &str, msg: String) {
@@ -1211,8 +1239,8 @@ impl GatewayService {
                 Ok(report.accepted as usize)
             }
             "grok" => {
-                if let Some(api_key) = str_field(creds, &["api_key", "apiKey"])
-                    .filter(|k| k.starts_with("xai-"))
+                if let Some(api_key) =
+                    str_field(creds, &["api_key", "apiKey"]).filter(|k| k.starts_with("xai-"))
                 {
                     self.grok.import_text(api_key, note).await?;
                 } else {
@@ -1238,13 +1266,18 @@ impl GatewayService {
                 Ok(report.accounts.len())
             }
             "zcode" => {
-                let token = str_field(creds, &["api_key", "apiKey", "access_token", "jwt", "token"])
-                    .ok_or_else(|| AppError::invalid("ZCode JSON 缺少 `api_key` 或 `jwt` 字段"))?;
+                let token = str_field(
+                    creds,
+                    &["api_key", "apiKey", "access_token", "jwt", "token"],
+                )
+                .ok_or_else(|| AppError::invalid("ZCode JSON 缺少 `api_key` 或 `jwt` 字段"))?;
                 let prov_str = str_field(creds, &["provider"])
                     .or_else(|| str_field(item, &["provider"]))
                     .unwrap_or("zai");
-                let report = self.zcode.import_text(token, ZcodeProvider::parse(prov_str), note)?;
-                Ok((report.created + report.updated) as usize)
+                let report = self
+                    .zcode
+                    .import_text(token, ZcodeProvider::parse(prov_str), note)?;
+                Ok(report.created + report.updated)
             }
             "gemini-web" => {
                 let cookie = str_field(creds, &["cookie"])
@@ -1260,8 +1293,18 @@ impl GatewayService {
                 let email = str_field(item, &["email", "name"])
                     .or_else(|| str_field(creds, &["email"]))
                     .unwrap_or("");
-                let token = str_field(creds, &["refresh_token", "refreshToken", "access_token", "accessToken", "api_key", "apiKey"])
-                    .ok_or_else(|| AppError::invalid("Cursor JSON 缺少 token 字段"))?;
+                let token = str_field(
+                    creds,
+                    &[
+                        "refresh_token",
+                        "refreshToken",
+                        "access_token",
+                        "accessToken",
+                        "api_key",
+                        "apiKey",
+                    ],
+                )
+                .ok_or_else(|| AppError::invalid("Cursor JSON 缺少 token 字段"))?;
                 let pw = str_field(creds, &["cursor_password", "cursorPassword"]);
                 let line = match (email.is_empty(), pw) {
                     (false, Some(p)) => format!("{email}----{p}----{token}"),
@@ -1291,7 +1334,8 @@ impl GatewayService {
                     "openai_responses" | "responses" => ApiFormat::OpenaiResponses,
                     _ => ApiFormat::OpenaiChat,
                 };
-                let auth_raw = str_field(creds, &["auth_field", "authField"]).unwrap_or("auth_token");
+                let auth_raw =
+                    str_field(creds, &["auth_field", "authField"]).unwrap_or("auth_token");
                 let auth_field = if auth_raw.eq_ignore_ascii_case("api_key")
                     || auth_raw.eq_ignore_ascii_case("x-api-key")
                 {
@@ -1313,10 +1357,7 @@ impl GatewayService {
                     })
                     .unwrap_or_default();
                 if models.is_empty() {
-                    if let Some(mapping) = creds
-                        .get("model_mapping")
-                        .and_then(Value::as_object)
-                    {
+                    if let Some(mapping) = creds.get("model_mapping").and_then(Value::as_object) {
                         models.extend(mapping.keys().cloned());
                     }
                 }
@@ -1389,12 +1430,15 @@ impl GatewayService {
                 Ok(1)
             }
             "qoder" => {
-                let rep = self.qoder.import_text(line, QoderBackend::Global, note).await?;
+                let rep = self
+                    .qoder
+                    .import_text(line, QoderBackend::Global, note)
+                    .await?;
                 Ok(rep.accounts.len())
             }
             "zcode" => {
                 let rep = self.zcode.import_text(line, ZcodeProvider::Zai, note)?;
-                Ok((rep.created + rep.updated) as usize)
+                Ok(rep.created + rep.updated)
             }
             "gemini-web" => {
                 self.gemini_web
@@ -1402,7 +1446,9 @@ impl GatewayService {
                 Ok(1)
             }
             "cursor" => self.import_cursor_lines(line, note),
-            other => Err(AppError::invalid(format!("纯文本行暂不支持直接导入 `{other}`"))),
+            other => Err(AppError::invalid(format!(
+                "纯文本行暂不支持直接导入 `{other}`"
+            ))),
         }
     }
 

@@ -186,8 +186,7 @@ fn replace_standalone_codemode(input: &str) -> String {
     let mut i = 0;
     while i < bytes.len() {
         if i < limit && i + 8 <= bytes.len() && input[i..i + 8].eq_ignore_ascii_case("codemode") {
-            let prev_word =
-                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let prev_word = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
             let next_word = i + 8 < bytes.len()
                 && (bytes[i + 8].is_ascii_alphanumeric() || bytes[i + 8] == b'_');
             if !prev_word && !next_word {
@@ -1975,10 +1974,7 @@ mod tests {
             upstream_model("claude-opus-4-6-thinking"),
             "claude-opus-4-6-thinking"
         );
-        assert_eq!(
-            upstream_model("claude-opus-5-5"),
-            "claude-opus-5-5-high"
-        );
+        assert_eq!(upstream_model("claude-opus-5-5"), "claude-opus-5-5-high");
         assert_eq!(
             upstream_model_with_effort("claude-opus-5-5", Some("medium")),
             "claude-opus-5-5-medium"
@@ -1996,10 +1992,7 @@ mod tests {
             upstream_model("gemini-4-carbon-medium"),
             "gemini-4-carbon-medium"
         );
-        assert_eq!(
-            upstream_model("gemini-4-argon"),
-            "gemini-4-argon-high"
-        );
+        assert_eq!(upstream_model("gemini-4-argon"), "gemini-4-argon-high");
         assert_eq!(
             upstream_model_with_effort("gemini-4-neon", Some("xhigh")),
             "gemini-4-neon-xhigh"

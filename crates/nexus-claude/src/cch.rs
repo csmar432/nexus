@@ -267,14 +267,26 @@ impl<'a> Scanner<'a> {
             let key = &self.body[key_start..key_end];
             let excluded = collect && is_excluded_key(key);
 
-            if is_root && key == br#""system""# && self.pos < self.body.len() && self.body[self.pos] == b'[' {
+            if is_root
+                && key == br#""system""#
+                && self.pos < self.body.len()
+                && self.body[self.pos] == b'['
+            {
                 self.parse_array(collect && !excluded, true)?;
-            } else if in_system0_obj && key == br#""text""# && self.pos < self.body.len() && self.body[self.pos] == b'"' {
+            } else if in_system0_obj
+                && key == br#""text""#
+                && self.pos < self.body.len()
+                && self.body[self.pos] == b'"'
+            {
                 let span = self.parse_string()?;
                 if self.system0_text_span.is_none() {
                     self.system0_text_span = Some(span);
                 }
-            } else if collect && key == br#""model""# && self.pos < self.body.len() && self.body[self.pos] == b'"' {
+            } else if collect
+                && key == br#""model""#
+                && self.pos < self.body.len()
+                && self.body[self.pos] == b'"'
+            {
                 let (val_start, val_end) = self.parse_string()?;
                 self.add_edit(val_start + 1, val_end - 1);
             } else {
@@ -397,7 +409,10 @@ pub fn sign_anthropic_messages_body(body: &[u8]) -> Result<Vec<u8>, String> {
     scanner.parse_value(true, true, false)?;
     scanner.skip_ws();
     if scanner.pos != unsigned.len() {
-        return Err(format!("unexpected trailing JSON data at byte {}", scanner.pos));
+        return Err(format!(
+            "unexpected trailing JSON data at byte {}",
+            scanner.pos
+        ));
     }
     scanner.edits.sort_by_key(|e| e.start);
 
@@ -599,7 +614,9 @@ fn normalize_dateline_in_text(text: &str) -> Option<String> {
         let tail = &text[pos + "Today".len()..];
         let mut chars = tail.chars();
         let apo = chars.next();
-        if let Some(apo_ch) = apo.filter(|c| matches!(c, '\'' | '\u{2019}' | '\u{02BC}' | '\u{02B9}')) {
+        if let Some(apo_ch) =
+            apo.filter(|c| matches!(c, '\'' | '\u{2019}' | '\u{02BC}' | '\u{02B9}'))
+        {
             let after_apo = &tail[apo_ch.len_utf8()..];
             if let Some(date_part) = after_apo.strip_prefix("s date is ") {
                 if date_part.len() >= 11 {
@@ -616,7 +633,8 @@ fn normalize_dateline_in_text(text: &str) -> Option<String> {
                         let month = &date_part[5..7];
                         let day = &date_part[8..10];
                         let canonical = format!("Today's date is {year}-{month}-{day}.");
-                        let matched_len = "Today".len() + apo_ch.len_utf8() + "s date is ".len() + 11;
+                        let matched_len =
+                            "Today".len() + apo_ch.len_utf8() + "s date is ".len() + 11;
                         if text[pos..pos + matched_len] != canonical {
                             changed = true;
                         }

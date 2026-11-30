@@ -374,7 +374,9 @@ fn credentials_from_json(value: &Value) -> Option<ImportPiece> {
         }
     }
     let access = string_at(oauth, &["accessToken", "access_token", "token"])?;
-    if access.starts_with("sk-ant-api") && string_at(oauth, &["refreshToken", "refresh_token"]).is_none() {
+    if access.starts_with("sk-ant-api")
+        && string_at(oauth, &["refreshToken", "refresh_token"]).is_none()
+    {
         return Some(ImportPiece::ApiKey(access));
     }
     if access.starts_with("sk-ant-")
@@ -400,8 +402,11 @@ fn credentials_from_json(value: &Value) -> Option<ImportPiece> {
                     .and_then(Value::as_str)
                     .map(str::to_string)
             }),
-        plan: string_at(oauth, &["subscriptionType", "subscription_type", "plan", "planType"])
-            .or_else(|| string_at(value, &["plan", "planType", "plan_type"])),
+        plan: string_at(
+            oauth,
+            &["subscriptionType", "subscription_type", "plan", "planType"],
+        )
+        .or_else(|| string_at(value, &["plan", "planType", "plan_type"])),
     }))
 }
 

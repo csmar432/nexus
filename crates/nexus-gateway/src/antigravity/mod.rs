@@ -396,8 +396,7 @@ impl Upstream for AntigravityUpstream {
                                                 .thought_signature
                                                 .filter(|s| !s.trim().is_empty())
                                             {
-                                                let client_sig =
-                                                    signature_for_client(&model, &sig);
+                                                let client_sig = signature_for_client(&model, &sig);
                                                 thinking_signature = Some(client_sig.clone());
                                                 on_delta(Delta::ThinkingSignature(client_sig));
                                             }
@@ -461,8 +460,8 @@ impl Upstream for AntigravityUpstream {
                 usage.reasoning_tokens =
                     usage.reasoning_tokens.saturating_add(leg_reasoning_tokens);
 
-                if let Some(tok) =
-                    leg_continuation.filter(|_| leg + 1 < MAX_CONTINUATION_LEGS && tool_calls.is_empty())
+                if let Some(tok) = leg_continuation
+                    .filter(|_| leg + 1 < MAX_CONTINUATION_LEGS && tool_calls.is_empty())
                 {
                     tracing::debug!(%model, leg = leg + 1, "Antigravity 收到 continuationToken，同凭证自动续流");
                     inner_req.continuation_token = Some(tok);
@@ -884,46 +883,45 @@ impl AntigravityUpstream {
         label: &str,
     ) -> Result<GeneratedImage, UpstreamError> {
         let trimmed = body.trim();
-        let frames: Vec<GenerateContentResponse> = if trimmed.starts_with('{')
-            || trimmed.starts_with('[')
-        {
-            let parsed = serde_json::from_str::<Value>(trimmed).map_err(|err| {
-                UpstreamError::new(
-                    UpstreamKind::Upstream,
-                    502,
-                    format!("Google Antigravity 的出图结果不是 JSON：{err}"),
-                )
-            })?;
-            match parsed {
-                Value::Array(items) => items
-                    .into_iter()
-                    .filter_map(|item| serde_json::from_value(item).ok())
-                    .collect(),
-                other => serde_json::from_value(other).into_iter().collect(),
-            }
-        } else {
-            let mut decoder = SseDecoder::default();
-            let mut events = decoder.push(trimmed.as_bytes());
-            events.extend(decoder.finish());
-            let mut out = Vec::new();
-            for ev in events {
-                let d = ev.data.trim();
-                if d.is_empty() || d == "[DONE]" {
-                    continue;
+        let frames: Vec<GenerateContentResponse> =
+            if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                let parsed = serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                    UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        format!("Google Antigravity 的出图结果不是 JSON：{err}"),
+                    )
+                })?;
+                match parsed {
+                    Value::Array(items) => items
+                        .into_iter()
+                        .filter_map(|item| serde_json::from_value(item).ok())
+                        .collect(),
+                    other => serde_json::from_value(other).into_iter().collect(),
                 }
-                if let Ok(frame) = serde_json::from_str::<GenerateContentResponse>(d) {
-                    out.push(frame);
+            } else {
+                let mut decoder = SseDecoder::default();
+                let mut events = decoder.push(trimmed.as_bytes());
+                events.extend(decoder.finish());
+                let mut out = Vec::new();
+                for ev in events {
+                    let d = ev.data.trim();
+                    if d.is_empty() || d == "[DONE]" {
+                        continue;
+                    }
+                    if let Ok(frame) = serde_json::from_str::<GenerateContentResponse>(d) {
+                        out.push(frame);
+                    }
                 }
-            }
-            if out.is_empty() {
-                return Err(UpstreamError::new(
-                    UpstreamKind::Upstream,
-                    502,
-                    "Google Antigravity 的出图结果不是有效 SSE 或 JSON",
-                ));
-            }
-            out
-        };
+                if out.is_empty() {
+                    return Err(UpstreamError::new(
+                        UpstreamKind::Upstream,
+                        502,
+                        "Google Antigravity 的出图结果不是有效 SSE 或 JSON",
+                    ));
+                }
+                out
+            };
 
         let mut said = String::new();
         let mut refusal: Option<String> = None;
@@ -2120,10 +2118,17 @@ mod tests {
         };
         let built = build_request("claude-opus-5-5-high", &req);
         let gc = built.generation_config.as_ref().unwrap();
-        assert_eq!(gc.temperature, None, "Claude 开启思考时必须剥离 temperature 防 400");
+        assert_eq!(
+            gc.temperature, None,
+            "Claude 开启思考时必须剥离 temperature 防 400"
+        );
         assert_eq!(gc.top_p, None, "Claude 开启思考时必须剥离 topP 防 400");
         assert_eq!(
-            gc.thinking_config.as_ref().unwrap().thinking_level.as_deref(),
+            gc.thinking_config
+                .as_ref()
+                .unwrap()
+                .thinking_level
+                .as_deref(),
             Some("HIGH")
         );
         assert_eq!(gc.thinking_config.as_ref().unwrap().thinking_budget, None);

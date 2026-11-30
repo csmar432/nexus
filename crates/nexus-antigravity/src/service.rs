@@ -603,10 +603,9 @@ impl AntigravityService {
                                 project_id_hint.as_deref(),
                             );
                         }
-                        return self
-                            .accounts
-                            .get(&account.id)?
-                            .ok_or_else(|| AppError::new(ErrorCode::Database, "读取刚写入的账号失败"));
+                        return self.accounts.get(&account.id)?.ok_or_else(|| {
+                            AppError::new(ErrorCode::Database, "读取刚写入的账号失败")
+                        });
                     }
                     Err(refresh_err) => {
                         // 若离线或尚未配置代理，但导入包中已附带 access_token（或已知邮箱），先离线落库保存 refresh_token，
@@ -1199,7 +1198,10 @@ impl AntigravityService {
                     {
                         continue;
                     }
-                    if !out.iter().any(|existing| existing.eq_ignore_ascii_case(mid)) {
+                    if !out
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(mid))
+                    {
                         out.push(mid.to_string());
                     }
                 }

@@ -566,18 +566,13 @@ impl ChatGptService {
     pub async fn refresh_models(&self, id: &ChatGptAccountId) -> Result<Vec<ManifestModel>> {
         let (plan_type, selected) = self.fetch_account_models(id).await?;
         let my_rank = plan_tier_rank(plan_type.as_deref());
-        let has_higher_usable_account = self
-            .repo
-            .list()
-            .unwrap_or_default()
-            .into_iter()
-            .any(|a| {
-                a.id != *id
-                    && a.enabled
-                    && a.status == ChatGptStatus::Active
-                    && a.has_refresh
-                    && plan_tier_rank(a.plan_type.as_deref()) > my_rank
-            });
+        let has_higher_usable_account = self.repo.list().unwrap_or_default().into_iter().any(|a| {
+            a.id != *id
+                && a.enabled
+                && a.status == ChatGptStatus::Active
+                && a.has_refresh
+                && plan_tier_rank(a.plan_type.as_deref()) > my_rank
+        });
         let final_models = if has_higher_usable_account {
             let current = self.models();
             if current.is_empty() {
@@ -1666,10 +1661,7 @@ mod tests {
             calls[0]["refresh_reason"], "proactive_expiry",
             "对齐官方 codex-rs JSON 刷新载荷"
         );
-        assert!(
-            !calls[0].contains_key("scope"),
-            "刷新 JSON 不带 scope 字段"
-        );
+        assert!(!calls[0].contains_key("scope"), "刷新 JSON 不带 scope 字段");
         drop(calls);
         // 轮换后的 refresh token 落了库。
         assert!(svc

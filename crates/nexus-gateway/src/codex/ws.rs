@@ -204,7 +204,9 @@ impl WsDeflate {
 /// WebSocket 建连结果：要么成功握手进入帧流，要么指示应回退 HTTP，要么直接带回上游 HTTP 错误。
 pub enum WsConnectOutcome {
     Connected(Box<CodexWsSession>),
-    FallbackToHttp { reason: String },
+    FallbackToHttp {
+        reason: String,
+    },
     HttpRejected {
         status: u16,
         headers: reqwest::header::HeaderMap,
@@ -321,16 +323,12 @@ fn parse_ws_url(url: &str) -> Result<ParsedWsUrl, String> {
             .split_once(']')
             .ok_or_else(|| format!("IPv6 地址格式错误：{url}"))?;
         let p = match tail.strip_prefix(':') {
-            Some(ps) => ps
-                .parse::<u16>()
-                .map_err(|_| format!("端口无效：{ps}"))?,
+            Some(ps) => ps.parse::<u16>().map_err(|_| format!("端口无效：{ps}"))?,
             None => default_port,
         };
         (h.to_string(), p)
     } else if let Some((h, ps)) = authority.rsplit_once(':') {
-        let p = ps
-            .parse::<u16>()
-            .map_err(|_| format!("端口无效：{ps}"))?;
+        let p = ps.parse::<u16>().map_err(|_| format!("端口无效：{ps}"))?;
         (h.to_string(), p)
     } else {
         (authority.to_string(), default_port)
@@ -351,8 +349,12 @@ fn ws_boring_connector() -> Option<&'static SslConnector> {
     BORING
         .get_or_init(|| {
             let mut builder = SslConnector::builder(SslMethod::tls_client()).ok()?;
-            builder.set_min_proto_version(Some(SslVersion::TLS1_2)).ok()?;
-            builder.set_max_proto_version(Some(SslVersion::TLS1_3)).ok()?;
+            builder
+                .set_min_proto_version(Some(SslVersion::TLS1_2))
+                .ok()?;
+            builder
+                .set_max_proto_version(Some(SslVersion::TLS1_3))
+                .ok()?;
             // 严禁浏览器风格 GREASE 扩展与乱序，且不设置任何 ALPN（RFC 6455 HTTP/1.1 Upgrade）。
             builder.set_grease_enabled(false);
             builder.set_permute_extensions(false);
@@ -431,7 +433,11 @@ async fn connect_tcp_maybe_proxied(host: &str, port: u16) -> Result<TcpStream, S
     }
 }
 
-async fn connect_via_proxy(proxy_raw: &str, target_host: &str, target_port: u16) -> Result<TcpStream, String> {
+async fn connect_via_proxy(
+    proxy_raw: &str,
+    target_host: &str,
+    target_port: u16,
+) -> Result<TcpStream, String> {
     let normalized = outbound::normalize_proxy_url(Some(proxy_raw))?
         .ok_or_else(|| "代理地址为空".to_string())?;
     let lower = normalized.to_ascii_lowercase();
@@ -444,8 +450,7 @@ async fn connect_via_proxy(proxy_raw: &str, target_host: &str, target_port: u16)
             } else {
                 None
             }
-        })
-    {
+        }) {
         (true, r)
     } else if let Some((_, r)) = normalized.split_once("://") {
         (false, r)
@@ -507,7 +512,9 @@ async fn http_connect_handshake(
     req.push_str("\r\n");
 
     tokio::time::timeout(CONNECT_TIMEOUT, async {
-        tcp.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+        tcp.write_all(req.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
         let mut hdr = Vec::with_capacity(256);
         let mut b = [0u8; 1];
         while !hdr.ends_with(b"\r\n\r\n") {
@@ -1057,11 +1064,16 @@ fn encode_masked_frame_with_rsv1(fin: bool, rsv1: bool, opcode: u8, payload: &[u
     let mut mask = [0u8; 4];
     rand::rng().fill_bytes(&mut mask);
     let len = payload.len();
-    let head_cap = 2 + if len < 126 { 0 } else if len <= 65535 { 2 } else { 8 } + 4;
+    let head_cap =
+        2 + if len < 126 {
+            0
+        } else if len <= 65535 {
+            2
+        } else {
+            8
+        } + 4;
     let mut out = Vec::with_capacity(head_cap + len);
-    let b0 = (if fin { 0x80 } else { 0x00 })
-        | (if rsv1 { 0x40 } else { 0x00 })
-        | (opcode & 0x0f);
+    let b0 = (if fin { 0x80 } else { 0x00 }) | (if rsv1 { 0x40 } else { 0x00 }) | (opcode & 0x0f);
     out.push(b0);
     if len < 126 {
         out.push(0x80 | (len as u8));
@@ -1111,9 +1123,9 @@ impl CodexWsSession {
     pub async fn send_text(&mut self, payload: &[u8]) -> Result<(), UpstreamError> {
         let compressed_buf;
         let (wire_payload, compressed) = if let Some(deflate) = self.deflate.as_mut() {
-            compressed_buf = deflate.compress_message(payload).map_err(|msg| {
-                UpstreamError::new(UpstreamKind::Upstream, 502, msg)
-            })?;
+            compressed_buf = deflate
+                .compress_message(payload)
+                .map_err(|msg| UpstreamError::new(UpstreamKind::Upstream, 502, msg))?;
             (compressed_buf.as_slice(), true)
         } else {
             (payload, false)
@@ -1202,7 +1214,11 @@ impl CodexWsSession {
         } else if len == 127 {
             let mut ext = [0u8; 8];
             self.read_exact_buffered(&mut ext).await.map_err(|e| {
-                UpstreamError::new(UpstreamKind::Upstream, 502, format!("WS 64位长度扩展中断：{e}"))
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("WS 64位长度扩展中断：{e}"),
+                )
             })?;
             let len64 = u64::from_be_bytes(ext);
             if len64 > MAX_INBOUND_MESSAGE_BYTES as u64 {
@@ -1224,7 +1240,11 @@ impl CodexWsSession {
         let mut mask = [0u8; 4];
         if masked {
             self.read_exact_buffered(&mut mask).await.map_err(|e| {
-                UpstreamError::new(UpstreamKind::Upstream, 502, format!("WS mask 读取中断：{e}"))
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("WS mask 读取中断：{e}"),
+                )
             })?;
         }
         let mut payload = vec![0u8; len];
@@ -1298,7 +1318,10 @@ impl CodexWsSession {
                     return Err(UpstreamError::new(
                         UpstreamKind::Timeout,
                         504,
-                        format!("上游 WebSocket {} 秒无心跳或事件响应", idle_timeout.as_secs()),
+                        format!(
+                            "上游 WebSocket {} 秒无心跳或事件响应",
+                            idle_timeout.as_secs()
+                        ),
                     ))
                 }
             };
@@ -1598,7 +1621,10 @@ mod tests {
         pos += 2;
         for chunk in ch[pos..pos + cs_len].chunks_exact(2) {
             let suite = u16::from_be_bytes([chunk[0], chunk[1]]);
-            assert!(!is_grease_u16(suite), "cipher suite 含 GREASE: 0x{suite:04x}");
+            assert!(
+                !is_grease_u16(suite),
+                "cipher suite 含 GREASE: 0x{suite:04x}"
+            );
         }
         pos += cs_len;
         let comp_len = ch[pos] as usize;
@@ -1624,7 +1650,10 @@ mod tests {
                 let list_len = u16::from_be_bytes([ch[pos], ch[pos + 1]]) as usize;
                 for g in ch[pos + 2..pos + 2 + list_len].chunks_exact(2) {
                     let gid = u16::from_be_bytes([g[0], g[1]]);
-                    assert!(!is_grease_u16(gid), "supported_groups 含 GREASE: 0x{gid:04x}");
+                    assert!(
+                        !is_grease_u16(gid),
+                        "supported_groups 含 GREASE: 0x{gid:04x}"
+                    );
                     groups.push(gid);
                 }
             }
@@ -1722,7 +1751,10 @@ mod tests {
         let frame = build_response_create_frame(&body).unwrap();
         sess.send_text(&frame).await.unwrap();
         let ev = sess
-            .next_text_event(Duration::from_secs(2), Instant::now() + Duration::from_secs(5))
+            .next_text_event(
+                Duration::from_secs(2),
+                Instant::now() + Duration::from_secs(5),
+            )
             .await
             .unwrap()
             .unwrap();

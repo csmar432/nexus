@@ -1223,7 +1223,9 @@ async fn responses_compact(
             .await
         {
             Ok((json_out, relayed_headers)) => {
-                route.lane.report(&cred, &model_label, Outcome::Ok(&Usage::default()));
+                route
+                    .lane
+                    .report(&cred, &model_label, Outcome::Ok(&Usage::default()));
                 let mut res = (StatusCode::OK, Json(json_out)).into_response();
                 attach_headers(&mut res, &relayed_headers);
                 return res;
@@ -1239,7 +1241,11 @@ async fn responses_compact(
         }
     }
     let err = last_err.unwrap_or_else(|| {
-        UpstreamError::new(UpstreamKind::Upstream, 502, "compact 请求未能在任何账号上完成")
+        UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            "compact 请求未能在任何账号上完成",
+        )
     });
     error_response(dialect, err.status, &err)
 }

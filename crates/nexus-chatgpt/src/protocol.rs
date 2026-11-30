@@ -47,7 +47,12 @@ pub const REFRESH_AHEAD: Duration = Duration::from_secs(10 * 60);
 pub fn effective_client_version() -> String {
     std::env::var("NEXUS_CODEX_CLIENT_VERSION")
         .ok()
-        .map(|s| s.trim().trim_start_matches("rust-v").trim_start_matches('v').to_string())
+        .map(|s| {
+            s.trim()
+                .trim_start_matches("rust-v")
+                .trim_start_matches('v')
+                .to_string()
+        })
         .filter(|s| !s.is_empty() && s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
         .unwrap_or_else(|| CLIENT_VERSION.to_string())
 }
@@ -96,9 +101,10 @@ pub fn resolve_client_identity(
     let ver = effective_client_version();
     if let Some(orig) = client_originator.map(str::trim).filter(|s| !s.is_empty()) {
         if orig != "codex-tui" && ALLOWED_ORIGINATORS.contains(&orig) {
-            if let Some(ua) = client_ua.map(str::trim).filter(|u| {
-                u.starts_with(&format!("{orig}/"))
-            }) {
+            if let Some(ua) = client_ua
+                .map(str::trim)
+                .filter(|u| u.starts_with(&format!("{orig}/")))
+            {
                 return (orig.to_string(), ua.to_string());
             }
             return (orig.to_string(), user_agent_for(orig, &ver));

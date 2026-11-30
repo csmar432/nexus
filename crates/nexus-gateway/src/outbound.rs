@@ -505,7 +505,10 @@ mod tests {
         let client = apply_proxy(b, Some("not-a-valid-proxy-url"))
             .build()
             .unwrap();
-        let res = client.get("http://example.com/should-not-leak").send().await;
+        let res = client
+            .get("http://example.com/should-not-leak")
+            .send()
+            .await;
         assert!(res.is_err(), "非法代理配置必须 Fail-Closed 阻断请求");
         drop(local_ext);
     }
@@ -534,7 +537,10 @@ mod tests {
         );
 
         let c2 = infra_cookie_header("chatgpt:acct_unit_2").expect("acct 2 cookies");
-        assert_eq!(c2, "__oailb=edge-b", "不同账号的边缘路由 Cookie 必须严格隔离");
+        assert_eq!(
+            c2, "__oailb=edge-b",
+            "不同账号的边缘路由 Cookie 必须严格隔离"
+        );
 
         // 空值应清除该键
         absorb_infra_set_cookies("chatgpt:acct_unit_2", ["__oailb=; Max-Age=0"]);

@@ -70,7 +70,9 @@ fn renewal_http_client() -> Result<reqwest::Client> {
     builder = match wanted.as_deref() {
         Some(url) => {
             let proxy = reqwest::Proxy::all(url)
-                .map_err(|e| AppError::invalid(format!("GrokBot 出站代理地址无效（Fail-Closed 阻断）：{e}")))?
+                .map_err(|e| {
+                    AppError::invalid(format!("GrokBot 出站代理地址无效（Fail-Closed 阻断）：{e}"))
+                })?
                 .no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
             builder.no_proxy().proxy(proxy)
         }

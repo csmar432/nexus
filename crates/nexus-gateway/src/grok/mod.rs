@@ -168,10 +168,7 @@ impl GrokUpstream {
             ))
         });
         let http = scoped.as_ref().unwrap_or(&self.client);
-        let mut req = http
-            .post(url)
-            .timeout(self.max_turn)
-            .body(payload);
+        let mut req = http.post(url).timeout(self.max_turn).body(payload);
         let headers = if Self::is_api_key(credential) {
             api_key_chat_headers(&credential.access_token)
         } else {
@@ -967,7 +964,10 @@ async fn fetch_as_b64(
 fn scoped_grok_session(label: &str, conv_id: Option<&str>) -> String {
     use sha2::{Digest, Sha256};
     let acct = label.trim().to_ascii_lowercase();
-    let raw = conv_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&acct);
+    let raw = conv_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&acct);
     let d = Sha256::digest(format!("nexus:grok:session:{acct}:{raw}").as_bytes());
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
@@ -1506,7 +1506,10 @@ mod tests {
             map_media_status(413, "too large").kind,
             UpstreamKind::BadRequest
         );
-        let refusal = map_status(403, "I'm sorry, I can't help with that due to content policy.");
+        let refusal = map_status(
+            403,
+            "I'm sorry, I can't help with that due to content policy.",
+        );
         assert_eq!(refusal.kind, UpstreamKind::BadRequest);
         assert!(!refusal.kind.blames_account());
         assert_ne!(

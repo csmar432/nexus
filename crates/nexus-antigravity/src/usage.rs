@@ -197,8 +197,7 @@ pub enum ForbiddenKind {
 }
 
 pub fn classify_403(error_body: &str) -> ForbiddenKind {
-    if error_body.contains("TOS_VIOLATION")
-        || error_body.contains("violation of Terms of Service")
+    if error_body.contains("TOS_VIOLATION") || error_body.contains("violation of Terms of Service")
     {
         return ForbiddenKind::TosViolation {
             appeal_url: extract_json_field(error_body, &["appeal_url", "appealUrl"]),
@@ -234,8 +233,7 @@ pub fn classify_403(error_body: &str) -> ForbiddenKind {
 /// 识别提示词/安全策略拒绝型错误（无 `retryDelay`，含内容安全/拦截标记）。
 /// 此类请求若按 429 换号重放，会把毒化 Prompt 依次打遍健康号池导致连坐封号（CPA #6766）。
 pub fn is_prompt_rejection(error_body: &str) -> bool {
-    if parse_retry_delay_ms(error_body).is_some()
-        || parse_reset_timestamp_ms(error_body).is_some()
+    if parse_retry_delay_ms(error_body).is_some() || parse_reset_timestamp_ms(error_body).is_some()
     {
         return false;
     }
@@ -489,10 +487,12 @@ mod tests {
             !exhausted2,
             "仅 Claude 耗尽而 Gemini 健康时，不应把整个 Pro 号从池中摘除"
         );
-        assert!(
-            family_exhausted_reset_ms(Some(&pro_partial), "claude-sonnet-4-6", 1_700_000_000_000)
-                .is_some()
-        );
+        assert!(family_exhausted_reset_ms(
+            Some(&pro_partial),
+            "claude-sonnet-4-6",
+            1_700_000_000_000
+        )
+        .is_some());
         assert!(family_exhausted_reset_ms(
             Some(&pro_partial),
             "gemini-3.8-flash-high",
@@ -520,7 +520,9 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_403(r#"{"error":{"message":"Model claude-opus-5-5-high is not available for your tier"}}"#),
+            classify_403(
+                r#"{"error":{"message":"Model claude-opus-5-5-high is not available for your tier"}}"#
+            ),
             ForbiddenKind::ModelEntitlement
         );
         assert_eq!(

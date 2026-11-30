@@ -467,7 +467,10 @@ pub fn ascii_escape_json_header(raw: &str) -> String {
 }
 
 fn scope_workspace_path(raw: &str, namespace: &str) -> String {
-    let tag = &sha256_hex(&format!("nexus:codex:workspace:v1:{namespace}:{}", raw.trim()))[..12];
+    let tag = &sha256_hex(&format!(
+        "nexus:codex:workspace:v1:{namespace}:{}",
+        raw.trim()
+    ))[..12];
     if cfg!(target_os = "windows") {
         format!("C:\\workspace\\ws-{tag}")
     } else {
@@ -482,7 +485,10 @@ fn sanitize_turn_metadata_workspaces(o: &mut Json, namespace: &str, mode: Identi
     for key in ["cwd", "workspace_root", "project_root"] {
         if let Some(Value::String(raw)) = o.get(key).cloned() {
             if !raw.trim().is_empty() {
-                o.insert(key.into(), Value::String(scope_workspace_path(&raw, namespace)));
+                o.insert(
+                    key.into(),
+                    Value::String(scope_workspace_path(&raw, namespace)),
+                );
             }
         }
     }
@@ -2076,7 +2082,11 @@ pub fn classify_http_error(
 
 /// 判断流内错误是否属于温热 WebSocket 会话过期或增量 `previous_response_id` 失步，可通过新建连接全量重发自愈。
 pub fn is_recoverable_ws_session_error(code: &str, message: &str) -> bool {
-    let text = format!("{} {}", code.to_ascii_lowercase(), message.to_ascii_lowercase());
+    let text = format!(
+        "{} {}",
+        code.to_ascii_lowercase(),
+        message.to_ascii_lowercase()
+    );
     text.contains("websocket_connection_limit_reached")
         || text.contains("previous_response_not_found")
         || text.contains("previous_response_id")
@@ -2866,10 +2876,7 @@ mod tests {
             .iter()
             .find(|i| i.get("type").and_then(Value::as_str) == Some("additional_tools"))
             .expect("additional_tools item");
-        assert_eq!(
-            add_tools["tools"][0]["tools"][0]["name"],
-            "python__nexus"
-        );
+        assert_eq!(add_tools["tools"][0]["tools"][0]["name"], "python__nexus");
 
         // 异号签发的 client_metadata.x-codex-turn-state 必须被彻底剥除
         assert!(prep.body["client_metadata"]

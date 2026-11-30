@@ -32,7 +32,10 @@ const MAX_LENDER_CODEX_ATTEMPTS: usize = 3;
 /// 判断一条远端 Mesh 通道是否应尝试走原生 Codex 双向流隧道。
 pub fn is_chatgpt_mesh_channel(channel_id: &str, sub_model: &str) -> bool {
     let cid = channel_id.trim().to_ascii_lowercase();
-    if cid == "chatgpt" || cid.starts_with("chatgpt-") || cid == "codex" || cid.starts_with("codex-")
+    if cid == "chatgpt"
+        || cid.starts_with("chatgpt-")
+        || cid == "codex"
+        || cid.starts_with("codex-")
     {
         return true;
     }
@@ -68,13 +71,8 @@ pub fn is_bidi_unsupported(message: &str) -> bool {
 }
 
 fn sanitize_turn_metadata_map(map: &Map<String, Value>) -> Option<String> {
-    const KEEP_TURN_FIELDS: &[&str] = &[
-        "turn_id",
-        "turn-id",
-        "window_id",
-        "sandbox",
-        "request_kind",
-    ];
+    const KEEP_TURN_FIELDS: &[&str] =
+        &["turn_id", "turn-id", "window_id", "sandbox", "request_kind"];
     let mut clean = Map::new();
     for &key in KEEP_TURN_FIELDS {
         if let Some(val) = map.get(key) {
@@ -208,7 +206,10 @@ pub fn sanitize_borrower_codex_request(
             }
             if let Some(tm_val) = meta.remove("x-codex-turn-metadata") {
                 if let Some(sanitized) = sanitize_turn_metadata_value(&tm_val) {
-                    meta.insert("x-codex-turn-metadata".to_string(), Value::String(sanitized));
+                    meta.insert(
+                        "x-codex-turn-metadata".to_string(),
+                        Value::String(sanitized),
+                    );
                 }
             }
         }
@@ -474,10 +475,7 @@ async fn serve_lender_compact(
                 if attempt < MAX_LENDER_CODEX_ATTEMPTS
                     && (e.kind.blames_account()
                         || (switch_on_upstream
-                            && matches!(
-                                e.kind,
-                                UpstreamKind::Upstream | UpstreamKind::Timeout
-                            )))
+                            && matches!(e.kind, UpstreamKind::Upstream | UpstreamKind::Timeout)))
                 {
                     last_err = Some(e);
                     continue;
@@ -597,10 +595,7 @@ async fn serve_lender_responses_stream(
                             emitted = true;
                             if let (Some(tx), Some(rx)) = (head_tx.take(), body_rx_slot.take()) {
                                 let mut hdrs = vec![
-                                    (
-                                        "content-type".to_string(),
-                                        "text/event-stream".to_string(),
-                                    ),
+                                    ("content-type".to_string(), "text/event-stream".to_string()),
                                     ("cache-control".to_string(), "no-cache".to_string()),
                                 ];
                                 hdrs.append(&mut pending_headers);
@@ -756,16 +751,10 @@ fn prepare_borrower_outbound_headers(client: &HashMap<String, String>) -> Vec<(S
         .collect()
 }
 
-fn parse_bidi_http_error(
-    status: u16,
-    headers: &[(String, String)],
-    body: &[u8],
-) -> UpstreamError {
+fn parse_bidi_http_error(status: u16, headers: &[(String, String)], body: &[u8]) -> UpstreamError {
     let text = String::from_utf8_lossy(body);
     let parsed = serde_json::from_slice::<Value>(body).ok();
-    let err_obj = parsed
-        .as_ref()
-        .and_then(|v| v.get("error").or(Some(v)));
+    let err_obj = parsed.as_ref().and_then(|v| v.get("error").or(Some(v)));
     let msg = err_obj
         .and_then(|o| o.get("message"))
         .and_then(Value::as_str)
@@ -803,37 +792,34 @@ fn parse_bidi_http_error(
         });
 
     // 出借方账号 401 / 403 不能原样冒泡成借用方的 401，防止客户端误以为本机网关鉴权失效
-    let (kind, out_status, out_msg) = if status == 401
-        || status == 403
-        || kind_str == "auth"
-        || kind_str == "forbidden"
-    {
-        (
-            UpstreamKind::Upstream,
-            502,
-            format!("Mesh 出借方账号不可用：{msg}"),
-        )
-    } else if status == 429 || kind_str == "rate_limit" {
-        (UpstreamKind::RateLimit, 429, msg)
-    } else if status == 402 || kind_str == "quota" {
-        (UpstreamKind::Quota, 402, msg)
-    } else if status == 404 || kind_str == "model_unsupported" {
-        (UpstreamKind::ModelUnsupported, 404, msg)
-    } else if matches!(status, 400 | 413 | 422) || kind_str == "bad_request" {
-        (UpstreamKind::BadRequest, status.clamp(400, 499), msg)
-    } else if status == 504 || kind_str == "timeout" {
-        (UpstreamKind::Timeout, 504, msg)
-    } else {
-        (
-            UpstreamKind::Upstream,
-            if (400..600).contains(&status) {
-                status
-            } else {
-                502
-            },
-            msg,
-        )
-    };
+    let (kind, out_status, out_msg) =
+        if status == 401 || status == 403 || kind_str == "auth" || kind_str == "forbidden" {
+            (
+                UpstreamKind::Upstream,
+                502,
+                format!("Mesh 出借方账号不可用：{msg}"),
+            )
+        } else if status == 429 || kind_str == "rate_limit" {
+            (UpstreamKind::RateLimit, 429, msg)
+        } else if status == 402 || kind_str == "quota" {
+            (UpstreamKind::Quota, 402, msg)
+        } else if status == 404 || kind_str == "model_unsupported" {
+            (UpstreamKind::ModelUnsupported, 404, msg)
+        } else if matches!(status, 400 | 413 | 422) || kind_str == "bad_request" {
+            (UpstreamKind::BadRequest, status.clamp(400, 499), msg)
+        } else if status == 504 || kind_str == "timeout" {
+            (UpstreamKind::Timeout, 504, msg)
+        } else {
+            (
+                UpstreamKind::Upstream,
+                if (400..600).contains(&status) {
+                    status
+                } else {
+                    502
+                },
+                msg,
+            )
+        };
 
     let mut err = UpstreamError::new(kind, out_status, out_msg);
     if let Some(reset) = reset_at_ms {
@@ -1067,11 +1053,7 @@ impl BorrowerSseState {
                     .unwrap_or("");
                 let verdict = crate::codex::protocol::classify_stream_error(code, message);
                 if kind == "response.failed" && self.emit_raw && self.forwarded {
-                    let event = if ev.event.is_empty() {
-                        kind
-                    } else {
-                        ev.event
-                    };
+                    let event = if ev.event.is_empty() { kind } else { ev.event };
                     self.forward_raw(event, ev.data, on_delta);
                 }
                 let (mapped_kind, mapped_status) = match verdict.kind {
@@ -1477,7 +1459,10 @@ mod tests {
             "forwarded",
             "via",
         ] {
-            assert!(!clean_h.contains_key(forbidden), "leaked header {forbidden}");
+            assert!(
+                !clean_h.contains_key(forbidden),
+                "leaked header {forbidden}"
+            );
         }
 
         assert_eq!(
@@ -1512,7 +1497,10 @@ mod tests {
             "arch",
             "installation_id",
         ] {
-            assert!(tm_hdr.get(stripped).is_none(), "header tm leaked {stripped}");
+            assert!(
+                tm_hdr.get(stripped).is_none(),
+                "header tm leaked {stripped}"
+            );
         }
 
         let serialized_body = clean_b.to_string();
@@ -1549,7 +1537,11 @@ mod tests {
     ) -> impl IntoResponse {
         let hdrs: Vec<(String, String)> = headers
             .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|s| (k.as_str().to_string(), s.to_string()))
+            })
             .collect();
         let json_body: Value = serde_json::from_slice(&body).unwrap();
         captured
@@ -1590,7 +1582,11 @@ mod tests {
     ) -> impl IntoResponse {
         let hdrs: Vec<(String, String)> = headers
             .iter()
-            .filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str().to_string(), s.to_string())))
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|s| (k.as_str().to_string(), s.to_string()))
+            })
             .collect();
         let json_body: Value = serde_json::from_slice(&body).unwrap();
         captured
@@ -1683,24 +1679,14 @@ mod tests {
 
         let lane_for_hook = lender_lane.clone();
         let up_for_hook = lender_codex.clone();
-        let bidi_hook: MeshBidiHook =
-            Arc::new(move |channel_id, model, path, headers, req_rx| {
-                let lane = lane_for_hook.clone();
-                let up = up_for_hook.clone();
-                Box::pin(async move {
-                    serve_lender_codex_bidi(
-                        channel_id,
-                        model,
-                        lane,
-                        up,
-                        None,
-                        path,
-                        headers,
-                        req_rx,
-                    )
+        let bidi_hook: MeshBidiHook = Arc::new(move |channel_id, model, path, headers, req_rx| {
+            let lane = lane_for_hook.clone();
+            let up = up_for_hook.clone();
+            Box::pin(async move {
+                serve_lender_codex_bidi(channel_id, model, lane, up, None, path, headers, req_rx)
                     .await
-                })
-            });
+            })
+        });
         provider.set_bidi_hook(Some(bidi_hook));
 
         for _ in 0..300 {
@@ -1830,9 +1816,7 @@ mod tests {
             .iter()
             .any(|(k, v)| k == "x-codex-primary-used-percent" && v == "23"));
         assert!(
-            !relayed_hdrs
-                .iter()
-                .any(|(k, _)| k == "x-codex-turn-state"),
+            !relayed_hdrs.iter().any(|(k, _)| k == "x-codex-turn-state"),
             "出借方账号专属 turn-state 标签不应透给借用方"
         );
 
@@ -1905,10 +1889,7 @@ mod tests {
             .await
             .expect("E2EE compact_responses should succeed");
 
-        assert_eq!(
-            compacted_json["output"][0]["type"],
-            "compaction_summary"
-        );
+        assert_eq!(compacted_json["output"][0]["type"], "compaction_summary");
         assert_eq!(
             compacted_json["output"][0]["encrypted_content"],
             "gAAAAAB_compacted_state"

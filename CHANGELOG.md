@@ -8,6 +8,34 @@
 
 ## [未发布]
 
+## [0.10.1] — 2026-11-30
+
+### 新增
+
+- **跨生态万能 JSON 凭证导入 / 导出（「JSON 一等公民」）。**
+  - 「账号」页右上角与 `nexusd` Web 管理台新增全局「**JSON 导入 / 导出**」弹窗，同时 `nexusd` CLI 新增顶层 `nexusd import <file.json | dir/ | ->` 与 `nexusd export [--platform ...] [--format nexus|sub2api] [-o <file>]`。
+  - **免选平台自动嗅探**：一次兼容原生 `nexus-accounts` 整包、`sub2api-data` 备份包、`CLIProxyAPI` 的 `auth-dir/*.json`（含整个目录批量扫入）、本机 `~/.codex/auth.json`、`~/.claude/.credentials.json`、JSON 数组与多行凭证文本，全平台幂等去重。
+  - **导完即用（自动建通道）**：导入成功后自动创建或并入对应平台通道并切好默认就绪通道，支持 `nexusd export | ssh user@server "nexusd import -"` 一行管道无损上云。
+- **ChatGPT 原生端到端加密（`Noise_X`）Mesh 共享隧道与单号并发护栏。**
+  - 支持将本机 ChatGPT Plus / Pro / Team 订阅通过 `Upgrade: nexus-tunnel/2` 端到端加密出借给远端电脑或云端 `nexusd` 节点（协调服务零知识盲中继，所有上游流量从出借方本机真实住宅 IP 发出，不共享单次轮换的 `refresh_token`）。
+  - 完整打通 `/backend-api/codex/responses`、`/responses/compact` 与 `/models`，剥离借用方设备头并按出借账号静态身份归一化 `session_id` / `x-codex-turn-state`，内置单号并发信号量与 429 换号接力保护。
+- **`nexusd` 极简零重启运维工作流与 `nexusd test` 流式自检。**
+  - 新增 `nexusd test [model] [--prompt <text>]` 一行命令真流式探针，自动探测运行中网关与默认就绪通道，实测输出首字延迟（TTFT）与模型回复。
+  - `status`、`import`、`export`、`accounts`、`channels`、`subkeys`、`gateway-key --rotate`、`connect`、`mesh` 在 `nexusd serve` 运行中均自动通过本机管理 RPC 0ms 热生效，彻底告别改配置重启进程。
+
+### 变更
+
+- **ChatGPT / Claude / Google Antigravity 2026 前沿官方协议栈对齐。**
+  - **ChatGPT (Codex)**：升级对齐 `codex-cli/0.118.0` 请求头、粘性会话路由与最新 GPT-5.4 / GPT-6.2 模型目录，修复混合套餐号池丢失高阶模型目录的问题。
+  - **Claude**：升级对齐 `claude-code/2.1.88`、`anthropic-beta` 标头集、动态 `cch=` 校验占位与 `x-app: cli` 指纹，消除异构客户端调用时的降智与风控特征。
+  - **Google Antigravity**：全面对齐 `antigravity/1.21.6` 单端点 `cloudcode-pa.googleapis.com` `v1internal` 协议栈，补齐 `sessionId`、工具名禁词消毒、思考签名自愈重试、Prompt 安全拒绝免连坐与 Free / Pro 混合档位分流。
+- **守护服务默认回环安全绑定。** `nexusd service generate / install` 默认绑定 `127.0.0.1` 防止公网裸奔，需对外直连时通过 `--expose` 显式开启 `0.0.0.0`。
+
+### 修复
+
+- **「扫码接入」二维码标准合规重写与局域网直连闭环。** 重写纯前端 ISO/IEC 18004 QR 编码器（补齐 Version 2–6 必选 `5×5` Alignment Pattern、修正 15-bit BCH 格式信息 MSB→LSB 落位与双分块 RS 交织），修复桌面端生产包误编码 `tauri://localhost` 的问题，自动探测局域网 IPv4 并支持一键开启局域网访问（`0.0.0.0`）。
+- **ChatGPT 额度展示与旧版协调服务配对兼容。** 修复 ChatGPT 单窗口订阅在同一账号卡内重复渲染两条 7 天用量条的问题；兼容协调服务器对自定义配对码 TTL 的协商降级。
+
 ## [0.10.0] — 2026-11-30
 
 ### 新增
