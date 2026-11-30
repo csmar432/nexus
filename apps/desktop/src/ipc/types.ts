@@ -1970,3 +1970,37 @@ export interface MeshStatus {
   tunnel_error: string | null;
 }
 
+/* ── 统一 JSON 凭证包（导入 / 导出） ───────────────────────────────────────── */
+
+export type BundleFormat = "nexus" | "sub2api";
+
+export interface BundleExportOptions {
+  format?: BundleFormat;
+  platforms?: string[];
+  ids?: string[];
+}
+
+export interface BundleExportResult {
+  format: BundleFormat;
+  total: number;
+  byPlatform: Record<string, number>;
+  hasSingleUseRefresh: boolean;
+  json: string;
+}
+
+export interface PlatformImportStats {
+  accepted: number;
+  failed: number;
+  errors?: string[];
+}
+
+export interface BundleImportResult {
+  accepted: number;
+  failed: number;
+  byPlatform: Record<string, PlatformImportStats>;
+  ensuredChannels: string[];
+  defaultChannel: string;
+  errors?: string[];
+}
+
+

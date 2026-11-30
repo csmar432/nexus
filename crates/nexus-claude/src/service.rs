@@ -257,45 +257,55 @@ impl ClaudeService {
     }
 
     pub async fn import_text(&self, text: &str, note: Option<&str>) -> Result<ImportReport> {
-        let Some(piece) = protocol::classify_import(text) else {
+        let pieces = protocol::classify_import_many(text);
+        if pieces.is_empty() {
             return Err(AppError::invalid("认不出这份 Claude 凭证。").with_hint(
-                "贴授权页回调地址、~/.claude/.credentials.json，或 sk-ant- 开头的 setup-token / API Key。",
+                "贴授权页回调地址、~/.claude/.credentials.json（支持 JSON 数组 / sub2api 包），或 sk-ant- 开头的 setup-token / API Key。",
             ));
-        };
-        let account = match piece {
-            ImportPiece::Code(code) => self.finish_code(code, note).await?,
-            ImportPiece::Credentials(creds) => {
-                let expires_at = creds.expires_at_ms.and_then(rfc3339_ms);
-                self.accounts.save_oauth(SavedOauth {
-                    account_ref: creds
-                        .account_uuid
-                        .clone()
-                        .unwrap_or_else(|| stable_ref("oauth", &creds.access_token)),
-                    email: creds.email,
-                    plan: creds.plan,
-                    access_token: creds.access_token,
-                    refresh_token: creds.refresh_token,
-                    expires_at,
+        }
+        let mut accounts = Vec::new();
+        let mut skipped = Vec::new();
+        for piece in pieces {
+            let res = match piece {
+                ImportPiece::Code(code) => self.finish_code(code, note).await,
+                ImportPiece::Credentials(creds) => {
+                    let expires_at = creds.expires_at_ms.and_then(rfc3339_ms);
+                    self.accounts.save_oauth(SavedOauth {
+                        account_ref: creds
+                            .account_uuid
+                            .clone()
+                            .unwrap_or_else(|| stable_ref("oauth", &creds.access_token)),
+                        email: creds.email,
+                        plan: creds.plan,
+                        access_token: creds.access_token,
+                        refresh_token: creds.refresh_token,
+                        expires_at,
+                        note: note.map(str::to_string),
+                    })
+                }
+                ImportPiece::SetupToken(token) => self.accounts.save_static(SavedToken {
+                    account_ref: stable_ref("setup", &token),
+                    mode: ClaudeAuthMode::SetupToken,
+                    token,
                     note: note.map(str::to_string),
-                })?
+                }),
+                ImportPiece::ApiKey(token) => self.accounts.save_static(SavedToken {
+                    account_ref: stable_ref("apikey", &token),
+                    mode: ClaudeAuthMode::ApiKey,
+                    token,
+                    note: note.map(str::to_string),
+                }),
+            };
+            match res {
+                Ok(acct) => accounts.push(acct),
+                Err(err) => skipped.push(err.message),
             }
-            ImportPiece::SetupToken(token) => self.accounts.save_static(SavedToken {
-                account_ref: stable_ref("setup", &token),
-                mode: ClaudeAuthMode::SetupToken,
-                token,
-                note: note.map(str::to_string),
-            })?,
-            ImportPiece::ApiKey(token) => self.accounts.save_static(SavedToken {
-                account_ref: stable_ref("apikey", &token),
-                mode: ClaudeAuthMode::ApiKey,
-                token,
-                note: note.map(str::to_string),
-            })?,
-        };
-        Ok(ImportReport {
-            accounts: vec![account],
-            skipped: Vec::new(),
-        })
+        }
+        if accounts.is_empty() {
+            let detail = skipped.first().cloned().unwrap_or_default();
+            return Err(AppError::invalid(format!("Claude 凭证导入失败：{detail}")));
+        }
+        Ok(ImportReport { accounts, skipped })
     }
 
     pub fn probe_local(&self) -> ClientProbe {

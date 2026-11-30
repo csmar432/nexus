@@ -13,8 +13,9 @@ use nexus_gateway::sub_keys::{
     SubKeyCreated, SubKeyInput, SubKeyPatch, SubKeyStatement, SubKeyView,
 };
 use nexus_gateway::{
-    ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob, PlatformAccountView,
-    ProxyTestOutcome, SettingsPatch, UsageSummary,
+    local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleImportOptions,
+    BundleImportResult, ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob,
+    PlatformAccountView, ProxyTestOutcome, SettingsPatch, UsageSummary,
 };
 use nexus_playground::Endpoint;
 use nexus_store::activity;
@@ -385,6 +386,55 @@ pub fn gateway_mint_cursor_jwt(
     sub_key_id: Option<String>,
 ) -> Result<String> {
     state.gateway.mint_cursor_jwt(sub_key_id.as_deref())
+}
+
+#[tauri::command]
+pub fn gateway_local_ips() -> Vec<String> {
+    local_lan_ipv4s()
+}
+
+#[tauri::command]
+pub async fn bundle_import(
+    state: State<'_, AppState>,
+    text: String,
+    platform: Option<String>,
+    note: Option<String>,
+    auto_channel: Option<bool>,
+) -> Result<BundleImportResult> {
+    let res = state
+        .gateway
+        .import_bundle(BundleImportOptions {
+            text,
+            platform,
+            note,
+            auto_channel: auto_channel.unwrap_or(true),
+        })
+        .await?;
+    activity::info(
+        &state.db,
+        "accounts",
+        None,
+        format!(
+            "统一 JSON 导入：成功 {} 个账号（跳过 {}）",
+            res.accepted, res.failed
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command(async)]
+pub fn bundle_export(
+    state: State<'_, AppState>,
+    options: Option<BundleExportOptions>,
+) -> Result<BundleExportResult> {
+    let res = state.gateway.export_bundle(options.unwrap_or_default())?;
+    activity::warn(
+        &state.db,
+        "accounts",
+        None,
+        format!("已导出 {} 个账号的明文 JSON 凭证包", res.total),
+    );
+    Ok(res)
 }
 
 /// 「试一下」推给前端的一帧：带上请求 id，同一页里连点两次也分得清。

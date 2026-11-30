@@ -18,6 +18,9 @@ import type {
   AppError,
   AppStatus,
   AuthBackup,
+  BundleExportOptions,
+  BundleExportResult,
+  BundleImportResult,
   ChatGptAccount,
   ChatGptBilling,
   ChatGptImportOutcome,
@@ -464,6 +467,21 @@ export const gateway = {
     call<SubKeyStatement>("sub_key_self_statement", { cnyRate: cnyRate ?? null }),
   mintCursorJwt: (subKeyId?: string | null) =>
     call<string>("gateway_mint_cursor_jwt", { subKeyId: subKeyId ?? null }),
+  localIps: () => call<string[]>("gateway_local_ips"),
+  bundleImport: (input: {
+    text: string;
+    platform?: string | null;
+    note?: string | null;
+    autoChannel?: boolean;
+  }) =>
+    call<BundleImportResult>("bundle_import", {
+      text: input.text,
+      platform: input.platform ?? null,
+      note: input.note ?? null,
+      autoChannel: input.autoChannel ?? true,
+    }),
+  bundleExport: (options?: BundleExportOptions) =>
+    call<BundleExportResult>("bundle_export", { options: options ?? {} }),
 };
 
 // ── 订阅通道的账号（ChatGPT / Grok / Kiro）──────────────────────────────────────

@@ -379,7 +379,13 @@ export function ConnectPage({ route, onGo }: { route: Route; onGo: (r: Route) =>
         />
       )}
 
-      {qrOpen ? <MobileQrModal gateway={relay.gateway} onClose={() => setQrOpen(false)} /> : null}
+      {qrOpen ? (
+        <MobileQrModal
+          gateway={relay.gateway}
+          onChanged={reloadAll}
+          onClose={() => setQrOpen(false)}
+        />
+      ) : null}
     </div>
   );
 }
@@ -1915,25 +1921,98 @@ function FieldRow({ label, value, copied, onCopy }: { label: string; value: stri
 
 function MobileQrModal({
   gateway,
+  onChanged,
   onClose,
 }: {
   gateway: GatewayStatus | null;
+  onChanged: () => Promise<void>;
   onClose: () => void;
 }) {
-  const publicUrl = gateway?.settings.publicUrl?.trim();
-  const currentHost = typeof window !== "undefined" ? window.location.host : "";
-  const fallbackUrl = currentHost ? `${window.location.protocol}//${currentHost}` : "http://127.0.0.1:8788";
-  const targetUrl = publicUrl || fallbackUrl;
+  const [lanIps, setLanIps] = useState<string[]>([]);
+  const [enablingLan, setEnablingLan] = useState(false);
   const { copied, mark } = useCopied();
+
+  useEffect(() => {
+    void gatewayApi
+      .localIps()
+      .then((ips) => setLanIps(Array.isArray(ips) ? ips : []))
+      .catch(() => setLanIps([]));
+  }, []);
+
+  const publicUrl = gateway?.settings.publicUrl?.trim();
+  const primaryLanIp = lanIps[0] ?? null;
+  const runningPort = gateway?.running?.addr ? Number(gateway.running.addr.split(":").pop()) : NaN;
+  const gwPort = Number.isFinite(runningPort) && runningPort > 0 ? runningPort : (gateway?.settings.port ?? 8695);
+  const bindHost = gateway?.settings.bindHost?.trim() || "127.0.0.1";
+  const isLoopbackOnly =
+    !publicUrl && (bindHost === "127.0.0.1" || bindHost === "localhost" || bindHost === "::1");
+  const isRunning = Boolean(gateway?.running);
+
+  let targetUrl: string;
+  if (publicUrl) {
+    targetUrl = IS_WEB_ADMIN ? publicUrl : `${publicUrl.replace(/\/+$/, "")}/v1`;
+  } else if (IS_WEB_ADMIN && typeof window !== "undefined") {
+    const proto = window.location.protocol === "https:" ? "https:" : "http:";
+    const hostName = window.location.hostname;
+    const portPart = window.location.port ? `:${window.location.port}` : "";
+    const resolvedHost =
+      (hostName === "127.0.0.1" || hostName === "localhost") && primaryLanIp
+        ? primaryLanIp
+        : hostName || primaryLanIp || "127.0.0.1";
+    targetUrl = `${proto}//${resolvedHost}${portPart}`;
+  } else {
+    const host = primaryLanIp || "127.0.0.1";
+    targetUrl = `http://${host}:${gwPort}/v1`;
+  }
+
+  async function enableLanAccess() {
+    setEnablingLan(true);
+    try {
+      await gatewayApi.updateSettings({ bindHost: "0.0.0.0" });
+      if (isRunning) {
+        await gatewayApi.stop();
+      }
+      const next = await gatewayApi.start();
+      setGatewayRunning(Boolean(next.running));
+      gatewayChanged();
+      await onChanged();
+      toast.ok("已开启局域网访问 (0.0.0.0)，手机在同一 Wi-Fi 下即可直连");
+    } catch (err) {
+      toast.error("开启局域网访问失败", { detail: err });
+    } finally {
+      setEnablingLan(false);
+    }
+  }
+
+  async function copyApiKey() {
+    try {
+      const key = await gatewayApi.revealKey();
+      await navigator.clipboard.writeText(key);
+      mark("qr-key");
+      toast.ok("网关 API Key 已复制");
+    } catch (err) {
+      toast.error("复制 API Key 失败", { detail: err });
+    }
+  }
 
   return (
     <Modal
       compact
       title="扫码接入"
-      subtitle="手机或平板连入同一网络后扫码，即可随时访问工作台与管理端。"
+      subtitle={
+        IS_WEB_ADMIN
+          ? "手机或平板连入同一网络后扫码，即可在移动端浏览器打开工作台与管理台。"
+          : "手机或平板连入同一 Wi-Fi 后扫码获取 OpenAI / Anthropic 兼容局域网接口地址。"
+      }
       onClose={onClose}
       footer={
         <>
+          {!IS_WEB_ADMIN ? (
+            <button type="button" className="ti-key" onClick={() => void copyApiKey()}>
+              <Icon name={copied === "qr-key" ? "check" : "copy"} size={13} />
+              <span>{copied === "qr-key" ? "Key 已复制" : "复制 API Key"}</span>
+            </button>
+          ) : null}
           <button
             type="button"
             className="ti-key"
@@ -1944,7 +2023,7 @@ function MobileQrModal({
             }}
           >
             <Icon name={copied === "qr" ? "check" : "copy"} size={13} />
-            {copied === "qr" ? "已复制" : "复制地址"}
+            <span>{copied === "qr" ? "已复制" : "复制地址"}</span>
           </button>
           <button type="button" className="ti-key is-ink" onClick={onClose}>
             完成
@@ -1953,8 +2032,26 @@ function MobileQrModal({
       }
     >
       <div className="cqr">
+        {!IS_WEB_ADMIN && (!isRunning || isLoopbackOnly) ? (
+          <div className="cqr-notice">
+            <span>
+              {!isRunning
+                ? "本地网关尚未启动，手机暂时无法连接。"
+                : "当前仅允许本机 (127.0.0.1) 访问，局域网手机连入需放开监听。"}
+            </span>
+            <button
+              type="button"
+              className="ti-key is-ink"
+              disabled={enablingLan}
+              onClick={() => void enableLanAccess()}
+            >
+              {enablingLan ? <Spinner /> : null}
+              <span>{enablingLan ? "开启中…" : "一键开启局域网访问"}</span>
+            </button>
+          </div>
+        ) : null}
         <div className="cqr-frame">
-          <QrCodeSvg text={targetUrl} size={172} />
+          <QrCodeSvg text={targetUrl} size={184} />
         </div>
         <code className="cqr-url mono selectable truncate" title={targetUrl}>
           {targetUrl}

@@ -98,6 +98,7 @@ import { CursorSaveViewModal } from "./accounts/CursorSaveViewModal";
 import { AddAccountModal } from "./accounts/AddAccountModal";
 import { AuthorizeModal } from "./accounts/AuthorizeModal";
 import { CopySelectedModal } from "./accounts/CopySelectedModal";
+import { BundleModal } from "./accounts/BundleModal";
 import { LookupModal } from "./accounts/LookupModal";
 import { ProvisionModal } from "./accounts/ProvisionModal";
 import { ChatGptAccounts } from "./accounts/ChatGptAccounts";
@@ -122,6 +123,8 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
   const counts = usePlatformCounts();
   const [masked, setMasked] = useEmailMask();
   const [moreOpen, setMoreOpen] = useState(false);
+  const [bundleOpen, setBundleOpen] = useState(false);
+  const [bundleSeq, setBundleSeq] = useState(0);
   const moreBtn = useRef<HTMLButtonElement | null>(null);
   const tabs = null;
 
@@ -197,6 +200,15 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         </div>
         <button
           type="button"
+          className="ti-key is-quiet acct-bundle-btn"
+          title="统一 JSON 导入 / 导出（兼容 sub2api / CLIProxyAPI / auth.json）"
+          onClick={() => setBundleOpen(true)}
+        >
+          <Icon name="export" size={13} />
+          <span>JSON 导入 / 导出</span>
+        </button>
+        <button
+          type="button"
           className="ti-key is-icon acct-mask tip-end"
           aria-pressed={masked}
           data-tip={masked ? "显示邮箱" : "隐藏邮箱"}
@@ -206,6 +218,7 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
           <Icon name={masked ? "eyeOff" : "eye"} size={15} />
         </button>
       </div>
+      <div key={bundleSeq}>
       {platform === "chatgpt" ? (
         <ChatGptAccounts tabs={tabs} />
       ) : platform === "grok" ? (
@@ -227,6 +240,14 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
       ) : (
         <CursorAccounts tabs={tabs} onGo={onGo} />
       )}
+      </div>
+      {bundleOpen ? (
+        <BundleModal
+          currentPlatform={platform}
+          onClose={() => setBundleOpen(false)}
+          onImported={() => setBundleSeq((n) => n + 1)}
+        />
+      ) : null}
     </div>
   );
 }

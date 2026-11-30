@@ -56,6 +56,7 @@
 //! Anthropic user 消息里的 tool_result 在解析层拆成独立 tool 消息（JS 那边会把它们丢掉）。
 
 pub mod antigravity;
+pub mod bundle;
 pub mod channel;
 pub mod channel_store;
 pub mod claude;
@@ -99,6 +100,10 @@ pub mod upstream;
 pub mod zcode;
 
 pub use antigravity::AntigravityUpstream;
+pub use bundle::{
+    local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleFormat, BundleImportOptions,
+    BundleImportResult, PlatformImportStats,
+};
 pub use channel::{
     Capability, Channel, ChannelGate, ChannelId, ChannelRegistry, Channels, OpenGate,
 };

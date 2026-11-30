@@ -441,6 +441,9 @@ pub fn run() {
             commands::gateway::gateway_sub_key_settle_reset,
             commands::gateway::gateway_sub_key_statement,
             commands::gateway::gateway_mint_cursor_jwt,
+            commands::gateway::gateway_local_ips,
+            commands::gateway::bundle_import,
+            commands::gateway::bundle_export,
             // 订阅通道的账号（ChatGPT / Grok / Kiro）：号在各自的表，接力队在网关里按通道分
             commands::chatgpt::chatgpt_list,
             commands::chatgpt::chatgpt_models,

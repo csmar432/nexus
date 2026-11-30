@@ -34,15 +34,25 @@ Nexus Server & CLI (nexusd) —— 统一双协议推理网关、去中心化 Me
 
 口令与状态:
   status [--json]               查看网关运行配置、通道、各平台账号数与 Mesh 状态
+  test [模型] [--prompt <文本>] 发起真实流式探针自检连通性、首字耗时 (TTFT) 与命中账号
   admin-token [--rotate]        查看或轮换 Web 管理控制台登录口令（Admin Token）
   gateway-key [--rotate]        查看或轮换推理网关客户端调用口令（API Key）
   usage [--days N] [--json]     查询本地网关请求账本与 Token 消耗统计
 
-账号与供应商管理:
+一键 JSON 账号流转（推荐，自动识别全平台并自动就绪通道）:
+  import <文件|目录|-|文本> [--platform P] [--note 备注] [--no-channel]
+                                导入 nexus-accounts / sub2api-data / CLIProxyAPI 目录 / auth.json 等
+                                （默认自动创建/并入对应平台通道并热刷新正在运行的 nexusd serve）
+  export [--platform p1,p2] [--format nexus|sub2api] [-o <文件>]
+                                导出全平台或指定平台明文 JSON 凭证包（默认输出到 stdout，支持 SSH 管道）
+
+账号与供应商细粒度管理:
   accounts list [--platform P] [--json]
                                 列出全部或指定平台的账号与额度摘要
-  accounts import <平台> [--file <路径> | --stdin | <凭证文本>] [--note <备注>] [--backend global|cn]
-                                无浏览器导入订阅凭证（claude / chatgpt / kiro / grok / qoder / zcode / antigravity / gemini-web / cursor）
+  accounts import [平台] [--file <路径> | --stdin | <凭证文本>] [--note <备注>]
+                                导入订阅凭证（不填平台或传整包 JSON 自动识别并建通道）
+  accounts export [--platform p1,p2] [--format nexus|sub2api] [-o <文件>]
+                                等同于顶层 `nexusd export`
   accounts add-provider --name <名称> --base-url <地址> --api-key <Key> --models <m1,m2> [--format openai_chat|anthropic|openai_responses]
                                 添加第三方 OpenAI / Anthropic 兼容 API 供应商
   accounts refresh <平台> [ID]  立即向上游刷新账号实时配额（不填 ID 则刷该平台全部可用号）
@@ -78,9 +88,9 @@ Cursor 零补丁客户端接入:
   cursor detach                 断开零补丁接管，还原官方默认直连与登录态
 
 系统常驻守护进程:
-  service generate [--user <用户>]
-                                生成 Linux systemd 或 macOS launchd 常驻服务配置
-  service install [--user <用户>]
+  service generate [--user <用户>] [--expose]
+                                生成 Linux systemd 或 macOS launchd 常驻服务配置（默认仅监听 127.0.0.1，加 --expose 监听 0.0.0.0）
+  service install [--user <用户>] [--expose]
                                 将 nexusd 安装为系统开机自启常驻服务
 
 环境变量:
@@ -163,8 +173,11 @@ pub async fn run_from_env() -> Result<()> {
     match cmd.as_str() {
         "serve" => cmd_serve(state, args).await,
         "status" => cmd_status(state, args).await,
+        "test" => cmd_test(state, args).await,
+        "import" => cmd_import_bundle(state, args, None).await,
+        "export" => cmd_export_bundle(state, args).await,
         "admin-token" => cmd_admin_token(state, args),
-        "gateway-key" => cmd_gateway_key(state, args),
+        "gateway-key" => cmd_gateway_key(state, args).await,
         "usage" => cmd_usage(state, args),
         "accounts" => cmd_accounts(state, args).await,
         "channels" => cmd_channels(state, args).await,
@@ -319,10 +332,57 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcRunningInfo {
+    addr: String,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcChannelView {
+    id: String,
+    label: String,
+    platform: String,
+    #[serde(default)]
+    members: Vec<serde_json::Value>,
+    #[serde(default)]
+    ready: bool,
+    #[serde(default)]
+    chat_models: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcGatewayStatus {
+    running: Option<RpcRunningInfo>,
+    settings: nexus_gateway::GatewaySettings,
+    #[serde(default)]
+    channels: Vec<RpcChannelView>,
+}
+
+async fn fetch_gateway_status(
+    state: &Arc<ServerState>,
+) -> Result<(RpcGatewayStatus, serde_json::Value)> {
+    let raw = match try_daemon_rpc(state, "gateway_status", json!({})).await? {
+        Some(val) => val,
+        None => serde_json::to_value(state.gateway.status()?)
+            .map_err(|e| AppError::internal(format!("序列化网关状态失败：{e}")))?,
+    };
+    let parsed: RpcGatewayStatus = serde_json::from_value(raw.clone())
+        .map_err(|e| AppError::internal(format!("解析网关状态失败：{e}")))?;
+    Ok((parsed, raw))
+}
+
 async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
     let as_json = take_flag(&mut args, "--json");
-    let gw = state.gateway.status()?;
-    let mesh = state.mesh.get_status().await;
+    let (gw, gw_raw) = fetch_gateway_status(&state).await?;
+    let mesh: nexus_mesh::MeshStatus =
+        if let Some(val) = try_daemon_rpc(&state, "mesh_get_status", json!({})).await? {
+            serde_json::from_value(val).unwrap_or(state.mesh.get_status().await)
+        } else {
+            state.mesh.get_status().await
+        };
     let counts = json!({
         "claude": state.claude.list()?.len(),
         "chatgpt": state.chatgpt.list()?.len(),
@@ -341,7 +401,7 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
             serde_json::to_string_pretty(&json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "dataDir": state.data_dir.display().to_string(),
-                "gateway": gw,
+                "gateway": gw_raw,
                 "accounts": counts,
                 "mesh": mesh,
             }))
@@ -350,10 +410,14 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
         return Ok(());
     }
 
+    let run_badge = match &gw.running {
+        Some(r) => format!("运行中 (http://{})", r.addr),
+        None => "未运行".to_string(),
+    };
     println!("Nexus Server v{}", env!("CARGO_PKG_VERSION"));
     println!("  数据目录 : {}", state.data_dir.display());
     println!(
-        "  网关配置 : {}:{} · 默认通道 `{}`{}",
+        "  网关状态 : {run_badge} · 配置 {}:{} · 默认通道 `{}`{}",
         gw.settings.bind_host,
         gw.settings.port,
         gw.settings.default_channel,
@@ -387,9 +451,10 @@ async fn cmd_status(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
         counts["provider"]
     );
     println!(
-        "  Mesh 节点: {} (指纹 {} · 已配对远端 {} 台 · 授权使用方 {} 台)",
+        "  Mesh 节点: {} (指纹 {} · 在线: {} · 已配对远端 {} 台 · 授权使用方 {} 台)",
         mesh.node_id,
         mesh.fingerprint,
+        if mesh.connected { "是" } else { "否" },
         mesh.peers.iter().filter(|p| !p.is_self).count(),
         mesh.authorized_peers.len()
     );
@@ -407,14 +472,299 @@ fn cmd_admin_token(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()>
     Ok(())
 }
 
-fn cmd_gateway_key(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+async fn cmd_gateway_key(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
     if take_flag(&mut args, "--rotate") {
+        if let Some(val) = try_daemon_rpc(&state, "gateway_rotate_key", json!({})).await? {
+            if let Some(s) = val.as_str() {
+                println!("{s}");
+                return Ok(());
+            }
+        }
         let fresh = state.gateway.rotate_api_key()?;
         println!("{fresh}");
     } else {
         let key = state.gateway.api_key()?;
         println!("{key}");
     }
+    Ok(())
+}
+
+/// 读取文件、目录（自动合并目录下全部 `.json` 文件）、`stdin`（`-` 或 `--stdin`）或内联文本。
+fn read_import_source(
+    file_opt: Option<String>,
+    from_stdin: bool,
+    rest_args: &[String],
+) -> Result<String> {
+    if from_stdin || (file_opt.is_none() && rest_args.len() == 1 && rest_args[0] == "-") {
+        let mut buf = String::new();
+        std::io::stdin().read_to_string(&mut buf)?;
+        return Ok(buf);
+    }
+    let candidate_path = file_opt.or_else(|| {
+        if rest_args.len() == 1 {
+            let p = std::path::Path::new(&rest_args[0]);
+            if p.exists() {
+                return Some(rest_args[0].clone());
+            }
+        }
+        None
+    });
+    if let Some(path_str) = candidate_path {
+        let p = std::path::Path::new(&path_str);
+        if p.is_dir() {
+            let mut entries: Vec<_> = std::fs::read_dir(p)
+                .map_err(|e| AppError::invalid(format!("读取目录 {path_str} 失败：{e}")))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| {
+                    f.is_file()
+                        && f.extension()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                })
+                .collect();
+            entries.sort();
+            if entries.is_empty() {
+                return Err(AppError::invalid(format!(
+                    "目录 `{path_str}` 下没有找到任何 `.json` 文件。"
+                )));
+            }
+            let mut items = Vec::with_capacity(entries.len());
+            for f in entries {
+                let raw = std::fs::read_to_string(&f).map_err(|e| {
+                    AppError::invalid(format!("读取 {} 失败：{e}", f.display()))
+                })?;
+                if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                    items.push(v);
+                }
+            }
+            return serde_json::to_string(&items)
+                .map_err(|e| AppError::internal(format!("合并目录 JSON 失败：{e}")));
+        }
+        return std::fs::read_to_string(p)
+            .map_err(|e| AppError::invalid(format!("读取凭证文件 {path_str} 失败：{e}")));
+    }
+    Ok(rest_args.join(" "))
+}
+
+async fn cmd_import_bundle(
+    state: Arc<ServerState>,
+    mut args: Vec<String>,
+    preset_platform: Option<String>,
+) -> Result<()> {
+    let as_json = take_flag(&mut args, "--json");
+    let no_channel = take_flag(&mut args, "--no-channel");
+    let from_stdin = take_flag(&mut args, "--stdin");
+    let file = take_opt(&mut args, "--file")?;
+    let note = take_opt(&mut args, "--note")?;
+    let _backend = take_opt(&mut args, "--backend")?;
+    let _email = take_opt(&mut args, "--email")?;
+    let platform = take_opt(&mut args, "--platform")?.or(preset_platform);
+
+    let text = read_import_source(file, from_stdin, &args)?;
+    if text.trim().is_empty() {
+        return Err(AppError::invalid(
+            "用法: nexusd import <文件.json | 目录/ | - | 凭证文本> [--platform <平台>] [--note <备注>] [--no-channel]",
+        ));
+    }
+
+    let opts = nexus_gateway::BundleImportOptions {
+        text,
+        platform,
+        note,
+        auto_channel: !no_channel,
+    };
+
+    let res: nexus_gateway::BundleImportResult = if let Some(val) = try_daemon_rpc(
+        &state,
+        "bundle_import",
+        serde_json::to_value(&opts).unwrap_or_else(|_| json!({})),
+    )
+    .await?
+    {
+        serde_json::from_value(val)
+            .map_err(|e| AppError::internal(format!("解析守护进程导入结果失败：{e}")))?
+    } else {
+        state.gateway.import_bundle(opts).await?
+    };
+
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+        return Ok(());
+    }
+
+    println!(
+        "✅ 导入完成：成功 {} 个账号{}",
+        res.accepted,
+        if res.failed > 0 {
+            format!("（跳过/失败 {} 个）", res.failed)
+        } else {
+            String::new()
+        }
+    );
+    for (plat, st) in &res.by_platform {
+        if st.accepted > 0 || st.failed > 0 {
+            println!("  - {:<12} 成功 {} · 失败 {}", plat, st.accepted, st.failed);
+        }
+    }
+    if !res.ensured_channels.is_empty() {
+        println!(
+            "  已就绪通道 : {}（当前默认通道 `{}`）",
+            res.ensured_channels
+                .iter()
+                .map(|c| format!("{c}/"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            res.default_channel
+        );
+    }
+    for err in &res.errors {
+        eprintln!("  ⚠ {err}");
+    }
+    Ok(())
+}
+
+async fn cmd_export_bundle(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let fmt_raw = take_opt(&mut args, "--format")?;
+    let plat_raw = take_opt(&mut args, "--platform")?;
+    let out_file = match take_opt(&mut args, "--output")? {
+        Some(p) => Some(p),
+        None => take_opt(&mut args, "-o")?,
+    };
+    let platforms: Vec<String> = plat_raw
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let opts = nexus_gateway::BundleExportOptions {
+        format: nexus_gateway::BundleFormat::parse(fmt_raw.as_deref()),
+        platforms,
+        ids: Vec::new(),
+    };
+
+    let res: nexus_gateway::BundleExportResult = if let Some(val) = try_daemon_rpc(
+        &state,
+        "bundle_export",
+        serde_json::to_value(&opts).unwrap_or_else(|_| json!({})),
+    )
+    .await?
+    {
+        serde_json::from_value(val)
+            .map_err(|e| AppError::internal(format!("解析导出结果失败：{e}")))?
+    } else {
+        state.gateway.export_bundle(opts)?
+    };
+
+    if let Some(path) = out_file {
+        let p = PathBuf::from(&path);
+        std::fs::write(&p, format!("{}\n", res.json))
+            .map_err(|e| AppError::invalid(format!("写入导出文件 {path} 失败：{e}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+        }
+        eprintln!("✅ 已导出 {} 个账号至 {path}（权限 0600，内含明文凭证请妥善保管）", res.total);
+    } else {
+        // 纯净 JSON 打到 stdout，方便 `nexusd export | ssh server "nexusd import -"`
+        println!("{}", res.json);
+        eprintln!(
+            "# 已导出 {} 个账号（内含明文凭证）{}",
+            res.total,
+            if res.has_single_use_refresh {
+                "；含 ChatGPT 单次轮换 refresh_token，避免同一账号在两端同时独立刷新（临时共享建议走 Mesh）"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
+}
+
+async fn cmd_test(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> {
+    let prompt = take_opt(&mut args, "--prompt")?
+        .unwrap_or_else(|| "请只回复 OK 两个字母。".to_string());
+    let model_opt = take_opt(&mut args, "--model")?.or_else(|| args.first().cloned());
+
+    let (gw, _) = fetch_gateway_status(&state).await?;
+
+    let running = gw.running.ok_or_else(|| {
+        AppError::invalid("常驻网关尚未启动。").with_hint("先启动 `nexusd serve`，再运行 `nexusd test`。")
+    })?;
+
+    let chosen_model = match model_opt {
+        Some(m) if !m.trim().is_empty() => m,
+        _ => {
+            let def = gw.settings.default_channel.trim();
+            if let Some(ch) = gw
+                .channels
+                .iter()
+                .find(|c| c.id == def && c.ready && !c.chat_models.is_empty())
+                .or_else(|| gw.channels.iter().find(|c| c.ready && !c.chat_models.is_empty()))
+            {
+                format!("{}/{}", ch.id, ch.chat_models[0])
+            } else {
+                let mesh = state.mesh.get_status().await;
+                if let Some(peer) = mesh
+                    .peers
+                    .iter()
+                    .find(|p| !p.is_self && !p.remote_models.is_empty())
+                {
+                    let alias = peer.device_name.trim().to_ascii_lowercase().replace(' ', "-");
+                    format!("mesh/{alias}/{}", peer.remote_models[0])
+                } else {
+                    return Err(AppError::invalid("当前没有任何就绪通道或远端 Mesh 模型可测。")
+                        .with_hint("先运行 `nexusd import <凭证.json>` 导入账号，或 `nexusd mesh pair <配对码>`。"));
+                }
+            }
+        }
+    };
+
+    let key = state.gateway.api_key()?;
+    let connect_addr = if running.addr.starts_with("0.0.0.0:") {
+        running.addr.replacen("0.0.0.0:", "127.0.0.1:", 1)
+    } else if running.addr.starts_with("[::]:") {
+        running.addr.replacen("[::]:", "[::1]:", 1)
+    } else {
+        running.addr.clone()
+    };
+    let base_url = format!("http://{connect_addr}");
+    println!("正在自检 `{chosen_model}` -> {base_url} …");
+
+    let started = std::time::Instant::now();
+    let mut ttft_ms: Option<u128> = None;
+    let mut text = String::new();
+    let mut err_msg: Option<String> = None;
+
+    nexus_gateway::playground::run(&base_url, &key, &chosen_model, &prompt, |ev| match ev {
+        nexus_gateway::playground::TryEvent::Delta { text: delta } => {
+            if ttft_ms.is_none() {
+                ttft_ms = Some(started.elapsed().as_millis());
+            }
+            text.push_str(&delta);
+        }
+        nexus_gateway::playground::TryEvent::Error { message } => {
+            err_msg = Some(message);
+        }
+        _ => {}
+    })
+    .await?;
+
+    let total_ms = started.elapsed().as_millis();
+    if let Some(e) = err_msg {
+        return Err(AppError::network(format!("自检失败（{total_ms}ms）：{e}")));
+    }
+    println!(
+        "✅ 连通正常 · 首字 {}ms · 总耗时 {}ms · 回复：{}",
+        ttft_ms.unwrap_or(total_ms),
+        total_ms,
+        text.trim()
+    );
     Ok(())
 }
 
@@ -559,114 +909,32 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
         "import" => {
             if args.is_empty() {
                 return Err(AppError::invalid(
-                    "用法: nexusd accounts import <平台> [--file <路径> | --stdin | <凭证文本>] [--note <备注>]",
+                    "用法: nexusd accounts import [平台] [--file <路径> | --stdin | <凭证文本>] [--note <备注>]",
                 ));
             }
-            let platform = args.remove(0);
-            let file = take_opt(&mut args, "--file")?;
-            let from_stdin = take_flag(&mut args, "--stdin");
-            let note = take_opt(&mut args, "--note")?;
-            let backend = take_opt(&mut args, "--backend")?;
-            let email = take_opt(&mut args, "--email")?;
-
-            let text = if let Some(path) = file {
-                std::fs::read_to_string(&path)
-                    .map_err(|e| AppError::invalid(format!("读取凭证文件 {path} 失败：{e}")))?
-            } else if from_stdin {
-                let mut buf = String::new();
-                std::io::stdin().read_to_string(&mut buf)?;
-                buf
+            let first_is_known_platform = matches!(
+                args[0].as_str(),
+                "auto"
+                    | "claude"
+                    | "chatgpt"
+                    | "codex"
+                    | "kiro"
+                    | "grok"
+                    | "qoder"
+                    | "zcode"
+                    | "antigravity"
+                    | "gemini-web"
+                    | "cursor"
+                    | "provider"
+            );
+            let preset = if first_is_known_platform {
+                Some(args.remove(0))
             } else {
-                args.join(" ")
+                None
             };
-            if text.trim().is_empty() {
-                return Err(AppError::invalid(
-                    "未提供凭证内容：可传 `--file <文件>`、`--stdin` 或直接贴入凭证字符串。",
-                ));
-            }
-
-            let res = match platform.as_str() {
-                "claude" => {
-                    rpc::dispatch(
-                        state,
-                        "claude_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "chatgpt" => {
-                    rpc::dispatch(
-                        state,
-                        "chatgpt_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "kiro" => {
-                    rpc::dispatch(
-                        state,
-                        "kiro_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "grok" => {
-                    rpc::dispatch(
-                        state,
-                        "grok_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "qoder" => {
-                    rpc::dispatch(
-                        state,
-                        "qoder_import_text",
-                        json!({ "text": text, "note": note, "backend": backend }),
-                    )
-                    .await?
-                }
-                "zcode" => {
-                    rpc::dispatch(
-                        state,
-                        "zcode_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "antigravity" => {
-                    rpc::dispatch(
-                        state,
-                        "antigravity_import_text",
-                        json!({ "text": text, "note": note }),
-                    )
-                    .await?
-                }
-                "gemini-web" => {
-                    rpc::dispatch(
-                        state,
-                        "gemini_web_import",
-                        json!({ "cookie": text, "email": email, "note": note }),
-                    )
-                    .await?
-                }
-                "cursor" => {
-                    rpc::dispatch(
-                        state,
-                        "accounts_import_dump",
-                        json!({ "text": text, "tag": note }),
-                    )
-                    .await?
-                }
-                other => {
-                    return Err(AppError::invalid(format!(
-                        "不支持导入的平台 `{other}`（API 供应商请用 `nexusd accounts add-provider`）。"
-                    )));
-                }
-            };
-            println!("{}", serde_json::to_string_pretty(&res).unwrap());
-            Ok(())
+            cmd_import_bundle(state, args, preset).await
         }
+        "export" => cmd_export_bundle(state, args).await,
         "add-provider" => {
             let id = take_opt(&mut args, "--id")?;
             let name = take_opt(&mut args, "--name")?
@@ -707,23 +975,27 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
                 .collect();
-            let saved = rpc::dispatch(
-                state,
-                "key_providers_save",
-                json!({
-                    "input": {
-                        "id": id,
-                        "name": name,
-                        "website": website,
-                        "baseUrl": base_url,
-                        "apiFormat": api_format,
-                        "authField": auth_field,
-                        "apiKey": api_key,
-                        "models": models,
-                    }
-                }),
-            )
-            .await?;
+            let payload = json!({
+                "input": {
+                    "id": id,
+                    "name": name,
+                    "website": website,
+                    "baseUrl": base_url,
+                    "apiFormat": api_format,
+                    "authField": auth_field,
+                    "apiKey": api_key,
+                    "models": models,
+                }
+            });
+            let saved = if let Some(val) =
+                try_daemon_rpc(&state, "key_providers_save", payload.clone()).await?
+            {
+                val
+            } else {
+                let res = rpc::dispatch(state.clone(), "key_providers_save", payload).await?;
+                let _ = state.gateway.ensure_platform_channel_enrolled("provider");
+                res
+            };
             println!("{}", serde_json::to_string_pretty(&saved).unwrap());
             Ok(())
         }
@@ -789,7 +1061,12 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     "provider" => "key_providers_delete",
                     other => return Err(AppError::invalid(format!("未知平台 `{other}`"))),
                 };
-                rpc::dispatch(state, cmd, json!({ "id": id })).await?;
+                if try_daemon_rpc(&state, cmd, json!({ "id": id }))
+                    .await?
+                    .is_none()
+                {
+                    rpc::dispatch(state, cmd, json!({ "id": id })).await?;
+                }
                 println!("已删除 {platform} 账号 {id}");
             } else {
                 let enabled = sub == "enable";
@@ -809,7 +1086,12 @@ async fn cmd_accounts(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                         )));
                     }
                 };
-                rpc::dispatch(state, cmd, json!({ "id": id, "enabled": enabled })).await?;
+                if try_daemon_rpc(&state, cmd, json!({ "id": id, "enabled": enabled }))
+                    .await?
+                    .is_none()
+                {
+                    rpc::dispatch(state, cmd, json!({ "id": id, "enabled": enabled })).await?;
+                }
                 println!(
                     "已{} {platform} 账号 {id}",
                     if enabled { "启用" } else { "暂停" }
@@ -872,14 +1154,17 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
     match sub.as_str() {
         "list" => {
             let as_json = take_flag(&mut args, "--json");
-            let st = state.gateway.status()?;
+            let (st, raw) = fetch_gateway_status(&state).await?;
             if as_json {
-                println!("{}", serde_json::to_string_pretty(&st.channels).unwrap());
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&raw["channels"]).unwrap()
+                );
                 return Ok(());
             }
             println!("默认通道: {}", st.settings.default_channel);
             if st.channels.is_empty() {
-                println!("尚未创建任何通道。用 `nexusd channels create --platform <平台> --members all` 创建。");
+                println!("尚未创建任何通道。用 `nexusd import <凭证.json>` 自动创建，或 `nexusd channels create --platform <平台> --members all`。");
                 return Ok(());
             }
             for ch in &st.channels {
@@ -902,7 +1187,7 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
             let label = take_opt(&mut args, "--label")?;
             let members_raw = take_opt(&mut args, "--members")?;
             let members: Vec<String> = match members_raw.as_deref() {
-                Some("all") => state
+                Some("all") | None => state
                     .gateway
                     .channel_accounts(&platform)?
                     .into_iter()
@@ -915,15 +1200,35 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
                     .filter(|s| !s.is_empty())
                     .map(str::to_string)
                     .collect(),
-                None => Vec::new(),
             };
-            let st = state.gateway.create_channel(ChannelInput {
-                platform,
-                id,
-                label,
-                members,
-                multiplier_bps: 10_000,
-            })?;
+            let rpc_input = json!({
+                "platform": platform,
+                "id": id,
+                "label": label,
+                "members": members,
+                "multiplierBps": 10_000,
+            });
+            let st: RpcGatewayStatus = if let Some(val) = try_daemon_rpc(
+                &state,
+                "gateway_channel_create",
+                json!({ "input": rpc_input }),
+            )
+            .await?
+            {
+                serde_json::from_value(val)
+                    .map_err(|e| AppError::internal(format!("解析网关状态失败：{e}")))?
+            } else {
+                let raw = serde_json::to_value(state.gateway.create_channel(ChannelInput {
+                    platform,
+                    id,
+                    label,
+                    members,
+                    multiplier_bps: 10_000,
+                })?)
+                .map_err(|e| AppError::internal(format!("序列化网关状态失败：{e}")))?;
+                serde_json::from_value(raw)
+                    .map_err(|e| AppError::internal(format!("解析网关状态失败：{e}")))?
+            };
             if let Some(created) = st.channels.last() {
                 println!(
                     "已创建通道 `{}/`（成员 {} 个，当前默认通道 `{}`）",
@@ -938,10 +1243,20 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
             let Some(id) = args.first().cloned() else {
                 return Err(AppError::invalid("用法: nexusd channels default <通道ID>"));
             };
-            let s = state.gateway.update_settings(SettingsPatch {
-                default_channel: Some(id),
-                ..SettingsPatch::default()
-            })?;
+            let s: nexus_gateway::GatewaySettings = if let Some(val) = try_daemon_rpc(
+                &state,
+                "gateway_update_settings",
+                json!({ "patch": { "defaultChannel": id } }),
+            )
+            .await?
+            {
+                serde_json::from_value(val).unwrap_or_else(|_| state.gateway.settings())
+            } else {
+                state.gateway.update_settings(SettingsPatch {
+                    default_channel: Some(id),
+                    ..SettingsPatch::default()
+                })?
+            };
             println!("默认通道已设为 `{}`", s.default_channel);
             Ok(())
         }
@@ -949,7 +1264,12 @@ async fn cmd_channels(state: Arc<ServerState>, mut args: Vec<String>) -> Result<
             let Some(id) = args.first().cloned() else {
                 return Err(AppError::invalid("用法: nexusd channels delete <通道ID>"));
             };
-            rpc::dispatch(state, "gateway_channel_delete", json!({ "id": id })).await?;
+            if try_daemon_rpc(&state, "gateway_channel_delete", json!({ "id": id }))
+                .await?
+                .is_none()
+            {
+                rpc::dispatch(state, "gateway_channel_delete", json!({ "id": id })).await?;
+            }
             println!("已删除通道 `{id}/`");
             Ok(())
         }
@@ -1358,9 +1678,25 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                     .collect()
             });
 
-            let created = state
-                .gateway
-                .sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
+            let rpc_input = json!({
+                "label": label,
+                "multiplierBps": mult_bps,
+                "quotaMicros": quota_micros,
+                "rpmLimit": rpm,
+                "allowedChannels": channels,
+            });
+            let (sk_id, sk_label, sk_key, sk_mult) = if let Some(val) =
+                try_daemon_rpc(&state, "gateway_sub_key_create", json!({ "input": rpc_input })).await?
+            {
+                let sub = &val["subKey"];
+                (
+                    sub["id"].as_str().unwrap_or_default().to_string(),
+                    sub["label"].as_str().unwrap_or_default().to_string(),
+                    val["key"].as_str().unwrap_or_default().to_string(),
+                    sub["multiplierBps"].as_u64().unwrap_or(10_000) as u32,
+                )
+            } else {
+                let created = state.gateway.sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
                     label,
                     multiplier_bps: mult_bps,
                     quota_micros,
@@ -1368,14 +1704,18 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                     allowed_channels: channels,
                     ..Default::default()
                 })?;
+                (
+                    created.sub_key.id,
+                    created.sub_key.label,
+                    created.key,
+                    created.sub_key.multiplier_bps,
+                )
+            };
             println!("子密钥创建成功！");
-            println!("ID:       {}", created.sub_key.id);
-            println!("备注:     {}", created.sub_key.label);
-            println!("明文Key:  {} (仅展示一次，请妥善保管)", created.key);
-            println!(
-                "倍率:     {:.2}x",
-                created.sub_key.multiplier_bps as f64 / 10000.0
-            );
+            println!("ID:       {sk_id}");
+            println!("备注:     {sk_label}");
+            println!("明文Key:  {sk_key} (仅展示一次，请妥善保管)");
+            println!("倍率:     {:.2}x", sk_mult as f64 / 10000.0);
             Ok(())
         }
         "statement" => {
@@ -1432,7 +1772,12 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
             let Some(id) = args.first().cloned() else {
                 return Err(AppError::invalid("用法: nexusd subkeys delete <ID>"));
             };
-            state.gateway.sub_key_delete(&id)?;
+            if try_daemon_rpc(&state, "gateway_sub_key_delete", json!({ "id": id }))
+                .await?
+                .is_none()
+            {
+                state.gateway.sub_key_delete(&id)?;
+            }
             println!("子密钥 `{id}` 已删除。");
             Ok(())
         }
@@ -1611,6 +1956,8 @@ async fn cmd_service(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
     } else {
         args.remove(0)
     };
+    let expose = take_flag(&mut args, "--expose");
+    let bind_ip = if expose { "0.0.0.0" } else { "127.0.0.1" };
     let user = take_opt(&mut args, "--user")?
         .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "root".to_string()));
     let data_dir_str = state.data_dir.display().to_string();
@@ -1635,9 +1982,9 @@ async fn cmd_service(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
         <string>{data_dir_str}</string>
         <string>serve</string>
         <string>--bind</string>
-        <string>0.0.0.0</string>
+        <string>{bind_ip}</string>
         <string>--admin-bind</string>
-        <string>0.0.0.0</string>
+        <string>{bind_ip}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1661,7 +2008,7 @@ After=network.target
 Type=simple
 User={user}
 WorkingDirectory={data_dir_str}
-ExecStart={exe_path} --data-dir {data_dir_str} serve --bind 0.0.0.0 --port 8787 --admin-bind 0.0.0.0 --admin-port 8788
+ExecStart={exe_path} --data-dir {data_dir_str} serve --bind {bind_ip} --port 8787 --admin-bind {bind_ip} --admin-port 8788
 Restart=always
 RestartSec=5s
 LimitNOFILE=65535
@@ -1687,7 +2034,7 @@ After=network.target
 Type=simple
 User={user}
 WorkingDirectory={data_dir_str}
-ExecStart={exe_path} --data-dir {data_dir_str} serve --bind 0.0.0.0 --port 8787 --admin-bind 0.0.0.0 --admin-port 8788
+ExecStart={exe_path} --data-dir {data_dir_str} serve --bind {bind_ip} --port 8787 --admin-bind {bind_ip} --admin-port 8788
 Restart=always
 RestartSec=5s
 LimitNOFILE=65535
@@ -1707,7 +2054,10 @@ WantedBy=multi-user.target
                 let _ = std::process::Command::new("systemctl")
                     .args(["enable", "--now", "nexusd"])
                     .status();
-                println!("✅ 已成功安装并启动 systemd 常驻服务 nexusd.service！");
+                println!("✅ 已成功安装并启动 systemd 常驻服务 nexusd.service（监听 {bind_ip}）！");
+                if !expose {
+                    println!("  提示: 默认仅监听本机 127.0.0.1（防公网裸奔）；如需局域网/反代直连可加 `--expose` 重装。");
+                }
                 println!("  服务状态: systemctl status nexusd");
                 println!("  查看日志: journalctl -u nexusd -f");
             } else if cfg!(target_os = "macos") {
@@ -1729,9 +2079,9 @@ WantedBy=multi-user.target
         <string>{data_dir_str}</string>
         <string>serve</string>
         <string>--bind</string>
-        <string>0.0.0.0</string>
+        <string>{bind_ip}</string>
         <string>--admin-bind</string>
-        <string>0.0.0.0</string>
+        <string>{bind_ip}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -1749,7 +2099,7 @@ WantedBy=multi-user.target
                 let _ = std::process::Command::new("launchctl")
                     .args(["load", "-w", &plist_path])
                     .status();
-                println!("✅ 已成功安装并加载 launchd 服务：{plist_path}");
+                println!("✅ 已成功安装并加载 launchd 服务：{plist_path}（监听 {bind_ip}）");
             } else {
                 return Err(AppError::invalid(
                     "当前操作系统不支持自动安装系统服务，请使用 `service generate` 手工配置。",

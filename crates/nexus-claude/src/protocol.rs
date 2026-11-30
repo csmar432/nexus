@@ -149,25 +149,89 @@ pub fn wants_one_million(model: &str) -> bool {
 
 /// 用户贴进来的东西是哪一种。认不出来就 `None`，调用方去说该贴什么。
 pub fn classify_import(raw: &str) -> Option<ImportPiece> {
+    classify_import_many(raw).into_iter().next()
+}
+
+/// 支持单个 JSON、JSON 数组 `[...]`、`{accounts|items:[...]}` 或多行文本批量识别。
+pub fn classify_import_many(raw: &str) -> Vec<ImportPiece> {
     let text = raw.trim();
     if text.is_empty() {
-        return None;
+        return Vec::new();
     }
-    if text.starts_with('{') {
-        let value: Value = serde_json::from_str(text).ok()?;
-        return credentials_from_json(&value);
+    if text.starts_with('{') || text.starts_with('[') {
+        let mut out = Vec::new();
+        let stream = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+        for val in stream.flatten() {
+            collect_pieces_from_value(&val, &mut out);
+        }
+        if !out.is_empty() {
+            return out;
+        }
     }
     if let Some(code) = code_from_text(text) {
-        return Some(ImportPiece::Code(code));
+        return vec![ImportPiece::Code(code)];
     }
-    let compact = text.split_whitespace().next().unwrap_or(text);
-    if compact.starts_with("sk-ant-api") {
-        return Some(ImportPiece::ApiKey(compact.to_string()));
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        if l.starts_with('{') {
+            if let Ok(val) = serde_json::from_str::<Value>(l) {
+                collect_pieces_from_value(&val, &mut out);
+                continue;
+            }
+        }
+        let compact = l.split_whitespace().next().unwrap_or(l);
+        if compact.starts_with("sk-ant-api") {
+            out.push(ImportPiece::ApiKey(compact.to_string()));
+        } else if compact.starts_with("sk-ant-") {
+            out.push(ImportPiece::SetupToken(compact.to_string()));
+        }
     }
-    if compact.starts_with("sk-ant-") {
-        return Some(ImportPiece::SetupToken(compact.to_string()));
+    out
+}
+
+fn collect_pieces_from_value(value: &Value, out: &mut Vec<ImportPiece>) {
+    match value {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_pieces_from_value(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for key in ["accounts", "items", "contents"] {
+                if let Some(Value::Array(arr)) = map.get(key) {
+                    for item in arr {
+                        collect_pieces_from_value(item, out);
+                    }
+                    return;
+                }
+            }
+            if let Some(data) = map.get("data") {
+                if data.is_object() || data.is_array() {
+                    let before = out.len();
+                    collect_pieces_from_value(data, out);
+                    if out.len() > before {
+                        return;
+                    }
+                }
+            }
+            if let Some(piece) = credentials_from_json(value) {
+                out.push(piece);
+            }
+        }
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.starts_with("sk-ant-api") {
+                out.push(ImportPiece::ApiKey(trimmed.to_string()));
+            } else if trimmed.starts_with("sk-ant-") {
+                out.push(ImportPiece::SetupToken(trimmed.to_string()));
+            }
+        }
+        _ => {}
     }
-    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -284,20 +348,60 @@ pub fn uuid_from_profile(profile: &Value) -> Option<String> {
 }
 
 fn credentials_from_json(value: &Value) -> Option<ImportPiece> {
-    let oauth = value.get("claudeAiOauth").unwrap_or(value);
-    let access = string_at(oauth, &["accessToken", "access_token"])?;
+    let oauth = value
+        .get("claudeAiOauth")
+        .or_else(|| value.get("credentials"))
+        .or_else(|| value.get("tokens"))
+        .unwrap_or(value);
+    let extra = value.get("extra");
+    if let Some(key) = string_at(oauth, &["apiKey", "api_key", "setupToken", "setup_token"])
+        .or_else(|| string_at(value, &["apiKey", "api_key", "setupToken", "setup_token"]))
+    {
+        if key.starts_with("sk-ant-api") {
+            return Some(ImportPiece::ApiKey(key));
+        }
+        if key.starts_with("sk-ant-")
+            || string_at(value, &["type", "authMode", "auth_mode"]).is_some_and(|t| {
+                t.eq_ignore_ascii_case("setup-token") || t.eq_ignore_ascii_case("setup_token")
+            })
+        {
+            return Some(ImportPiece::SetupToken(key));
+        }
+        if string_at(value, &["type", "authMode", "auth_mode"])
+            .is_some_and(|t| t.eq_ignore_ascii_case("apikey") || t.eq_ignore_ascii_case("api_key"))
+        {
+            return Some(ImportPiece::ApiKey(key));
+        }
+    }
+    let access = string_at(oauth, &["accessToken", "access_token", "token"])?;
+    if access.starts_with("sk-ant-api") && string_at(oauth, &["refreshToken", "refresh_token"]).is_none() {
+        return Some(ImportPiece::ApiKey(access));
+    }
+    if access.starts_with("sk-ant-")
+        && string_at(oauth, &["refreshToken", "refresh_token"]).is_none()
+        && string_at(value, &["type", "authMode", "auth_mode"]).is_some_and(|t| {
+            t.eq_ignore_ascii_case("setup-token") || t.eq_ignore_ascii_case("setup_token")
+        })
+    {
+        return Some(ImportPiece::SetupToken(access));
+    }
     Some(ImportPiece::Credentials(ImportedOauth {
         access_token: access,
         refresh_token: string_at(oauth, &["refreshToken", "refresh_token"]),
         expires_at_ms: int_at(oauth, &["expiresAt", "expires_at"]),
-        email: string_at(value, &["email"]).or_else(|| string_at(oauth, &["email"])),
-        account_uuid: string_at(oauth, &["accountUuid", "account_uuid"]).or_else(|| {
-            value
-                .pointer("/account/uuid")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-        }),
-        plan: string_at(oauth, &["subscriptionType", "subscription_type"]),
+        email: string_at(value, &["email"])
+            .or_else(|| string_at(oauth, &["email", "email_address"]))
+            .or_else(|| extra.and_then(|e| string_at(e, &["email", "email_address"]))),
+        account_uuid: string_at(oauth, &["accountUuid", "account_uuid"])
+            .or_else(|| extra.and_then(|e| string_at(e, &["account_uuid", "accountUuid"])))
+            .or_else(|| {
+                value
+                    .pointer("/account/uuid")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            }),
+        plan: string_at(oauth, &["subscriptionType", "subscription_type", "plan", "planType"])
+            .or_else(|| string_at(value, &["plan", "planType", "plan_type"])),
     }))
 }
 

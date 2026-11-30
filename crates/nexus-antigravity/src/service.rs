@@ -513,28 +513,63 @@ impl AntigravityService {
                 ));
             }
 
-            let token_node = val.get("token");
+            let token_node = val.get("token").or_else(|| val.get("credentials"));
+            let extra_node = val.get("extra");
             let refresh_token = val
                 .get("refresh_token")
                 .or_else(|| val.get("refreshToken"))
                 .or_else(|| token_node.and_then(|t| t.get("refresh_token")))
+                .or_else(|| token_node.and_then(|t| t.get("refreshToken")))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             let access_token = val
                 .get("access_token")
                 .or_else(|| val.get("accessToken"))
                 .or_else(|| token_node.and_then(|t| t.get("access_token")))
+                .or_else(|| token_node.and_then(|t| t.get("accessToken")))
                 .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
                 .map(|s| s.to_string());
             let id_token = val
                 .get("id_token")
                 .or_else(|| token_node.and_then(|t| t.get("id_token")))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
+            let project_id_hint = val
+                .get("project_id")
+                .or_else(|| val.get("projectId"))
+                .or_else(|| token_node.and_then(|t| t.get("project_id")))
+                .or_else(|| extra_node.and_then(|e| e.get("project_id")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let tier_hint = val
+                .get("tier")
+                .or_else(|| extra_node.and_then(|e| e.get("tier")))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let email = val
                 .get("email")
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
+                .or_else(|| {
+                    token_node
+                        .and_then(|t| t.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
+                .or_else(|| {
+                    extra_node
+                        .and_then(|e| e.get("email"))
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string())
+                })
                 .or_else(|| {
                     val.get("account")
                         .and_then(|v| v.as_str())
@@ -543,26 +578,71 @@ impl AntigravityService {
                 .or_else(|| id_token.as_deref().and_then(oauth::email_from_jwt));
 
             if let Some(rt) = refresh_token {
-                let tokens = oauth::refresh_with_client(&self.http_client(), &rt).await?;
-                let em = email
-                    .or(tokens.email.clone())
-                    .unwrap_or_else(|| "antigravity_user".to_string());
-                let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
-                if let Ok((pid, tier, usage)) = self.probe_metadata(&tokens.access_token).await {
-                    if let Some(u) = usage.as_ref() {
-                        let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
-                    } else {
-                        let _ = self.accounts.update_metadata(
-                            &account.id,
-                            tier.as_deref(),
-                            pid.as_deref(),
-                        );
+                match oauth::refresh_with_client(&self.http_client(), &rt).await {
+                    Ok(tokens) => {
+                        let em = email
+                            .or(tokens.email.clone())
+                            .unwrap_or_else(|| "antigravity_user".to_string());
+                        let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
+                        if let Ok((pid, tier, usage)) =
+                            self.probe_metadata(&tokens.access_token).await
+                        {
+                            if let Some(u) = usage.as_ref() {
+                                let _ = self.accounts.set_usage(&account.id, u, tier.as_deref());
+                            } else {
+                                let _ = self.accounts.update_metadata(
+                                    &account.id,
+                                    tier.as_deref().or(tier_hint.as_deref()),
+                                    pid.as_deref().or(project_id_hint.as_deref()),
+                                );
+                            }
+                        } else if tier_hint.is_some() || project_id_hint.is_some() {
+                            let _ = self.accounts.update_metadata(
+                                &account.id,
+                                tier_hint.as_deref(),
+                                project_id_hint.as_deref(),
+                            );
+                        }
+                        return self
+                            .accounts
+                            .get(&account.id)?
+                            .ok_or_else(|| AppError::new(ErrorCode::Database, "读取刚写入的账号失败"));
+                    }
+                    Err(refresh_err) => {
+                        // 若离线或尚未配置代理，但导入包中已附带 access_token（或已知邮箱），先离线落库保存 refresh_token，
+                        // 待实际发请求或刷新配额时再自动续期，避免先导号后配代理的场景整包失败。
+                        if access_token.is_some() || email.is_some() {
+                            let em = email
+                                .or_else(|| access_token.as_deref().and_then(oauth::email_from_jwt))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "antigravity_{}",
+                                        &rt.chars().rev().take(8).collect::<String>()
+                                    )
+                                });
+                            let fallback_tokens = TokenSet {
+                                access_token: access_token.unwrap_or_default(),
+                                refresh_token: Some(rt),
+                                expires_in: 0,
+                                id_token,
+                                email: Some(em.clone()),
+                            };
+                            let account =
+                                self.accounts.upsert_oauth(&em, &fallback_tokens, note)?;
+                            if tier_hint.is_some() || project_id_hint.is_some() {
+                                let _ = self.accounts.update_metadata(
+                                    &account.id,
+                                    tier_hint.as_deref(),
+                                    project_id_hint.as_deref(),
+                                );
+                            }
+                            return self.accounts.get(&account.id)?.ok_or_else(|| {
+                                AppError::new(ErrorCode::Database, "读取刚写入的账号失败")
+                            });
+                        }
+                        return Err(refresh_err);
                     }
                 }
-                return self
-                    .accounts
-                    .get(&account.id)?
-                    .ok_or_else(|| AppError::new(ErrorCode::Database, "读取刚写入的账号失败"));
             } else if let Some(at) = access_token {
                 let em = email
                     .or_else(|| oauth::email_from_jwt(&at))
@@ -575,6 +655,13 @@ impl AntigravityService {
                     email: Some(em.clone()),
                 };
                 let account = self.accounts.upsert_oauth(&em, &tokens, note)?;
+                if tier_hint.is_some() || project_id_hint.is_some() {
+                    let _ = self.accounts.update_metadata(
+                        &account.id,
+                        tier_hint.as_deref(),
+                        project_id_hint.as_deref(),
+                    );
+                }
                 return Ok(account);
             }
         }

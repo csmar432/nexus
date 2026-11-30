@@ -355,17 +355,17 @@ pub struct SubscriptionServices {
 }
 
 pub struct GatewayService {
-    db: Arc<Db>,
-    secrets: Arc<dyn SecretStore>,
+    pub(crate) db: Arc<Db>,
+    pub(crate) secrets: Arc<dyn SecretStore>,
     /// 订阅号服务。它们的号只有网关这一个用途，进不进队看账号自己的开关，不走 `roster`。
-    chatgpt: Arc<ChatGptService>,
-    grok: Arc<GrokService>,
-    kiro: Arc<KiroService>,
-    zcode: Arc<ZcodeService>,
-    qoder: Arc<QoderService>,
-    claude: Arc<ClaudeService>,
-    antigravity: Arc<AntigravityService>,
-    gemini_web: Arc<GeminiWebService>,
+    pub(crate) chatgpt: Arc<ChatGptService>,
+    pub(crate) grok: Arc<GrokService>,
+    pub(crate) kiro: Arc<KiroService>,
+    pub(crate) zcode: Arc<ZcodeService>,
+    pub(crate) qoder: Arc<QoderService>,
+    pub(crate) claude: Arc<ClaudeService>,
+    pub(crate) antigravity: Arc<AntigravityService>,
+    pub(crate) gemini_web: Arc<GeminiWebService>,
     mesh: Arc<nexus_mesh::MeshService>,
     mesh_lane: Arc<dyn crate::lane::Lane>,
     /// 哪些号进接力队。跨启停都是同一份，落库。
@@ -374,11 +374,11 @@ pub struct GatewayService {
     cursor_login: Arc<CursorLoginSource>,
     /// 托管的 Cursor 号。号队已经通过 `StoredAccountsSource` 用着它；这里再留一份，
     /// 是因为出图门禁要问「有没有号带 Grok Bot 权限」。
-    accounts: Arc<AccountsService>,
+    pub(crate) accounts: Arc<AccountsService>,
     /// Cursor 通道的接力队。接力状态（当前号、冷却）跨启停保留。
     lane: Arc<RelayLane>,
     /// 用户建的通道（平台 + 前缀 + 挑进来的号）。
-    store: Arc<ChannelStore>,
+    pub(crate) store: Arc<ChannelStore>,
     /// 分发子密钥存储与 `KeyRing` 内存鉴权环（与在途 `Gateway` 共用同一把锁）。
     sub_keys: Arc<SubKeyStore>,
     keyring: Arc<RwLock<KeyRing>>,
@@ -428,7 +428,7 @@ impl GatewayService {
     }
 
     /// 通道变了（建 / 改名 / 删 / 起网关换了配置）：整张重装，并同步当前代理设置。
-    fn rebuild(&self) {
+    pub(crate) fn rebuild(&self) {
         self.propagate_proxy(self.settings().proxy_url);
         if let Some(slot) = self.channels.get() {
             slot.store(self.build_registry());

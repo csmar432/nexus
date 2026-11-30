@@ -188,6 +188,34 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             ok(state.gateway.usage(days, tz_offset_min)?)
         }
         "gateway_models" => ok(state.gateway.catalog()),
+        "gateway_local_ips" => ok(nexus_gateway::local_lan_ipv4s()),
+        "bundle_import" => {
+            let opts: nexus_gateway::BundleImportOptions = serde_json::from_value(args)
+                .map_err(|e| AppError::invalid(format!("导入参数格式错误：{e}")))?;
+            let res = state.gateway.import_bundle(opts).await?;
+            activity::info(
+                &state.db,
+                "accounts",
+                None,
+                format!(
+                    "统一 JSON 导入：成功 {} 个账号（跳过 {}，就绪通道 {:?}）",
+                    res.accepted, res.failed, res.ensured_channels
+                ),
+            );
+            ok(res)
+        }
+        "bundle_export" => {
+            let opts: nexus_gateway::BundleExportOptions =
+                serde_json::from_value(args).unwrap_or_default();
+            let res = state.gateway.export_bundle(opts)?;
+            activity::warn(
+                &state.db,
+                "accounts",
+                None,
+                format!("已导出 {} 个账号的明文 JSON 凭证包", res.total),
+            );
+            ok(res)
+        }
         "gateway_start" => {
             let status = state.gateway.start().await?;
             if let Some(r) = &status.running {
