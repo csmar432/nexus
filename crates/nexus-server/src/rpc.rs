@@ -203,7 +203,9 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
         "gateway_update_settings" => {
             let patch: SettingsPatch = arg(&args, "patch")?;
             let status = state.gateway.update_settings(patch)?;
-            state.playground.set_outbound_proxy(state.gateway.settings().proxy_url);
+            state
+                .playground
+                .set_outbound_proxy(state.gateway.settings().proxy_url);
             ok(status)
         }
         "gateway_test_proxy" => {
@@ -1746,7 +1748,10 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let res = if max_uses.is_some() || ttl_secs.is_some() {
                 state
                     .mesh
-                    .generate_pairing_code_with_options(max_uses.unwrap_or(1), ttl_secs.unwrap_or(600))
+                    .generate_pairing_code_with_options(
+                        max_uses.unwrap_or(1),
+                        ttl_secs.unwrap_or(600),
+                    )
                     .await
             } else {
                 state.mesh.generate_pairing_code().await
@@ -1960,7 +1965,7 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
                 access_jwt.as_deref(),
             )?;
             ok(res)
-        },
+        }
         "switcher_overview" => Ok(json!({
             "current": null,
             "machineIdShort": null,

@@ -404,9 +404,7 @@ fn map_non_native_tool_name(name: &str, map: &mut ToolMap) -> String {
         let valid_as_is = !rest.is_empty()
             && name.len() <= MAX_TOOL_NAME_LEN
             && name.bytes().all(is_valid_tool_char)
-            && map
-                .mapped_original(name)
-                .is_none_or(|prev| prev == name);
+            && map.mapped_original(name).is_none_or(|prev| prev == name);
         if valid_as_is {
             return name.to_string();
         }
@@ -811,12 +809,7 @@ fn rewrite_part(part: &mut Value, map: &mut ToolMap, server_tool_names: &[String
     }
 }
 
-fn rename_field(
-    value: &mut Value,
-    field: &str,
-    map: &mut ToolMap,
-    server_tool_names: &[String],
-) {
+fn rename_field(value: &mut Value, field: &str, map: &mut ToolMap, server_tool_names: &[String]) {
     let Some(name) = value
         .get(field)
         .and_then(Value::as_str)
@@ -897,7 +890,10 @@ pub fn restore_tools_in_value(v: &mut Value, map: &ToolMap) {
             restore_block_tool_fields(block, map);
         }
     }
-    if let Some(blocks) = v.pointer_mut("/message/content").and_then(Value::as_array_mut) {
+    if let Some(blocks) = v
+        .pointer_mut("/message/content")
+        .and_then(Value::as_array_mut)
+    {
         for block in blocks {
             restore_block_tool_fields(block, map);
         }
@@ -918,7 +914,11 @@ fn restore_block_tool_fields(block: &mut Value, map: &ToolMap) {
         .and_then(Value::as_array_mut)
     {
         for r in refs {
-            if let Some(name) = r.get("tool_name").and_then(Value::as_str).map(str::to_string) {
+            if let Some(name) = r
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
                 let restored = map.restore(&name);
                 if restored != name {
                     r["tool_name"] = json!(restored);

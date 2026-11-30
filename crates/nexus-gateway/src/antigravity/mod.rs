@@ -35,8 +35,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// 进程级共享签名账本：编辑通道 / 重建路由时不会把进行中多轮会话的 `thoughtSignature` 清空。
-static SHARED_SIGNATURE_LEDGER: LazyLock<SignatureLedger> =
-    LazyLock::new(SignatureLedger::default);
+static SHARED_SIGNATURE_LEDGER: LazyLock<SignatureLedger> = LazyLock::new(SignatureLedger::default);
 
 /// 一张图最多等多久。出图普遍十几到几十秒，2K / 4K 更慢；三分钟还没回来多半是上游卡住了。
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -1024,10 +1023,8 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
     };
 
     let ceiling = output_ceiling(model);
-    let mut max_output_tokens = cap_max_output(
-        model,
-        request.sampling.max_output_tokens.map(|v| v as i32),
-    );
+    let mut max_output_tokens =
+        cap_max_output(model, request.sampling.max_output_tokens.map(|v| v as i32));
     let mut thinking_config = thinking_config_for(model);
     if request.is_thinking_disabled() {
         if model.to_ascii_lowercase().contains("claude") {

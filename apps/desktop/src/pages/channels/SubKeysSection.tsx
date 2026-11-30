@@ -784,10 +784,12 @@ function CursorRemoteConnectModal({
     };
   }, [subKey.id]);
 
+  const isWin = typeof navigator !== "undefined" && /win/i.test(navigator.userAgent);
+  const pyBin = isWin ? "python" : "python3";
   const endpoint = publicUrl?.trim() || "http://<网关地址>:8787";
   const cliCmd = `nexusd cursor connect --url "${endpoint}" --jwt "${jwt || "<JWT>"}" --shim`;
-  const rawCmd = `cursor --test-backend-url "${endpoint}"`;
-  const pythonCmd = `python3 -c "import sqlite3, os, sys, subprocess; h=os.path.expanduser('~'); p=os.path.join(h, 'Library/Application Support/Cursor/User/globalStorage/state.vscdb') if sys.platform=='darwin' else os.path.join(h, '.config/Cursor/User/globalStorage/state.vscdb'); os.makedirs(os.path.dirname(p), exist_ok=True); c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/accessToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/refreshToken\\', ?)', ('${jwt || ""}',)); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeMembershipType\\', \\'pro\\')'); c.execute('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (\\'cursorAuth/stripeSubscriptionStatus\\', \\'active\\')'); c.commit(); c.close(); subprocess.run(['cursor', '--test-backend-url', '${endpoint}'])"`;
+  const rawCmd = `cursor "--test-backend-url=${endpoint}"`;
+  const pythonCmd = `${pyBin} -c "import sqlite3, os, sys, shutil, subprocess; u='${endpoint}'; t='${jwt || ""}'; h=os.path.expanduser('~'); p=os.path.join(h, 'Library/Application Support/Cursor/User/globalStorage/state.vscdb') if sys.platform=='darwin' else (os.path.join(os.environ.get('APPDATA') or os.path.join(h, 'AppData', 'Roaming'), 'Cursor', 'User', 'globalStorage', 'state.vscdb') if sys.platform=='win32' else os.path.join(h, '.config/Cursor/User/globalStorage/state.vscdb')); os.makedirs(os.path.dirname(p), exist_ok=True); c=sqlite3.connect(p); c.execute('CREATE TABLE IF NOT EXISTS ItemTable (key TEXT PRIMARY KEY, value TEXT)'); c.executemany('INSERT OR REPLACE INTO ItemTable (key, value) VALUES (?, ?)', [('cursorAuth/accessToken', t), ('cursorAuth/refreshToken', t), ('cursorAuth/stripeMembershipType', 'pro'), ('cursorAuth/stripeSubscriptionStatus', 'active')]); c.commit(); c.close(); b=shutil.which('cursor'); cmd=[b, '--test-backend-url=' + u] if b else ([os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Programs', 'cursor', 'Cursor.exe'), '--test-backend-url=' + u] if sys.platform=='win32' else (['open', '-a', 'Cursor', '--args', '--test-backend-url=' + u] if sys.platform=='darwin' else ['cursor', '--test-backend-url=' + u])); subprocess.Popen(cmd)"`;
 
   async function launchDirectly() {
     if (!jwt) return;
@@ -809,7 +811,7 @@ function CursorRemoteConnectModal({
     method === "cli"
       ? "推荐：自动写入凭证并挂载守护垫片"
       : method === "script"
-        ? "免装客户端：在 macOS / Linux 终端直接注入并拉起 Cursor"
+        ? "免装客户端：在 macOS / Windows / Linux 终端直接注入并拉起 Cursor"
         : "仅传递后端地址参数（需已写入凭证）";
 
   return (

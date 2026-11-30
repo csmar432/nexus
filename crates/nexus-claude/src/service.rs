@@ -214,7 +214,10 @@ impl ClaudeService {
                 if err.code == nexus_core::ErrorCode::Cancelled {
                     on_state(LoginState::Cancelled { session_id: sid });
                 } else {
-                    self.pending.lock().expect("claude login").remove(session_id);
+                    self.pending
+                        .lock()
+                        .expect("claude login")
+                        .remove(session_id);
                     on_state(LoginState::Failed {
                         session_id: sid,
                         message: err.message.clone(),
@@ -412,7 +415,11 @@ impl ClaudeService {
                         .with_hint("重新打开授权页，不要混用已失效的链接。")
                 })?,
                 None => {
-                    let latest = self.latest_login.lock().expect("claude latest login").clone();
+                    let latest = self
+                        .latest_login
+                        .lock()
+                        .expect("claude latest login")
+                        .clone();
                     latest
                         .as_deref()
                         .and_then(|k| pending.get(k))

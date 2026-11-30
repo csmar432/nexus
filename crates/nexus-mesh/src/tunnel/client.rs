@@ -367,8 +367,7 @@ impl TunnelClient {
         let wake_outbound = outbound_tx.clone();
         let wake_watchdog = async move {
             let sample_wall = || {
-                std::time::SystemTime::now()
-                    + Duration::from_secs(sim_jump.load(Ordering::SeqCst))
+                std::time::SystemTime::now() + Duration::from_secs(sim_jump.load(Ordering::SeqCst))
             };
             let mut last_wall = sample_wall();
             while is_running.load(Ordering::Relaxed) {
@@ -409,9 +408,8 @@ impl TunnelClient {
                         "设备休眠唤醒后 {:?} 内未收到协调服务器心跳回应，判定旧 NAT 连接已失效，立即重连",
                         wake_ping_timeout
                     );
-                    *lock(&last_error_wake) = Some(
-                        "检测到设备从休眠唤醒且旧连接已失效，正在立即重新连接".to_string(),
-                    );
+                    *lock(&last_error_wake) =
+                        Some("检测到设备从休眠唤醒且旧连接已失效，正在立即重新连接".to_string());
                     break;
                 }
             }
@@ -1650,10 +1648,7 @@ mod tests {
         let ended = tokio::time::timeout(Duration::from_secs(2), session).await;
         assert!(ended.is_ok(), "死连接应在短超时内立即结束会话以触发重连");
         assert!(!c.is_registered());
-        assert!(c
-            .last_error()
-            .unwrap_or_default()
-            .contains("休眠唤醒"));
+        assert!(c.last_error().unwrap_or_default().contains("休眠唤醒"));
         drop(server);
     }
 }

@@ -47,8 +47,8 @@ const SHA256_K: [u32; 64] = [
 
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
@@ -724,11 +724,7 @@ impl KeyRing {
 
         // 若完全没有配置任何密钥且非强制鉴权（如本机无口令测试带上了第三方头），允许匿名；
         // 但只要带的是 `nx-` / `nxk-` 却没对上，一律明确 401。
-        if !force_auth
-            && !has_any_keys
-            && !token.starts_with("nx-")
-            && !token.starts_with("nxk-")
-        {
+        if !force_auth && !has_any_keys && !token.starts_with("nx-") && !token.starts_with("nxk-") {
             return Ok(AuthPrincipal::Anonymous);
         }
 
@@ -860,7 +856,9 @@ fn row_from_sql(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredRow> {
         used_micros: r.get(11)?,
         period_anchor_ms: r.get(12)?,
         expires_at_ms: r.get(13)?,
-        rpm_limit: rpm_opt.and_then(|v| u32::try_from(v.max(0)).ok()).filter(|&v| v > 0),
+        rpm_limit: rpm_opt
+            .and_then(|v| u32::try_from(v.max(0)).ok())
+            .filter(|&v| v > 0),
         note: r.get(15)?,
         created_at: r.get(16)?,
         updated_at: r.get(17)?,
@@ -872,11 +870,7 @@ const SELECT_COLS: &str = "id, label, key_hash, key_hint, secret_ref, enabled, m
     period_anchor_ms, expires_at_ms, rpm_limit, note, created_at, updated_at";
 
 impl SubKeyStore {
-    pub fn load(
-        db: Arc<Db>,
-        secrets: Arc<dyn SecretStore>,
-        master_key: Option<String>,
-    ) -> Self {
+    pub fn load(db: Arc<Db>, secrets: Arc<dyn SecretStore>, master_key: Option<String>) -> Self {
         let keyring = Arc::new(RwLock::new(KeyRing::new(master_key)));
         let store = Self {
             db,
@@ -1001,7 +995,9 @@ impl SubKeyStore {
         let enabled = input.enabled.unwrap_or(true);
         let multiplier_bps = input.multiplier_bps.unwrap_or(default_multiplier_bps());
         if multiplier_bps > MAX_MULTIPLIER_BPS {
-            return Err(AppError::invalid("子密钥计费倍率不能超过 100x（1000000 bps）。"));
+            return Err(AppError::invalid(
+                "子密钥计费倍率不能超过 100x（1000000 bps）。",
+            ));
         }
         let per_request_micros = input.per_request_micros.filter(|&v| v >= 0);
         let allowed_channels = clean_channels(input.allowed_channels);
@@ -1116,7 +1112,9 @@ impl SubKeyStore {
         }
         if let Some(mult) = patch.multiplier_bps {
             if mult > MAX_MULTIPLIER_BPS {
-                return Err(AppError::invalid("子密钥计费倍率不能超过 100x（1000000 bps）。"));
+                return Err(AppError::invalid(
+                    "子密钥计费倍率不能超过 100x（1000000 bps）。",
+                ));
             }
             row.multiplier_bps = mult;
         }
@@ -1184,9 +1182,8 @@ impl SubKeyStore {
 
     pub fn delete(&self, id: &str) -> Result<()> {
         let row = self.read_row(id)?;
-        self.db.with(|c| {
-            c.execute("DELETE FROM gateway_sub_keys WHERE id = ?1", [&row.id])
-        })?;
+        self.db
+            .with(|c| c.execute("DELETE FROM gateway_sub_keys WHERE id = ?1", [&row.id]))?;
         let _ = self.secrets.delete(&SecretRef::from_raw(row.secret_ref));
         self.keyring
             .write()
@@ -1198,9 +1195,7 @@ impl SubKeyStore {
     /// 供网关拥有者查看/复制完整明文 `nxk-…` 密钥。
     pub fn reveal(&self, id: &str) -> Result<String> {
         let row = self.read_row(id)?;
-        let secret = self
-            .secrets
-            .require(&SecretRef::from_raw(row.secret_ref))?;
+        let secret = self.secrets.require(&SecretRef::from_raw(row.secret_ref))?;
         Ok(secret.expose().to_string())
     }
 
@@ -1280,7 +1275,16 @@ impl SubKeyStore {
         let end_ms = ledger::now_ms().max(start_ms);
 
         let (
-            (calls, ok_calls, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, base_cost_micros, billed_micros),
+            (
+                calls,
+                ok_calls,
+                input_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                output_tokens,
+                base_cost_micros,
+                billed_micros,
+            ),
             by_model,
         ) = self.db.read(|c| {
             let totals = c.query_row(
@@ -1388,17 +1392,11 @@ impl SubKeyStore {
     }
 
     /// 签发子密钥或主口令对应的三段式 Nexus Cursor JWT。
-    pub fn mint_cursor_jwt(
-        &self,
-        sub_key_id: Option<&str>,
-        master_key: &str,
-    ) -> Result<String> {
+    pub fn mint_cursor_jwt(&self, sub_key_id: Option<&str>, master_key: &str) -> Result<String> {
         match sub_key_id.map(str::trim).filter(|s| !s.is_empty()) {
             Some(id) => {
                 let row = self.read_row(id)?;
-                let secret = self
-                    .secrets
-                    .require(&SecretRef::from_raw(row.secret_ref))?;
+                let secret = self.secrets.require(&SecretRef::from_raw(row.secret_ref))?;
                 mint_cursor_jwt_token(
                     &format!("nx_sub:{}", row.id),
                     &row.label,
@@ -1648,9 +1646,7 @@ mod tests {
         assert_eq!(sk.check_quota().unwrap_err().status(), 402);
 
         // 生成对账单与微信收据。
-        let stmt = store
-            .statement(&sk.id, Some(7.20), Some(&ledger))
-            .unwrap();
+        let stmt = store.statement(&sk.id, Some(7.20), Some(&ledger)).unwrap();
         assert_eq!(stmt.calls, 2);
         assert_eq!(stmt.ok_calls, 2);
         assert_eq!(stmt.input_tokens, 6_000);
@@ -1669,9 +1665,7 @@ mod tests {
         assert_eq!(reset.used_micros, 0);
         assert!(sk.check_quota().is_ok());
 
-        let clean_stmt = store
-            .statement(&sk.id, Some(7.20), Some(&ledger))
-            .unwrap();
+        let clean_stmt = store.statement(&sk.id, Some(7.20), Some(&ledger)).unwrap();
         assert_eq!(clean_stmt.calls, 0);
         assert_eq!(clean_stmt.billed_micros, 0);
 
@@ -1724,7 +1718,10 @@ mod tests {
             .unwrap();
         assert_eq!(sub_jwt.split('.').count(), 3);
         let mut h = HeaderMap::new();
-        h.insert("authorization", format!("Bearer {sub_jwt}").parse().unwrap());
+        h.insert(
+            "authorization",
+            format!("Bearer {sub_jwt}").parse().unwrap(),
+        );
         let p = store
             .keyring()
             .read()
@@ -1761,7 +1758,10 @@ mod tests {
             401
         );
 
-        h.insert("authorization", format!("Bearer {sub_jwt}").parse().unwrap());
+        h.insert(
+            "authorization",
+            format!("Bearer {sub_jwt}").parse().unwrap(),
+        );
         assert!(store
             .keyring()
             .read()

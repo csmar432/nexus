@@ -1916,8 +1916,7 @@ fn apply_responses(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnM
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
                 {
-                    acc.resp_tool_by_item_id
-                        .insert(item_id.to_string(), index);
+                    acc.resp_tool_by_item_id.insert(item_id.to_string(), index);
                 }
                 let slot = acc.tool_slot(index);
                 slot.id = item
@@ -2716,7 +2715,11 @@ mod tests {
 
         let anth = encode(&target(ApiFormat::Anthropic, "https://a.example"), &r);
         let msgs = anth["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 3, "两条 Role::Tool + 紧跟的 Role::User 并成一条 user");
+        assert_eq!(
+            msgs.len(),
+            3,
+            "两条 Role::Tool + 紧跟的 Role::User 并成一条 user"
+        );
         let u0 = msgs[0]["content"].as_array().unwrap();
         assert_eq!(u0.len(), 2, "不塞空 text 块");
         assert_eq!(u0[0]["type"], "document");
@@ -2734,8 +2737,7 @@ mod tests {
 
         let chat = encode(&target(ApiFormat::OpenaiChat, "https://o.example"), &r);
         assert_eq!(
-            chat["messages"][1]["reasoning_content"],
-            "parallel calls",
+            chat["messages"][1]["reasoning_content"], "parallel calls",
             "DeepSeek / Kimi 工具续轮必须带回 reasoning_content"
         );
         assert_eq!(chat["messages"][0]["content"][0]["type"], "file");

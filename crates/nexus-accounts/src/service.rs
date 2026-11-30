@@ -769,12 +769,7 @@ impl AccountsService {
         let session = self.session(id).await?;
         let current = token::extract_session_id(session.access_token.expose());
         let http = self.client();
-        crate::sessions::list_active(
-            &http,
-            session.access_token.expose(),
-            current.as_deref(),
-        )
-        .await
+        crate::sessions::list_active(&http, session.access_token.expose(), current.as_deref()).await
     }
 
     /// 踢掉其它活跃会话，尽量保留 Nexus 手里这把。
@@ -788,12 +783,9 @@ impl AccountsService {
         let session = self.fresh_session(id).await?;
         let current = token::extract_session_id(session.access_token.expose());
         let http = self.client();
-        let (mut outcome, _) = crate::sessions::kick_others(
-            &http,
-            session.access_token.expose(),
-            current.as_deref(),
-        )
-        .await?;
+        let (mut outcome, _) =
+            crate::sessions::kick_others(&http, session.access_token.expose(), current.as_deref())
+                .await?;
 
         // 验 refresh：全踢或踢错当前时，refresh 可能一起废。（`fresh_session` 走的是真交换，
         // 一定带 refresh；这里的兜底只是不让类型上的 Option 变成一个 unwrap。）
@@ -1100,7 +1092,8 @@ mod tests {
 
         let svc = Arc::new(service());
         let stale_jwt = mk_jwt(1_600_000_000);
-        let fresh_jwt = mk_jwt((time::OffsetDateTime::now_utc() + time::Duration::hours(2)).unix_timestamp());
+        let fresh_jwt =
+            mk_jwt((time::OffsetDateTime::now_utc() + time::Duration::hours(2)).unix_timestamp());
 
         let acct = svc
             .repo
@@ -1148,11 +1141,22 @@ mod tests {
 
         // invalidate_cached 只清有 refresh_token 账号的缓存 access，不清 refresh_token 本身。
         svc.invalidate_cached(&acct.id).unwrap();
-        assert!(svc.repo.secret(&acct.id, AccountSecret::Access).unwrap().is_none());
-        assert!(svc.repo.secret(&acct.id, AccountSecret::Refresh).unwrap().is_some());
+        assert!(svc
+            .repo
+            .secret(&acct.id, AccountSecret::Access)
+            .unwrap()
+            .is_none());
+        assert!(svc
+            .repo
+            .secret(&acct.id, AccountSecret::Refresh)
+            .unwrap()
+            .is_some());
 
         svc.set_proxy(Some(" http://127.0.0.1:7890 ".into()));
-        assert_eq!(svc.current_proxy().as_deref(), Some("http://127.0.0.1:7890"));
+        assert_eq!(
+            svc.current_proxy().as_deref(),
+            Some("http://127.0.0.1:7890")
+        );
         svc.set_proxy(None);
         assert!(svc.current_proxy().is_none());
     }

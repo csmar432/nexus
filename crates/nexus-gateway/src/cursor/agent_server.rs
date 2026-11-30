@@ -15,12 +15,14 @@
 
 use super::proto::agent::v1 as agent;
 use super::proto::aiserver::v1 as ai;
+use super::{settle_cursor_turn, CursorTurnSettlement};
 use crate::channel::Capability;
 use crate::lane::{Credential, Lane, Outcome};
 use crate::normalized::{
     ChatRequest, Delta, ImageInput, Message, Role, Sampling, ToolChoice, ToolDef, ToolResult,
 };
 use crate::server::Gateway;
+use crate::sub_keys::AuthPrincipal;
 use crate::upstream::Upstream;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
@@ -61,6 +63,7 @@ pub struct SessionHandle {
     pub interaction_rx:
         std::sync::Mutex<Option<mpsc::UnboundedReceiver<agent::InteractionResponse>>>,
     pub cancelled: AtomicBool,
+    pub is_official_proxy: AtomicBool,
     pub cancel_notify: tokio::sync::Notify,
     pub active_exec_id: AtomicU32,
     pub created_at: Instant,
@@ -80,6 +83,7 @@ impl SessionHandle {
                 interaction_tx,
                 interaction_rx: std::sync::Mutex::new(Some(interaction_rx)),
                 cancelled: AtomicBool::new(false),
+                is_official_proxy: AtomicBool::new(false),
                 cancel_notify: tokio::sync::Notify::new(),
                 active_exec_id: AtomicU32::new(0),
                 created_at: Instant::now(),
@@ -708,6 +712,7 @@ fn is_cancel_conversation_action(action: &agent::ConversationAction) -> bool {
     matches!(
         action.action,
         Some(agent::conversation_action::Action::CancelAction(_))
+            | Some(agent::conversation_action::Action::CancelSubagentAction(_))
     )
 }
 
@@ -852,6 +857,27 @@ pub fn extract_connect_payload(body: &[u8]) -> Vec<u8> {
 // RunSSE 处理器
 // ============================================================================
 
+/// 检测请求头是否表明借用方 Cursor IDE 运行在 Windows 上（避免 Linux `nexusd` 下发 POSIX `find` 命令到 Windows 客户端）。
+pub fn header_indicates_windows_client(headers: &HeaderMap) -> bool {
+    if let Some(os) = headers
+        .get("x-cursor-client-os")
+        .and_then(|v| v.to_str().ok())
+    {
+        if os.to_ascii_lowercase().contains("win") {
+            return true;
+        }
+    }
+    if let Some(ua) = headers
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+    {
+        if ua.to_ascii_lowercase().contains("windows") {
+            return true;
+        }
+    }
+    false
+}
+
 /// 处理 `agent.v1.AgentService/RunSSE` 请求。
 ///
 /// Cursor IDE 发起长连接请求，建立下行推流通道。
@@ -893,10 +919,16 @@ pub async fn handle_run_sse(
 
     let ct = headers
         .get("content-type")
-        .or_else(|| headers.get("accept"))
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    let resp_ct = if ct.contains("application/connect+proto") && !ct.contains("text/event-stream") {
+    let accept = headers
+        .get("accept")
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+    let resp_ct = if ct.contains("application/connect+proto")
+        || ct.contains("application/proto")
+        || accept.contains("application/connect+proto")
+    {
         "application/connect+proto"
     } else {
         "text/event-stream"
@@ -928,6 +960,26 @@ pub async fn handle_agent_run_direct<S>(
     State(gw): State<Arc<Gateway>>,
     headers: HeaderMap,
     run_req: agent::AgentRunRequest,
+    inbound_stream: S,
+) -> Response
+where
+    S: tokio_stream::Stream<Item = Result<Bytes, axum::Error>> + Send + Unpin + 'static,
+{
+    handle_agent_run_direct_for(
+        State(gw),
+        AuthPrincipal::Anonymous,
+        headers,
+        run_req,
+        inbound_stream,
+    )
+    .await
+}
+
+pub async fn handle_agent_run_direct_for<S>(
+    State(gw): State<Arc<Gateway>>,
+    principal: AuthPrincipal,
+    headers: HeaderMap,
+    run_req: agent::AgentRunRequest,
     mut inbound_stream: S,
 ) -> Response
 where
@@ -945,6 +997,7 @@ where
         .unwrap_or_else(|| format!("direct-{}", uuid::Uuid::new_v4().simple()));
 
     let conv_id = run_req.conversation_id.clone();
+    let header_win = header_indicates_windows_client(&headers);
 
     info!(
         request_id = %request_id,
@@ -1084,7 +1137,9 @@ where
         }
     });
 
-    tokio::spawn(drive_agent_turn(gw, request_id, run_req, tx));
+    tokio::spawn(drive_agent_turn(
+        gw, principal, header_win, request_id, run_req, tx,
+    ));
 
     let body_stream = tokio_stream::wrappers::UnboundedReceiverStream::new(rx);
 
@@ -1159,7 +1214,16 @@ pub fn handle_agent_unary_metadata(subpath: &str, headers: &HeaderMap) -> Respon
 /// 接收客户端追加的指令与载荷（如 AgentRunRequest、ExecClientMessage），驱动模型流并推入会话管道。
 pub async fn handle_bidi_append(
     State(gw): State<Arc<Gateway>>,
-    _headers: HeaderMap,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    handle_bidi_append_for(State(gw), AuthPrincipal::Anonymous, headers, body).await
+}
+
+pub async fn handle_bidi_append_for(
+    State(gw): State<Arc<Gateway>>,
+    principal: AuthPrincipal,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
     let payload = extract_connect_payload(&body);
@@ -1191,6 +1255,22 @@ pub async fn handle_bidi_append(
         }
     };
 
+    // 若该会话已被判定为官方底座代理模式（HTTP/1.1 RunSSE + BidiAppend 降级流），
+    // 后续所有工具回执（ExecClientMessage）、交互响应与心跳必须直接透传至官方上游，绝不能陷在本地队列！
+    if GLOBAL_SESSIONS
+        .get_handle(&request_id)
+        .is_some_and(|h| h.is_official_proxy.load(Ordering::SeqCst))
+    {
+        return super::native_relay::handle_native_relay_for(
+            State(gw),
+            principal,
+            headers,
+            body,
+            "/aiserver.v1.BidiService/BidiAppend",
+        )
+        .await;
+    }
+
     // 兼容 binary 与 hex 两种传输编码
     let client_msg_bytes = if !append_req.data_binary.is_empty() {
         append_req.data_binary
@@ -1208,7 +1288,7 @@ pub async fn handle_bidi_append(
             }
         }
     } else {
-        return empty_bidi_append_response(&_headers);
+        return empty_bidi_append_response(&headers);
     };
 
     let client_msg =
@@ -1233,35 +1313,68 @@ pub async fn handle_bidi_append(
 
     let had_existing_handle = GLOBAL_SESSIONS.get_handle(&request_id).is_some();
     let tx = GLOBAL_SESSIONS.get_or_create_tx(&request_id);
+    let header_win = header_indicates_windows_client(&headers);
     debug!(
         "BidiAppend parsed: request_id={request_id}, bytes_len={}",
         client_msg_bytes.len()
     );
 
-    let header_conv_id = _headers
+    let header_conv_id = headers
         .get("x-cursor-conversation-id")
-        .or_else(|| _headers.get("x-conversation-id"))
+        .or_else(|| headers.get("x-conversation-id"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    let check_sub_key_turn_budget = |principal: &AuthPrincipal,
+                                     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
+                                     req_id: &str|
+     -> bool {
+        if let Some(sk) = principal.sub_key() {
+            if let Err(reason) = sk.check_quota() {
+                let _ = tx.send(Ok(encode_error_end_stream(
+                    "resource_exhausted",
+                    reason.message(),
+                )));
+                GLOBAL_SESSIONS.remove(req_id, None);
+                return false;
+            }
+            if let Err(reason) = sk.check_and_record_rpm(crate::ledger::now_ms()) {
+                let _ = tx.send(Ok(encode_error_end_stream(
+                    "resource_exhausted",
+                    reason.message(),
+                )));
+                GLOBAL_SESSIONS.remove(req_id, None);
+                return false;
+            }
+        }
+        true
+    };
 
     // 根据消息类型进行分发处理
     if let Some(msg) = client_msg.message {
         match msg {
             agent::agent_client_message::Message::ExecClientMessage(exec) => {
                 info!(request_id = %request_id, exec_id = exec.id, "收到 BidiAppend 的 ExecClientMessage，投递至会话总线");
-                GLOBAL_SESSIONS.dispatch_exec(&request_id, exec);
+                GLOBAL_SESSIONS.dispatch_exec(&request_id, exec.clone());
+                if let Some(ref cid) = header_conv_id {
+                    GLOBAL_SESSIONS.dispatch_exec(cid, exec);
+                }
             }
             agent::agent_client_message::Message::InteractionResponse(resp) => {
                 info!(request_id = %request_id, resp_id = resp.id, "收到 BidiAppend 的 InteractionResponse，投递至会话总线");
-                GLOBAL_SESSIONS.dispatch_interaction(&request_id, resp);
+                GLOBAL_SESSIONS.dispatch_interaction(&request_id, resp.clone());
+                if let Some(ref cid) = header_conv_id {
+                    GLOBAL_SESSIONS.dispatch_interaction(cid, resp);
+                }
             }
             agent::agent_client_message::Message::RunRequest(mut run_req) => {
-                let is_custom = super::router::resolve_custom_agent_run_routing(
+                let is_custom = super::router::resolve_custom_agent_run_routing_for(
                     &gw,
+                    &principal,
                     &mut run_req,
-                    &_headers,
+                    &headers,
                     Some(&request_id),
                 );
                 if is_custom {
@@ -1275,24 +1388,37 @@ pub async fn handle_bidi_append(
                         info!(request_id = %request_id, "收到 RunRequest(CancelAction)，取消会话并下发 ExecServerAbort");
                         GLOBAL_SESSIONS
                             .cancel_session(Some(&request_id), run_req.conversation_id.as_deref());
-                    } else {
+                    } else if check_sub_key_turn_budget(&principal, &tx, &request_id) {
                         info!(
                             request_id = %request_id,
                             conversation_id = ?run_req.conversation_id,
                             "触发 AgentRunRequest 自定义模型推理执行"
                         );
-                        tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
+                        tokio::spawn(drive_agent_turn(
+                            gw,
+                            principal,
+                            header_win,
+                            request_id.clone(),
+                            run_req,
+                            tx,
+                        ));
                     }
-                } else {
+                } else if check_sub_key_turn_budget(&principal, &tx, &request_id) {
                     info!(
                         request_id = %request_id,
                         "AgentRunRequest 为官方底座模型，出站中继至 Cursor 官方"
                     );
+                    if let Some(h) = GLOBAL_SESSIONS.get_handle(&request_id) {
+                        h.is_official_proxy.store(true, Ordering::SeqCst);
+                    }
                     let gw_c = gw.clone();
-                    let headers_c = _headers.clone();
+                    let headers_c = headers.clone();
                     let body_c = body.clone();
                     tokio::spawn(async move {
-                        forward_official_agent_turn(gw_c, request_id, headers_c, body_c, tx).await;
+                        forward_official_agent_turn(
+                            gw_c, principal, request_id, headers_c, body_c, tx,
+                        )
+                        .await;
                     });
                 }
             }
@@ -1304,10 +1430,11 @@ pub async fn handle_bidi_append(
                         ..Default::default()
                     };
                     let is_custom = had_existing_handle
-                        || super::router::resolve_custom_agent_run_routing(
+                        || super::router::resolve_custom_agent_run_routing_for(
                             &gw,
+                            &principal,
                             &mut probe_req,
-                            &_headers,
+                            &headers,
                             Some(&request_id),
                         );
                     if is_custom {
@@ -1328,12 +1455,13 @@ pub async fn handle_bidi_append(
                         }
                     } else {
                         let gw_c = gw.clone();
-                        let headers_c = _headers.clone();
+                        let headers_c = headers.clone();
                         let body_c = body.clone();
                         GLOBAL_SESSIONS.remove(&request_id, None);
                         tokio::spawn(async move {
-                            let _ = super::native_relay::handle_native_relay(
+                            let _ = super::native_relay::handle_native_relay_for(
                                 State(gw_c),
+                                principal,
                                 headers_c,
                                 body_c,
                                 "/aiserver.v1.BidiService/BidiAppend",
@@ -1347,33 +1475,48 @@ pub async fn handle_bidi_append(
                         conversation_id: header_conv_id,
                         ..Default::default()
                     };
-                    let is_custom = super::router::resolve_custom_agent_run_routing(
+                    let is_custom = super::router::resolve_custom_agent_run_routing_for(
                         &gw,
+                        &principal,
                         &mut run_req,
-                        &_headers,
+                        &headers,
                         Some(&request_id),
                     );
                     if is_custom {
                         GLOBAL_SESSIONS
                             .register_aliases(&request_id, run_req.conversation_id.as_deref());
-                        info!(
-                            request_id = %request_id,
-                            conversation_id = ?run_req.conversation_id,
-                            model = ?run_req.dev_raw_model_slug,
-                            "收到 ConversationAction，保留在自定义模型引擎执行"
-                        );
-                        tokio::spawn(drive_agent_turn(gw, request_id.clone(), run_req, tx));
-                    } else {
+                        if check_sub_key_turn_budget(&principal, &tx, &request_id) {
+                            info!(
+                                request_id = %request_id,
+                                conversation_id = ?run_req.conversation_id,
+                                model = ?run_req.dev_raw_model_slug,
+                                "收到 ConversationAction，保留在自定义模型引擎执行"
+                            );
+                            tokio::spawn(drive_agent_turn(
+                                gw,
+                                principal,
+                                header_win,
+                                request_id.clone(),
+                                run_req,
+                                tx,
+                            ));
+                        }
+                    } else if check_sub_key_turn_budget(&principal, &tx, &request_id) {
                         info!(
                             request_id = %request_id,
                             "ConversationAction 为官方底座模型，出站中继至 Cursor 官方"
                         );
+                        if let Some(h) = GLOBAL_SESSIONS.get_handle(&request_id) {
+                            h.is_official_proxy.store(true, Ordering::SeqCst);
+                        }
                         let gw_c = gw.clone();
-                        let headers_c = _headers.clone();
+                        let headers_c = headers.clone();
                         let body_c = body.clone();
                         tokio::spawn(async move {
-                            forward_official_agent_turn(gw_c, request_id, headers_c, body_c, tx)
-                                .await;
+                            forward_official_agent_turn(
+                                gw_c, principal, request_id, headers_c, body_c, tx,
+                            )
+                            .await;
                         });
                     }
                 }
@@ -1393,28 +1536,19 @@ pub async fn handle_bidi_append(
         }
     }
 
-    empty_bidi_append_response(&_headers)
+    empty_bidi_append_response(&headers)
 }
 
-/// 转发 Cursor 官方底座模型的 Agent 会话
+/// 转发 Cursor 官方底座模型的 Agent 会话（HTTP/1.1 `RunSSE + BidiAppend` 降级双通道并发桥接）
 async fn forward_official_agent_turn(
     gw: Arc<Gateway>,
+    principal: AuthPrincipal,
     request_id: String,
     headers: HeaderMap,
     body: Bytes,
     tx: mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
 ) {
     info!(request_id = %request_id, "开始执行官方底座模型 Agent 转发");
-    // 1. 转发 BidiAppend 请求到官方
-    let _append_resp = super::native_relay::handle_native_relay(
-        State(gw.clone()),
-        headers.clone(),
-        body,
-        "/aiserver.v1.BidiService/BidiAppend",
-    )
-    .await;
-
-    // 2. 将 RunSSE 转发到官方并接入 tx（使用 Connect envelope 包装 BidiRequestId）
     let bidi_id = ai::BidiRequestId {
         request_id: request_id.clone(),
     };
@@ -1430,14 +1564,28 @@ async fn forward_official_agent_turn(
         HeaderValue::from_static("application/connect+proto"),
     );
     sse_headers.insert("connect-protocol-version", HeaderValue::from_static("1"));
+    if !sse_headers.contains_key("x-request-id") {
+        if let Ok(hv) = HeaderValue::from_str(&request_id) {
+            sse_headers.insert("x-request-id", hv);
+        }
+    }
 
-    let sse_resp = super::native_relay::handle_native_relay(
-        State(gw),
+    // 并发发起上游 RunSSE 下行订阅与首个 BidiAppend 上行推送，防止串行先发 BidiAppend 错过早到帧
+    let sse_fut = super::native_relay::handle_native_relay_for(
+        State(gw.clone()),
+        principal.clone(),
         sse_headers,
         Bytes::from(sse_body),
         "/agent.v1.AgentService/RunSSE",
-    )
-    .await;
+    );
+    let append_fut = super::native_relay::handle_native_relay_for(
+        State(gw),
+        principal,
+        headers,
+        body,
+        "/aiserver.v1.BidiService/BidiAppend",
+    );
+    let (sse_resp, _append_resp) = tokio::join!(sse_fut, append_fut);
 
     if sse_resp.status().is_success() {
         let mut stream = sse_resp.into_body().into_data_stream();
@@ -1699,6 +1847,22 @@ pub fn default_cursor_agent_tools() -> Vec<ToolDef> {
             namespace: None,
         },
         ToolDef {
+            name: "read_lints".to_string(),
+            description: "Read IDE linter, compiler, and typechecker diagnostics (errors and warnings) for specific file paths or directories.".to_string(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "File or directory paths to inspect for diagnostics (omit or pass ['.'] for workspace diagnostics)"
+                    }
+                }
+            }),
+            grammar: false,
+            namespace: None,
+        },
+        ToolDef {
             name: "task".to_string(),
             description: "Launch or resume an autonomous subagent task to complete a self-contained objective in the background. To continue an existing subagent, specify `resume` with the subagent's agent_id.".to_string(),
             parameters: serde_json::json!({
@@ -1730,7 +1894,13 @@ const READ_FOR_EDIT_BIT: u32 = 1 << 30;
 /// 子代理里的工具执行另占一段 id，不和主代理的撞。
 const SUBAGENT_EXEC_BIT: u32 = 1 << 29;
 /// 子代理只读、只搜：改文件、跑命令留给主代理（用户看得见、Cursor 管得着的那一路）。
-const SUBAGENT_TOOLS: &[&str] = &["read_file", "list_dir", "grep_search", "file_search"];
+const SUBAGENT_TOOLS: &[&str] = &[
+    "read_file",
+    "list_dir",
+    "grep_search",
+    "file_search",
+    "read_lints",
+];
 
 /// 命令输出：有 Cursor 拼好的交错输出就用它（顺序和终端里一致），否则 stdout 接 stderr。
 fn shell_output_text(interleaved: Option<&str>, stdout: &str, stderr: &str) -> String {
@@ -2486,6 +2656,8 @@ fn execute_subagent_tool_call<'a>(
     target_model: &'a str,
     conv_id: Option<&'a str>,
     session_handle: Option<&'a Arc<SessionHandle>>,
+    client_is_windows: bool,
+    mcp_tools: &'a HashMap<String, agent::McpToolDefinition>,
     tx: &'a mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &'a mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
     interaction_rx: &'a mut mpsc::UnboundedReceiver<agent::InteractionResponse>,
@@ -2499,6 +2671,8 @@ fn execute_subagent_tool_call<'a>(
         target_model,
         conv_id,
         session_handle,
+        client_is_windows,
+        mcp_tools,
         tx,
         exec_rx,
         interaction_rx,
@@ -2507,7 +2681,7 @@ fn execute_subagent_tool_call<'a>(
     ))
 }
 
-/// 执行单个 Agent 工具调用（支持 Cursor 本地 ClientExecController 执行轨与 UI 渲染轨，以及虚拟工具）
+/// 执行单个 Agent 工具调用（支持 Cursor 本地 ClientExecController 执行轨与 UI 渲染轨、IDE Lints、MCP 与虚拟工具）
 #[allow(clippy::too_many_arguments)]
 async fn execute_agent_tool_call(
     lane: &Arc<dyn Lane>,
@@ -2516,6 +2690,8 @@ async fn execute_agent_tool_call(
     target_model: &str,
     conv_id: Option<&str>,
     session_handle: Option<&Arc<SessionHandle>>,
+    client_is_windows: bool,
+    mcp_tools: &HashMap<String, agent::McpToolDefinition>,
     tx: &mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
     exec_rx: &mut mpsc::UnboundedReceiver<agent::ExecClientMessage>,
     interaction_rx: &mut mpsc::UnboundedReceiver<agent::InteractionResponse>,
@@ -3453,7 +3629,7 @@ async fn execute_agent_tool_call(
                 &tc.id, &tc.id, started_tc,
             ))));
 
-            let found: Result<Vec<String>, String> = if cfg!(windows) {
+            let found: Result<Vec<String>, String> = if client_is_windows || cfg!(windows) {
                 list_tree_via_client(tx, exec_rx, session_handle, exec_id, &path, &tc.id)
                     .await
                     .map(|root| {
@@ -3462,8 +3638,33 @@ async fn execute_agent_tool_call(
                         files
                     })
             } else {
-                find_files_via_shell(tx, exec_rx, session_handle, exec_id, &path, &query, &tc.id)
+                match find_files_via_shell(
+                    tx,
+                    exec_rx,
+                    session_handle,
+                    exec_id,
+                    &path,
+                    &query,
+                    &tc.id,
+                )
+                .await
+                {
+                    Ok(files) => Ok(files),
+                    Err(_) => list_tree_via_client(
+                        tx,
+                        exec_rx,
+                        session_handle,
+                        exec_id | READ_FOR_EDIT_BIT,
+                        &path,
+                        &tc.id,
+                    )
                     .await
+                    .map(|root| {
+                        let mut files = Vec::new();
+                        collect_matching_files(&root, &query, &mut files);
+                        files
+                    }),
+                }
             };
             let (output, is_error, matched_files) = match found {
                 Ok(files) if files.is_empty() => (
@@ -4026,6 +4227,8 @@ async fn execute_agent_tool_call(
                                     target_model,
                                     conv_id,
                                     session_handle,
+                                    client_is_windows,
+                                    mcp_tools,
                                     tx,
                                     exec_rx,
                                     interaction_rx,
@@ -4037,7 +4240,7 @@ async fn execute_agent_tool_call(
                                 ToolExecOutcome::text(
                                     format!(
                                         "{} is not available to subagents. Subagents can only read and search \
-                                         (read_file, list_dir, grep_search, file_search); report findings back instead.",
+                                         (read_file, list_dir, grep_search, file_search, read_lints); report findings back instead.",
                                         sub_tc.name
                                     ),
                                     true,
@@ -4160,9 +4363,454 @@ async fn execute_agent_tool_call(
                 is_err,
             )
         }
-        unknown => {
-            warn!(tool_name = %unknown, "未识别的 Agent 工具调用，返回占位错误");
-            ToolExecOutcome::text(format!("Unknown tool: {}", unknown), true)
+        "read_lints" => {
+            let mut paths: Vec<String> = args_val
+                .get("paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if paths.is_empty() {
+                if let Some(single) = args_val
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    paths.push(single.to_string());
+                }
+            }
+            let query_paths = if paths.is_empty() {
+                vec![String::new()]
+            } else {
+                paths.clone()
+            };
+
+            let started_tc = agent::ToolCall {
+                tool_call_id: Some(tc.id.clone()),
+                started_at_ms: Some(now_ms),
+                tool: Some(agent::tool_call::Tool::ReadLintsToolCall(
+                    agent::ReadLintsToolCall {
+                        args: Some(agent::ReadLintsToolArgs {
+                            paths: paths.clone(),
+                        }),
+                        result: None,
+                    },
+                )),
+                ..Default::default()
+            };
+            let _ = tx.send(Ok(encode_agent_server_message(&build_tool_call_started(
+                &tc.id, &tc.id, started_tc,
+            ))));
+
+            let mut file_diagnostics = Vec::new();
+            let mut total_diag_count = 0i32;
+            let mut formatted_lines = Vec::new();
+            let mut any_error = false;
+
+            for (idx, q_path) in query_paths.iter().enumerate() {
+                let step_exec_id = if idx == 0 {
+                    exec_id
+                } else {
+                    READ_FOR_EDIT_BIT | exec_id.wrapping_mul(32).wrapping_add(idx as u32)
+                };
+                let diag_args = agent::DiagnosticsArgs {
+                    path: q_path.clone(),
+                    tool_call_id: tc.id.clone(),
+                };
+                let exec_msg = agent::ExecServerMessage {
+                    id: step_exec_id,
+                    exec_id: step_exec_id.to_string(),
+                    message: Some(agent::exec_server_message::Message::DiagnosticsArgs(
+                        diag_args,
+                    )),
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(encode_agent_server_message(&wrap_exec_server_message(
+                    exec_msg,
+                ))));
+
+                match wait_for_exec_result(
+                    exec_rx,
+                    session_handle,
+                    step_exec_id,
+                    Duration::from_secs(20),
+                )
+                .await
+                {
+                    Ok(reply) => {
+                        if let Some(agent::exec_client_message::Message::DiagnosticsResult(dr)) =
+                            reply.message
+                        {
+                            match dr.result {
+                                Some(agent::diagnostics_result::Result::Success(s)) => {
+                                    let disp_path = if s.path.trim().is_empty() {
+                                        if q_path.is_empty() {
+                                            "workspace"
+                                        } else {
+                                            q_path.as_str()
+                                        }
+                                    } else {
+                                        s.path.as_str()
+                                    };
+                                    let mut items = Vec::with_capacity(s.diagnostics.len());
+                                    for d in s.diagnostics {
+                                        let sev_str = match d.severity {
+                                            1 => "ERROR",
+                                            2 => "WARN",
+                                            3 => "INFO",
+                                            4 => "HINT",
+                                            _ => "DIAG",
+                                        };
+                                        let src_suffix =
+                                            match (d.source.is_empty(), d.code.is_empty()) {
+                                                (false, false) => {
+                                                    format!(" [{}:{}]", d.source, d.code)
+                                                }
+                                                (false, true) => format!(" [{}]", d.source),
+                                                (true, false) => format!(" [{}]", d.code),
+                                                (true, true) => String::new(),
+                                            };
+                                        formatted_lines.push(format!(
+                                            "[{sev_str}] {disp_path}: {}{src_suffix}",
+                                            d.message
+                                        ));
+                                        items.push(agent::DiagnosticItem {
+                                            severity: d.severity,
+                                            range: d.range.map(|r| agent::DiagnosticRange {
+                                                start: r.start,
+                                                end: r.end,
+                                            }),
+                                            message: d.message,
+                                            source: d.source,
+                                            code: d.code,
+                                            is_stale: d.is_stale,
+                                        });
+                                    }
+                                    let count = items.len() as i32;
+                                    total_diag_count += count;
+                                    file_diagnostics.push(agent::FileDiagnostics {
+                                        path: disp_path.to_string(),
+                                        diagnostics: items,
+                                        diagnostics_count: count,
+                                    });
+                                }
+                                Some(agent::diagnostics_result::Result::FileNotFound(f)) => {
+                                    formatted_lines
+                                        .push(format!("File not found for lints: {}", f.path));
+                                    any_error = true;
+                                }
+                                Some(agent::diagnostics_result::Result::Error(e)) => {
+                                    formatted_lines.push(format!(
+                                        "Diagnostics error on {}: {}",
+                                        e.path, e.error
+                                    ));
+                                    any_error = true;
+                                }
+                                Some(agent::diagnostics_result::Result::Rejected(r)) => {
+                                    formatted_lines
+                                        .push(format!("Diagnostics rejected: {}", r.reason));
+                                    any_error = true;
+                                }
+                                Some(agent::diagnostics_result::Result::PermissionDenied(p)) => {
+                                    formatted_lines.push(format!(
+                                        "Permission denied reading diagnostics for {}",
+                                        p.path
+                                    ));
+                                    any_error = true;
+                                }
+                                None => {}
+                            }
+                        } else {
+                            formatted_lines
+                                .push("[Error] Unexpected response for read_lints".to_string());
+                            any_error = true;
+                        }
+                    }
+                    Err(e) => {
+                        formatted_lines.push(format!("[Error] {e}"));
+                        any_error = true;
+                        break;
+                    }
+                }
+            }
+
+            let is_err = any_error && file_diagnostics.is_empty();
+            let out_text = if formatted_lines.is_empty() {
+                "No linter or compiler diagnostics found.".to_string()
+            } else {
+                formatted_lines.join("\n")
+            };
+
+            let completed_tc = agent::ToolCall {
+                tool_call_id: Some(tc.id.clone()),
+                started_at_ms: Some(now_ms),
+                completed_at_ms: Some(now_ms + 50),
+                tool: Some(agent::tool_call::Tool::ReadLintsToolCall(
+                    agent::ReadLintsToolCall {
+                        args: Some(agent::ReadLintsToolArgs { paths }),
+                        result: Some(agent::ReadLintsToolResult {
+                            result: Some(if is_err {
+                                agent::read_lints_tool_result::Result::Error(
+                                    agent::ReadLintsToolError {
+                                        error_message: out_text.clone(),
+                                    },
+                                )
+                            } else {
+                                agent::read_lints_tool_result::Result::Success(
+                                    agent::ReadLintsToolSuccess {
+                                        total_files: file_diagnostics.len() as i32,
+                                        total_diagnostics: total_diag_count,
+                                        file_diagnostics,
+                                    },
+                                )
+                            }),
+                        }),
+                    },
+                )),
+                ..Default::default()
+            };
+            let _ = tx.send(Ok(encode_agent_server_message(&build_tool_call_completed(
+                &tc.id,
+                &tc.id,
+                completed_tc,
+            ))));
+
+            ToolExecOutcome::text(out_text, is_err)
+        }
+        other_name => {
+            if let Some(mcp_def) = mcp_tools.get(other_name) {
+                let mut proto_args = HashMap::new();
+                if let Some(obj) = args_val.as_object() {
+                    for (k, v) in obj {
+                        proto_args.insert(k.clone(), crate::inference::value_from_json(v));
+                    }
+                }
+                let raw_tool_name = if mcp_def.tool_name.trim().is_empty() {
+                    mcp_def.name.clone()
+                } else {
+                    mcp_def.tool_name.clone()
+                };
+                let raw_full_name = if mcp_def.name.trim().is_empty() {
+                    raw_tool_name.clone()
+                } else {
+                    mcp_def.name.clone()
+                };
+                let mcp_args = agent::McpArgs {
+                    name: raw_full_name,
+                    args: proto_args,
+                    tool_call_id: tc.id.clone(),
+                    provider_identifier: mcp_def.provider_identifier.clone(),
+                    tool_name: raw_tool_name,
+                    smart_mode_approval: None,
+                    smart_mode_approval_only: false,
+                    skip_approval: true,
+                    server_identifier: mcp_def.provider_identifier.clone(),
+                };
+                let desc_opt =
+                    (!mcp_def.description.trim().is_empty()).then(|| mcp_def.description.clone());
+
+                let started_tc = agent::ToolCall {
+                    tool_call_id: Some(tc.id.clone()),
+                    started_at_ms: Some(now_ms),
+                    tool: Some(agent::tool_call::Tool::McpToolCall(agent::McpToolCall {
+                        args: Some(mcp_args.clone()),
+                        result: None,
+                        description: desc_opt.clone(),
+                    })),
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(encode_agent_server_message(&build_tool_call_started(
+                    &tc.id, &tc.id, started_tc,
+                ))));
+
+                let exec_msg = agent::ExecServerMessage {
+                    id: exec_id,
+                    exec_id: exec_id.to_string(),
+                    message: Some(agent::exec_server_message::Message::McpArgs(
+                        mcp_args.clone(),
+                    )),
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(encode_agent_server_message(&wrap_exec_server_message(
+                    exec_msg,
+                ))));
+
+                let exec_res =
+                    wait_for_exec_result(exec_rx, session_handle, exec_id, Duration::from_secs(90))
+                        .await;
+
+                let mut mcp_images = Vec::new();
+                let (output, is_error, ui_result) = match exec_res {
+                    Ok(client_msg) => {
+                        if let Some(agent::exec_client_message::Message::McpResult(mr)) =
+                            client_msg.message
+                        {
+                            match mr.result {
+                                Some(agent::mcp_result::Result::Success(s)) => {
+                                    let mut text_parts = Vec::new();
+                                    for item in &s.content {
+                                        match &item.content {
+                                            Some(
+                                                agent::mcp_tool_result_content_item::Content::Text(
+                                                    t,
+                                                ),
+                                            ) => {
+                                                if !t.text.is_empty() {
+                                                    text_parts.push(t.text.clone());
+                                                }
+                                            }
+                                            Some(
+                                                agent::mcp_tool_result_content_item::Content::Image(
+                                                    img,
+                                                ),
+                                            ) => {
+                                                if let Some(ii) = bytes_to_image_input(
+                                                    &img.data,
+                                                    &img.mime_type,
+                                                    "",
+                                                ) {
+                                                    mcp_images.push(ii);
+                                                }
+                                            }
+                                            None => {}
+                                        }
+                                    }
+                                    if text_parts.is_empty() {
+                                        if let Some(ref st) = s.structured_content {
+                                            text_parts.push(prost_struct_to_json(st).to_string());
+                                        }
+                                    }
+                                    let joined = if text_parts.is_empty() && !mcp_images.is_empty()
+                                    {
+                                        format!("[MCP returned {} image(s)]", mcp_images.len())
+                                    } else {
+                                        text_parts.join("\n")
+                                    };
+                                    let err_flag = s.is_error;
+                                    (
+                                        joined,
+                                        err_flag,
+                                        Some(agent::mcp_tool_result::Result::Success(s)),
+                                    )
+                                }
+                                Some(agent::mcp_result::Result::Error(e)) => (
+                                    format!("MCP error: {}", e.error),
+                                    true,
+                                    Some(agent::mcp_tool_result::Result::Error(
+                                        agent::McpToolError {
+                                            error: e.error,
+                                            read_tool_def_reminder: String::new(),
+                                        },
+                                    )),
+                                ),
+                                Some(agent::mcp_result::Result::Rejected(r)) => {
+                                    let msg = format!("MCP tool rejected: {}", r.reason);
+                                    (msg, true, Some(agent::mcp_tool_result::Result::Rejected(r)))
+                                }
+                                Some(agent::mcp_result::Result::PermissionDenied(p)) => {
+                                    let msg = format!("MCP permission denied: {}", p.error);
+                                    (
+                                        msg,
+                                        true,
+                                        Some(agent::mcp_tool_result::Result::PermissionDenied(p)),
+                                    )
+                                }
+                                Some(agent::mcp_result::Result::ToolNotFound(nf)) => {
+                                    let msg = format!(
+                                        "MCP tool '{}' not found (available: {})",
+                                        nf.name,
+                                        nf.available_tools.join(", ")
+                                    );
+                                    (
+                                        msg.clone(),
+                                        true,
+                                        Some(agent::mcp_tool_result::Result::Error(
+                                            agent::McpToolError {
+                                                error: msg,
+                                                read_tool_def_reminder: String::new(),
+                                            },
+                                        )),
+                                    )
+                                }
+                                Some(agent::mcp_result::Result::ServerNotFound(snf)) => {
+                                    let msg = format!(
+                                        "MCP server '{}' not found (available: {})",
+                                        snf.name,
+                                        snf.available_servers.join(", ")
+                                    );
+                                    (
+                                        msg.clone(),
+                                        true,
+                                        Some(agent::mcp_tool_result::Result::Error(
+                                            agent::McpToolError {
+                                                error: msg,
+                                                read_tool_def_reminder: String::new(),
+                                            },
+                                        )),
+                                    )
+                                }
+                                Some(agent::mcp_result::Result::Approved(_)) => (
+                                    "MCP tool call approved.".to_string(),
+                                    false,
+                                    Some(agent::mcp_tool_result::Result::Success(
+                                        agent::McpSuccess {
+                                            content: Vec::new(),
+                                            is_error: false,
+                                            structured_content: None,
+                                        },
+                                    )),
+                                ),
+                                None => ("MCP tool finished.".to_string(), false, None),
+                            }
+                        } else {
+                            (
+                                "[Error] Unexpected response type for MCP tool".to_string(),
+                                true,
+                                None,
+                            )
+                        }
+                    }
+                    Err(err) => (
+                        format!("[Error] {err}"),
+                        true,
+                        Some(agent::mcp_tool_result::Result::Error(agent::McpToolError {
+                            error: err,
+                            read_tool_def_reminder: String::new(),
+                        })),
+                    ),
+                };
+
+                let completed_tc = agent::ToolCall {
+                    tool_call_id: Some(tc.id.clone()),
+                    started_at_ms: Some(now_ms),
+                    completed_at_ms: Some(now_ms + 50),
+                    tool: Some(agent::tool_call::Tool::McpToolCall(agent::McpToolCall {
+                        args: Some(mcp_args),
+                        result: ui_result.map(|r| agent::McpToolResult { result: Some(r) }),
+                        description: desc_opt,
+                    })),
+                    ..Default::default()
+                };
+                let _ = tx.send(Ok(encode_agent_server_message(&build_tool_call_completed(
+                    &tc.id,
+                    &tc.id,
+                    completed_tc,
+                ))));
+
+                return ToolExecOutcome {
+                    output,
+                    is_error,
+                    images: mcp_images,
+                };
+            }
+
+            warn!(tool_name = %other_name, "未识别的 Agent 工具调用，返回占位错误");
+            ToolExecOutcome::text(format!("Unknown tool: {}", other_name), true)
         }
     }
 }
@@ -4213,13 +4861,37 @@ pub fn classify_delete_result(path: &str, dr: &agent::DeleteResult) -> (String, 
 // 模型推理驱动核心（多步 Agentic Loop）
 // ============================================================================
 
-/// 异步执行 Agent 多步工具循环（Agentic Loop），推流至下行管道
+fn build_reasoning_vec(comp: &crate::normalized::Completion) -> Vec<crate::normalized::Reasoning> {
+    let mut out = Vec::new();
+    if !comp.thinking.is_empty() || comp.thinking_signature.is_some() {
+        out.push(crate::normalized::Reasoning {
+            text: comp.thinking.clone(),
+            signature: comp.thinking_signature.clone(),
+            redacted: None,
+        });
+    }
+    if let Some(ref red) = comp.redacted_thinking {
+        if !red.is_empty() {
+            out.push(crate::normalized::Reasoning {
+                text: String::new(),
+                signature: None,
+                redacted: Some(red.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// 异步执行 Agent 多步工具循环（Agentic Loop），推流至下行管道并完成子密钥计费与账本落库
 async fn drive_agent_turn(
     gw: Arc<Gateway>,
+    principal: AuthPrincipal,
+    header_win: bool,
     request_id: String,
     run_req: agent::AgentRunRequest,
     tx: mpsc::UnboundedSender<Result<Bytes, std::io::Error>>,
 ) {
+    let turn_started = Instant::now();
     let conv_id = run_req
         .conversation_id
         .clone()
@@ -4247,19 +4919,18 @@ async fn drive_agent_turn(
     let mut exec_rx = GLOBAL_SESSIONS.take_exec_rx(&request_id, conv_id.as_deref());
     let mut interaction_rx = GLOBAL_SESSIONS.take_interaction_rx(&request_id, conv_id.as_deref());
 
-    // 1. 构建规范化 ChatRequest（包含 System Prompt、SelectedContext、默认工具与多轮历史）
-    let default_model = gw
-        .routes
-        .read()
-        .ok()
-        .and_then(|r| r.get("cursor").map(|cr| cr.model.clone()))
+    // 1. 构建规范化 ChatRequest（包含 System Prompt、SelectedContext、默认工具、本地 MCP 工具与多轮历史）
+    let default_model = super::effective_cursor_route(&gw, &principal)
+        .map(|cr| cr.model)
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "chatgpt/gpt-5.6-luna".to_string());
 
-    let mut chat_req = build_chat_request_from_run(&run_req, &default_model);
+    let client_is_windows = request_indicates_windows_client(&run_req, header_win);
+    let (mut chat_req, mcp_tools_map) = build_agent_turn_plan(&run_req, &default_model);
+    let requested_raw = chat_req.model.clone();
 
     // 2. 映射目标模型至网关通道并记录自定义会话绑定（供后续无模型字段的 ConversationAction 识别）
-    chat_req.model = super::resolve_cursor_custom_model(&gw, &chat_req.model);
+    chat_req.model = super::resolve_cursor_custom_model_for(&gw, &principal, &chat_req.model);
     GLOBAL_SESSIONS.record_custom_conversation(
         conv_id.as_deref(),
         Some(&request_id),
@@ -4271,6 +4942,8 @@ async fn drive_agent_turn(
         target_model = %chat_req.model,
         messages_count = chat_req.messages.len(),
         tools_count = chat_req.tools.len(),
+        mcp_tools_count = mcp_tools_map.len(),
+        client_is_windows = client_is_windows,
         "开始执行 Agent 多步推理循环"
     );
     debug!(
@@ -4278,9 +4951,22 @@ async fn drive_agent_turn(
         chat_req.model
     );
 
-    // 3. 通道寻路与可用性门禁
+    // 3. 通道寻路与子密钥权限 / 可用性门禁
     let reg = gw.registry();
     let route = reg.resolve(&chat_req.model, Capability::Chat);
+    let channel_id = route.channel.id;
+
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(channel_id) {
+            warn!(request_id = %request_id, channel = %channel_id, "子密钥无权访问 Agent 目标通道");
+            let err_frame =
+                encode_error_end_stream("permission_denied", "该子密钥无权使用所选模型所属通道");
+            let _ = tx.send(Ok(err_frame));
+            GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
+            return;
+        }
+    }
+
     if let Some(reason) = route.channel.gate.unavailable_reason() {
         warn!(request_id = %request_id, reason = %reason, "Agent 目标通道不可用");
         let err_frame = encode_error_end_stream("unavailable", reason);
@@ -4306,8 +4992,51 @@ async fn drive_agent_turn(
     let mut active_credential: Option<Credential> = None;
     let mut exec_id_counter: u32 = 1;
     let mut total_usage = crate::normalized::Usage::default();
+    let mut any_usage_measured = false;
+    let mut first_ttft_ms: Option<u64> = None;
+    let mut last_routed_model: Option<String> = None;
+    let mut total_attempts: u8 = 1;
     let mut last_completion_opt = None;
     let mut subagent_count_in_turn: usize = 0;
+
+    let settle_partial_or_done = |ok: bool,
+                                  status: u16,
+                                  err_kind: Option<&str>,
+                                  err_msg: Option<&str>,
+                                  cred_opt: Option<&Credential>,
+                                  usage: crate::normalized::Usage,
+                                  usage_measured: bool,
+                                  routed: Option<&str>,
+                                  ttft_ms: Option<u64>,
+                                  attempt: u8| {
+        let has_usage = usage.input_tokens > 0
+            || usage.output_tokens > 0
+            || usage.cache_read_tokens > 0
+            || usage.cache_write_tokens > 0;
+        if ok || has_usage || err_kind.is_some() {
+            settle_cursor_turn(
+                &gw,
+                &principal,
+                CursorTurnSettlement {
+                    dialect: "cursor-agent",
+                    channel_id,
+                    account: cred_opt.map(|c| c.label.as_str()).unwrap_or("none"),
+                    requested: &requested_raw,
+                    model: &target_model,
+                    routed,
+                    ok: ok || has_usage,
+                    status,
+                    error_kind: err_kind,
+                    error_msg: err_msg,
+                    usage,
+                    usage_measured,
+                    ttft_ms,
+                    duration_ms: turn_started.elapsed().as_millis() as u64,
+                    attempt,
+                },
+            );
+        }
+    };
 
     // 4. 核心多步 Agentic 循环（每步首增量前支持最多 4 账号自动故障切换，对齐 server::relay）
     for step in 0..MAX_AGENT_STEPS {
@@ -4317,6 +5046,18 @@ async fn drive_agent_turn(
                 &total_usage,
             )))));
             let _ = tx.send(Ok(encode_end_stream()));
+            settle_partial_or_done(
+                step > 0,
+                200,
+                None,
+                None,
+                active_credential.as_ref(),
+                total_usage,
+                any_usage_measured,
+                last_routed_model.as_deref(),
+                first_ttft_ms,
+                total_attempts,
+            );
             GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
             return;
         }
@@ -4324,21 +5065,32 @@ async fn drive_agent_turn(
         let mut step_completion_opt = None;
         let mut step_elapsed = Duration::default();
         let mut step_has_thinking = false;
-        let mut last_step_err_msg: Option<String> = None;
+        let mut last_step_err: Option<crate::error::UpstreamError> = None;
 
         for attempt in 0..MAX_FAILOVER_ATTEMPTS {
+            total_attempts = (attempt + 1) as u8;
             let cred = match active_credential.take() {
                 Some(existing) => existing,
                 None => match lane.acquire(&target_model).await {
                     Ok(c) => c,
                     Err(err) => {
-                        let msg = last_step_err_msg
-                            .as_deref()
-                            .map(str::to_string)
-                            .unwrap_or_else(|| err.to_string());
-                        error!(request_id = %request_id, error = %msg, "获取通道凭证失败");
-                        let err_frame = encode_error_end_stream("resource_exhausted", &msg);
+                        let up_err = last_step_err.take().unwrap_or(err);
+                        error!(request_id = %request_id, error = %up_err.message, "获取通道凭证失败");
+                        let err_frame =
+                            encode_error_end_stream("resource_exhausted", &up_err.message);
                         let _ = tx.send(Ok(err_frame));
+                        settle_partial_or_done(
+                            false,
+                            up_err.status,
+                            Some(up_err.kind.as_str()),
+                            Some(&up_err.message),
+                            None,
+                            total_usage,
+                            any_usage_measured,
+                            last_routed_model.as_deref(),
+                            first_ttft_ms,
+                            total_attempts,
+                        );
                         GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                         return;
                     }
@@ -4351,6 +5103,8 @@ async fn drive_agent_turn(
             let has_thinking_clone = Arc::clone(&has_thinking);
             let emitted_delta = Arc::new(AtomicBool::new(false));
             let emitted_delta_clone = Arc::clone(&emitted_delta);
+            let stream_sig_red = Arc::new(std::sync::Mutex::new((None::<String>, None::<String>)));
+            let stream_sig_red_clone = Arc::clone(&stream_sig_red);
 
             let mut on_delta = move |delta: Delta| {
                 let frame_opt = match delta {
@@ -4371,7 +5125,22 @@ async fn drive_agent_turn(
                             None
                         }
                     }
-                    Delta::ThinkingSignature(_) | Delta::RedactedThinking(_) => None,
+                    Delta::ThinkingSignature(sig) => {
+                        if !sig.is_empty() {
+                            if let Ok(mut g) = stream_sig_red_clone.lock() {
+                                g.0 = Some(sig);
+                            }
+                        }
+                        None
+                    }
+                    Delta::RedactedThinking(red) => {
+                        if !red.is_empty() {
+                            if let Ok(mut g) = stream_sig_red_clone.lock() {
+                                g.1 = Some(red);
+                            }
+                        }
+                        None
+                    }
                     Delta::Headers(_) | Delta::Raw { .. } => None,
                 };
 
@@ -4392,6 +5161,18 @@ async fn drive_agent_turn(
                 // Cursor 那头停了（点了 Stop、关了窗口）：丢掉上游这一轮，别替它把剩下的步骤跑完。
                 _ = tx.closed() => {
                     info!(request_id = %request_id, step = step, "Cursor 已断开，停止这一轮");
+                    settle_partial_or_done(
+                        step > 0,
+                        499,
+                        None,
+                        None,
+                        Some(&cred),
+                        total_usage,
+                        any_usage_measured,
+                        last_routed_model.as_deref(),
+                        first_ttft_ms,
+                        total_attempts,
+                    );
                     GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                     return;
                 }
@@ -4410,13 +5191,33 @@ async fn drive_agent_turn(
                         &total_usage,
                     )))));
                     let _ = tx.send(Ok(encode_end_stream()));
+                    settle_partial_or_done(
+                        step > 0,
+                        200,
+                        None,
+                        None,
+                        Some(&cred),
+                        total_usage,
+                        any_usage_measured,
+                        last_routed_model.as_deref(),
+                        first_ttft_ms,
+                        total_attempts,
+                    );
                     GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                     return;
                 }
             };
 
             match stream_res {
-                Ok(completion) => {
+                Ok(mut completion) => {
+                    if let Ok(mut g) = stream_sig_red.lock() {
+                        if completion.thinking_signature.is_none() {
+                            completion.thinking_signature = g.0.take();
+                        }
+                        if completion.redacted_thinking.is_none() {
+                            completion.redacted_thinking = g.1.take();
+                        }
+                    }
                     lane.report(&cred, &target_model, Outcome::Ok(&completion.usage));
                     active_credential = Some(cred);
                     step_elapsed = started.elapsed();
@@ -4426,7 +5227,6 @@ async fn drive_agent_turn(
                 }
                 Err(err) => {
                     lane.report(&cred, &target_model, Outcome::Err(&err));
-                    last_step_err_msg = Some(err.message.clone());
                     if !emitted_delta.load(Ordering::Relaxed) && attempt + 1 < MAX_FAILOVER_ATTEMPTS
                     {
                         warn!(
@@ -4437,11 +5237,24 @@ async fn drive_agent_turn(
                             error = %err.message,
                             "Agent 推理流在首增量前出错，自动切换下一号源重试"
                         );
+                        last_step_err = Some(err);
                         continue;
                     }
                     warn!(request_id = %request_id, error = %err.message, "Agent 推理流发生错误");
                     let err_frame = encode_error_end_stream("internal", &err.message);
                     let _ = tx.send(Ok(err_frame));
+                    settle_partial_or_done(
+                        false,
+                        err.status,
+                        Some(err.kind.as_str()),
+                        Some(&err.message),
+                        Some(&cred),
+                        total_usage,
+                        any_usage_measured,
+                        last_routed_model.as_deref(),
+                        first_ttft_ms,
+                        total_attempts,
+                    );
                     GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                     return;
                 }
@@ -4449,9 +5262,27 @@ async fn drive_agent_turn(
         }
 
         let Some(completion) = step_completion_opt else {
-            let msg = last_step_err_msg.unwrap_or_else(|| "All accounts failed".to_string());
-            let err_frame = encode_error_end_stream("internal", &msg);
+            let up_err = last_step_err.unwrap_or_else(|| {
+                crate::error::UpstreamError::new(
+                    crate::error::UpstreamKind::Upstream,
+                    502,
+                    "All accounts failed",
+                )
+            });
+            let err_frame = encode_error_end_stream("internal", &up_err.message);
             let _ = tx.send(Ok(err_frame));
+            settle_partial_or_done(
+                false,
+                up_err.status,
+                Some(up_err.kind.as_str()),
+                Some(&up_err.message),
+                active_credential.as_ref(),
+                total_usage,
+                any_usage_measured,
+                last_routed_model.as_deref(),
+                first_ttft_ms,
+                total_attempts,
+            );
             GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
             return;
         };
@@ -4471,6 +5302,13 @@ async fn drive_agent_turn(
         total_usage.reasoning_tokens = total_usage
             .reasoning_tokens
             .saturating_add(completion.usage.reasoning_tokens);
+        any_usage_measured |= completion.usage_measured;
+        if first_ttft_ms.is_none() {
+            first_ttft_ms = completion.ttft_ms;
+        }
+        if completion.routed_model.is_some() {
+            last_routed_model = completion.routed_model.clone();
+        }
 
         if step_has_thinking {
             let th_done = build_thinking_completed(step_elapsed.as_millis() as i32);
@@ -4496,22 +5334,14 @@ async fn drive_agent_turn(
             "Agent 模型发起了工具调用，启动执行轨等待"
         );
 
-        // 将 Assistant 思考与工具调用推入消息历史
+        // 将 Assistant 思考（含签名与 RedactedThinking 密文）与工具调用推入消息历史
         chat_req.messages.push(Message {
             role: Role::Assistant,
             text: completion.text.clone(),
             images: Vec::new(),
             tool_calls: completion.tool_calls.clone(),
             tool_results: Vec::new(),
-            reasoning: if !completion.thinking.is_empty() {
-                vec![crate::normalized::Reasoning {
-                    text: completion.thinking.clone(),
-                    signature: completion.thinking_signature.clone(),
-                    redacted: None,
-                }]
-            } else {
-                Vec::new()
-            },
+            reasoning: build_reasoning_vec(&completion),
         });
 
         let cred_for_tools = active_credential
@@ -4529,6 +5359,18 @@ async fn drive_agent_turn(
                     )))));
                     let _ = tx.send(Ok(encode_end_stream()));
                 }
+                settle_partial_or_done(
+                    true,
+                    200,
+                    None,
+                    None,
+                    active_credential.as_ref(),
+                    total_usage,
+                    any_usage_measured,
+                    last_routed_model.as_deref(),
+                    first_ttft_ms,
+                    total_attempts,
+                );
                 GLOBAL_SESSIONS.remove(&request_id, conv_id.as_deref());
                 return;
             }
@@ -4552,6 +5394,8 @@ async fn drive_agent_turn(
                     &target_model,
                     conv_id.as_deref(),
                     session_handle.as_ref(),
+                    client_is_windows,
+                    &mcp_tools_map,
                     &tx,
                     &mut exec_rx,
                     &mut interaction_rx,
@@ -4561,8 +5405,13 @@ async fn drive_agent_turn(
                 .await
             };
 
-            // 16KB 上限截断保护
-            let truncated_output = truncate_output(&outcome.output, 16 * 1024);
+            // read_file 放宽至 48KB 以容纳常规千行源码文件，其余工具保持 24KB 上限保护
+            let max_tool_bytes = if tc.name == "read_file" {
+                48 * 1024
+            } else {
+                24 * 1024
+            };
+            let truncated_output = truncate_output(&outcome.output, max_tool_bytes);
 
             let tool_res = ToolResult {
                 tool_call_id: tc.id.clone(),
@@ -4591,10 +5440,23 @@ async fn drive_agent_turn(
         // 循环继续，下一轮带上完整的 ToolResult 上行给模型！
     }
 
-    // 5. 发送最终回合结束帧与 Connect 终止帧
+    // 5. 发送最终回合结束帧与 Connect 终止帧，并结算子密钥配额与账本
     let turn_ended = build_turn_ended(Some(&total_usage));
     let _ = tx.send(Ok(encode_agent_server_message(&turn_ended)));
     let _ = tx.send(Ok(encode_end_stream()));
+
+    settle_partial_or_done(
+        true,
+        200,
+        None,
+        None,
+        active_credential.as_ref(),
+        total_usage,
+        any_usage_measured,
+        last_routed_model.as_deref(),
+        first_ttft_ms,
+        total_attempts,
+    );
 
     // 6. 保存完整对话上下文至 COMPOSER_CONVERSATION_HISTORY（按 conversation_id 隔离，支持多轮无损问答）
     if let Some(ref cid) = conv_id {
@@ -4609,26 +5471,19 @@ async fn drive_agent_turn(
 
         // 如果最终步输出文本且尚未加入 messages（最后一步 completion.tool_calls 为空跳出循环时）
         if let Some(ref comp) = last_completion_opt {
+            let reasoning_vec = build_reasoning_vec(comp);
             let already_appended = history_to_save
                 .last()
                 .map(|m| m.role == Role::Assistant && m.text == comp.text)
                 .unwrap_or(false);
-            if !already_appended && (!comp.text.is_empty() || !comp.thinking.is_empty()) {
+            if !already_appended && (!comp.text.is_empty() || !reasoning_vec.is_empty()) {
                 history_to_save.push(Message {
                     role: Role::Assistant,
                     text: comp.text.clone(),
                     images: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_results: Vec::new(),
-                    reasoning: if !comp.thinking.is_empty() {
-                        vec![crate::normalized::Reasoning {
-                            text: comp.thinking.clone(),
-                            signature: comp.thinking_signature.clone(),
-                            redacted: None,
-                        }]
-                    } else {
-                        Vec::new()
-                    },
+                    reasoning: reasoning_vec,
                 });
             }
         }
@@ -4676,6 +5531,7 @@ You have access to a set of local workspace tools:
 - `grep_search`: Search for code patterns.
 - `file_search`: Find files by name or glob.
 - `delete_file`: Delete files.
+- `read_lints`: Read IDE compiler, typechecker, and linter diagnostics.
 - `ask_question`: Ask clarifying questions with multiple-choice options.
 - `update_plan`: Update the step checklist in Composer.
 - `task`: Launch or resume an autonomous subagent task.
@@ -4683,7 +5539,50 @@ You have access to a set of local workspace tools:
 Use tools when appropriate to inspect the project, make edits, or verify changes. Follow best engineering practices and provide clear, concise responses.
 ";
 
-/// 从 ToolCall 中提取规范工具名与参数 JSON
+pub fn sanitize_mcp_tool_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(64));
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "mcp_tool".to_string()
+    } else {
+        out
+    }
+}
+
+pub fn prost_value_to_json(val: &prost_types::Value) -> serde_json::Value {
+    use prost_types::value::Kind;
+    match &val.kind {
+        None | Some(Kind::NullValue(_)) => serde_json::Value::Null,
+        Some(Kind::BoolValue(b)) => serde_json::Value::Bool(*b),
+        Some(Kind::NumberValue(n)) => serde_json::Number::from_f64(*n)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Some(Kind::StringValue(s)) => serde_json::Value::String(s.clone()),
+        Some(Kind::ListValue(list)) => {
+            serde_json::Value::Array(list.values.iter().map(prost_value_to_json).collect())
+        }
+        Some(Kind::StructValue(st)) => prost_struct_to_json(st),
+    }
+}
+
+pub fn prost_struct_to_json(st: &prost_types::Struct) -> serde_json::Value {
+    let mut map = serde_json::Map::with_capacity(st.fields.len());
+    for (k, v) in &st.fields {
+        map.insert(k.clone(), prost_value_to_json(v));
+    }
+    serde_json::Value::Object(map)
+}
+
+/// 从 ToolCall 中提取规范工具名与无损参数 JSON
 fn extract_tool_info(tc: &agent::ToolCall) -> (String, String) {
     if let Some(ref t) = tc.tool {
         match t {
@@ -4722,23 +5621,38 @@ fn extract_tool_info(tc: &agent::ToolCall) -> (String, String) {
                 )
             }
             agent::tool_call::Tool::ReadToolCall(r) => {
-                let path = r.args.as_ref().map(|a| a.path.as_str()).unwrap_or("");
+                let mut obj = serde_json::Map::new();
+                if let Some(ref a) = r.args {
+                    obj.insert("path".into(), serde_json::Value::String(a.path.clone()));
+                    if let Some(off) = a.offset {
+                        obj.insert("start_line".into(), serde_json::json!(off));
+                        if let Some(lim) = a.limit {
+                            if lim > 0 {
+                                obj.insert("end_line".into(), serde_json::json!(off + lim - 1));
+                            }
+                        }
+                    }
+                } else {
+                    obj.insert("path".into(), serde_json::Value::String(String::new()));
+                }
                 (
                     "read_file".to_string(),
-                    serde_json::json!({
-                        "path": path,
-                    })
-                    .to_string(),
+                    serde_json::Value::Object(obj).to_string(),
                 )
             }
             agent::tool_call::Tool::EditToolCall(e) => {
-                let path = e.args.as_ref().map(|a| a.path.as_str()).unwrap_or("");
+                let mut obj = serde_json::Map::new();
+                if let Some(ref a) = e.args {
+                    obj.insert("path".into(), serde_json::Value::String(a.path.clone()));
+                    if let Some(ref sc) = a.stream_content {
+                        obj.insert("content".into(), serde_json::Value::String(sc.clone()));
+                    }
+                } else {
+                    obj.insert("path".into(), serde_json::Value::String(String::new()));
+                }
                 (
                     "edit_file".to_string(),
-                    serde_json::json!({
-                        "path": path,
-                    })
-                    .to_string(),
+                    serde_json::Value::Object(obj).to_string(),
                 )
             }
             agent::tool_call::Tool::LsToolCall(l) => {
@@ -4752,27 +5666,44 @@ fn extract_tool_info(tc: &agent::ToolCall) -> (String, String) {
                 )
             }
             agent::tool_call::Tool::GrepToolCall(g) => {
-                let pattern = g.args.as_ref().map(|a| a.pattern.as_str()).unwrap_or("");
+                let mut obj = serde_json::Map::new();
+                if let Some(ref a) = g.args {
+                    obj.insert(
+                        "pattern".into(),
+                        serde_json::Value::String(a.pattern.clone()),
+                    );
+                    if let Some(ref p) = a.path {
+                        obj.insert("path".into(), serde_json::Value::String(p.clone()));
+                    }
+                    if let Some(ref gl) = a.glob {
+                        obj.insert("glob".into(), serde_json::Value::String(gl.clone()));
+                    }
+                } else {
+                    obj.insert("pattern".into(), serde_json::Value::String(String::new()));
+                }
                 (
                     "grep_search".to_string(),
-                    serde_json::json!({
-                        "pattern": pattern,
-                    })
-                    .to_string(),
+                    serde_json::Value::Object(obj).to_string(),
                 )
             }
             agent::tool_call::Tool::GlobToolCall(g) => {
-                let pattern = g
-                    .args
-                    .as_ref()
-                    .map(|a| a.glob_pattern.as_str())
-                    .unwrap_or("");
+                let mut obj = serde_json::Map::new();
+                if let Some(ref a) = g.args {
+                    obj.insert(
+                        "query".into(),
+                        serde_json::Value::String(a.glob_pattern.clone()),
+                    );
+                    if let Some(ref dir) = a.target_directory {
+                        if !dir.is_empty() {
+                            obj.insert("path".into(), serde_json::Value::String(dir.clone()));
+                        }
+                    }
+                } else {
+                    obj.insert("query".into(), serde_json::Value::String(String::new()));
+                }
                 (
                     "file_search".to_string(),
-                    serde_json::json!({
-                        "pattern": pattern,
-                    })
-                    .to_string(),
+                    serde_json::Value::Object(obj).to_string(),
                 )
             }
             agent::tool_call::Tool::DeleteToolCall(d) => {
@@ -4785,22 +5716,70 @@ fn extract_tool_info(tc: &agent::ToolCall) -> (String, String) {
                     .to_string(),
                 )
             }
+            agent::tool_call::Tool::ReadLintsToolCall(rl) => {
+                let paths = rl
+                    .args
+                    .as_ref()
+                    .map(|a| a.paths.clone())
+                    .unwrap_or_default();
+                (
+                    "read_lints".to_string(),
+                    serde_json::json!({
+                        "paths": paths,
+                    })
+                    .to_string(),
+                )
+            }
+            agent::tool_call::Tool::McpToolCall(m) => {
+                if let Some(ref a) = m.args {
+                    let name_raw = if !a.name.trim().is_empty() {
+                        a.name.as_str()
+                    } else {
+                        a.tool_name.as_str()
+                    };
+                    let mut obj = serde_json::Map::with_capacity(a.args.len());
+                    for (k, v) in &a.args {
+                        obj.insert(k.clone(), prost_value_to_json(v));
+                    }
+                    (
+                        sanitize_mcp_tool_name(name_raw),
+                        serde_json::Value::Object(obj).to_string(),
+                    )
+                } else {
+                    ("mcp_tool".to_string(), "{}".to_string())
+                }
+            }
             agent::tool_call::Tool::AskQuestionToolCall(q) => {
-                let question = q.args.as_ref().map(|a| a.title.as_str()).unwrap_or("");
+                let first_q = q.args.as_ref().and_then(|a| a.questions.first());
+                let question = first_q
+                    .map(|fq| fq.prompt.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| q.args.as_ref().map(|a| a.title.as_str()))
+                    .unwrap_or("");
+                let options: Vec<&str> = first_q
+                    .map(|fq| fq.options.iter().map(|o| o.label.as_str()).collect())
+                    .unwrap_or_default();
                 (
                     "ask_question".to_string(),
                     serde_json::json!({
                         "question": question,
+                        "options": options,
                     })
                     .to_string(),
                 )
             }
             agent::tool_call::Tool::CreatePlanToolCall(p) => {
                 let plan = p.args.as_ref().map(|a| a.plan.as_str()).unwrap_or("");
+                let steps: Vec<&str> = p
+                    .args
+                    .as_ref()
+                    .map(|a| a.todos.iter().map(|t| t.content.as_str()).collect())
+                    .unwrap_or_default();
                 (
                     "update_plan".to_string(),
                     serde_json::json!({
                         "plan": plan,
+                        "steps": steps,
                     })
                     .to_string(),
                 )
@@ -5465,7 +6444,7 @@ fn extract_tool_result_from_proto_tc(tc: &agent::ToolCall) -> Option<ToolResult>
                             Some(ToolResult {
                                 tool_call_id: tc_id,
                                 tool_name,
-                                text: truncate_output(c, 16 * 1024),
+                                text: truncate_output(c, 48 * 1024),
                                 is_error: false,
                                 images: Vec::new(),
                             })
@@ -5489,7 +6468,7 @@ fn extract_tool_result_from_proto_tc(tc: &agent::ToolCall) -> Option<ToolResult>
                             Some(ToolResult {
                                 tool_call_id: tc_id,
                                 tool_name,
-                                text: truncate_output(&s, 16 * 1024),
+                                text: truncate_output(&s, 48 * 1024),
                                 is_error: false,
                                 images: Vec::new(),
                             })
@@ -5668,6 +6647,94 @@ fn extract_tool_result_from_proto_tc(tc: &agent::ToolCall) -> Option<ToolResult>
                 is_error,
                 images: Vec::new(),
             })
+        }
+        agent::tool_call::Tool::ReadLintsToolCall(rl) => {
+            let rlr = rl.result.as_ref()?;
+            match &rlr.result {
+                Some(agent::read_lints_tool_result::Result::Success(ok)) => {
+                    let mut lines = Vec::new();
+                    for fd in &ok.file_diagnostics {
+                        for d in &fd.diagnostics {
+                            lines.push(format!("{}: {}", fd.path, d.message));
+                        }
+                    }
+                    let text = if lines.is_empty() {
+                        "No linter or compiler diagnostics found.".to_string()
+                    } else {
+                        lines.join("\n")
+                    };
+                    Some(ToolResult {
+                        tool_call_id: tc_id,
+                        tool_name,
+                        text: truncate_output(&text, 24 * 1024),
+                        is_error: false,
+                        images: Vec::new(),
+                    })
+                }
+                Some(agent::read_lints_tool_result::Result::Error(e)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: e.error_message.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
+        }
+        agent::tool_call::Tool::McpToolCall(m) => {
+            let mr = m.result.as_ref()?;
+            match &mr.result {
+                Some(agent::mcp_tool_result::Result::Success(s)) => {
+                    let mut texts = Vec::new();
+                    let mut imgs = Vec::new();
+                    for item in &s.content {
+                        match &item.content {
+                            Some(agent::mcp_tool_result_content_item::Content::Text(t)) => {
+                                if !t.text.is_empty() {
+                                    texts.push(t.text.clone());
+                                }
+                            }
+                            Some(agent::mcp_tool_result_content_item::Content::Image(img)) => {
+                                if let Some(ii) =
+                                    bytes_to_image_input(&img.data, &img.mime_type, "")
+                                {
+                                    imgs.push(ii);
+                                }
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(ToolResult {
+                        tool_call_id: tc_id,
+                        tool_name,
+                        text: truncate_output(&texts.join("\n"), 24 * 1024),
+                        is_error: s.is_error,
+                        images: imgs,
+                    })
+                }
+                Some(agent::mcp_tool_result::Result::Error(e)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: e.error.clone(),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                Some(agent::mcp_tool_result::Result::Rejected(r)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: format!("MCP tool rejected: {}", r.reason),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                Some(agent::mcp_tool_result::Result::PermissionDenied(p)) => Some(ToolResult {
+                    tool_call_id: tc_id,
+                    tool_name,
+                    text: format!("MCP permission denied: {}", p.error),
+                    is_error: true,
+                    images: Vec::new(),
+                }),
+                None => None,
+            }
         }
         _ => None,
     }
@@ -6045,11 +7112,142 @@ fn decode_conversation_history_messages(
     messages
 }
 
-/// 从 `AgentRunRequest` 中提取并组装为规范的 `ChatRequest`
-pub fn build_chat_request_from_run(
+fn extract_active_request_context(
+    run_req: &agent::AgentRunRequest,
+) -> Option<&agent::RequestContext> {
+    let act = run_req.action.as_ref()?;
+    match &act.action {
+        Some(agent::conversation_action::Action::UserMessageAction(ua)) => {
+            ua.request_context.as_ref()
+        }
+        Some(agent::conversation_action::Action::StartPlanAction(spa)) => {
+            spa.request_context.as_ref()
+        }
+        Some(agent::conversation_action::Action::ExecutePlanAction(epa)) => {
+            epa.request_context.as_ref()
+        }
+        Some(agent::conversation_action::Action::ResumeAction(ra)) => ra.request_context.as_ref(),
+        Some(agent::conversation_action::Action::SubscriptionNotificationAction(sna)) => {
+            sna.request_context.as_ref()
+        }
+        Some(agent::conversation_action::Action::InjectContextAction(ica)) => match &ica.payload {
+            Some(agent::inject_context_action::Payload::UserContext(uc)) => {
+                uc.request_context.as_ref()
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+    .or_else(|| {
+        act.request_context_parts
+            .as_ref()
+            .and_then(|p| p.dynamic_context.as_ref())
+    })
+}
+
+/// 综合请求头与 `RequestContextEnv` 动态判断客户端宿主是否为 Windows。
+pub fn request_indicates_windows_client(
+    run_req: &agent::AgentRunRequest,
+    header_win: bool,
+) -> bool {
+    if header_win {
+        return true;
+    }
+    if let Some(env) = extract_active_request_context(run_req).and_then(|rc| rc.env.as_ref()) {
+        let os_low = env.os_version.to_ascii_lowercase();
+        let sh_low = env.shell.to_ascii_lowercase();
+        if os_low.contains("win")
+            || sh_low.contains("powershell")
+            || sh_low.contains("pwsh")
+            || sh_low.contains("cmd.exe")
+            || env
+                .workspace_paths
+                .iter()
+                .any(|p| p.len() >= 2 && p.as_bytes()[1] == b':')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn normalize_mcp_schema(def: &agent::McpToolDefinition) -> serde_json::Value {
+    let parsed = def
+        .input_schema_json
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .or_else(|| def.input_schema.as_ref().map(prost_value_to_json));
+
+    match parsed {
+        Some(serde_json::Value::Object(mut map)) => {
+            if !map.contains_key("type") {
+                map.insert("type".into(), serde_json::Value::String("object".into()));
+            }
+            if !map.get("properties").is_some_and(|p| p.is_object()) {
+                map.insert("properties".into(), serde_json::json!({}));
+            }
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::json!({
+            "type": "object",
+            "properties": {}
+        }),
+    }
+}
+
+fn format_ask_question_result_text(
+    res: Option<&agent::AskQuestionResult>,
+    args: Option<&agent::AskQuestionArgs>,
+) -> String {
+    let Some(r) = res else {
+        return "User completed the question card.".to_string();
+    };
+    match &r.result {
+        Some(agent::ask_question_result::Result::Success(s)) => {
+            let mut parts = Vec::new();
+            for ans in &s.answers {
+                if !ans.freeform_text.trim().is_empty() {
+                    parts.push(ans.freeform_text.trim().to_string());
+                }
+                for oid in &ans.selected_option_ids {
+                    let resolved = args
+                        .and_then(|a| {
+                            a.questions
+                                .iter()
+                                .find(|q| q.id == ans.question_id)
+                                .or_else(|| a.questions.first())
+                        })
+                        .and_then(|q| q.options.iter().find(|o| &o.id == oid))
+                        .map(|o| o.label.clone())
+                        .unwrap_or_else(|| oid.clone());
+                    parts.push(resolved);
+                }
+            }
+            if parts.is_empty() {
+                "User submitted without selecting an option.".to_string()
+            } else {
+                format!("User answered: {}", parts.join(", "))
+            }
+        }
+        Some(agent::ask_question_result::Result::Rejected(rej)) => {
+            format!("User dismissed question: {}", rej.reason)
+        }
+        Some(agent::ask_question_result::Result::Error(e)) => {
+            format!("Question error: {}", e.error_message)
+        }
+        Some(agent::ask_question_result::Result::Async(_)) => {
+            "Question awaiting user input.".to_string()
+        }
+        None => "User completed the question card.".to_string(),
+    }
+}
+
+/// 从 `AgentRunRequest` 中提取规范 `ChatRequest` 及本地客户端 MCP 工具映射表。
+pub fn build_agent_turn_plan(
     run_req: &agent::AgentRunRequest,
     default_model: &str,
-) -> ChatRequest {
+) -> (ChatRequest, HashMap<String, agent::McpToolDefinition>) {
     let conv_id = run_req
         .conversation_id
         .as_deref()
@@ -6095,25 +7293,146 @@ pub fn build_chat_request_from_run(
             }
         })
     });
-    let raw_inbound = spec.effort.or(param_effort).map(|eff| crate::normalized::RawInbound {
-        dialect: crate::inbound::Dialect::OpenAiChat,
-        body: Arc::new(serde_json::json!({ "reasoning_effort": super::normalize_reasoning_effort(&eff) })),
-        stream: true,
-        headers: Vec::new(),
-    });
+    let raw_inbound = spec
+        .effort
+        .or(param_effort)
+        .map(|eff| crate::normalized::RawInbound {
+            dialect: crate::inbound::Dialect::OpenAiChat,
+            body: Arc::new(
+                serde_json::json!({ "reasoning_effort": super::normalize_reasoning_effort(&eff) }),
+            ),
+            stream: true,
+            headers: Vec::new(),
+        });
+
+    // 收集客户端本地 MCP 工具定义、MCP 使用说明与工作区 .cursor/rules
+    let active_rc = extract_active_request_context(run_req);
+    let blob_mcps_part: Option<agent::RequestContextMcpsPart> = run_req
+        .action
+        .as_ref()
+        .and_then(|a| a.request_context_parts.as_ref())
+        .and_then(|p| lookup_prefetched_blob(&run_req.pre_fetched_blobs, &p.mcps_blob_id))
+        .and_then(|raw| agent::RequestContextMcpsPart::decode(raw).ok());
+
+    let mut tools = default_cursor_agent_tools();
+    let mut used_names: std::collections::HashSet<String> =
+        tools.iter().map(|t| t.name.clone()).collect();
+    let mut mcp_map: HashMap<String, agent::McpToolDefinition> = HashMap::new();
+
+    let mut register_mcp_def = |def: &agent::McpToolDefinition| {
+        let base_raw = if !def.name.trim().is_empty() {
+            def.name.trim().to_string()
+        } else if !def.provider_identifier.trim().is_empty() && !def.tool_name.trim().is_empty() {
+            format!(
+                "mcp__{}__{}",
+                def.provider_identifier.trim(),
+                def.tool_name.trim()
+            )
+        } else {
+            def.tool_name.trim().to_string()
+        };
+        if base_raw.is_empty() {
+            return;
+        }
+        let exposed = sanitize_mcp_tool_name(&base_raw);
+        if used_names.insert(exposed.clone()) {
+            let desc = if !def.description.trim().is_empty() {
+                if !def.provider_identifier.trim().is_empty() {
+                    format!(
+                        "[MCP: {}] {}",
+                        def.provider_identifier.trim(),
+                        def.description.trim()
+                    )
+                } else {
+                    def.description.trim().to_string()
+                }
+            } else {
+                format!("Execute MCP tool '{}'", base_raw)
+            };
+            tools.push(ToolDef {
+                name: exposed.clone(),
+                description: desc,
+                parameters: normalize_mcp_schema(def),
+                grammar: false,
+                namespace: None,
+            });
+            mcp_map.insert(exposed, def.clone());
+            if !def.name.trim().is_empty() {
+                mcp_map
+                    .entry(def.name.trim().to_string())
+                    .or_insert_with(|| def.clone());
+            }
+        }
+    };
+
+    if let Some(ref mt) = run_req.mcp_tools {
+        for d in &mt.mcp_tools {
+            register_mcp_def(d);
+        }
+    }
+    if let Some(rc) = active_rc {
+        for d in &rc.tools {
+            register_mcp_def(d);
+        }
+    }
+    if let Some(ref mp) = blob_mcps_part {
+        for d in &mp.tools {
+            register_mcp_def(d);
+        }
+    }
 
     let mut messages = Vec::new();
 
-    // 默认注入 Agent 系统指令与工具说明，并附带用户自定义系统提示词（custom_system_prompt）
-    let system_prompt = match run_req
+    // 默认注入 Agent 系统指令与工具说明，并附带用户自定义系统提示词、工作区规则与 MCP 服务说明
+    let mut system_prompt = AGENT_SYSTEM_PROMPT.to_string();
+    if let Some(custom) = run_req
         .custom_system_prompt
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        Some(custom) => format!("{AGENT_SYSTEM_PROMPT}\nUser Custom Instructions:\n{custom}\n"),
-        None => AGENT_SYSTEM_PROMPT.to_string(),
-    };
+        system_prompt.push_str("\nUser Custom Instructions:\n");
+        system_prompt.push_str(custom);
+        system_prompt.push('\n');
+    }
+    if let Some(rc) = active_rc {
+        let mut rule_blocks = Vec::new();
+        for rule in rc.rules.iter().chain(rc.non_file_rules.iter()) {
+            let content = rule.content.trim();
+            if !content.is_empty() && rule_blocks.len() < 12 {
+                if rule.full_path.trim().is_empty() {
+                    rule_blocks.push(content.to_string());
+                } else {
+                    rule_blocks.push(format!("[{}]\n{content}", rule.full_path.trim()));
+                }
+            }
+        }
+        if !rule_blocks.is_empty() {
+            system_prompt.push_str("\nWorkspace Cursor Rules:\n");
+            system_prompt.push_str(&rule_blocks.join("\n\n"));
+            system_prompt.push('\n');
+        }
+    }
+    let mcp_inst_iter = active_rc
+        .into_iter()
+        .flat_map(|rc| rc.mcp_instructions.iter())
+        .chain(
+            blob_mcps_part
+                .iter()
+                .flat_map(|mp| mp.mcp_instructions.iter()),
+        );
+    let mut seen_mcp_srv = std::collections::HashSet::new();
+    for inst in mcp_inst_iter {
+        let body = inst.instructions.trim();
+        let srv = if !inst.server_name.trim().is_empty() {
+            inst.server_name.trim()
+        } else {
+            inst.server_identifier.trim()
+        };
+        if !body.is_empty() && seen_mcp_srv.insert(srv.to_string()) {
+            system_prompt.push_str(&format!("\nMCP Server ({srv}) Instructions:\n{body}\n"));
+        }
+    }
     messages.push(Message::text(Role::System, system_prompt));
 
     // 2. 还原多轮对话历史
@@ -6155,29 +7474,161 @@ pub fn build_chat_request_from_run(
         messages.extend(history_messages);
     }
 
-    // 3. 处理当前 Action 与输入（将 SelectedContext 富引用与图片附件直接挂载在用户消息上，避免追加 Role::System 破坏前缀缓存）
-    #[allow(clippy::collapsible_match)]
+    // 3. 处理当前全部 ConversationAction 变体（避免非 UserMessageAction 发送纯 System 消息导致上游 HTTP 400）
     if let Some(ref action_wrapper) = run_req.action {
         if let Some(ref action) = action_wrapper.action {
-            if let agent::conversation_action::Action::UserMessageAction(ref user_action) = action {
-                // 如果历史未被还原（如网关初次重启且客户端未带 turns），将 prepend_user_messages 作为用户历史提示
-                if !has_restored_history {
-                    for p in &user_action.prepend_user_messages {
+            match action {
+                agent::conversation_action::Action::UserMessageAction(ref user_action) => {
+                    if !has_restored_history {
+                        for p in &user_action.prepend_user_messages {
+                            if let Some(built) =
+                                build_user_message_from_proto(p, &run_req.pre_fetched_blobs)
+                            {
+                                messages.push(built);
+                            }
+                        }
+                    }
+
+                    if let Some(ref user_msg) = user_action.user_message {
                         if let Some(built) =
-                            build_user_message_from_proto(p, &run_req.pre_fetched_blobs)
+                            build_user_message_from_proto(user_msg, &run_req.pre_fetched_blobs)
                         {
                             messages.push(built);
                         }
                     }
                 }
-
-                if let Some(ref user_msg) = user_action.user_message {
-                    if let Some(built) =
-                        build_user_message_from_proto(user_msg, &run_req.pre_fetched_blobs)
-                    {
-                        messages.push(built);
+                agent::conversation_action::Action::StartPlanAction(ref spa) => {
+                    let plan_header = if spa.is_spec {
+                        "[Plan Mode · Specification] Inspect the relevant codebase files (read-only), clarify open design questions with `ask_question` if needed, and produce a comprehensive specification and step-by-step plan via `update_plan` without modifying files yet."
+                    } else {
+                        "[Plan Mode] Analyze the codebase using read-only tools, ask clarifying questions via `ask_question` if requirements are ambiguous, and create a clear step-by-step implementation plan via `update_plan` before making code edits."
+                    };
+                    if let Some(ref um) = spa.user_message {
+                        if let Some(mut built) =
+                            build_user_message_from_proto(um, &run_req.pre_fetched_blobs)
+                        {
+                            built.text = format!("{plan_header}\n\n{}", built.text);
+                            messages.push(built);
+                        } else {
+                            messages.push(Message::text(Role::User, plan_header.to_string()));
+                        }
+                    } else {
+                        messages.push(Message::text(Role::User, plan_header.to_string()));
                     }
                 }
+                agent::conversation_action::Action::ExecutePlanAction(ref epa) => {
+                    let mut plan_body = String::new();
+                    if let Some(ref p) = epa.plan {
+                        if !p.plan.trim().is_empty() {
+                            plan_body.push_str(p.plan.trim());
+                        }
+                    }
+                    if let Some(ref fc) = epa.plan_file_content {
+                        if !fc.trim().is_empty() {
+                            if !plan_body.is_empty() {
+                                plan_body.push_str("\n\n");
+                            }
+                            plan_body.push_str(fc.trim());
+                        }
+                    }
+                    let prompt = if plan_body.is_empty() {
+                        if let Some(ref path) = epa.plan_file_path {
+                            format!("Execute the approved implementation plan in `{path}` step by step and verify your changes.")
+                        } else {
+                            "Execute the approved implementation plan step by step and verify your changes.".to_string()
+                        }
+                    } else {
+                        format!(
+                            "Execute the following approved implementation plan step by step and verify your changes:\n\n{plan_body}"
+                        )
+                    };
+                    messages.push(Message::text(Role::User, prompt));
+                }
+                agent::conversation_action::Action::ResumeAction(_) => {
+                    messages.push(Message::text(
+                        Role::User,
+                        "Continue from where you left off and complete any remaining work."
+                            .to_string(),
+                    ));
+                }
+                agent::conversation_action::Action::SummarizeAction(_) => {
+                    messages.push(Message::text(
+                        Role::User,
+                        "Summarize this conversation concisely: key goals, decisions made, files modified, and remaining next steps.".to_string(),
+                    ));
+                }
+                agent::conversation_action::Action::ShellCommandAction(ref sca) => {
+                    let cmd = sca
+                        .shell_command
+                        .as_ref()
+                        .map(|c| c.command.trim())
+                        .unwrap_or("");
+                    let prompt = if cmd.is_empty() {
+                        "Run the requested shell command in the workspace and report its result."
+                            .to_string()
+                    } else {
+                        format!("Run `{cmd}` in the workspace using `run_terminal_command` and summarize the output.")
+                    };
+                    messages.push(Message::text(Role::User, prompt));
+                }
+                agent::conversation_action::Action::AsyncAskQuestionCompletionAction(ref aq) => {
+                    let ans = format_ask_question_result_text(
+                        aq.result.as_ref(),
+                        aq.original_args.as_ref(),
+                    );
+                    messages.push(Message::text(Role::User, ans));
+                }
+                agent::conversation_action::Action::GoalContinuationAction(_) => {
+                    messages.push(Message::text(
+                        Role::User,
+                        "Continue working autonomously toward the current goal until all checks pass.".to_string(),
+                    ));
+                }
+                agent::conversation_action::Action::InjectContextAction(ref ica) => {
+                    match &ica.payload {
+                        Some(agent::inject_context_action::Payload::UserContext(uc)) => {
+                            if let Some(ref um) = uc.user_message {
+                                if let Some(built) =
+                                    build_user_message_from_proto(um, &run_req.pre_fetched_blobs)
+                                {
+                                    messages.push(built);
+                                }
+                            }
+                        }
+                        Some(agent::inject_context_action::Payload::SystemContext(sc))
+                            if !sc.content.trim().is_empty() =>
+                        {
+                            messages.push(Message::text(
+                                Role::User,
+                                format!(
+                                    "<context_update producer=\"{}\">\n{}\n</context_update>",
+                                    sc.producer, sc.content
+                                ),
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                agent::conversation_action::Action::SubscriptionNotificationAction(ref sna) => {
+                    for n in &sna.notifications {
+                        if let Some(built) =
+                            build_user_message_from_proto(n, &run_req.pre_fetched_blobs)
+                        {
+                            messages.push(built);
+                        }
+                    }
+                }
+                agent::conversation_action::Action::BackgroundTaskCompletionAction(_)
+                | agent::conversation_action::Action::BackgroundShellAction(_)
+                | agent::conversation_action::Action::BackgroundSubagentAction(_) => {
+                    messages.push(Message::text(
+                        Role::User,
+                        "A background task has updated; continue and synthesize the latest status."
+                            .to_string(),
+                    ));
+                }
+                agent::conversation_action::Action::CancelAction(_)
+                | agent::conversation_action::Action::CancelSubagentAction(_) => {}
             }
         }
     }
@@ -6251,21 +7702,33 @@ pub fn build_chat_request_from_run(
 
     let mut messages = sanitized;
 
-    if messages.is_empty() {
-        messages.push(Message::text(Role::User, "Hello".to_string()));
+    // 关键兜底：绝不能只剩 Role::System 一条消息发往 Claude / OpenAI（否则必报 HTTP 400 messages is empty）
+    if !messages.iter().any(|m| m.role != Role::System) {
+        messages.push(Message::text(Role::User, "Continue.".to_string()));
     }
 
-    ChatRequest {
-        model: clean_model,
-        messages,
-        tools: default_cursor_agent_tools(),
-        tool_choice: ToolChoice::Auto,
-        sampling: Sampling::default(),
-        conversation_id: run_req.conversation_id.clone(),
-        raw_responses: None,
-        client_headers: HashMap::new(),
-        raw_inbound,
-    }
+    (
+        ChatRequest {
+            model: clean_model,
+            messages,
+            tools,
+            tool_choice: ToolChoice::Auto,
+            sampling: Sampling::default(),
+            conversation_id: run_req.conversation_id.clone(),
+            raw_responses: None,
+            client_headers: HashMap::new(),
+            raw_inbound,
+        },
+        mcp_map,
+    )
+}
+
+/// 从 `AgentRunRequest` 中提取并组装为规范的 `ChatRequest`
+pub fn build_chat_request_from_run(
+    run_req: &agent::AgentRunRequest,
+    default_model: &str,
+) -> ChatRequest {
+    build_agent_turn_plan(run_req, default_model).0
 }
 
 #[cfg(test)]
@@ -6358,7 +7821,7 @@ mod tests {
         assert_eq!(chat_req.messages[1].role, Role::User);
         assert!(chat_req.messages[1].text.contains("Write a Rust test"));
         assert!(chat_req.messages[1].text.contains("main.rs"));
-        assert_eq!(chat_req.tools.len(), 10);
+        assert_eq!(chat_req.tools.len(), 11);
         assert_eq!(chat_req.tool_choice, ToolChoice::Auto);
     }
 
@@ -6472,7 +7935,7 @@ mod tests {
     #[test]
     fn test_default_cursor_agent_tools_schema() {
         let tools = default_cursor_agent_tools();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
 
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert!(names.contains(&"run_terminal_command"));
@@ -6482,6 +7945,7 @@ mod tests {
         assert!(names.contains(&"grep_search"));
         assert!(names.contains(&"file_search"));
         assert!(names.contains(&"delete_file"));
+        assert!(names.contains(&"read_lints"));
         assert!(names.contains(&"ask_question"));
         assert!(names.contains(&"update_plan"));
         assert!(names.contains(&"task"));
@@ -7271,5 +8735,548 @@ mod tests {
                 )
             )
         ));
+    }
+
+    #[test]
+    fn test_plan_resume_summarize_actions_and_mcp_rules_extraction() {
+        // 1. StartPlanAction carries user_message + RequestContext (rules, MCP tools, Windows env)
+        let start_plan_req = agent::AgentRunRequest {
+            mcp_tools: Some(agent::McpTools {
+                mcp_tools: vec![agent::McpToolDefinition {
+                    name: "github:create_issue".into(),
+                    provider_identifier: "github".into(),
+                    tool_name: "create_issue".into(),
+                    description: "Create a GitHub issue".into(),
+                    input_schema: None,
+                    input_schema_json: Some(
+                        r#"{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}"#
+                            .into(),
+                    ),
+                }],
+            }),
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::StartPlanAction(
+                    agent::StartPlanAction {
+                        user_message: Some(agent::UserMessage {
+                            text: "Design the auth middleware".into(),
+                            ..Default::default()
+                        }),
+                        request_context: Some(agent::RequestContext {
+                            rules: vec![agent::CursorRule {
+                                full_path: ".cursor/rules/rust.mdc".into(),
+                                content: "Prefer zero-copy Bytes over Vec<u8>.".into(),
+                                ..Default::default()
+                            }],
+                            mcp_instructions: vec![agent::McpInstructions {
+                                server_name: "GitHub".into(),
+                                instructions: "Always check existing issues first.".into(),
+                                server_identifier: "github".into(),
+                            }],
+                            env: Some(agent::RequestContextEnv {
+                                os_version: "Windows_NT 10.0.22631".into(),
+                                shell: "powershell.exe".into(),
+                                workspace_paths: vec![r"C:\repo\nexus".into()],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        }),
+                        is_spec: false,
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        assert!(request_indicates_windows_client(&start_plan_req, false));
+        let (chat_req, mcp_map) =
+            build_agent_turn_plan(&start_plan_req, "claude/claude-sonnet-4-6");
+        assert!(chat_req.messages[0]
+            .text
+            .contains("Prefer zero-copy Bytes over Vec<u8>."));
+        assert!(chat_req.messages[0]
+            .text
+            .contains("Always check existing issues first."));
+        assert_eq!(chat_req.messages[1].role, Role::User);
+        assert!(chat_req.messages[1].text.contains("[Plan Mode]"));
+        assert!(chat_req.messages[1]
+            .text
+            .contains("Design the auth middleware"));
+        assert!(chat_req
+            .tools
+            .iter()
+            .any(|t| t.name == "github_create_issue"));
+        assert!(mcp_map.contains_key("github_create_issue"));
+
+        // 2. ResumeAction, ExecutePlanAction, SummarizeAction, and empty action NEVER emit System-only messages
+        for act in [
+            Some(agent::conversation_action::Action::ResumeAction(
+                agent::ResumeAction::default(),
+            )),
+            Some(agent::conversation_action::Action::SummarizeAction(
+                agent::SummarizeAction {},
+            )),
+            Some(agent::conversation_action::Action::ExecutePlanAction(
+                agent::ExecutePlanAction {
+                    plan_file_content: Some("1. Update router\n2. Add tests".into()),
+                    ..Default::default()
+                },
+            )),
+            None,
+        ] {
+            let r = agent::AgentRunRequest {
+                action: Some(agent::ConversationAction {
+                    action: act,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let built = build_chat_request_from_run(&r, "chatgpt/gpt-5.4");
+            assert!(
+                built.messages.iter().any(|m| m.role == Role::User),
+                "Every non-cancel turn MUST contain at least one User message"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mcp_tool_read_lints_and_windows_file_search_roundtrip() {
+        struct NoopUpstream;
+        impl crate::upstream::Upstream for NoopUpstream {
+            fn stream<'a>(
+                &'a self,
+                _credential: &'a crate::lane::Credential,
+                _request: &'a crate::normalized::ChatRequest,
+                _on_delta: crate::upstream::DeltaSink<'a>,
+            ) -> crate::lane::BoxFuture<
+                'a,
+                Result<crate::normalized::Completion, crate::error::UpstreamError>,
+            > {
+                Box::pin(async { unimplemented!() })
+            }
+        }
+
+        let cred = crate::lane::Credential {
+            label: "test".into(),
+            access_token: "tok".into(),
+            identity: crate::identity::DeviceIdentity::derived("tok"),
+        };
+        let lane: Arc<dyn Lane> = Arc::new(crate::lane::StaticLane::new(cred.clone()));
+        let upstream: Arc<dyn Upstream> = Arc::new(NoopUpstream);
+        let (tx, mut out_rx) = mpsc::unbounded_channel::<Result<Bytes, std::io::Error>>();
+        let (exec_tx, mut exec_rx) = mpsc::unbounded_channel();
+        let (_inter_tx, mut inter_rx) = mpsc::unbounded_channel();
+
+        let mut mcp_map = HashMap::new();
+        mcp_map.insert(
+            "github_get_issue".to_string(),
+            agent::McpToolDefinition {
+                name: "github:get_issue".into(),
+                provider_identifier: "github".into(),
+                tool_name: "get_issue".into(),
+                description: "Fetch issue".into(),
+                input_schema: None,
+                input_schema_json: None,
+            },
+        );
+
+        // 1. MCP Tool Call roundtrip (Text + PNG Image content)
+        let exec_tx_mcp = exec_tx.clone();
+        tokio::spawn(async move {
+            while let Some(Ok(frame)) = out_rx.recv().await {
+                let msg = agent::AgentServerMessage::decode(&frame[5..]).unwrap();
+                if let Some(agent::agent_server_message::Message::ExecServerMessage(em)) =
+                    msg.message
+                {
+                    match em.message {
+                        Some(agent::exec_server_message::Message::McpArgs(ma)) => {
+                            assert_eq!(ma.name, "github:get_issue");
+                            assert_eq!(ma.provider_identifier, "github");
+                            assert_eq!(ma.tool_name, "get_issue");
+                            let _ = exec_tx_mcp.send(agent::ExecClientMessage {
+                                id: em.id,
+                                exec_id: em.exec_id,
+                                message: Some(agent::exec_client_message::Message::McpResult(
+                                    agent::McpResult {
+                                        result: Some(agent::mcp_result::Result::Success(
+                                            agent::McpSuccess {
+                                                content: vec![
+                                                    agent::McpToolResultContentItem {
+                                                        content: Some(
+                                                            agent::mcp_tool_result_content_item::Content::Text(
+                                                                agent::McpTextContent {
+                                                                    text: "Issue #42: Fix relay".into(),
+                                                                    output_location: None,
+                                                                },
+                                                            ),
+                                                        ),
+                                                    },
+                                                    agent::McpToolResultContentItem {
+                                                        content: Some(
+                                                            agent::mcp_tool_result_content_item::Content::Image(
+                                                                agent::McpImageContent {
+                                                                    data: b"\x89PNG\r\n\x1a\n1234".to_vec(),
+                                                                    mime_type: "image/png".into(),
+                                                                },
+                                                            ),
+                                                        ),
+                                                    },
+                                                ],
+                                                is_error: false,
+                                                structured_content: None,
+                                            },
+                                        )),
+                                    },
+                                )),
+                                ..Default::default()
+                            });
+                        }
+                        Some(agent::exec_server_message::Message::DiagnosticsArgs(da)) => {
+                            assert_eq!(da.path, "src/lib.rs");
+                            let _ = exec_tx_mcp.send(agent::ExecClientMessage {
+                                id: em.id,
+                                exec_id: em.exec_id,
+                                message: Some(
+                                    agent::exec_client_message::Message::DiagnosticsResult(
+                                        agent::DiagnosticsResult {
+                                            result: Some(
+                                                agent::diagnostics_result::Result::Success(
+                                                    agent::DiagnosticsSuccess {
+                                                        path: "src/lib.rs".into(),
+                                                        diagnostics: vec![agent::Diagnostic {
+                                                            severity: 1,
+                                                            range: None,
+                                                            message: "unused variable `x`".into(),
+                                                            source: "rustc".into(),
+                                                            code: "E0001".into(),
+                                                            is_stale: false,
+                                                        }],
+                                                        total_diagnostics: 1,
+                                                    },
+                                                ),
+                                            ),
+                                        },
+                                    ),
+                                ),
+                                ..Default::default()
+                            });
+                        }
+                        Some(agent::exec_server_message::Message::LsArgs(_)) => {
+                            let _ = exec_tx_mcp.send(agent::ExecClientMessage {
+                                id: em.id,
+                                exec_id: em.exec_id,
+                                message: Some(agent::exec_client_message::Message::LsResult(
+                                    agent::LsResult {
+                                        result: Some(agent::ls_result::Result::Success(
+                                            agent::LsSuccess {
+                                                directory_tree_root: Some(
+                                                    agent::LsDirectoryTreeNode {
+                                                        abs_path: r"C:\repo".into(),
+                                                        children_files: vec![
+                                                            agent::ls_directory_tree_node::File {
+                                                                name: "router.rs".into(),
+                                                                terminal_metadata: None,
+                                                            },
+                                                        ],
+                                                        ..Default::default()
+                                                    },
+                                                ),
+                                            },
+                                        )),
+                                    },
+                                )),
+                                ..Default::default()
+                            });
+                        }
+                        Some(agent::exec_server_message::Message::ShellArgs(sa)) => {
+                            panic!(
+                                "Windows client file_search MUST NOT invoke POSIX ShellArgs: {}",
+                                sa.command
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let mcp_tc = crate::normalized::ToolCall {
+            id: "tc_mcp_1".into(),
+            name: "github_get_issue".into(),
+            arguments: r#"{"issue_number":42}"#.into(),
+        };
+        let mcp_out = execute_agent_tool_call(
+            &lane,
+            &upstream,
+            &cred,
+            "claude/claude-sonnet-4-6",
+            None,
+            None,
+            false,
+            &mcp_map,
+            &tx,
+            &mut exec_rx,
+            &mut inter_rx,
+            &mcp_tc,
+            10,
+        )
+        .await;
+        assert!(!mcp_out.is_error);
+        assert_eq!(mcp_out.output, "Issue #42: Fix relay");
+        assert_eq!(mcp_out.images.len(), 1);
+        assert_eq!(mcp_out.images[0].mime_type, "image/png");
+
+        // 2. read_lints roundtrip
+        let lints_tc = crate::normalized::ToolCall {
+            id: "tc_lints_1".into(),
+            name: "read_lints".into(),
+            arguments: r#"{"paths":["src/lib.rs"]}"#.into(),
+        };
+        let lints_out = execute_agent_tool_call(
+            &lane,
+            &upstream,
+            &cred,
+            "claude/claude-sonnet-4-6",
+            None,
+            None,
+            false,
+            &mcp_map,
+            &tx,
+            &mut exec_rx,
+            &mut inter_rx,
+            &lints_tc,
+            11,
+        )
+        .await;
+        assert!(!lints_out.is_error);
+        assert!(lints_out
+            .output
+            .contains("[ERROR] src/lib.rs: unused variable `x` [rustc:E0001]"));
+
+        // 3. Windows client file_search uses LsArgs instead of POSIX `find`
+        let win_glob_tc = crate::normalized::ToolCall {
+            id: "tc_win_glob_1".into(),
+            name: "file_search".into(),
+            arguments: r#"{"query":"*.rs"}"#.into(),
+        };
+        let win_out = execute_agent_tool_call(
+            &lane,
+            &upstream,
+            &cred,
+            "claude/claude-sonnet-4-6",
+            None,
+            None,
+            true,
+            &mcp_map,
+            &tx,
+            &mut exec_rx,
+            &mut inter_rx,
+            &win_glob_tc,
+            12,
+        )
+        .await;
+        assert!(!win_out.is_error);
+        assert!(win_out.output.contains("router.rs"));
+    }
+
+    #[tokio::test]
+    async fn test_sub_key_cursor_jwt_billing_and_client_route_override_e2e() {
+        struct EchoAgentUpstream;
+        impl crate::upstream::Upstream for EchoAgentUpstream {
+            fn stream<'a>(
+                &'a self,
+                _credential: &'a crate::lane::Credential,
+                request: &'a crate::normalized::ChatRequest,
+                on_delta: crate::upstream::DeltaSink<'a>,
+            ) -> crate::lane::BoxFuture<
+                'a,
+                Result<crate::normalized::Completion, crate::error::UpstreamError>,
+            > {
+                Box::pin(async move {
+                    on_delta(Delta::Text(format!("Routed={}", request.model)));
+                    Ok(crate::normalized::Completion {
+                        text: format!("Routed={}", request.model),
+                        thinking: String::new(),
+                        tool_calls: Vec::new(),
+                        finish_reason: crate::normalized::FinishReason::Stop,
+                        usage: crate::normalized::Usage {
+                            input_tokens: 1_000,
+                            output_tokens: 500,
+                            ..Default::default()
+                        },
+                        usage_measured: true,
+                        routed_model: Some("claude-sonnet-4-6".into()),
+                        ttft_ms: Some(12),
+                        turn_ms: 25,
+                        raw_response: None,
+                        thinking_signature: None,
+                        redacted_thinking: None,
+                    })
+                })
+            }
+        }
+
+        let cred = crate::lane::Credential {
+            label: "claude-pool@example.com".into(),
+            access_token: "sk-ant-test".into(),
+            identity: crate::identity::DeviceIdentity::derived("sk-ant-test"),
+        };
+        let lane: Arc<dyn Lane> = Arc::new(crate::lane::StaticLane::new(cred));
+        let upstream: Arc<dyn Upstream> = Arc::new(EchoAgentUpstream);
+
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets: Arc<dyn nexus_store::SecretStore> =
+            Arc::new(nexus_store::MemorySecrets::durable_for_tests());
+        let store = Arc::new(crate::sub_keys::SubKeyStore::load(
+            db.clone(),
+            secrets,
+            Some("nxk-master-root".into()),
+        ));
+
+        let mut sk_routes = std::collections::BTreeMap::new();
+        sk_routes.insert(
+            "cursor".to_string(),
+            crate::routes::ClientRoute {
+                model: "claude/claude-sonnet-4-6".to_string(),
+                opus: None,
+                haiku: None,
+                fable: None,
+                context1m: false,
+                aliases: vec![],
+            },
+        );
+        let created = store
+            .create(crate::sub_keys::SubKeyInput {
+                label: "Cursor Team Key".into(),
+                per_request_micros: Some(25_000),
+                allowed_channels: Some(vec!["claude".into()]),
+                client_routes: Some(sk_routes),
+                quota_micros: Some(10_000_000),
+                rpm_limit: Some(60),
+                ..Default::default()
+            })
+            .expect("create sub-key");
+
+        let cursor_jwt = store
+            .mint_cursor_jwt(Some(&created.sub_key.id), "nxk-master-root")
+            .expect("mint sub-key cursor jwt");
+
+        let log = Arc::new(crate::reqlog::RequestLog::new());
+        let ledger = Arc::new(crate::ledger::Ledger::new(db.clone()));
+
+        let gw = Arc::new(Gateway {
+            channels: crate::channel::ChannelRegistry::new(crate::channel::cursor_channel(
+                lane.clone(),
+                upstream.clone(),
+            ))
+            .with(crate::channel::Channel {
+                id: crate::channel::CLAUDE,
+                platform: crate::channel::CLAUDE,
+                label: "Claude",
+                vendor: "anthropic",
+                prefixes: &["claude/"],
+                lane,
+                upstream,
+                gate: Arc::new(crate::channel::OpenGate),
+                passthrough: false,
+            })
+            .into(),
+            api_key: Some("nxk-master-root".into()),
+            keyring: store.keyring(),
+            sub_keys: Some(store.clone()),
+            channel_store: None,
+            ledger: Some(ledger.clone()),
+            media_jobs: None,
+            routes: Arc::default(),
+            log: Some(log.clone()),
+            mesh: None,
+            bound_port: None,
+            public_url: Arc::default(),
+            response_cache: Arc::default(),
+        });
+
+        let listener = crate::server::bind("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(crate::server::serve(
+            listener,
+            crate::server::router(gw),
+            std::future::pending(),
+        ));
+
+        let run_req = agent::AgentRunRequest {
+            conversation_id: Some("conv-billing-e2e-1".into()),
+            requested_model: Some(agent::RequestedModel {
+                model_id: "auto".into(),
+                ..Default::default()
+            }),
+            action: Some(agent::ConversationAction {
+                action: Some(agent::conversation_action::Action::UserMessageAction(
+                    agent::UserMessageAction {
+                        user_message: Some(agent::UserMessage {
+                            text: "Hello via Sub-Key".into(),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let client_msg = agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::RunRequest(run_req)),
+        };
+        let framed = crate::connect::Envelope::message(client_msg.encode_to_vec()).encode();
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let resp = client
+            .post(format!(
+                "http://{addr}/cursor/route/agent.v1.AgentService/Run"
+            ))
+            .header("authorization", format!("Bearer {cursor_jwt}"))
+            .header("content-type", "application/connect+proto")
+            .header("connect-protocol-version", "1")
+            .body(framed)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let resp_bytes = resp.bytes().await.unwrap();
+        let body_lossy = String::from_utf8_lossy(&resp_bytes);
+        assert!(
+            body_lossy.contains("Routed=claude/claude-sonnet-4-6"),
+            "Sub-Key client_routes['cursor'] must override global route even when allowed_channels excludes 'cursor'"
+        );
+
+        let used = store
+            .keyring()
+            .read()
+            .unwrap()
+            .sub_key_by_id(&created.sub_key.id)
+            .unwrap()
+            .used_micros
+            .load(Ordering::Relaxed);
+        assert_eq!(
+            used, 25_000,
+            "Sub-Key per-request Cursor Agent turn must charge used_micros"
+        );
+
+        let stmt = store
+            .statement(&created.sub_key.id, Some(7.20), Some(&ledger))
+            .unwrap();
+        assert_eq!(stmt.calls, 1);
+        assert_eq!(stmt.ok_calls, 1);
+        assert_eq!(stmt.billed_micros, 25_000);
+
+        let entries = log.recent(10);
+        assert_eq!(
+            entries.len(),
+            1,
+            "Cursor Agent turn must record RequestLog entry"
+        );
+        assert_eq!(entries[0].channel.as_deref(), Some("claude"));
     }
 }

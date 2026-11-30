@@ -317,10 +317,9 @@ fn curated_cards() -> Vec<PriceCard> {
 }
 
 static CATALOG: LazyLock<PricingIndex> = LazyLock::new(|| {
-    let parsed: RawCatalogFile =
-        serde_json::from_str(RAW_CATALOG_JSON).unwrap_or(RawCatalogFile {
-            cards: HashMap::new(),
-        });
+    let parsed: RawCatalogFile = serde_json::from_str(RAW_CATALOG_JSON).unwrap_or(RawCatalogFile {
+        cards: HashMap::new(),
+    });
 
     // 按字典序排序再建索引，保证同名 bare 模型在任何平台上确定性地落到同一张卡。
     let mut keys: Vec<(String, PriceCard)> = parsed.cards.into_iter().collect();
@@ -535,7 +534,10 @@ pub fn chat_cost_micros(
             1.0
         };
         eff_in = next_in;
-        eff_out = tier.output_usd_per_mtok.unwrap_or(base_out * scale).max(0.0);
+        eff_out = tier
+            .output_usd_per_mtok
+            .unwrap_or(base_out * scale)
+            .max(0.0);
         eff_cr = tier
             .cache_read_usd_per_mtok
             .unwrap_or(base_cr * scale)
@@ -642,16 +644,28 @@ mod tests {
         assert_eq!(cost, 10_500);
 
         // Tier-suffixed flagship: gpt-6.1-sol-xhigh -> $1.25/M in, $10/M out
-        assert_eq!(chat_cost_micros("chatgpt/gpt-6.1-sol-xhigh", 2_000, 500, 0, 0), 7_500);
+        assert_eq!(
+            chat_cost_micros("chatgpt/gpt-6.1-sol-xhigh", 2_000, 500, 0, 0),
+            7_500
+        );
 
         // claude-opus-5-5: $15/M in, $75/M out
-        assert_eq!(chat_cost_micros("claude-opus-5-5-thinking-high", 1_000, 100, 0, 0), 22_500);
+        assert_eq!(
+            chat_cost_micros("claude-opus-5-5-thinking-high", 1_000, 100, 0, 0),
+            22_500
+        );
 
         // gemini-4-carbon: $1.25/M in, $10/M out
-        assert_eq!(chat_cost_micros("antigravity/gemini-4-carbon", 4_000, 100, 0, 0), 6_000);
+        assert_eq!(
+            chat_cost_micros("antigravity/gemini-4-carbon", 4_000, 100, 0, 0),
+            6_000
+        );
 
         // deepseek-v4-pro: $1.32/M in, $3.96/M out
-        assert_eq!(chat_cost_micros("provider/deepseek-v4-pro", 1_000, 1_000, 0, 0), 5_280);
+        assert_eq!(
+            chat_cost_micros("provider/deepseek-v4-pro", 1_000, 1_000, 0, 0),
+            5_280
+        );
     }
 
     #[test]
@@ -679,10 +693,19 @@ mod tests {
 
     #[test]
     fn image_and_video_costs_scale_by_count_seconds_and_size() {
-        assert_eq!(image_cost_micros("chatgpt/gpt-image-2", 2, Some("1024x1024")), 80_000);
-        assert_eq!(image_cost_micros("chatgpt/gpt-image-2", 1, Some("1536x1024")), 80_000);
+        assert_eq!(
+            image_cost_micros("chatgpt/gpt-image-2", 2, Some("1024x1024")),
+            80_000
+        );
+        assert_eq!(
+            image_cost_micros("chatgpt/gpt-image-2", 1, Some("1536x1024")),
+            80_000
+        );
         assert_eq!(image_cost_micros("cursor/nano-banana-2", 3, None), 120_000);
-        assert_eq!(video_cost_micros("grok/grok-imagine-video-1.5", 6, Some("720p")), 420_000);
+        assert_eq!(
+            video_cost_micros("grok/grok-imagine-video-1.5", 6, Some("720p")),
+            420_000
+        );
     }
 
     #[test]
@@ -692,8 +715,14 @@ mod tests {
         // Half-up rounding: 3 * 1.5 = 4.5 -> 5
         assert_eq!(apply_multipliers(3, 15_000, 10_000, None), 5);
         // Per-request flat fee: $0.05 (50_000 micros) * 1.0x = 50_000; * 2.0x = 100_000
-        assert_eq!(apply_multipliers(999_999, 15_000, 10_000, Some(50_000)), 50_000);
-        assert_eq!(apply_multipliers(999_999, 15_000, 20_000, Some(50_000)), 100_000);
+        assert_eq!(
+            apply_multipliers(999_999, 15_000, 10_000, Some(50_000)),
+            50_000
+        );
+        assert_eq!(
+            apply_multipliers(999_999, 15_000, 20_000, Some(50_000)),
+            100_000
+        );
         // Zero multiplier = free (0 micros)
         assert_eq!(apply_multipliers(50_000, 0, 10_000, None), 0);
     }

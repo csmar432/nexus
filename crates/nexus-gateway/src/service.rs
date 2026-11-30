@@ -1991,8 +1991,7 @@ impl GatewayService {
         let maint_jobs = self.media_jobs.clone();
         let task = tokio::spawn(async move {
             let maint = tokio::spawn(async move {
-                let mut ticker =
-                    tokio::time::interval(std::time::Duration::from_secs(12 * 3_600));
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(12 * 3_600));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 ticker.tick().await;
                 loop {
@@ -2176,7 +2175,11 @@ pub fn normalize_public_url(raw: Option<&str>) -> std::result::Result<Option<Str
         return Ok(None);
     };
     let s = s.trim_end_matches('/');
-    if s.chars().count() > 500 || s.contains(char::is_whitespace) || s.contains('?') || s.contains('#') {
+    if s.chars().count() > 500
+        || s.contains(char::is_whitespace)
+        || s.contains('?')
+        || s.contains('#')
+    {
         return Err("公网地址不要带空格、查询参数或片段。".to_string());
     }
     let Some((scheme, rest)) = s.split_once("://") else {
@@ -2992,7 +2995,10 @@ mod tests {
             })
             .unwrap();
         let sub_jwt = svc.mint_cursor_jwt(Some(&created.sub_key.id)).unwrap();
-        assert_eq!(svc.sub_key_reveal(&created.sub_key.id).unwrap(), created.key);
+        assert_eq!(
+            svc.sub_key_reveal(&created.sub_key.id).unwrap(),
+            created.key
+        );
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
         assert_eq!(
@@ -3072,7 +3078,10 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        assert_eq!(updated.public_url.as_deref(), Some("https://gw.example.com"));
+        assert_eq!(
+            updated.public_url.as_deref(),
+            Some("https://gw.example.com")
+        );
         assert!(!svc.status().unwrap().restart_needed);
 
         svc.stop().await.unwrap();

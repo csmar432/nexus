@@ -481,7 +481,10 @@ fn convert_custom_tool_to_function(tool: &Value) -> Vec<Value> {
         return Vec::new();
     };
     if let Some(Value::Array(inner)) = t.get("tools") {
-        return inner.iter().flat_map(convert_custom_tool_to_function).collect();
+        return inner
+            .iter()
+            .flat_map(convert_custom_tool_to_function)
+            .collect();
     }
     if t.get("type").and_then(Value::as_str) == Some("custom") {
         let name = t.get("name").and_then(Value::as_str).unwrap_or("tool");
@@ -492,9 +495,16 @@ fn convert_custom_tool_to_function(tool: &Value) -> Vec<Value> {
             .to_string();
         if let Some(fmt) = t.get("format").and_then(Value::as_object) {
             let def = fmt.get("definition").and_then(Value::as_str).unwrap_or("");
-            let syn = fmt.get("syntax").and_then(Value::as_str).unwrap_or("custom");
+            let syn = fmt
+                .get("syntax")
+                .and_then(Value::as_str)
+                .unwrap_or("custom");
             if !def.trim().is_empty() {
-                let syn = if syn.trim().is_empty() { "custom" } else { syn.trim() };
+                let syn = if syn.trim().is_empty() {
+                    "custom"
+                } else {
+                    syn.trim()
+                };
                 if desc.is_empty() {
                     desc = format!("Input format ({syn} grammar):\n{def}");
                 } else {
@@ -561,7 +571,10 @@ fn sanitize_grok_passthrough_items(body: &mut Map<String, Value>) {
                     obj.remove("namespace");
                     obj.remove("encrypted_content");
                     obj.insert("type".into(), json!("function_call"));
-                    obj.insert("arguments".into(), json!(json!({ "input": raw_in }).to_string()));
+                    obj.insert(
+                        "arguments".into(),
+                        json!(json!({ "input": raw_in }).to_string()),
+                    );
                     cleaned_items.push(Value::Object(obj));
                 }
                 "custom_tool_call_output" => {
@@ -582,12 +595,19 @@ fn sanitize_grok_passthrough_items(body: &mut Map<String, Value>) {
     let mut normalized_tools: Vec<Value> = body
         .get("tools")
         .and_then(Value::as_array)
-        .map(|arr| arr.iter().flat_map(convert_custom_tool_to_function).collect())
+        .map(|arr| {
+            arr.iter()
+                .flat_map(convert_custom_tool_to_function)
+                .collect()
+        })
         .unwrap_or_default();
     normalized_tools.extend(extra_tools);
     if !normalized_tools.is_empty() {
         body.insert("tools".into(), Value::Array(normalized_tools));
-    } else if body.get("tools").is_some_and(|v| v.as_array().is_some_and(Vec::is_empty)) {
+    } else if body
+        .get("tools")
+        .is_some_and(|v| v.as_array().is_some_and(Vec::is_empty))
+    {
         body.remove("tools");
     }
 }
@@ -1516,14 +1536,20 @@ mod tests {
         )
         .unwrap();
         handle_event(
-            &ev("response.in_progress", json!({ "type": "response.in_progress" })),
+            &ev(
+                "response.in_progress",
+                json!({ "type": "response.in_progress" }),
+            ),
             true,
             &mut c,
             started,
             &mut sink,
         )
         .unwrap();
-        assert!(seen.lock().unwrap().is_empty(), "真实增量前不得向客户端吐出任何帧");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "真实增量前不得向客户端吐出任何帧"
+        );
         let err = handle_event(
             &ev(
                 "response.failed",
@@ -1539,7 +1565,10 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.kind, UpstreamKind::Quota);
-        assert!(seen.lock().unwrap().is_empty(), "立即失败时整串开场帧都被丢弃，可无损换号");
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "立即失败时整串开场帧都被丢弃，可无损换号"
+        );
     }
 
     #[test]

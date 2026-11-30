@@ -61,10 +61,7 @@ pub fn content_to_text(v: Option<&Value>) -> String {
         }
         let src = o.get("source")?.as_object()?;
         match src.get("type").and_then(Value::as_str) {
-            Some("text") => src
-                .get("data")
-                .and_then(Value::as_str)
-                .map(str::to_string),
+            Some("text") => src.get("data").and_then(Value::as_str).map(str::to_string),
             Some("content") => Some(content_to_text(src.get("content"))),
             _ => None,
         }
@@ -195,7 +192,9 @@ fn url_of(field: Option<&Value>) -> Option<&str> {
     }
 }
 
-fn file_media_from_obj(obj: &serde_json::Map<String, Value>) -> Result<Option<ImageInput>, ParseError> {
+fn file_media_from_obj(
+    obj: &serde_json::Map<String, Value>,
+) -> Result<Option<ImageInput>, ParseError> {
     let filename = obj
         .get("filename")
         .and_then(Value::as_str)
@@ -296,7 +295,8 @@ fn extract_images(content: Option<&Value>) -> Result<Vec<ImageInput>, ParseError
                         });
                     }
                 } else if let Some(u) = src.get("url").and_then(Value::as_str) {
-                    let fallback = media.or_else(|| (kind == "document").then_some("application/pdf"));
+                    let fallback =
+                        media.or_else(|| (kind == "document").then_some("application/pdf"));
                     if let Some(img) = image_from(u, fallback)? {
                         out.push(img);
                     }
@@ -2090,7 +2090,10 @@ mod tests {
         assert_eq!(p_anth.request.messages[0].images.len(), 1);
         assert!(p_anth.request.messages[0].images[0].is_pdf());
         assert_eq!(p_anth.request.messages[0].images[0].data, "UERGPQ==");
-        assert_eq!(p_anth.request.messages[0].text, "inline doc text\nsummarize");
+        assert_eq!(
+            p_anth.request.messages[0].text,
+            "inline doc text\nsummarize"
+        );
 
         let p_chat = openai(json!({
             "messages": [{

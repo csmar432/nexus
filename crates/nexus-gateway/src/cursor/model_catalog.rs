@@ -320,7 +320,8 @@ fn build_nexus_available_model(model_name: &str, display_name: &str) -> Availabl
         supports_plan_mode: Some(true),
         inputbox_short_model_name: Some(display_name.into()),
         supports_sandboxing: Some(true),
-        supports_cmd_k: Some(true),
+        // Cmd+K 行内编辑走独立 StreamEdit/CmdKService，不走 AgentService/Run：显式标 false 防止选中后报模型名非法
+        supports_cmd_k: Some(false),
         parameter_definitions: default_model_parameters(),
         variants,
         legacy_slugs: vec![model_name.into()],
@@ -338,7 +339,15 @@ fn build_nexus_available_model(model_name: &str, display_name: &str) -> Availabl
     }
 }
 
+#[cfg(test)]
 fn collect_nexus_models(gw: &Gateway) -> Vec<(String, String)> {
+    collect_nexus_models_for(gw, &crate::sub_keys::AuthPrincipal::Anonymous)
+}
+
+pub fn collect_nexus_models_for(
+    gw: &Gateway,
+    principal: &crate::sub_keys::AuthPrincipal,
+) -> Vec<(String, String)> {
     let mut list = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
@@ -349,46 +358,47 @@ fn collect_nexus_models(gw: &Gateway) -> Vec<(String, String)> {
         }
     };
 
-    // 严格跟随 Cursor 接入配置：接入什么模型，Cursor 里才看到什么模型
-    if let Ok(routes) = gw.routes.read() {
-        if let Some(cursor_route) = routes.get("cursor") {
-            let configured = cursor_route.model.trim();
-            if !configured.is_empty() && !configured.starts_with("cursor:mesh:") {
-                // 清洗通道与对等节点前缀 (例如 "kiro/kiro-claude-opus-5.5-thinking" 或 "kiro-share/kiro-claude-opus-5.5-thinking")
-                let bare = configured
-                    .split_once('/')
-                    .map(|(_, r)| r)
-                    .unwrap_or(configured)
-                    .trim();
-                let bare_clean = nexus_store::key_providers::bare_model(bare);
+    // 严格跟随当前身份的 Cursor 接入配置（优先子密钥 client_routes["cursor"]，回退网关全局路由）
+    if let Some(cursor_route) = super::effective_cursor_route(gw, principal) {
+        let configured = cursor_route.model.trim();
+        if !configured.is_empty()
+            && !configured.starts_with("cursor:mesh:")
+            && !configured.eq_ignore_ascii_case("cursor")
+        {
+            // 清洗通道与对等节点前缀 (例如 "kiro/kiro-claude-opus-5.5-thinking" 或 "kiro-share/kiro-claude-opus-5.5-thinking")
+            let bare = configured
+                .split_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(configured)
+                .trim();
+            let bare_clean = nexus_store::key_providers::bare_model(bare);
 
-                // 1. Cursor 下拉列表中的专属接入模型名：如 "kiro-claude-opus-5.5-thinking (Nexus)"
-                add_model(
-                    format!("{bare_clean} (Nexus)"),
-                    format!("{bare_clean} (Nexus)"),
-                );
-                // 2. 裸模型名兼容项：如 "kiro-claude-opus-5.5-thinking"
-                add_model(bare_clean.to_string(), format!("{bare_clean} (Nexus)"));
-            }
+            // 1. Cursor 下拉列表中的专属接入模型名：如 "kiro-claude-opus-5.5-thinking (Nexus)"
+            add_model(
+                format!("{bare_clean} (Nexus)"),
+                format!("{bare_clean} (Nexus)"),
+            );
+            // 2. 裸模型名兼容项：如 "kiro-claude-opus-5.5-thinking"
+            add_model(bare_clean.to_string(), format!("{bare_clean} (Nexus)"));
+        }
 
-            // 用户配置的别名
-            for alias in &cursor_route.aliases {
-                let alias_clean = alias.trim();
-                if alias_clean.is_empty() {
-                    continue;
-                }
-                let bare = alias_clean
-                    .split_once('/')
-                    .map(|(_, r)| r)
-                    .unwrap_or(alias_clean)
-                    .trim();
-                let bare_clean = nexus_store::key_providers::bare_model(bare);
-                add_model(
-                    format!("{bare_clean} (Nexus)"),
-                    format!("{bare_clean} (Nexus)"),
-                );
-                add_model(bare_clean.to_string(), format!("{bare_clean} (Nexus)"));
+        // 用户配置的别名
+        for alias in &cursor_route.aliases {
+            let alias_clean = alias.trim();
+            if alias_clean.is_empty() {
+                continue;
             }
+            let bare = alias_clean
+                .split_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(alias_clean)
+                .trim();
+            let bare_clean = nexus_store::key_providers::bare_model(bare);
+            add_model(
+                format!("{bare_clean} (Nexus)"),
+                format!("{bare_clean} (Nexus)"),
+            );
+            add_model(bare_clean.to_string(), format!("{bare_clean} (Nexus)"));
         }
     }
 
@@ -402,7 +412,24 @@ pub async fn handle_available_models(
     body: Bytes,
     path_and_query: &str,
 ) -> Response {
-    let nexus_models = collect_nexus_models(&gw);
+    handle_available_models_for(
+        State(gw),
+        crate::sub_keys::AuthPrincipal::Anonymous,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await
+}
+
+pub async fn handle_available_models_for(
+    State(gw): State<Arc<Gateway>>,
+    principal: crate::sub_keys::AuthPrincipal,
+    headers: HeaderMap,
+    body: Bytes,
+    path_and_query: &str,
+) -> Response {
+    let nexus_models = collect_nexus_models_for(&gw, &principal);
     let mut model_names = Vec::new();
     let mut available_models = Vec::new();
 
@@ -418,8 +445,14 @@ pub async fn handle_available_models(
     let extra_bytes = addition.encode_to_vec();
 
     // 尝试透传获取官方底座模型并合并
-    let upstream_res =
-        super::native_relay::handle_native_relay(State(gw), headers, body, path_and_query).await;
+    let upstream_res = super::native_relay::handle_native_relay_for(
+        State(gw),
+        principal,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await;
     if upstream_res.status().is_success() {
         let (parts, upstream_body) = upstream_res.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(upstream_body, crate::server::MAX_BODY_BYTES).await
@@ -440,7 +473,24 @@ pub async fn handle_usable_models(
     body: Bytes,
     path_and_query: &str,
 ) -> Response {
-    let nexus_models = collect_nexus_models(&gw);
+    handle_usable_models_for(
+        State(gw),
+        crate::sub_keys::AuthPrincipal::Anonymous,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await
+}
+
+pub async fn handle_usable_models_for(
+    State(gw): State<Arc<Gateway>>,
+    principal: crate::sub_keys::AuthPrincipal,
+    headers: HeaderMap,
+    body: Bytes,
+    path_and_query: &str,
+) -> Response {
+    let nexus_models = collect_nexus_models_for(&gw, &principal);
     let usable_models = nexus_models
         .into_iter()
         .map(|(model_id, display_name)| agent::ModelDetails {
@@ -458,8 +508,14 @@ pub async fn handle_usable_models(
     };
     let extra_bytes = addition.encode_to_vec();
 
-    let upstream_res =
-        super::native_relay::handle_native_relay(State(gw), headers, body, path_and_query).await;
+    let upstream_res = super::native_relay::handle_native_relay_for(
+        State(gw),
+        principal,
+        headers,
+        body,
+        path_and_query,
+    )
+    .await;
     if upstream_res.status().is_success() {
         let (parts, upstream_body) = upstream_res.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(upstream_body, crate::server::MAX_BODY_BYTES).await
@@ -531,6 +587,7 @@ mod tests {
         assert_eq!(model.supports_thinking, Some(true));
         assert_eq!(model.supports_max_mode, Some(true));
         assert_eq!(model.supports_plan_mode, Some(true));
+        assert_eq!(model.supports_cmd_k, Some(false));
 
         assert_eq!(model.parameter_definitions.len(), 3);
         assert_eq!(model.parameter_definitions[0].id, "context");

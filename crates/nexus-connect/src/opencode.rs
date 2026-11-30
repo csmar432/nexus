@@ -23,10 +23,10 @@ fn parse(existing: Option<&str>) -> Result<Map<String, Value>> {
     };
     match serde_json::from_str::<Value>(text) {
         Ok(Value::Object(m)) => Ok(m),
-        Ok(_) => Err(
-            AppError::invalid("~/.config/opencode/opencode.json 顶层不是对象，没有改动它。")
-                .with_hint("把它改成 `{ ... }` 的形状，或先备份后删掉再接入。"),
-        ),
+        Ok(_) => Err(AppError::invalid(
+            "~/.config/opencode/opencode.json 顶层不是对象，没有改动它。",
+        )
+        .with_hint("把它改成 `{ ... }` 的形状，或先备份后删掉再接入。")),
         Err(e) => Err(AppError::invalid(format!(
             "~/.config/opencode/opencode.json 不是合法 JSON（{e}），没有改动它。"
         ))
@@ -94,15 +94,9 @@ pub fn merge(existing: Option<&str>, t: &Target) -> Result<String> {
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    kept_model
-        .entry("name")
-        .or_insert_with(|| json!(model_id));
-    kept_model
-        .entry("tool_call")
-        .or_insert_with(|| json!(true));
-    kept_model
-        .entry("reasoning")
-        .or_insert_with(|| json!(true));
+    kept_model.entry("name").or_insert_with(|| json!(model_id));
+    kept_model.entry("tool_call").or_insert_with(|| json!(true));
+    kept_model.entry("reasoning").or_insert_with(|| json!(true));
     kept_model
         .entry("attachment")
         .or_insert_with(|| json!(true));
@@ -174,16 +168,17 @@ pub fn inspect(existing: Option<&str>) -> Seen {
 
 pub fn strip(existing: &str) -> Result<Option<String>> {
     let mut root = parse(Some(existing))?;
-    let cleaned_legacy = if let Some(provider) = root.get_mut("provider").and_then(Value::as_object_mut) {
-        provider.remove(PROVIDER);
-        let legacy = clean_legacy_openai(provider);
-        if provider.is_empty() {
-            root.remove("provider");
-        }
-        legacy
-    } else {
-        false
-    };
+    let cleaned_legacy =
+        if let Some(provider) = root.get_mut("provider").and_then(Value::as_object_mut) {
+            provider.remove(PROVIDER);
+            let legacy = clean_legacy_openai(provider);
+            if provider.is_empty() {
+                root.remove("provider");
+            }
+            legacy
+        } else {
+            false
+        };
     let remove_model = root
         .get("model")
         .and_then(Value::as_str)
@@ -204,7 +199,11 @@ mod tests {
     use super::*;
 
     fn t() -> Target {
-        Target::simple("http://127.0.0.1:8787/client/opencode", "nx-x", "claude-sonnet-5")
+        Target::simple(
+            "http://127.0.0.1:8787/client/opencode",
+            "nx-x",
+            "claude-sonnet-5",
+        )
     }
 
     #[test]

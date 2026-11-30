@@ -155,7 +155,9 @@ impl ChannelStore {
         multiplier_bps: u32,
     ) -> Result<StoredChannel> {
         if multiplier_bps > MAX_MULTIPLIER_BPS {
-            return Err(AppError::invalid("通道计费倍率不能超过 100x（1000000 bps）。"));
+            return Err(AppError::invalid(
+                "通道计费倍率不能超过 100x（1000000 bps）。",
+            ));
         }
         let id = id.trim().to_ascii_lowercase();
         let label = clean_label(label, &id);
@@ -183,7 +185,14 @@ impl ChannelStore {
                 "INSERT INTO gateway_channels
                    (id, platform, label, position, multiplier_bps, created_at, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
-                params![id, platform, label, position, i64::from(multiplier_bps), now],
+                params![
+                    id,
+                    platform,
+                    label,
+                    position,
+                    i64::from(multiplier_bps),
+                    now
+                ],
             )
             .sql()?;
             write_members(tx, &id, &members, &now)
@@ -202,7 +211,9 @@ impl ChannelStore {
 
     pub fn set_multiplier(&self, id: &str, multiplier_bps: u32) -> Result<StoredChannel> {
         if multiplier_bps > MAX_MULTIPLIER_BPS {
-            return Err(AppError::invalid("通道计费倍率不能超过 100x（1000000 bps）。"));
+            return Err(AppError::invalid(
+                "通道计费倍率不能超过 100x（1000000 bps）。",
+            ));
         }
         let id = id.trim().to_ascii_lowercase();
         let mut active = self.active.write().expect("channel store");

@@ -874,11 +874,7 @@ fn resolve_local_ref<'a>(
     defs.get(key)
 }
 
-fn clean_schema_node(
-    schema: Value,
-    defs: &serde_json::Map<String, Value>,
-    depth: usize,
-) -> Value {
+fn clean_schema_node(schema: Value, defs: &serde_json::Map<String, Value>, depth: usize) -> Value {
     if depth > 16 {
         return json!({ "type": "object", "properties": {}, "additionalProperties": true });
     }
@@ -936,7 +932,13 @@ fn clean_schema_node(
                         }
                     }
                 }
-                for key in ["type", "items", "enum", "description", "additionalProperties"] {
+                for key in [
+                    "type",
+                    "items",
+                    "enum",
+                    "description",
+                    "additionalProperties",
+                ] {
                     if let Some(val) = vmap.get(key) {
                         obj.entry(key.to_string()).or_insert_with(|| val.clone());
                     }
@@ -2153,11 +2155,9 @@ fn accept_tool(c: &mut Collected, call: ToolCall) {
     }
     if c.unmatched_embedded_tools.remove(&key) {
         if !call.id.is_empty() {
-            if let Some(existing) = c
-                .tool_calls
-                .iter_mut()
-                .find(|tc| tc.id.starts_with("toolu_") && tool_content_key(&tc.name, &tc.arguments) == key)
-            {
+            if let Some(existing) = c.tool_calls.iter_mut().find(|tc| {
+                tc.id.starts_with("toolu_") && tool_content_key(&tc.name, &tc.arguments) == key
+            }) {
                 existing.id = call.id;
             }
         }
@@ -2496,12 +2496,9 @@ fn feed_assistant_text(c: &mut Collected, piece: &str, started: Instant, on_delt
             continue;
         }
         // 标签后面还只有空白就从标签处留着，不能连标签一起当思考发出去：发出去就再也认不出收尾了。
-        let emit_len = undecided_thinking_end(
-            &c.hold,
-            c.thinking_in_fence,
-            &c.thinking_fence_partial,
-        )
-        .unwrap_or_else(|| split_keeping_tail(&c.hold, THINK_CLOSE.len() + 2));
+        let emit_len =
+            undecided_thinking_end(&c.hold, c.thinking_in_fence, &c.thinking_fence_partial)
+                .unwrap_or_else(|| split_keeping_tail(&c.hold, THINK_CLOSE.len() + 2));
         if emit_len > 0 {
             let text = c.hold[..emit_len].to_string();
             c.hold = c.hold[emit_len..].to_string();
@@ -2600,8 +2597,8 @@ fn closes_thinking(rest: &str, at_end: bool) -> bool {
 /// 缓冲末尾那个真的 `</thinking>`，后面还只有空白——还判断不了是不是收尾，得留到下一截。
 fn undecided_thinking_end(buf: &str, in_fence: bool, fence_partial: &str) -> Option<usize> {
     let pos = buf.rfind(THINK_CLOSE)?;
-    let real =
-        find_real_tag_from_with_partial(buf, THINK_CLOSE, in_fence, fence_partial, pos) == Some(pos);
+    let real = find_real_tag_from_with_partial(buf, THINK_CLOSE, in_fence, fence_partial, pos)
+        == Some(pos);
     (real && buf[pos + THINK_CLOSE.len()..].trim().is_empty()).then_some(pos)
 }
 
@@ -2626,12 +2623,7 @@ fn find_real_tag_from_with_partial(
     None
 }
 
-fn find_real_tag_from(
-    buf: &str,
-    tag: &str,
-    in_fence: bool,
-    search_from: usize,
-) -> Option<usize> {
+fn find_real_tag_from(buf: &str, tag: &str, in_fence: bool, search_from: usize) -> Option<usize> {
     find_real_tag_from_with_partial(buf, tag, in_fence, "", search_from)
 }
 
@@ -4743,7 +4735,9 @@ mod tests {
         assert!(entry.get("anyOf").is_none());
         assert_eq!(entry["type"], "object");
         assert_eq!(entry["properties"]["count"]["type"], "integer");
-        assert!(entry["properties"]["count"].get("exclusiveMinimum").is_none());
+        assert!(entry["properties"]["count"]
+            .get("exclusiveMinimum")
+            .is_none());
         assert_eq!(cleaned["properties"]["list"]["items"]["type"], "object");
     }
 
@@ -4769,7 +4763,11 @@ mod tests {
             off += n;
             handle_event(&ev, &mut c, started, &mut |_| {});
         }
-        assert_eq!(c.tool_calls.len(), 2, "不同 toolUseId 的合法重复调用要保留，相同 id 去重");
+        assert_eq!(
+            c.tool_calls.len(),
+            2,
+            "不同 toolUseId 的合法重复调用要保留，相同 id 去重"
+        );
         assert_eq!(c.tool_calls[0].id, "tu_1");
         assert_eq!(c.tool_calls[1].id, "tu_2");
     }

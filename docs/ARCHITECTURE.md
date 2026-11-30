@@ -521,19 +521,15 @@ Cursor 是这套规则里有意保留的**墓碑通道**：`cursor/…`、保存
 最近请求记 `account = null`，不接力、不调用上游、不把任何账号标成冷却。Cursor Stream 退役若仍按
 401 处理，会一发请求连续罚掉四个本来正常的号，正是新增这道门的原因。
 
-### 6.4 网关不碰 Cursor IDE 的面板（2026-09 的一次收缩）
+### 6.4 Cursor IDE 双轨 Connect-RPC 网关与标准方言边界
 
-网关的客户只有一种：讲 OpenAI / Anthropic 方言的标准客户端。Cursor IDE 的 Agent 面板**不经过**
-网关——面板走 `agent.v1` 到 api5，客户端没有任何指向 127.0.0.1 的口子；要让面板换号付账是补丁
-（§7.3 / §7.4）的事，和网关无关。
+对外部标准客户端（`/v1/chat/completions`、`/v1/messages`、`/v1/responses`），`cursor/*` 文字推理通道保持平台级 503 停用——官方 `InferenceService/Stream` 退役后，不再把 Cursor 账号裸反代为通用 OpenAI/Anthropic Chat API（仅保留 `AgentService/RunGenerateImage` 图片生成接口），彻底规避第三方客户端系统提示词指纹与风控封号。
 
-这里曾经另开过一条 h2c 透传口，给两个客户用：`cursor-agent` CLI（换身份头原样转发 Connect 帧）
-和 Sand 的「推理经本机网关」（把面板的 `InferenceService/Stream` 改道进来记账、改写上下文）。
-两条链路都没有端到端验收过；网关设置里为此长出一个 CLI / IDE / Sand 三选一的 `client_type`，其中
-`sand` 那一档实际是「换成 Grok Bot 凭证、旁路整个号池」——和 Sand 补丁同名却不是一回事，用户
-分不清。2026-09 整条拆掉：透传口、面板拦截、Grok Bot 旁路、`client_type` 与第二个端口都没有了，
-网关只回答「拿号池的号、讲标准方言」这一件事。老库里 `gateway.client_type` / `gateway.passthrough_port`
-两个键留着不读；账本里面板拦截写的 `ide-agent` 行在启动 prune 时清掉。
+而对 **Cursor IDE 原生客户端**，网关通过官方命令行参数 `--test-backend-url` 零字节补丁接管 Connect-RPC 控制面与数据面（`crates/nexus-gateway/src/cursor/`）：
+
+1. **控制面重写（`control_plane`）**：拦截 `GetServerConfig` 将 `agent_url_config` 钉回本地或云端网关地址，拦截 `BootstrapStatsig` 关闭 `agent_use_local_loop` 保证双端协议一致。
+2. **Target 1 · Cursor → Cursor 原生直通（`native_relay`）**：官方模型及 `@Codebase` 索引、`⌘K`、FastApply、Tab 补全等辅助 RPC 自动从本地 `RelayLane` 号池（或远端 Noise E2EE Mesh 节点）取号，统一归一化 `x-cursor-checksum`、`x-client-key`、`x-session-id` 及客户端 OS/时区环境指纹，支持会话粘性与首帧前自动故障切换。
+3. **Target 2 · 外部异构模型 → Cursor Composer Agent（`model_catalog` + `agent_server`）**：在 `AvailableModels` / `GetUsableModels` 动态广播 Nexus 自选模型（支持 Effort 思考强度与 Context 档位），在 `AgentService/Run` / `RunSSE + BidiAppend` 中完整驱动本地终端、文件读写编辑、目录/正则/Glob 搜索、IDE Lints 诊断、客户端本地 MCP 工具、交互式提问、Plan 模式与子代理多步循环，并与子密钥配额、RPM 与账本闭环贯通。
 
 ### 6.5 账本
 

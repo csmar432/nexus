@@ -19,6 +19,7 @@ use super::proto::agent::v1 as agent;
 use crate::connect::EnvelopeDecoder;
 use crate::proto::InferenceStreamRequest;
 use crate::server::Gateway;
+use crate::sub_keys::AuthPrincipal;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -66,26 +67,29 @@ pub fn is_official_model_name(name: &str) -> bool {
     OFFICIAL_MODELS.contains(&m.as_str())
 }
 
-/// 检查网关 `routes["cursor"]` 是否处于原生直通或远端 Mesh Cursor 出借模式（而非异构自定义模型转译模式）。
+/// 检查网关 `routes["cursor"]`（或子密钥专属路由）是否处于原生直通或远端 Mesh Cursor 出借模式（而非异构自定义模型转译模式）。
 pub fn is_cursor_route_direct_or_mesh(gw: &Gateway) -> bool {
-    if super::native_relay::resolve_mesh_cursor_peer(gw).is_some() {
+    is_cursor_route_direct_or_mesh_for(gw, &AuthPrincipal::Anonymous)
+}
+
+pub fn is_cursor_route_direct_or_mesh_for(gw: &Gateway, principal: &AuthPrincipal) -> bool {
+    if super::native_relay::resolve_mesh_cursor_peer_for(gw, principal).is_some() {
         return true;
     }
-    if let Ok(routes) = gw.routes.read() {
-        routes
-            .get("cursor")
-            .map(|cr| {
-                let m = cr.model.trim();
-                m.is_empty() || m.starts_with("cursor:mesh:") || m.eq_ignore_ascii_case("cursor")
-            })
-            .unwrap_or(true)
-    } else {
-        true
-    }
+    super::effective_cursor_route(gw, principal)
+        .map(|cr| {
+            let m = cr.model.trim();
+            m.is_empty() || m.starts_with("cursor:mesh:") || m.eq_ignore_ascii_case("cursor")
+        })
+        .unwrap_or(true)
 }
 
 /// 判断给定的模型标识是否属于 Nexus 注入 / 自定义模型。
 pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
+    is_custom_model_id_for(gw, &AuthPrincipal::Anonymous, raw)
+}
+
+pub fn is_custom_model_id_for(gw: &Gateway, principal: &AuthPrincipal, raw: &str) -> bool {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return false;
@@ -114,63 +118,61 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
     // 当配置为 Direct Gateway 模式（如 cursor:mesh:<node_id> 或本地 Cursor 号池）时：
     // 未加 (Nexus) 标识且无通道前缀的，明确 100% 判定为 Cursor 官方原生模型，
     // 始终透明走 Direct 号池或 Mesh 出借节点，绝不被本地其它异构通道截胡！
-    if is_cursor_route_direct_or_mesh(gw) {
+    if is_cursor_route_direct_or_mesh_for(gw, principal) {
         return false;
     }
 
-    // 4. 显式配置了将 Cursor 异构转译至某个具体模型（如 routes["cursor"].model = "antigravity/gemini-2.5-pro"）
-    if let Ok(routes) = gw.routes.read() {
-        if let Some(cursor_route) = routes.get("cursor") {
-            let bare_requested = nexus_store::key_providers::bare_model(clean);
-            let model_requested = bare_requested
+    // 4. 显式配置了将 Cursor 异构转译至某个具体模型（优先子密钥路由，回退全局路由）
+    if let Some(cursor_route) = super::effective_cursor_route(gw, principal) {
+        let bare_requested = nexus_store::key_providers::bare_model(clean);
+        let model_requested = bare_requested
+            .split_once('/')
+            .map(|(_, r)| r)
+            .unwrap_or(bare_requested);
+
+        let configured = cursor_route.model.trim();
+        if !configured.is_empty() && !configured.starts_with("cursor:mesh:") {
+            let bare_configured = nexus_store::key_providers::bare_model(configured);
+            let model_configured = bare_configured
                 .split_once('/')
                 .map(|(_, r)| r)
-                .unwrap_or(bare_requested);
-
-            let configured = cursor_route.model.trim();
-            if !configured.is_empty() && !configured.starts_with("cursor:mesh:") {
-                let bare_configured = nexus_store::key_providers::bare_model(configured);
-                let model_configured = bare_configured
-                    .split_once('/')
-                    .map(|(_, r)| r)
-                    .unwrap_or(bare_configured);
-                if clean.eq_ignore_ascii_case(configured)
-                    || bare_requested.eq_ignore_ascii_case(bare_configured)
-                    || model_requested.eq_ignore_ascii_case(model_configured)
-                {
-                    return true;
-                }
-                // 若 routes["cursor"].model 指定了目标异构通道（如 antigravity/...），且该通道认领 clean，归属该通道
-                if let Some((target_ch, _)) = configured.split_once('/') {
-                    if target_ch != crate::channel::CURSOR {
-                        if let Some(ch) = reg.get(target_ch) {
-                            if ch.gate.ready()
-                                && (ch.gate.claims_bare(clean)
-                                    || ch.gate.owns(crate::channel::Capability::Chat, clean))
-                            {
-                                return true;
-                            }
+                .unwrap_or(bare_configured);
+            if clean.eq_ignore_ascii_case(configured)
+                || bare_requested.eq_ignore_ascii_case(bare_configured)
+                || model_requested.eq_ignore_ascii_case(model_configured)
+            {
+                return true;
+            }
+            // 若 routes["cursor"].model 指定了目标异构通道（如 antigravity/...），且该通道认领 clean，归属该通道
+            if let Some((target_ch, _)) = configured.split_once('/') {
+                if target_ch != crate::channel::CURSOR {
+                    if let Some(ch) = reg.get(target_ch) {
+                        if ch.gate.ready()
+                            && (ch.gate.claims_bare(clean)
+                                || ch.gate.owns(crate::channel::Capability::Chat, clean))
+                        {
+                            return true;
                         }
                     }
                 }
             }
+        }
 
-            for alias in &cursor_route.aliases {
-                let alias_clean = alias.trim();
-                if alias_clean.is_empty() {
-                    continue;
-                }
-                let bare_alias = nexus_store::key_providers::bare_model(alias_clean);
-                let model_alias = bare_alias
-                    .split_once('/')
-                    .map(|(_, r)| r)
-                    .unwrap_or(bare_alias);
-                if clean.eq_ignore_ascii_case(alias_clean)
-                    || bare_requested.eq_ignore_ascii_case(bare_alias)
-                    || model_requested.eq_ignore_ascii_case(model_alias)
-                {
-                    return true;
-                }
+        for alias in &cursor_route.aliases {
+            let alias_clean = alias.trim();
+            if alias_clean.is_empty() {
+                continue;
+            }
+            let bare_alias = nexus_store::key_providers::bare_model(alias_clean);
+            let model_alias = bare_alias
+                .split_once('/')
+                .map(|(_, r)| r)
+                .unwrap_or(bare_alias);
+            if clean.eq_ignore_ascii_case(alias_clean)
+                || bare_requested.eq_ignore_ascii_case(bare_alias)
+                || model_requested.eq_ignore_ascii_case(model_alias)
+            {
+                return true;
             }
         }
     }
@@ -195,13 +197,21 @@ pub fn is_custom_model_id(gw: &Gateway, raw: &str) -> bool {
 
 /// 判断该推理请求是否应当被拦截并转译为异构通道模型。
 pub fn is_custom_model_request(gw: &Gateway, req: &InferenceStreamRequest) -> bool {
+    is_custom_model_request_for(gw, &AuthPrincipal::Anonymous, req)
+}
+
+pub fn is_custom_model_request_for(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    req: &InferenceStreamRequest,
+) -> bool {
     let raw = req
         .requested_model
         .as_ref()
         .map(|m| m.model_id.as_str())
         .or(req.model_id.as_deref())
         .unwrap_or("");
-    is_custom_model_id(gw, raw)
+    is_custom_model_id_for(gw, principal, raw)
 }
 
 fn extract_raw_model_from_run_req(req: &agent::AgentRunRequest) -> &str {
@@ -225,9 +235,17 @@ fn extract_raw_model_from_run_req(req: &agent::AgentRunRequest) -> &str {
 
 /// 判断 AgentRunRequest（含无 `requested_model` 的后续 `ConversationAction`）是否属于自定义模型会话。
 pub fn is_custom_agent_run_request(gw: &Gateway, req: &agent::AgentRunRequest) -> bool {
+    is_custom_agent_run_request_for(gw, &AuthPrincipal::Anonymous, req)
+}
+
+pub fn is_custom_agent_run_request_for(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    req: &agent::AgentRunRequest,
+) -> bool {
     let raw = extract_raw_model_from_run_req(req);
     if !raw.is_empty() {
-        return is_custom_model_id(gw, raw);
+        return is_custom_model_id_for(gw, principal, raw);
     }
 
     // ConversationAction（如续写、总结、取消、执行计划）往往不带 requested_model：
@@ -254,7 +272,7 @@ pub fn is_custom_agent_run_request(gw: &Gateway, req: &agent::AgentRunRequest) -
         }
     }
 
-    if req.action.is_some() && !is_cursor_route_direct_or_mesh(gw) {
+    if req.action.is_some() && !is_cursor_route_direct_or_mesh_for(gw, principal) {
         return true;
     }
 
@@ -264,6 +282,22 @@ pub fn is_custom_agent_run_request(gw: &Gateway, req: &agent::AgentRunRequest) -
 /// 结合请求头与会话注册表解析 `AgentRunRequest` 是否走自定义模型引擎，并自动补全缺失的 `conversation_id` 与模型名。
 pub fn resolve_custom_agent_run_routing(
     gw: &Gateway,
+    req: &mut agent::AgentRunRequest,
+    headers: &HeaderMap,
+    request_id_hint: Option<&str>,
+) -> bool {
+    resolve_custom_agent_run_routing_for(
+        gw,
+        &AuthPrincipal::Anonymous,
+        req,
+        headers,
+        request_id_hint,
+    )
+}
+
+pub fn resolve_custom_agent_run_routing_for(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
     req: &mut agent::AgentRunRequest,
     headers: &HeaderMap,
     request_id_hint: Option<&str>,
@@ -312,7 +346,7 @@ pub fn resolve_custom_agent_run_routing(
 
     let raw = extract_raw_model_from_run_req(req).to_string();
     if !raw.is_empty() {
-        let is_custom = is_custom_model_id(gw, &raw);
+        let is_custom = is_custom_model_id_for(gw, principal, &raw);
         if is_custom {
             agent_server::GLOBAL_SESSIONS.record_custom_conversation(
                 conv_id.as_deref(),
@@ -353,18 +387,16 @@ pub fn resolve_custom_agent_run_routing(
         }
     }
 
-    if !is_cursor_route_direct_or_mesh(gw) {
-        if let Ok(routes) = gw.routes.read() {
-            if let Some(cr) = routes.get("cursor") {
-                let m = cr.model.trim();
-                if !m.is_empty() {
-                    req.dev_raw_model_slug = Some(m.to_string());
-                    agent_server::GLOBAL_SESSIONS.record_custom_conversation(
-                        conv_id.as_deref(),
-                        header_req_id,
-                        m,
-                    );
-                }
+    if !is_cursor_route_direct_or_mesh_for(gw, principal) {
+        if let Some(cr) = super::effective_cursor_route(gw, principal) {
+            let m = cr.model.trim();
+            if !m.is_empty() {
+                req.dev_raw_model_slug = Some(m.to_string());
+                agent_server::GLOBAL_SESSIONS.record_custom_conversation(
+                    conv_id.as_deref(),
+                    header_req_id,
+                    m,
+                );
             }
         }
         return true;
@@ -395,6 +427,11 @@ pub async fn handle_cursor_route(
     headers: HeaderMap,
     req: Request,
 ) -> Response {
+    let principal = req
+        .extensions()
+        .get::<AuthPrincipal>()
+        .cloned()
+        .unwrap_or(AuthPrincipal::Anonymous);
     let method = req.method().to_string();
     let path = req.uri().path().to_string();
     let stripped = path
@@ -447,42 +484,62 @@ pub async fn handle_cursor_route(
 
     // 4. 动态模型目录与能力查询（Module 2）
     if subpath.contains("AvailableModels") {
-        return model_catalog::handle_available_models(State(gw), headers, body, &path_and_query)
-            .await;
+        return model_catalog::handle_available_models_for(
+            State(gw),
+            principal,
+            headers,
+            body,
+            &path_and_query,
+        )
+        .await;
     }
     if subpath.contains("GetUsableModels") {
-        return model_catalog::handle_usable_models(State(gw), headers, body, &path_and_query)
-            .await;
+        return model_catalog::handle_usable_models_for(
+            State(gw),
+            principal,
+            headers,
+            body,
+            &path_and_query,
+        )
+        .await;
     }
 
     // 5. 原生 Agent 会话引擎（BidiAppend 上行）
     if subpath.contains("aiserver.v1.BidiService/BidiAppend") {
-        return agent_server::handle_bidi_append(State(gw), headers, body).await;
+        return agent_server::handle_bidi_append_for(State(gw), principal, headers, body).await;
     }
 
     let is_inference_rpc = subpath.contains("aiserver.v1.InferenceService/Stream");
 
     if !is_inference_rpc {
-        // 辅助 RPC（FastApply, RepositoryService 等）直接直通官方底座
-        return native_relay::handle_native_relay(State(gw), headers, body, &path_and_query).await;
+        // 辅助 RPC（FastApply, RepositoryService, CmdK 等）直接经 native_relay 换取号池凭证或走 Mesh 透传官方底座
+        return native_relay::handle_native_relay_for(
+            State(gw),
+            principal,
+            headers,
+            body,
+            &path_and_query,
+        )
+        .await;
     }
 
-    // 5. 检查 InferenceStreamRequest 推理请求中的模型信息
+    // 6. 检查 InferenceStreamRequest 推理请求中的模型信息
     let mut decoder = EnvelopeDecoder::default();
     decoder.push(&body);
 
     let is_custom = match decoder.next_envelope() {
         Ok(Some(env)) => match InferenceStreamRequest::decode(&env.data[..]) {
-            Ok(stream_req) => is_custom_model_request(&gw, &stream_req),
+            Ok(stream_req) => is_custom_model_request_for(&gw, &principal, &stream_req),
             Err(_) => false,
         },
         _ => false,
     };
 
     if is_custom {
-        mock_server::handle_inference_stream(State(gw), headers, body).await
+        mock_server::handle_inference_stream_for(State(gw), principal, headers, body).await
     } else {
-        native_relay::handle_native_relay(State(gw), headers, body, &path_and_query).await
+        native_relay::handle_native_relay_for(State(gw), principal, headers, body, &path_and_query)
+            .await
     }
 }
 
@@ -499,6 +556,11 @@ pub async fn handle_agent_service_run_stream(
     use futures_util::TryStreamExt;
     use tokio_stream::StreamExt;
 
+    let principal = req
+        .extensions()
+        .get::<AuthPrincipal>()
+        .cloned()
+        .unwrap_or(AuthPrincipal::Anonymous);
     let raw_path = req.uri().path().to_string();
     let force_mock = raw_path.starts_with("/cursor/mock/") || raw_path.starts_with("/mock/");
     let stripped = raw_path
@@ -620,8 +682,8 @@ pub async fn handle_agent_service_run_stream(
     }
 
     if let Some(mut run_req) = run_request {
-        let is_custom =
-            force_mock || resolve_custom_agent_run_routing(&gw, &mut run_req, &headers, None);
+        let is_custom = force_mock
+            || resolve_custom_agent_run_routing_for(&gw, &principal, &mut run_req, &headers, None);
         info!(
             requested_model = ?run_req.requested_model.as_ref().map(|m| &m.model_id),
             dev_slug = ?run_req.dev_raw_model_slug,
@@ -638,8 +700,14 @@ pub async fn handle_agent_service_run_stream(
                 vec![Ok(Bytes::from(pending))]
             };
             let inbound = tokio_stream::StreamExt::chain(tokio_stream::iter(chunk_vec), stream);
-            return agent_server::handle_agent_run_direct(State(gw), headers, run_req, inbound)
-                .await;
+            return agent_server::handle_agent_run_direct_for(
+                State(gw),
+                principal,
+                headers,
+                run_req,
+                inbound,
+            )
+            .await;
         }
     } else {
         warn!("AgentService/Run: 未能在首帧中解析出 AgentRunRequest 或 BidiRequestId，将透传至官方底座");
@@ -650,7 +718,14 @@ pub async fn handle_agent_service_run_stream(
     let rest = stream.map_err(std::io::Error::other);
     let full_stream = initial.chain(rest);
 
-    native_relay::handle_native_relay_stream(State(gw), headers, full_stream, &path_and_query).await
+    native_relay::handle_native_relay_stream_for(
+        State(gw),
+        principal,
+        headers,
+        full_stream,
+        &path_and_query,
+    )
+    .await
 }
 
 #[cfg(test)]

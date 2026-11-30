@@ -17,13 +17,19 @@ pub mod router;
 pub mod split_tunnel;
 
 use crate::channel::{Capability, ChannelRegistry, CHATGPT, CLAUDE, KIRO, MESH};
+use crate::ledger::{BillingMeta, RequestRecord};
+use crate::normalized::Usage;
+use crate::pricing;
+use crate::reqlog::LogEntry;
+use crate::routes::ClientRoute;
 use crate::server::Gateway;
+use crate::sub_keys::AuthPrincipal;
 use axum::extract::{Request, State};
 use axum::http::HeaderMap;
 use axum::middleware;
 use axum::response::IntoResponse;
 use axum::routing::{any, post};
-use axum::Router;
+use axum::{Extension, Router};
 use std::sync::Arc;
 
 /// 解析 Cursor 模型名字符串（支持剥离 `[context=...,effort=...,fast=...]` 变体参数与 `(Nexus)` / `[Nexus]` 标记，顺序不限）。
@@ -207,59 +213,169 @@ pub fn qualify_bare(reg: &ChannelRegistry, model: &str) -> String {
     format!("{head}/{trimmed}")
 }
 
-/// 按网关 `routes["cursor"]` 与通道注册表把清洗后的模型名解析为带通道前缀的目标模型 ID。
-pub fn resolve_cursor_custom_model(gw: &Gateway, clean_model: &str) -> String {
+/// 读取当前请求身份（优先子密钥专属 `client_routes["cursor"]`，回退全局 `gw.routes["cursor"]`）对应的 Cursor 路由配置。
+pub fn effective_cursor_route(gw: &Gateway, principal: &AuthPrincipal) -> Option<ClientRoute> {
+    if let Some(route) = principal
+        .sub_key()
+        .and_then(|sk| sk.client_routes.as_ref())
+        .and_then(|r| r.get("cursor"))
+    {
+        return Some(route.clone());
+    }
+    gw.routes.read().ok().and_then(|r| r.get("cursor").cloned())
+}
+
+/// 按当前请求身份（子密钥优先）与通道注册表把清洗后的模型名解析为带通道前缀的目标模型 ID。
+pub fn resolve_cursor_custom_model_for(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    clean_model: &str,
+) -> String {
     let trimmed = clean_model.trim();
-    if let Ok(routes) = gw.routes.read() {
-        if let Some(cr) = routes.get("cursor") {
-            let configured = cr.model.trim();
-            if !configured.is_empty()
-                && !configured.starts_with("cursor:mesh:")
-                && configured != "cursor"
+    if let Some(cr) = effective_cursor_route(gw, principal) {
+        let configured = cr.model.trim();
+        if !configured.is_empty()
+            && !configured.starts_with("cursor:mesh:")
+            && !configured.eq_ignore_ascii_case("cursor")
+        {
+            let lower = trimmed.to_ascii_lowercase();
+            if trimmed.is_empty()
+                || matches!(
+                    lower.as_str(),
+                    "default" | "auto" | "composer-default" | "cursor-default"
+                )
             {
-                let lower = trimmed.to_ascii_lowercase();
-                if trimmed.is_empty()
-                    || matches!(
-                        lower.as_str(),
-                        "default" | "auto" | "composer-default" | "cursor-default"
-                    )
-                {
-                    return configured.to_string();
-                }
+                return configured.to_string();
+            }
 
-                let bare_req = nexus_store::key_providers::bare_model(trimmed);
-                let tail_req = bare_req.split_once('/').map(|(_, r)| r).unwrap_or(bare_req);
+            let bare_req = nexus_store::key_providers::bare_model(trimmed);
+            let tail_req = bare_req.split_once('/').map(|(_, r)| r).unwrap_or(bare_req);
 
-                for cand in std::iter::once(configured).chain(
-                    cr.aliases
-                        .iter()
-                        .map(|s| s.trim())
-                        .filter(|s| !s.is_empty()),
-                ) {
-                    if cand.contains('/') {
-                        let bare_cand = nexus_store::key_providers::bare_model(cand);
-                        let tail_cand = bare_cand
-                            .split_once('/')
-                            .map(|(_, r)| r)
-                            .unwrap_or(bare_cand);
-                        if trimmed.eq_ignore_ascii_case(cand)
-                            || bare_req.eq_ignore_ascii_case(bare_cand)
-                            || tail_req.eq_ignore_ascii_case(tail_cand)
-                        {
-                            return cand.to_string();
-                        }
+            for cand in std::iter::once(configured).chain(
+                cr.aliases
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty()),
+            ) {
+                if cand.contains('/') {
+                    let bare_cand = nexus_store::key_providers::bare_model(cand);
+                    let tail_cand = bare_cand
+                        .split_once('/')
+                        .map(|(_, r)| r)
+                        .unwrap_or(bare_cand);
+                    if trimmed.eq_ignore_ascii_case(cand)
+                        || bare_req.eq_ignore_ascii_case(bare_cand)
+                        || tail_req.eq_ignore_ascii_case(tail_cand)
+                    {
+                        return cand.to_string();
                     }
                 }
             }
         }
     }
 
-    let mut resolved = gw.scoped_model(Some("cursor"), trimmed);
+    let mut resolved = gw.scoped_model_for(principal, Some("cursor"), trimmed);
     let reg = gw.registry();
     if !resolved.contains('/') {
         resolved = qualify_bare(&reg, &resolved);
     }
     resolved
+}
+
+/// 按网关全局 `routes["cursor"]` 与通道注册表把清洗后的模型名解析为带通道前缀的目标模型 ID。
+pub fn resolve_cursor_custom_model(gw: &Gateway, clean_model: &str) -> String {
+    resolve_cursor_custom_model_for(gw, &AuthPrincipal::Anonymous, clean_model)
+}
+
+pub(crate) struct CursorTurnSettlement<'a> {
+    pub dialect: &'static str,
+    pub channel_id: &'a str,
+    pub account: &'a str,
+    pub requested: &'a str,
+    pub model: &'a str,
+    pub routed: Option<&'a str>,
+    pub ok: bool,
+    pub status: u16,
+    pub error_kind: Option<&'a str>,
+    pub error_msg: Option<&'a str>,
+    pub usage: Usage,
+    pub usage_measured: bool,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+    pub attempt: u8,
+}
+
+/// 统一完成 Cursor 专属路由（`agent_server` / `mock_server` / `native_relay`）的子密钥扣费、请求日志与账本落库。
+pub(crate) fn settle_cursor_turn(
+    gw: &Gateway,
+    principal: &AuthPrincipal,
+    s: CursorTurnSettlement<'_>,
+) {
+    if let Some(log) = &gw.log {
+        log.push(LogEntry {
+            client: Some("cursor".to_string()),
+            dialect: s.dialect.to_string(),
+            stream: true,
+            requested: s.requested.to_string(),
+            target: (s.model != s.requested).then(|| s.model.to_string()),
+            channel: Some(s.channel_id.to_string()),
+            account: Some(s.account.to_string()),
+            routed: s.routed.map(str::to_string),
+            ok: s.ok,
+            status: s.status,
+            kind: s.error_kind.map(str::to_string),
+            error: s.error_msg.map(str::to_string),
+            input_tokens: s.usage.input_tokens,
+            output_tokens: s.usage.output_tokens,
+            cache_read_tokens: s.usage.cache_read_tokens,
+            ttft_ms: s.ttft_ms,
+            duration_ms: s.duration_ms,
+            attempt: s.attempt.max(1),
+            ..LogEntry::default()
+        });
+    }
+
+    let (base_cost_micros, billed_micros) = if s.ok {
+        let uncached = u64::from(s.usage.uncached_input());
+        let priced_model = s.routed.unwrap_or(s.model);
+        let base = pricing::chat_cost_micros(
+            priced_model,
+            uncached,
+            u64::from(s.usage.output_tokens),
+            u64::from(s.usage.cache_read_tokens),
+            u64::from(s.usage.cache_write_tokens),
+        );
+        crate::server::compute_and_charge_billing(gw, s.channel_id, principal, base)
+    } else {
+        (0, 0)
+    };
+
+    if let Some(ledger) = &gw.ledger {
+        let sk_meta = principal.sub_key();
+        ledger.record_billed(
+            RequestRecord {
+                channel: s.channel_id,
+                account: s.account,
+                model: s.model,
+                routed: s.routed,
+                dialect: s.dialect,
+                ok: s.ok,
+                status: s.status,
+                kind: s.error_kind,
+                usage: s.usage,
+                usage_measured: s.usage_measured,
+                ttft_ms: s.ttft_ms,
+                duration_ms: s.duration_ms,
+            },
+            BillingMeta {
+                sub_key_id: sk_meta.map(|sk| sk.id.as_str()),
+                sub_key_label: sk_meta.map(|sk| sk.label.as_str()),
+                client: Some("cursor"),
+                base_cost_micros,
+                billed_micros,
+            },
+        );
+    }
 }
 
 /// 构建 Cursor 专属路由树。
@@ -271,7 +387,18 @@ pub fn cursor_routes(gw: Arc<Gateway>) -> Router {
         // Target 2: Connect-RPC 推理与 Composer Agent 转译服务
         .route(
             "/mock/aiserver.v1.InferenceService/Stream",
-            post(mock_server::handle_inference_stream),
+            post(
+                |State(gw): State<Arc<Gateway>>,
+                 principal_ext: Option<Extension<AuthPrincipal>>,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| async move {
+                    let principal = principal_ext
+                        .map(|Extension(p)| p)
+                        .unwrap_or(AuthPrincipal::Anonymous);
+                    mock_server::handle_inference_stream_for(State(gw), principal, headers, body)
+                        .await
+                },
+            ),
         )
         .route(
             "/mock/agent.v1.AgentService/RunSSE",
@@ -283,36 +410,71 @@ pub fn cursor_routes(gw: Arc<Gateway>) -> Router {
         )
         .route(
             "/mock/aiserver.v1.BidiService/BidiAppend",
-            post(agent_server::handle_bidi_append),
+            post(
+                |State(gw): State<Arc<Gateway>>,
+                 principal_ext: Option<Extension<AuthPrincipal>>,
+                 headers: HeaderMap,
+                 body: axum::body::Bytes| async move {
+                    let principal = principal_ext
+                        .map(|Extension(p)| p)
+                        .unwrap_or(AuthPrincipal::Anonymous);
+                    agent_server::handle_bidi_append_for(State(gw), principal, headers, body).await
+                },
+            ),
         )
-        // Target 2 混合分流：非推理辅助 RPC（FastApply, RepositoryService 等）透传给官方底座
+        // Target 2 混合分流：非推理辅助 RPC（FastApply, RepositoryService 等）经 native_relay 归一化凭证后透传给官方底座
         .route(
             "/mock/{*path}",
-            any(|headers: HeaderMap, req: Request| async move {
-                let path = req.uri().path().to_string();
-                let stripped = path
-                    .strip_prefix("/cursor/mock")
-                    .or_else(|| path.strip_prefix("/mock"))
-                    .unwrap_or(&path);
-                let subpath = if stripped.is_empty() || !stripped.starts_with('/') {
-                    format!("/{stripped}")
-                } else {
-                    stripped.to_string()
-                };
-                if router::is_agent_unary_metadata_subpath(&subpath) {
-                    return agent_server::handle_agent_unary_metadata(&subpath, &headers);
-                }
-                let body = axum::body::to_bytes(req.into_body(), crate::server::MAX_BODY_BYTES)
+            any(
+                |State(gw): State<Arc<Gateway>>,
+                 principal_ext: Option<Extension<AuthPrincipal>>,
+                 headers: HeaderMap,
+                 req: Request| async move {
+                    let principal = principal_ext
+                        .map(|Extension(p)| p)
+                        .unwrap_or(AuthPrincipal::Anonymous);
+                    let path = req.uri().path().to_string();
+                    let stripped = path
+                        .strip_prefix("/cursor/mock")
+                        .or_else(|| path.strip_prefix("/mock"))
+                        .unwrap_or(&path);
+                    let subpath = if stripped.is_empty() || !stripped.starts_with('/') {
+                        format!("/{stripped}")
+                    } else {
+                        stripped.to_string()
+                    };
+                    if router::is_agent_unary_metadata_subpath(&subpath) {
+                        return agent_server::handle_agent_unary_metadata(&subpath, &headers);
+                    }
+                    let path_and_query = match req.uri().query() {
+                        Some(q) => format!("{subpath}?{q}"),
+                        None => subpath,
+                    };
+                    let body = axum::body::to_bytes(req.into_body(), crate::server::MAX_BODY_BYTES)
+                        .await
+                        .unwrap_or_default();
+                    native_relay::handle_native_relay_for(
+                        State(gw),
+                        principal,
+                        headers,
+                        body,
+                        &path_and_query,
+                    )
                     .await
-                    .unwrap_or_default();
-                split_tunnel::transparent_proxy_to_cursor(headers, body, &subpath).await
-            }),
+                },
+            ),
         )
         // Target 1: 原生 Connect-RPC 透明中继与指纹归一化
         .route(
             "/native/{*path}",
             any(
-                |State(gw): State<Arc<Gateway>>, headers: HeaderMap, req: Request| async move {
+                |State(gw): State<Arc<Gateway>>,
+                 principal_ext: Option<Extension<AuthPrincipal>>,
+                 headers: HeaderMap,
+                 req: Request| async move {
+                    let principal = principal_ext
+                        .map(|Extension(p)| p)
+                        .unwrap_or(AuthPrincipal::Anonymous);
                     let path = req.uri().path().to_string();
                     let stripped = path
                         .strip_prefix("/cursor/native")
@@ -323,10 +485,21 @@ pub fn cursor_routes(gw: Arc<Gateway>) -> Router {
                     } else {
                         stripped.to_string()
                     };
+                    let path_and_query = match req.uri().query() {
+                        Some(q) => format!("{subpath}?{q}"),
+                        None => subpath,
+                    };
                     let body = axum::body::to_bytes(req.into_body(), crate::server::MAX_BODY_BYTES)
                         .await
                         .unwrap_or_default();
-                    native_relay::handle_native_relay(State(gw), headers, body, &subpath).await
+                    native_relay::handle_native_relay_for(
+                        State(gw),
+                        principal,
+                        headers,
+                        body,
+                        &path_and_query,
+                    )
+                    .await
                 },
             ),
         )

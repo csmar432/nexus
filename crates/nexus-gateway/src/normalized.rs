@@ -42,7 +42,11 @@ impl ImageInput {
 
     /// 是否为 PDF 文档（按 `mime_type` 或远程 URL 后缀识别）。
     pub fn is_pdf(&self) -> bool {
-        if self.mime_type.trim().eq_ignore_ascii_case("application/pdf") {
+        if self
+            .mime_type
+            .trim()
+            .eq_ignore_ascii_case("application/pdf")
+        {
             return true;
         }
         self.as_remote_url().is_some_and(url_looks_like_pdf)
@@ -1071,7 +1075,12 @@ mod tests {
             let ip: std::net::IpAddr = blocked.parse().unwrap();
             assert!(!is_public_ip(ip), "{blocked} should be blocked");
         }
-        for allowed in ["8.8.8.8", "1.1.1.1", "93.184.215.14", "2606:4700:4700::1111"] {
+        for allowed in [
+            "8.8.8.8",
+            "1.1.1.1",
+            "93.184.215.14",
+            "2606:4700:4700::1111",
+        ] {
             let ip: std::net::IpAddr = allowed.parse().unwrap();
             assert!(is_public_ip(ip), "{allowed} should be allowed");
         }

@@ -34,6 +34,8 @@ regexes = [
   '''ek_test_abcDEF123''',
   # `alg: none` 的 JWT——没有签名，任何服务端都不会接受，只用来测解析。
   '''eyJhbGciOiJub25lIn0\.[A-Za-z0-9_-]+\.sig''',
+  # 零补丁接管写进本地 `state.vscdb` 的离线占位 JWT（签名段固定为 `.nexus_local_relay_placeholder`，无真实签名）。
+  '''eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.nexus_local_relay_placeholder''',
   # ChatGPT 夹具里的假 refresh token，前缀写死 `rt-` 加场景名。
   '''rt-[a-z0-9]+-0123456789abcdef''',
 ]

@@ -10,22 +10,18 @@
 
 ## 1. 它做什么
 
-把 Cursor IDE 原生 Agent 面板发出的请求，鉴权头换成你某个账号的 `crsr_` User API Key 兑出来的
-短期票据。**只换 Bearer，别的什么都不动。**
+默认推荐通过 `--test-backend-url` 零补丁启动接管 Cursor；而对于不走命令行启动的场景，CRSR 提供可选的 Bundle 级接入补丁：将 Cursor IDE 原生 Agent 面板发出的请求换用 `crsr_` User API Key 短期票据，或经 `_getTransportForService`（`CRSR_TRANSPORT_V1`）直接导向本机 Nexus 网关 `/cursor/route`。
 
 一句话对比：
 
-| | Sand 通道 | CRSR 通道 |
-|---|---|---|
-| 改什么 | `client-type: sand` + 路由到 `InferenceService/Stream` | 只改 `applyAuthorization` 的 Bearer |
-| 走哪条服务 | Cursor 的 bot 额度通道 | 原生 `agent.v1.AgentService/Run` |
-| 用什么身份 | Grok Bot 凭证 | 账号里的 `crsr_` User API Key |
-| 改 URL / client-type | 改 | **不改** |
-| 覆盖范围 | Agent 面板的推理 | `agent.v1.*` 与 `BackgroundComposerService` |
+| | Sand 通道 | CRSR 通道 | `--test-backend-url` 零补丁（默认推荐） |
+|---|---|---|---|
+| 改什么 | `client-type: sand` + 路由到 `InferenceService/Stream` | `applyAuthorization` 换票据 + 可选 `_getTransportForService` 改道 | **不改任何磁盘字节**，启动参数注入网关基址 |
+| 走哪条服务 | Cursor 的 bot 额度通道 | 原生 `agent.v1.AgentService/Run` 或本机 `/cursor/route` | 全量 Connect-RPC（含模型目录、Agent、索引、辅助服务） |
+| 用什么身份 | Grok Bot 凭证 | `crsr_` 票据或网关号池归一化身份 | 网关本地号池 / Mesh 出借节点 / 子密钥短期 JWT |
+| 覆盖范围 | Agent 面板的推理 | `agent.v1.*`、`BackgroundComposerService`、`AiService` | Cursor IDE 全工作流双轨分流 |
 
-为什么值得单列一条：Sand 把面板整条链路搬去了另一个服务，能力集跟着那个服务走；CRSR 什么都
-不搬，面板还是原来那个面板、还是原生协议，只是**换了一个人在付账**。两者解决的不是同一个问题，
-所以没有做成一个开关的两档，而是两条并列的通道。
+为什么值得单列一条：Sand 把面板整条链路搬去了另一个服务，能力集跟着那个服务走；CRSR 保留原生 `agent.v1` 面板协议，既可纯换票据付账，也可在启用网关转接时联动双轨路由。
 
 ## 2. 为什么是 `applyAuthorization`
 

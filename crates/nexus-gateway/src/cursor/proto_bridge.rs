@@ -16,9 +16,9 @@ use crate::proto::inference_content_part::Part;
 use crate::proto::inference_core_message::Content;
 use crate::proto::inference_stream_response::Response;
 use crate::proto::{
-    InferenceAgentTool, InferenceCoreMessage, InferenceMessageRole, InferenceModelConfig,
-    InferenceStreamRequest, InferenceStreamResponse, InferenceTextStreamPart,
-    InferenceThinkingStreamPart, InferenceToolCallStreamPart,
+    InferenceAgentTool, InferenceCoreMessage, InferenceExtendedUsageInfo, InferenceMessageRole,
+    InferenceModelConfig, InferenceStreamRequest, InferenceStreamResponse, InferenceTextStreamPart,
+    InferenceThinkingStreamPart, InferenceToolCallStreamPart, InferenceUsageInfo,
 };
 use prost_types::value::Kind;
 
@@ -161,7 +161,31 @@ pub fn from_inference_messages(core_msgs: &[InferenceCoreMessage]) -> Vec<Messag
                                     });
                                 }
                             }
-                            Some(Part::File(_)) => {}
+                            Some(Part::File(ref f)) => {
+                                if f.media_type.to_ascii_lowercase().starts_with("image/")
+                                    && !f.data.is_empty()
+                                {
+                                    images.push(ImageInput {
+                                        data: f.data.clone(),
+                                        mime_type: f.media_type.clone(),
+                                    });
+                                } else if !f.data.is_empty() {
+                                    use base64::Engine as _;
+                                    let decoded_txt = base64::engine::general_purpose::STANDARD
+                                        .decode(f.data.trim())
+                                        .ok()
+                                        .and_then(|b| String::from_utf8(b).ok())
+                                        .unwrap_or_else(|| f.data.clone());
+                                    let name = f.filename.as_deref().unwrap_or("attachment");
+                                    if !text.is_empty() {
+                                        text.push('\n');
+                                    }
+                                    text.push_str(&format!(
+                                        "<attached_file name=\"{name}\" mime=\"{}\">\n{decoded_txt}\n</attached_file>",
+                                        f.media_type
+                                    ));
+                                }
+                            }
                             None => {}
                         }
                     }
@@ -316,6 +340,29 @@ pub fn encode_tool_call_part(tc: &ToolCall, is_complete: bool, index: Option<i32
         })),
     };
     encode_envelope(&resp)
+}
+
+/// 将本轮用量编码为 `Usage` 与 `ExtendedUsage` Connect 信封帧。
+pub fn encode_usage_parts(usage: &crate::normalized::Usage) -> Vec<Vec<u8>> {
+    let prompt = usage.input_tokens as i32;
+    let completion = usage.output_tokens as i32;
+    let basic = InferenceStreamResponse {
+        response: Some(Response::Usage(InferenceUsageInfo {
+            prompt_tokens: prompt,
+            completion_tokens: completion,
+            total_tokens: Some(prompt.saturating_add(completion)),
+        })),
+    };
+    let ext = InferenceStreamResponse {
+        response: Some(Response::ExtendedUsage(InferenceExtendedUsageInfo {
+            input_tokens: prompt,
+            output_tokens: completion,
+            cache_read_tokens: usage.cache_read_tokens as i32,
+            cache_write_tokens: usage.cache_write_tokens as i32,
+            max_tokens: 0,
+        })),
+    };
+    vec![encode_envelope(&basic), encode_envelope(&ext)]
 }
 
 /// 流式正常结束信封（FLAG_END_STREAM，载荷为 JSON "{}"）。

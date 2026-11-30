@@ -404,30 +404,25 @@ impl GrokService {
         let _guard = lock.lock().await;
         let token = self.access_token(id).await?;
         let http = self.http_client();
-        let mut quota = match quota::fetch_billing(
-            &http,
-            token.expose(),
-            Some(&account.account_ref),
-        )
-        .await
-        {
-            Ok(q) => q,
-            Err(err) if err.code == ErrorCode::Forbidden => {
-                // 没有 Grok Build 权益：聊天可能也不行，但先只把媒体关掉、把原因记下来。
-                self.repo.record_media_probe(id, false)?;
-                self.repo.record_failure(id, &err.message, None)?;
-                return self.repo.get(id);
-            }
-            Err(err) if err.code == ErrorCode::Unauthorized => {
-                self.repo
-                    .record_failure(id, &err.message, Some(GrokStatus::NeedsLogin))?;
-                return Err(err);
-            }
-            Err(err) => {
-                self.repo.record_failure(id, &err.message, None)?;
-                return Err(err);
-            }
-        };
+        let mut quota =
+            match quota::fetch_billing(&http, token.expose(), Some(&account.account_ref)).await {
+                Ok(q) => q,
+                Err(err) if err.code == ErrorCode::Forbidden => {
+                    // 没有 Grok Build 权益：聊天可能也不行，但先只把媒体关掉、把原因记下来。
+                    self.repo.record_media_probe(id, false)?;
+                    self.repo.record_failure(id, &err.message, None)?;
+                    return self.repo.get(id);
+                }
+                Err(err) if err.code == ErrorCode::Unauthorized => {
+                    self.repo
+                        .record_failure(id, &err.message, Some(GrokStatus::NeedsLogin))?;
+                    return Err(err);
+                }
+                Err(err) => {
+                    self.repo.record_failure(id, &err.message, None)?;
+                    return Err(err);
+                }
+            };
         if quota.subscription_tier.is_none() {
             if let Some(user) = quota::fetch_user(&http, token.expose()).await {
                 quota.subscription_tier = quota::tier_from_user(&user);

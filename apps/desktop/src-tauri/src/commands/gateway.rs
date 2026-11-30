@@ -356,10 +356,7 @@ pub fn gateway_sub_key_reveal(state: State<'_, AppState>, id: String) -> Result<
 }
 
 #[tauri::command(async)]
-pub fn gateway_sub_key_settle_reset(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<SubKeyView> {
+pub fn gateway_sub_key_settle_reset(state: State<'_, AppState>, id: String) -> Result<SubKeyView> {
     let view = state.gateway.sub_key_settle_reset(&id)?;
     activity::info(
         &state.db,

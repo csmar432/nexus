@@ -824,11 +824,8 @@ impl MeshService {
 
     /// 生成配对码（默认有效 10 分钟，用一次就作废），并经隧道向协调 Broker 登记。
     pub async fn generate_pairing_code(&self) -> Result<PairingCodeInfo, String> {
-        self.generate_pairing_code_with_options(
-            DEFAULT_PAIRING_MAX_USES,
-            DEFAULT_PAIRING_TTL_SECS,
-        )
-        .await
+        self.generate_pairing_code_with_options(DEFAULT_PAIRING_MAX_USES, DEFAULT_PAIRING_TTL_SECS)
+            .await
     }
 
     /// 生成支持自定义可用次数（`1..=100`）与自定义有效期（`60..=604_800` 秒，最长 7 天）的配对码，
@@ -2686,7 +2683,10 @@ mod tests {
         let changed = c1.sync_all_peers_catalog().await;
         assert_eq!(changed, 1);
         let synced_peers = c1.blocking_peers();
-        assert_eq!(synced_peers[0].shared_channels, strs(&["claude", "chatgpt"]));
+        assert_eq!(
+            synced_peers[0].shared_channels,
+            strs(&["claude", "chatgpt"])
+        );
         assert_eq!(synced_peers[0].remote_models, strs(&["gpt-6.1-sol"]));
 
         provider.set_sharing_enabled(false).await;

@@ -61,6 +61,17 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub trait Lane: Send + Sync {
     /// 为这个模型拿一份凭证。拿不到（没号 / 全部耗尽 / 刷不出 token）就用 [`UpstreamError`] 说清楚。
     fn acquire<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>>;
+    /// 带会话亲和性提示与已失败排除表的取号接口（供 Cursor 原生号池单次加锁选号，避免循环盲抽污染 `inflight`）。
+    /// 默认回退到 [`Self::acquire`]。
+    fn acquire_preferred<'a>(
+        &'a self,
+        model: &'a str,
+        preferred_label: Option<&'a str>,
+        exclude_labels: &'a [String],
+    ) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        let _ = (preferred_label, exclude_labels);
+        self.acquire(model)
+    }
     /// 拿**指定那个号**的凭证，不走接力。异步媒体任务的状态轮询要回到创建它的号。
     /// 默认不支持（只有一份凭证的 lane 直接给那一份）。
     fn acquire_label<'a>(

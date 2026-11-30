@@ -434,7 +434,7 @@ fn estimate_request_input_tokens(req: &ChatRequest) -> u32 {
     estimate_tokens(&text).max(1)
 }
 
-fn compute_and_charge_billing(
+pub(crate) fn compute_and_charge_billing(
     gw: &Gateway,
     channel_id: &str,
     principal: &AuthPrincipal,
@@ -445,8 +445,7 @@ fn compute_and_charge_billing(
         Some(sk) => (sk.multiplier_bps, sk.per_request_micros),
         None => (pricing::DEFAULT_MULTIPLIER_BPS, None),
     };
-    let billed_micros =
-        pricing::apply_multipliers(base_cost_micros, channel_bps, key_bps, per_req);
+    let billed_micros = pricing::apply_multipliers(base_cost_micros, channel_bps, key_bps, per_req);
     if let Some(sk) = principal.sub_key() {
         if billed_micros > 0 {
             sk.add_used_micros(billed_micros);
@@ -718,7 +717,10 @@ fn attach_cors_headers(
         axum::http::header::ACCESS_CONTROL_ALLOW_METHODS,
         HeaderValue::from_static(CORS_ALLOW_METHODS),
     );
-    h.insert(axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers_val);
+    h.insert(
+        axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
+        headers_val,
+    );
     h.insert(
         axum::http::header::ACCESS_CONTROL_EXPOSE_HEADERS,
         HeaderValue::from_static("*"),
@@ -799,6 +801,7 @@ fn verify_cursor_route_auth(
     if req.method() == Method::OPTIONS {
         return Ok(());
     }
+    let path = req.uri().path().to_string();
     let headers = req.headers();
     let force_auth = !loopback_only || is_reverse_proxied(headers);
     let carries_nexus = KeyRing::carries_nexus_credential(headers);
@@ -808,12 +811,27 @@ fn verify_cursor_route_auth(
     match authenticate_principal(gw, headers, force_auth) {
         Ok(principal) => {
             if let Some(sk) = principal.sub_key() {
-                if let Err(err) = sk.check_quota() {
-                    let status =
-                        StatusCode::from_u16(err.status()).unwrap_or(StatusCode::PAYMENT_REQUIRED);
-                    return Err((status, err.message()).into_response());
+                let is_billable = crate::cursor::control_plane::is_billable_inference_path(&path);
+                let is_bidi_append = path.to_ascii_lowercase().contains("bidiservice/bidiappend");
+                if is_billable || is_bidi_append {
+                    if let Err(err) = sk.check_quota() {
+                        let status = StatusCode::from_u16(err.status())
+                            .unwrap_or(StatusCode::PAYMENT_REQUIRED);
+                        return Err((status, err.message()).into_response());
+                    }
                 }
-                if !sk.allows_channel(crate::channel::CURSOR) {
+                // RunSSE 仅注册下行空管道，真实推理轮次在 BidiAppend(RunRequest) 或双向 Run 中触发，避免同轮双计 RPM。
+                if is_billable && !path.to_ascii_lowercase().ends_with("/runsse") {
+                    if let Err(err) = sk.check_and_record_rpm(crate::ledger::now_ms()) {
+                        let status = StatusCode::from_u16(err.status())
+                            .unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+                        return Err((status, err.message()).into_response());
+                    }
+                }
+                if path.starts_with("/cursor/native/")
+                    && !sk.allows_channel(crate::channel::CURSOR)
+                    && !sk.allows_channel(crate::channel::MESH)
+                {
                     return Err((
                         StatusCode::FORBIDDEN,
                         "sub-key is not allowed to access cursor channel",
@@ -986,10 +1004,7 @@ fn authenticate_principal(
     ring.authenticate(headers, gw.api_key.as_deref(), force_auth)
 }
 
-fn authenticate_billable(
-    gw: &Gateway,
-    headers: &HeaderMap,
-) -> Result<AuthPrincipal, AuthError> {
+fn authenticate_billable(gw: &Gateway, headers: &HeaderMap) -> Result<AuthPrincipal, AuthError> {
     let principal = authenticate_principal(gw, headers, is_reverse_proxied(headers))?;
     if let Some(sk) = principal.sub_key() {
         sk.enforce_budget(crate::ledger::now_ms())?;
@@ -2034,7 +2049,11 @@ fn collect_models_data(gw: &Gateway, scope: Scope, principal: &AuthPrincipal) ->
         .unwrap_or(0);
     let mut data: Vec<Value> = Vec::new();
     let reg = gw.registry();
-    let allows = |ch_id: &str| principal.sub_key().is_none_or(|sk| sk.allows_channel(ch_id));
+    let allows = |ch_id: &str| {
+        principal
+            .sub_key()
+            .is_none_or(|sk| sk.allows_channel(ch_id))
+    };
     let cursor_chat_ready = allows(crate::channel::CURSOR)
         && reg
             .get(crate::channel::CURSOR)
@@ -2163,23 +2182,28 @@ async fn model_retrieve(
         return err_json(Dialect::OpenAiChat, 404, "model not found");
     }
     let (data, created) = collect_models_data(&gw, scope, &principal);
-    if let Some(found) = data
-        .into_iter()
-        .find(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(wanted)))
-    {
+    if let Some(found) = data.into_iter().find(|m| {
+        m["id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(wanted))
+    }) {
         return Json(found).into_response();
     }
     if !wanted.contains('/') {
         let target = gw.scoped_model_for(&principal, scope.0, wanted);
         let reg = gw.registry();
         let (ch, base_model, _) = resolve_for_capability(&reg, &target, wanted, Capability::Chat);
-        if principal.sub_key().is_none_or(|sk| sk.allows_channel(ch.id)) {
+        if principal
+            .sub_key()
+            .is_none_or(|sk| sk.allows_channel(ch.id))
+        {
             let qualified = qualify(ch.id, &base_model);
             let (fresh_data, _) = collect_models_data(&gw, scope, &principal);
-            if fresh_data
-                .iter()
-                .any(|m| m["id"].as_str().is_some_and(|id| id.eq_ignore_ascii_case(&qualified)))
-            {
+            if fresh_data.iter().any(|m| {
+                m["id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(&qualified))
+            }) {
                 return Json(json!({
                     "id": wanted,
                     "object": "model",
@@ -3779,7 +3803,10 @@ mod tests {
         assert_eq!(res.status(), 200, "头已经出去了，只能在流里说");
         let text = res.text().await.unwrap();
         assert!(text.contains("slow down"));
-        assert!(!text.contains("[网关错误]"), "错误不混进 assistant 正文污染多轮历史");
+        assert!(
+            !text.contains("[网关错误]"),
+            "错误不混进 assistant 正文污染多轮历史"
+        );
         assert!(text.contains(r#""type":"error""#));
         assert!(text.trim_end().ends_with("data: [DONE]"));
     }
@@ -4101,7 +4128,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bare_models_fall_back_over_tombstoned_cursor_while_explicit_cursor_and_unclaimed_models_503() {
+    async fn bare_models_fall_back_over_tombstoned_cursor_while_explicit_cursor_and_unclaimed_models_503(
+    ) {
         let cursor_lane = Arc::new(ScriptedLane::new(&["cursor@x"]));
         let cursor_upstream = Arc::new(PerAccountUpstream {
             scripts: [(
@@ -4176,7 +4204,9 @@ mod tests {
 
         let response = http()
             .post(format!("{base}/v1/chat/completions"))
-            .json(&json!({ "model": "unclaimed", "messages": [{ "role": "user", "content": "x" }] }))
+            .json(
+                &json!({ "model": "unclaimed", "messages": [{ "role": "user", "content": "x" }] }),
+            )
             .send()
             .await
             .unwrap();
@@ -4184,8 +4214,10 @@ mod tests {
 
         let response = http()
             .post(format!("{base}/v1/messages"))
-            .json(&json!({ "model": "cursor/m", "stream": true, "max_tokens": 5,
-                           "messages": [{ "role": "user", "content": "x" }] }))
+            .json(
+                &json!({ "model": "cursor/m", "stream": true, "max_tokens": 5,
+                           "messages": [{ "role": "user", "content": "x" }] }),
+            )
             .send()
             .await
             .unwrap();
@@ -4586,11 +4618,7 @@ mod tests {
         let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
         let secrets: Arc<dyn nexus_store::SecretStore> =
             Arc::new(MemorySecrets::durable_for_tests());
-        let sk_store = Arc::new(SubKeyStore::load(
-            db,
-            secrets,
-            Some("nx-master".into()),
-        ));
+        let sk_store = Arc::new(SubKeyStore::load(db, secrets, Some("nx-master".into())));
         let key_a = sk_store
             .create(SubKeyInput {
                 label: "Alice".into(),
@@ -4645,7 +4673,9 @@ mod tests {
         let bob_try = http()
             .post(format!("{base}/v1/responses"))
             .bearer_auth(&key_b)
-            .json(&json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }))
+            .json(
+                &json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }),
+            )
             .send()
             .await
             .unwrap();
@@ -4655,7 +4685,9 @@ mod tests {
         let r2 = http()
             .post(format!("{base}/v1/responses"))
             .bearer_auth(&key_a)
-            .json(&json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }))
+            .json(
+                &json!({ "model": "m", "previous_response_id": &resp_id, "input": "what fruit?" }),
+            )
             .send()
             .await
             .unwrap();

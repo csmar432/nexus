@@ -984,15 +984,9 @@ mod tests {
         let mut tracker = DeltaTracker::default();
         assert_eq!(tracker.push("Hello world"), "Hello world");
         // Earlier token revised AND new suffix appended: must only emit suffix beyond 11 chars
-        assert_eq!(
-            tracker.push("Hello WORLD! How are you?"),
-            "! How are you?"
-        );
+        assert_eq!(tracker.push("Hello WORLD! How are you?"), "! How are you?");
         // Subsequent normal append continues seamlessly
-        assert_eq!(
-            tracker.push("Hello WORLD! How are you? Fine."),
-            " Fine."
-        );
+        assert_eq!(tracker.push("Hello WORLD! How are you? Fine."), " Fine.");
 
         // Shorter / equal-length revision emits empty string and updates baseline
         let mut utf8_tracker = DeltaTracker::default();

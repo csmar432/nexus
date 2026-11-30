@@ -621,7 +621,11 @@ impl KiroService {
                 });
                 return Err(err);
             }
-            match self.token_client().poll_once(&client, &device.device_code).await {
+            match self
+                .token_client()
+                .poll_once(&client, &device.device_code)
+                .await
+            {
                 Ok(Some(tokens)) => {
                     self.logins.lock().expect("logins").remove(session_id);
                     match self

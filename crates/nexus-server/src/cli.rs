@@ -1090,15 +1090,17 @@ async fn cmd_mesh(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()> 
             Ok(())
         }
         "code" => {
-            let max_uses: Option<u32> = take_opt(&mut args, "--max-uses")?
-                .and_then(|v| v.parse().ok());
-            let ttl_secs: Option<u64> = take_opt(&mut args, "--ttl")?
-                .and_then(|v| v.parse().ok());
+            let max_uses: Option<u32> =
+                take_opt(&mut args, "--max-uses")?.and_then(|v| v.parse().ok());
+            let ttl_secs: Option<u64> = take_opt(&mut args, "--ttl")?.and_then(|v| v.parse().ok());
             state.mesh.ensure_worker_started().await;
             let info = if max_uses.is_some() || ttl_secs.is_some() {
                 state
                     .mesh
-                    .generate_pairing_code_with_options(max_uses.unwrap_or(1), ttl_secs.unwrap_or(600))
+                    .generate_pairing_code_with_options(
+                        max_uses.unwrap_or(1),
+                        ttl_secs.unwrap_or(600),
+                    )
                     .await
             } else {
                 state.mesh.generate_pairing_code().await
@@ -1175,66 +1177,93 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                 println!("暂无子密钥。使用 `nexusd subkeys create --label <名称>` 创建。");
                 return Ok(());
             }
-            println!("{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}", "ID", "备注", "Key", "倍率", "已用额度", "状态");
+            println!(
+                "{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}",
+                "ID", "备注", "Key", "倍率", "已用额度", "状态"
+            );
             println!("{:-<72}", "");
             for k in &keys {
                 let status = if k.enabled { "启用" } else { "暂停" };
                 let mult = format!("{:.2}x", k.multiplier_bps as f64 / 10000.0);
                 let used = format!("${:.4}", k.used_micros as f64 / 1_000_000.0);
-                println!("{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}", k.id, k.label, k.key_hint, mult, used, status);
+                println!(
+                    "{:<14} {:<16} {:<10} {:<10} {:<10} {:<8}",
+                    k.id, k.label, k.key_hint, mult, used, status
+                );
             }
             Ok(())
         }
         "create" => {
-            let label = take_opt(&mut args, "--label")?
-                .unwrap_or_else(|| "默认子密钥".to_string());
+            let label = take_opt(&mut args, "--label")?.unwrap_or_else(|| "默认子密钥".to_string());
             let mult_bps: Option<u32> = take_opt(&mut args, "--multiplier")?
                 .and_then(|v| v.parse::<f64>().ok())
                 .map(|f| (f * 10000.0).round() as u32);
             let quota_micros: Option<i64> = take_opt(&mut args, "--quota")?
                 .and_then(|v| v.parse::<f64>().ok())
                 .map(|f| (f * 1_000_000.0).round() as i64);
-            let rpm: Option<u32> = take_opt(&mut args, "--rpm")?
-                .and_then(|v| v.parse().ok());
-            let channels: Option<Vec<String>> = take_opt(&mut args, "--channels")?
-                .map(|c| c.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect());
+            let rpm: Option<u32> = take_opt(&mut args, "--rpm")?.and_then(|v| v.parse().ok());
+            let channels: Option<Vec<String>> = take_opt(&mut args, "--channels")?.map(|c| {
+                c.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            });
 
-            let created = state.gateway.sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
-                label,
-                multiplier_bps: mult_bps,
-                quota_micros,
-                rpm_limit: rpm,
-                allowed_channels: channels,
-                ..Default::default()
-            })?;
+            let created = state
+                .gateway
+                .sub_key_create(nexus_gateway::sub_keys::SubKeyInput {
+                    label,
+                    multiplier_bps: mult_bps,
+                    quota_micros,
+                    rpm_limit: rpm,
+                    allowed_channels: channels,
+                    ..Default::default()
+                })?;
             println!("子密钥创建成功！");
             println!("ID:       {}", created.sub_key.id);
             println!("备注:     {}", created.sub_key.label);
             println!("明文Key:  {} (仅展示一次，请妥善保管)", created.key);
-            println!("倍率:     {:.2}x", created.sub_key.multiplier_bps as f64 / 10000.0);
+            println!(
+                "倍率:     {:.2}x",
+                created.sub_key.multiplier_bps as f64 / 10000.0
+            );
             Ok(())
         }
         "statement" => {
             let Some(id) = args.first().cloned() else {
-                return Err(AppError::invalid("用法: nexusd subkeys statement <ID> [--cny-rate 7.2]"));
+                return Err(AppError::invalid(
+                    "用法: nexusd subkeys statement <ID> [--cny-rate 7.2]",
+                ));
             };
-            let cny_rate: Option<f64> = take_opt(&mut args, "--cny-rate")?
-                .and_then(|v| v.parse().ok());
+            let cny_rate: Option<f64> =
+                take_opt(&mut args, "--cny-rate")?.and_then(|v| v.parse().ok());
             let stmt = state.gateway.sub_key_statement(&id, cny_rate)?;
             println!("── 子密钥跑付对账单 ──");
             println!("ID:         {}", stmt.sub_key_id);
             println!("标签:       {}", stmt.label);
             println!("账期开始:   {}", stmt.period_start_ms);
             println!("总请求数:   {} 次", stmt.calls);
-            println!("应结金额:   ${:.4} (¥{:.2})", stmt.payable_usd, stmt.payable_cny);
+            println!(
+                "应结金额:   ${:.4} (¥{:.2})",
+                stmt.payable_usd, stmt.payable_cny
+            );
             if !stmt.by_model.is_empty() {
                 println!("\n模型明细:");
                 for m in &stmt.by_model {
-                    println!("  - {:<28} {} 次  ${:.4}", m.model, m.calls, m.billed_micros as f64 / 1_000_000.0);
+                    println!(
+                        "  - {:<28} {} 次  ${:.4}",
+                        m.model,
+                        m.calls,
+                        m.billed_micros as f64 / 1_000_000.0
+                    );
                 }
             }
             if !stmt.receipt_text.is_empty() {
-                println!("\n微信结账文案:\n----------------\n{}\n----------------", stmt.receipt_text);
+                println!(
+                    "\n微信结账文案:\n----------------\n{}\n----------------",
+                    stmt.receipt_text
+                );
             }
             Ok(())
         }
@@ -1243,7 +1272,12 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
                 return Err(AppError::invalid("用法: nexusd subkeys settle <ID>"));
             };
             let view = state.gateway.sub_key_settle_reset(&id)?;
-            println!("子密钥 `{}` ({}) 已结清归零！当前账期累计消费: ${:.4}", view.id, view.label, view.used_micros as f64 / 1_000_000.0);
+            println!(
+                "子密钥 `{}` ({}) 已结清归零！当前账期累计消费: ${:.4}",
+                view.id,
+                view.label,
+                view.used_micros as f64 / 1_000_000.0
+            );
             Ok(())
         }
         "delete" => {
@@ -1260,7 +1294,9 @@ async fn cmd_subkeys(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
             println!("{jwt}");
             Ok(())
         }
-        other => Err(AppError::invalid(format!("未知 subkeys 子命令 `{other}`。"))),
+        other => Err(AppError::invalid(format!(
+            "未知 subkeys 子命令 `{other}`。"
+        ))),
     }
 }
 
@@ -1284,21 +1320,34 @@ async fn cmd_gateway(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
         }
         "enroll" => {
             if args.is_empty() {
-                return Err(AppError::invalid("用法: nexusd gateway enroll <账号Label1> [账号Label2...]"));
+                return Err(AppError::invalid(
+                    "用法: nexusd gateway enroll <账号Label1> [账号Label2...]",
+                ));
             }
             let st = state.gateway.enroll(&args)?;
-            println!("已挑入 {} 个账号至网关号池（当前号池共 {} 个号）", args.len(), st.lane.candidates.len());
+            println!(
+                "已挑入 {} 个账号至网关号池（当前号池共 {} 个号）",
+                args.len(),
+                st.lane.candidates.len()
+            );
             Ok(())
         }
         "unenroll" => {
             let Some(label) = args.first() else {
-                return Err(AppError::invalid("用法: nexusd gateway unenroll <账号Label>"));
+                return Err(AppError::invalid(
+                    "用法: nexusd gateway unenroll <账号Label>",
+                ));
             };
             let st = state.gateway.unenroll(label)?;
-            println!("已从网关号池移出 `{label}`（当前号池共 {} 个号）", st.lane.candidates.len());
+            println!(
+                "已从网关号池移出 `{label}`（当前号池共 {} 个号）",
+                st.lane.candidates.len()
+            );
             Ok(())
         }
-        other => Err(AppError::invalid(format!("未知 gateway 子命令 `{other}`。"))),
+        other => Err(AppError::invalid(format!(
+            "未知 gateway 子命令 `{other}`。"
+        ))),
     }
 }
 
@@ -1310,17 +1359,46 @@ async fn cmd_cursor(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
     };
     match sub.as_str() {
         "status" => {
-            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
-                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
-            })?;
+            let cursor = nexus_cursor::Cursor::detect()
+                .map_err(|e| AppError::invalid(format!("未在本机发现 Cursor 安装：{e}")))?;
             let port = state.gateway.effective_port();
             let status = nexus_cursor::direct::inspect_direct_takeover(&cursor.paths, port);
             println!("Cursor 零补丁接管状态：");
-            println!("  进程运行中: {}", if status.cursor_running { "是" } else { "否" });
-            println!("  当前后端 URL: {}", status.active_backend_url.as_deref().unwrap_or("（官方默认）"));
-            println!("  已接管到网关: {}", if status.attached_to_gateway { "是" } else { "否" });
-            println!("  HTTP/2 设置: {}", if status.http2_disabled_in_settings { "已在配置中禁用（需开启）" } else { "正常开启" });
-            println!("  Remote-SSH 守护扩展: {}", if status.remote_extension_installed { "已就位" } else { "未安装" });
+            println!(
+                "  进程运行中: {}",
+                if status.cursor_running { "是" } else { "否" }
+            );
+            println!(
+                "  当前后端 URL: {}",
+                status
+                    .active_backend_url
+                    .as_deref()
+                    .unwrap_or("（官方默认）")
+            );
+            println!(
+                "  已接管到网关: {}",
+                if status.attached_to_gateway {
+                    "是"
+                } else {
+                    "否"
+                }
+            );
+            println!(
+                "  HTTP/2 设置: {}",
+                if status.http2_disabled_in_settings {
+                    "已在配置中禁用（需开启）"
+                } else {
+                    "正常开启"
+                }
+            );
+            println!(
+                "  Remote-SSH 守护扩展: {}",
+                if status.remote_extension_installed {
+                    "已就位"
+                } else {
+                    "未安装"
+                }
+            );
             if let Some(shim) = &status.shim_path {
                 println!("  持久化垫片: {shim}");
             }
@@ -1331,30 +1409,46 @@ async fn cmd_cursor(state: Arc<ServerState>, mut args: Vec<String>) -> Result<()
                 .unwrap_or_else(|| format!("http://127.0.0.1:{}", state.gateway.effective_port()));
             let jwt = take_opt(&mut args, "--jwt")?;
             let install_shim = take_flag(&mut args, "--shim");
-            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
-                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
-            })?;
-            let status = nexus_cursor::direct::launch_with_backend_url(&cursor, &url, jwt.as_deref())?;
+            let cursor = nexus_cursor::Cursor::detect()
+                .map_err(|e| AppError::invalid(format!("未在本机发现 Cursor 安装：{e}")))?;
+            let status =
+                nexus_cursor::direct::launch_with_backend_url(&cursor, &url, jwt.as_deref())?;
             if install_shim {
                 let _ = nexus_cursor::direct::install_launcher_shim(None, &url);
             }
             println!("✅ 已成功以零补丁模式拉起 Cursor 并接管后端：");
-            println!("  后端地址: {}", status.active_backend_url.as_deref().unwrap_or(&url));
-            println!("  进程状态: {}", if status.cursor_running { "运行中" } else { "就绪" });
+            println!(
+                "  后端地址: {}",
+                status.active_backend_url.as_deref().unwrap_or(&url)
+            );
+            println!(
+                "  进程状态: {}",
+                if status.cursor_running {
+                    "运行中"
+                } else {
+                    "就绪"
+                }
+            );
             if let Some(shim) = &status.shim_path {
                 println!("  持久化垫片: {shim}");
             }
             Ok(())
         }
         "detach" | "restore" => {
-            let cursor = nexus_cursor::Cursor::detect().map_err(|e| {
-                AppError::invalid(format!("未在本机发现 Cursor 安装：{e}"))
-            })?;
+            let cursor = nexus_cursor::Cursor::detect()
+                .map_err(|e| AppError::invalid(format!("未在本机发现 Cursor 安装：{e}")))?;
             let port = state.gateway.effective_port();
             let status = nexus_cursor::direct::detach_direct_takeover(&cursor.paths, port, true)?;
             let _ = nexus_cursor::direct::uninstall_launcher_shim();
             println!("✅ 已断开 Cursor 零补丁接管，恢复官方默认直连与登录态。");
-            println!("  当前运行状态: {}", if status.cursor_running { "已重启官方实例" } else { "已停止" });
+            println!(
+                "  当前运行状态: {}",
+                if status.cursor_running {
+                    "已重启官方实例"
+                } else {
+                    "已停止"
+                }
+            );
             Ok(())
         }
         other => Err(AppError::invalid(format!(
@@ -1369,9 +1463,8 @@ async fn cmd_service(state: Arc<ServerState>, mut args: Vec<String>) -> Result<(
     } else {
         args.remove(0)
     };
-    let user = take_opt(&mut args, "--user")?.unwrap_or_else(|| {
-        std::env::var("USER").unwrap_or_else(|_| "root".to_string())
-    });
+    let user = take_opt(&mut args, "--user")?
+        .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "root".to_string()));
     let data_dir_str = state.data_dir.display().to_string();
     let exe_path = std::env::current_exe()
         .map(|p| p.display().to_string())
@@ -1503,15 +1596,16 @@ WantedBy=multi-user.target
 </dict>
 </plist>"#
                 );
-                std::fs::write(&plist_path, plist).map_err(|e| {
-                    AppError::invalid(format!("写入 {plist_path} 失败：{e}"))
-                })?;
+                std::fs::write(&plist_path, plist)
+                    .map_err(|e| AppError::invalid(format!("写入 {plist_path} 失败：{e}")))?;
                 let _ = std::process::Command::new("launchctl")
                     .args(["load", "-w", &plist_path])
                     .status();
                 println!("✅ 已成功安装并加载 launchd 服务：{plist_path}");
             } else {
-                return Err(AppError::invalid("当前操作系统不支持自动安装系统服务，请使用 `service generate` 手工配置。"));
+                return Err(AppError::invalid(
+                    "当前操作系统不支持自动安装系统服务，请使用 `service generate` 手工配置。",
+                ));
             }
             Ok(())
         }

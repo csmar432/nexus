@@ -76,7 +76,12 @@ impl SignatureLedger {
         self.recall_for_family(session, turn, None)
     }
 
-    fn recall_for_family(&self, session: &str, turn: usize, claude: Option<bool>) -> Option<String> {
+    fn recall_for_family(
+        &self,
+        session: &str,
+        turn: usize,
+        claude: Option<bool>,
+    ) -> Option<String> {
         let sessions = self.sessions.lock().expect("signature ledger");
         sessions
             .get(session)
@@ -510,7 +515,11 @@ mod tests {
                 inline_data: None,
             },
         ])];
-        ledger.restore("cross-family", "gemini-4-carbon-thinking", &mut gemini_history);
+        ledger.restore(
+            "cross-family",
+            "gemini-4-carbon-thinking",
+            &mut gemini_history,
+        );
 
         // Next turn switches model to Claude without bringing a Claude signature:
         // must NOT inject Gemini's signature, and must downgrade thought safely!

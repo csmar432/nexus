@@ -1307,7 +1307,11 @@ mod tests {
         assert!(mem.readers.is_empty());
         put_setting(&mem, "m", "ok");
         let got: String = mem
-            .read(|c| c.query_row("SELECT value FROM settings WHERE key = 'm'", [], |r| r.get(0)))
+            .read(|c| {
+                c.query_row("SELECT value FROM settings WHERE key = 'm'", [], |r| {
+                    r.get(0)
+                })
+            })
             .unwrap();
         assert_eq!(got, "ok");
     }

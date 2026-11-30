@@ -505,10 +505,7 @@ fn build_provider_target(
     if p.api_format == key_providers::ApiFormat::Anthropic
         && nexus_claude::protocol::wants_one_million(&request.model)
     {
-        extra_headers.push((
-            "anthropic-beta".into(),
-            "context-1m-2025-08-07".into(),
-        ));
+        extra_headers.push(("anthropic-beta".into(), "context-1m-2025-08-07".into()));
     }
     wire::Target {
         name: p.name,

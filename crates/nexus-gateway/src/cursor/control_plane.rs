@@ -37,23 +37,47 @@ pub fn is_statsig_bootstrap_path(path: &str) -> bool {
         .contains("aiserver.v1.analyticsservice/bootstrapstatsig")
 }
 
-/// 判断该 Connect-RPC 路径是否属于需要走号池 / Mesh 中继的对话与模型面（对应百宝箱 `engineIsRelayTarget`），
-/// 其余遥测、索引、更新检查等辅助请求直接透传给官方底座（用借用方本机或免鉴权直连），不占用出借号池并发。
+/// 判断该 Connect-RPC 路径是否属于需要走号池凭证替换或 Mesh 加密隧道的官方认证服务。
+///
+/// 免登占位模式（`relay@nexus.local`）、云端 `nexusd` 子密钥 JWT 模式（`iss: "nexus"`）以及
+/// Mesh 远端出借模式下，本地客户端本身不持有任何官方有效 WorkOS JWT；因此除纯匿名分析上报外，
+/// 模型目录、代码库索引（`@Codebase`）、`Cmd+K`、FastApply、Tab 补全与 Agent 会话流都必须纳入号池换票范围，
+/// 防止将本机占位或自签 JWT 裸透传给 `api2.cursor.sh` 触发 HTTP 401。
 pub fn is_relay_target_path(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    // 精确匹配需要出借方 Cursor 订阅凭证的核心能力：
-    // 1. Agent 运行流与规划流 (AgentService/Run / RunSSE)
-    // 2. 对话推理流 (InferenceService/Stream)
-    // 3. 全双工会话流 (BidiService/BidiAppend)
-    // 4. 会话服务 (ChatService)
-    // 5. 账号计划与额度查询 (DashboardService/GetPlanInfo, GetUserUsage)
-    lower.contains("agent.v1.agentservice/run")
-        || lower.contains("runsse")
-        || lower.contains("inferenceservice/stream")
-        || lower.contains("bidiservice/bidiappend")
+    lower.contains("agent.v1.")
+        || lower.contains("backgroundcomposerservice")
+        || lower.contains("inferenceservice/")
+        || lower.contains("bidiservice/")
         || lower.contains("chatservice")
-        || lower.contains("dashboardservice/getplaninfo")
-        || lower.contains("dashboardservice/getuserusage")
+        || lower.contains("aiservice/")
+        || lower.contains("cmdkservice/")
+        || lower.contains("fastapplyservice/")
+        || lower.contains("speculativeedits")
+        || lower.contains("repositoryservice/")
+        || lower.contains("cppservice/")
+        || lower.contains("dashboardservice/")
+        || lower.contains("mcpservice/")
+}
+
+/// 判断该路径是否属于实际消耗模型额度的主推理轮次（用于子密钥 RPM 限速、按次计费与请求账本落库，
+/// 避免 `GetServerConfig`、`AvailableModels`、代码库握手同步或 `BidiAppend` 工具回执重复扣费）。
+pub fn is_billable_inference_path(path: &str) -> bool {
+    let lower = path
+        .split('?')
+        .next()
+        .unwrap_or(path)
+        .trim_end_matches('/')
+        .to_ascii_lowercase();
+    lower.ends_with("/agent.v1.agentservice/run")
+        || lower.ends_with("/agent.v1.agentservice/runsse")
+        || lower.contains("inferenceservice/stream")
+        || lower.contains("inferenceservice/runinference")
+        || lower.contains("chatservice/stream")
+        || lower.contains("aiservice/streamunifiedchat")
+        || lower.contains("aiservice/streamchat")
+        || lower.contains("aiservice/streamedit")
+        || lower.contains("cmdkservice/stream")
 }
 
 /// 编码 `aiserver.v1.AgentUrlConfig { agent_url: base, agentn_url: base, local_loop_inference_url: base }`。
@@ -447,5 +471,45 @@ mod tests {
         assert_eq!(v["feature_gates"][&keys[1]]["value"], false);
         assert_eq!(v["feature_gates"][&keys[2]], false);
         assert_eq!(v["feature_gates"]["other_gate"]["value"], true);
+    }
+
+    #[test]
+    fn distinguishes_relay_authenticated_services_from_billable_inference_rpcs() {
+        for relay_only in [
+            "/aiserver.v1.AiService/AvailableModels",
+            "/agent.v1.AgentService/GetUsableModels",
+            "/aiserver.v1.RepositoryService/SyncMerkleSubtreeV2",
+            "/aiserver.v1.FastApplyService/StreamApply",
+            "/aiserver.v1.CppService/StreamCpp",
+            "/aiserver.v1.BidiService/BidiAppend",
+            "/aiserver.v1.McpService/GetServers",
+        ] {
+            assert!(
+                is_relay_target_path(relay_only),
+                "{relay_only} must use pooled Cursor credentials"
+            );
+            assert!(
+                !is_billable_inference_path(relay_only),
+                "{relay_only} must NOT trigger per-turn inference billing or RPM"
+            );
+        }
+
+        for billable in [
+            "/agent.v1.AgentService/Run",
+            "/agent.v1.AgentService/RunSSE",
+            "/aiserver.v1.InferenceService/Stream",
+            "/aiserver.v1.CmdKService/StreamCmdK",
+            "/aiserver.v1.AiService/StreamEdit",
+        ] {
+            assert!(is_relay_target_path(billable));
+            assert!(
+                is_billable_inference_path(billable),
+                "{billable} must be billed as an inference turn"
+            );
+        }
+
+        assert!(!is_relay_target_path(
+            "/aiserver.v1.AnalyticsService/BootstrapStatsig"
+        ));
     }
 }

@@ -301,10 +301,7 @@ fn coerce_param_value(raw: &str, prop_schema: Option<&serde_json::Value>) -> ser
     serde_json::Value::String(raw.to_string())
 }
 
-fn parse_invoke_block(
-    block: &str,
-    schema: Option<&serde_json::Value>,
-) -> Option<(String, String)> {
+fn parse_invoke_block(block: &str, schema: Option<&serde_json::Value>) -> Option<(String, String)> {
     let open_end = block.find('>')?;
     let tool_name = extract_name_attr(&block[..=open_end])?;
     let props = schema

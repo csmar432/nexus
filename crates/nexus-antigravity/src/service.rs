@@ -106,10 +106,7 @@ impl AntigravityService {
     }
 
     fn refresh_lock(&self, id: &AntigravityAccountId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self
-            .refresh_locks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut locks = self.refresh_locks.lock().unwrap_or_else(|e| e.into_inner());
         locks
             .entry(id.as_str().to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
@@ -453,17 +450,16 @@ impl AntigravityService {
                 // 优先按回调 URL 里的 state 匹配对应 PKCE 会话，缺省时回退到最近一次发起的会话
                 let session_id = {
                     let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-                    let chosen = if let Some(st) =
-                        state.as_deref().filter(|s| pending.contains_key(*s))
-                    {
-                        Some(st.to_string())
-                    } else {
-                        self.latest_login
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
-                            .filter(|s| pending.contains_key(s))
-                    };
+                    let chosen =
+                        if let Some(st) = state.as_deref().filter(|s| pending.contains_key(*s)) {
+                            Some(st.to_string())
+                        } else {
+                            self.latest_login
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .clone()
+                                .filter(|s| pending.contains_key(s))
+                        };
                     if let (Some(ref sid), Some(ref n)) = (&chosen, &note) {
                         if let Some(slot) = pending.get_mut(sid) {
                             if slot.note.is_none() {

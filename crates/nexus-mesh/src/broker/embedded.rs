@@ -1215,7 +1215,11 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(
-            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            broker
+                .resolve_pairing(&lookup)
+                .await
+                .unwrap()
+                .uses_remaining,
             2
         );
 
@@ -1225,7 +1229,11 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(
-            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            broker
+                .resolve_pairing(&lookup)
+                .await
+                .unwrap()
+                .uses_remaining,
             2,
             "同一消费方重试不得重复扣减次数"
         );
@@ -1236,7 +1244,11 @@ mod tests {
             .await
             .is_ok());
         assert_eq!(
-            broker.resolve_pairing(&lookup).await.unwrap().uses_remaining,
+            broker
+                .resolve_pairing(&lookup)
+                .await
+                .unwrap()
+                .uses_remaining,
             1
         );
 

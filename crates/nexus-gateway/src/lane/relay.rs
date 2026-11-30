@@ -231,23 +231,49 @@ impl RelayLane {
     }
 
     /// 选号。规则见模块注释。
-    fn pick(
+    fn pick_with_hints(
         &self,
         cands: &[(Arc<dyn Source>, Candidate)],
         model: &str,
         tried: &HashSet<String>,
+        preferred_label: Option<&str>,
+        exclude_labels: &[String],
     ) -> Result<(Arc<dyn Source>, Candidate), UpstreamError> {
         let mut st = self.state.lock().expect("lane state");
         let now = Instant::now();
         st.sweep(now);
 
+        let is_excluded = |lbl: &str| {
+            exclude_labels
+                .iter()
+                .any(|ex| ex.trim().eq_ignore_ascii_case(lbl))
+        };
+
         let blocks: Vec<Option<Block>> = cands
             .iter()
-            .map(|(_, c)| Self::block_for(&st, c, model, tried, now))
+            .map(|(_, c)| {
+                if is_excluded(&c.label) {
+                    Some(Block::Tried)
+                } else {
+                    Self::block_for(&st, c, model, tried, now)
+                }
+            })
             .collect();
         let eligible: Vec<usize> = (0..cands.len()).filter(|i| blocks[*i].is_none()).collect();
         if eligible.is_empty() {
             return Err(no_account_error(cands, &blocks, model, &self.roster));
+        }
+
+        // 会话亲和性优先：若调用方指定了同一会话绑定的健康账号，单次加锁直接命中并只记一次 inflight。
+        if let Some(pref) = preferred_label.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(&pref_idx) = eligible
+                .iter()
+                .find(|&&i| cands[i].1.label.eq_ignore_ascii_case(pref))
+            {
+                let hit = cands[pref_idx].clone();
+                st.push_inflight(&hit.1.label, now);
+                return Ok(hit);
+            }
         }
 
         let least_loaded = |st: &State| -> usize {
@@ -509,11 +535,21 @@ async fn resolve_detached(
 
 impl Lane for RelayLane {
     fn acquire<'a>(&'a self, model: &'a str) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
+        self.acquire_preferred(model, None, &[])
+    }
+
+    fn acquire_preferred<'a>(
+        &'a self,
+        model: &'a str,
+        preferred_label: Option<&'a str>,
+        exclude_labels: &'a [String],
+    ) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
         Box::pin(async move {
             let cands = self.merged_candidates();
             let mut tried: HashSet<String> = HashSet::new();
             loop {
-                let (source, cand) = self.pick(&cands, model, &tried)?;
+                let (source, cand) =
+                    self.pick_with_hints(&cands, model, &tried, preferred_label, exclude_labels)?;
                 match resolve_detached(&source, &cand).await {
                     Ok(token) => {
                         let identity = match &cand.pinned_machine_id {
@@ -816,11 +852,7 @@ mod tests {
         let lane = RelayLane::new(vec![src], roster.clone());
 
         let first = lane.acquire("m").await.unwrap();
-        assert_eq!(
-            first.label,
-            "b@x.com",
-            "只在名单里挑"
-        );
+        assert_eq!(first.label, "b@x.com", "只在名单里挑");
         lane.report(&first, "m", Outcome::Ok(&usage()));
         let snap = lane.snapshot();
         assert_eq!(snap.candidates.len(), 1);
@@ -1084,7 +1116,11 @@ mod tests {
         let detour = lane.acquire("m").await.unwrap();
         assert_eq!(detour.label, "b@x.com", "502 绕行到池内下一个号");
         lane.report(&detour, "m", Outcome::Ok(&usage()));
-        assert_eq!(lane.snapshot().current.as_deref(), Some("a@x.com"), "当前号不变");
+        assert_eq!(
+            lane.snapshot().current.as_deref(),
+            Some("a@x.com"),
+            "当前号不变"
+        );
         let other_model = lane.acquire("other").await.unwrap();
         assert_eq!(other_model.label, "a@x.com", "其他模型仍用当前号");
         lane.report(&other_model, "other", Outcome::Ok(&usage()));
@@ -1257,7 +1293,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_in_flight_requests_spread_across_idle_accounts_without_changing_sticky_current() {
+    async fn concurrent_in_flight_requests_spread_across_idle_accounts_without_changing_sticky_current(
+    ) {
         let src = FakeSource::new("fake", &["a@x.com", "b@x.com", "c@x.com"]);
         let lane = lane_of(vec![src]);
 
@@ -1295,5 +1332,42 @@ mod tests {
             1,
             "401 鉴权失败应通知来源驱逐旧 token 缓存"
         );
+    }
+
+    #[tokio::test]
+    async fn acquire_preferred_hits_sticky_and_excludes_failed_without_leaking_inflight() {
+        let src = FakeSource::new("fake", &["a@x.com", "b@x.com", "c@x.com"]);
+        let lane = lane_of(vec![src]);
+
+        let c1 = lane
+            .acquire_preferred("auto", Some("c@x.com"), &[])
+            .await
+            .unwrap();
+        assert_eq!(c1.label, "c@x.com");
+
+        let c2 = lane
+            .acquire_preferred(
+                "auto",
+                Some("c@x.com"),
+                &["c@x.com".to_string(), "a@x.com".to_string()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(c2.label, "b@x.com");
+
+        // 只做两次真实 acquire_preferred，绝不能在 a@x.com 上留下幽灵 inflight 计数
+        {
+            let st = lane.state.lock().unwrap();
+            assert_eq!(st.inflight_count("a@x.com"), 0);
+            assert_eq!(st.inflight_count("b@x.com"), 1);
+            assert_eq!(st.inflight_count("c@x.com"), 1);
+        }
+
+        lane.report(&c1, "auto", Outcome::Ok(&usage()));
+        lane.report(&c2, "auto", Outcome::Ok(&usage()));
+
+        let st = lane.state.lock().unwrap();
+        assert_eq!(st.inflight_count("b@x.com"), 0);
+        assert_eq!(st.inflight_count("c@x.com"), 0);
     }
 }

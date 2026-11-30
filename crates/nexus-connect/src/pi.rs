@@ -94,7 +94,8 @@ pub fn merge_models(existing: Option<&str>, t: &Target) -> Result<String> {
     kept.entry("reasoning").or_insert_with(|| json!(true));
     kept.entry("input")
         .or_insert_with(|| json!(["text", "image"]));
-    kept.entry("contextWindow").or_insert_with(|| json!(200_000));
+    kept.entry("contextWindow")
+        .or_insert_with(|| json!(200_000));
     kept.entry("maxTokens").or_insert_with(|| json!(32_000));
 
     ours.entry("name").or_insert_with(|| json!("Nexus"));
@@ -165,7 +166,11 @@ mod tests {
     use super::*;
 
     fn target() -> Target {
-        Target::simple("http://127.0.0.1:8787/client/pi", "!nx-$key", "claude-sonnet-5")
+        Target::simple(
+            "http://127.0.0.1:8787/client/pi",
+            "!nx-$key",
+            "claude-sonnet-5",
+        )
     }
 
     #[test]
@@ -192,7 +197,10 @@ mod tests {
         let customized = r#"{"providers":{"nexus":{"models":[{"id":"claude-sonnet-5","contextWindow":1000000}]}}}"#;
         let out2 = merge_models(Some(customized), &target()).unwrap();
         let v2: Value = serde_json::from_str(&out2).unwrap();
-        assert_eq!(v2["providers"]["nexus"]["models"][0]["contextWindow"], 1_000_000);
+        assert_eq!(
+            v2["providers"]["nexus"]["models"][0]["contextWindow"],
+            1_000_000
+        );
         assert_eq!(v2["providers"]["nexus"]["models"][0]["reasoning"], true);
     }
 }
