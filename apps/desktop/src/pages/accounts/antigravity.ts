@@ -276,12 +276,20 @@ export function formatTimeUntilShort(resetTimeIso?: string | null): string | nul
 }
 
 /**
- * 这个模型 id 是不是前沿旗舰模型（Argon / Carbon 等）。
+ * 这个模型 id 是不是前沿旗舰模型（Argon / Carbon / Neon / Hydrogen / Claude 5.5 等）。
  * 过滤掉上游返回的 `-disabled` 占位符。
  */
 export function isFrontierModel(modelId: string): boolean {
   const id = modelId.toLowerCase();
-  return (id.includes("argon") || id.includes("carbon")) && !id.includes("disabled");
+  if (id.includes("disabled")) return false;
+  return (
+    id.includes("argon") ||
+    id.includes("carbon") ||
+    id.includes("neon") ||
+    id.includes("hydrogen") ||
+    id.includes("claude-opus-5-5") ||
+    id.includes("claude-sonnet-5-5")
+  );
 }
 
 /**

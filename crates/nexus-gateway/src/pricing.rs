@@ -173,6 +173,7 @@ fn curated_cards() -> Vec<PriceCard> {
     vec![
         // ── Anthropic Claude（含 >200k 2x 阶梯）──
         token_card("claude-opus-5-5", 15.0, 75.0, 1.5, 18.75, true),
+        token_card("claude-sonnet-5-5", 3.0, 15.0, 0.3, 3.75, true),
         token_card("claude-opus-5", 15.0, 75.0, 1.5, 18.75, true),
         token_card("claude-fable-5-1", 15.0, 75.0, 1.5, 18.75, true),
         token_card("claude-fable-5", 15.0, 75.0, 1.5, 18.75, true),
@@ -230,10 +231,12 @@ fn curated_cards() -> Vec<PriceCard> {
         token_card("gpt-oss-120b-medium", 0.3, 1.2, 0.075, 0.3, false),
         token_card("chatgpt-4o", 2.5, 10.0, 1.25, 2.5, false),
         // ── Google Gemini & Antigravity ──
+        token_card("gemini-4-neon", 1.25, 10.0, 0.3125, 1.25, true),
         token_card("gemini-4-carbon-thinking", 1.25, 10.0, 0.3125, 1.25, true),
         token_card("gemini-4-carbon", 1.25, 10.0, 0.3125, 1.25, true),
         token_card("gemini-4-argon-thinking", 1.25, 5.0, 0.3125, 1.25, true),
         token_card("gemini-4-argon", 1.25, 5.0, 0.3125, 1.25, true),
+        token_card("gemini-4-hydrogen", 0.5, 3.0, 0.125, 0.5, true),
         token_card("gemini-3.8-flash-high", 0.15, 0.6, 0.0375, 0.15, false),
         token_card("gemini-3.8-flash-medium", 0.15, 0.6, 0.0375, 0.15, false),
         token_card("gemini-3.8-flash-low", 0.15, 0.6, 0.0375, 0.15, false),

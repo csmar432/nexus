@@ -19,23 +19,40 @@ use crate::sse::SseDecoder;
 use crate::upstream::{DeltaSink, Upstream};
 use nexus_antigravity::protocol::{
     cap_max_output, clean_tool_schema, derive_session_id, image_config_for, is_image_model,
-    official_request_id, output_ceiling, sanitize_foreign_system_prompt, should_try_next_endpoint,
-    thinking_config_for, upstream_model, upstream_user_agent, v1_url, wrap_system_reminder,
-    ContentMessage, ContentPart, FunctionCall, FunctionCallingConfig, FunctionDeclaration,
-    FunctionResponse, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
-    InlineData, ThinkingConfig, ThinkingTagParser, ToolConfig, ToolDeclaration,
-    ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA, CONTENT_ORIGINS, ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS,
-    RPC_GENERATE_CONTENT, RPC_STREAM_GENERATE_CONTENT,
+    is_sandbox_geo_block, official_image_request_id, official_request_id, output_ceiling,
+    sanitize_foreign_system_prompt, scope_account_session_id, should_try_next_endpoint,
+    thinking_config_for, upstream_model, upstream_model_with_effort, upstream_user_agent,
+    uses_segmented_thinking_level, v1_url, wrap_system_reminder, ContentMessage, ContentPart,
+    FunctionCall, FunctionCallingConfig, FunctionDeclaration, FunctionResponse,
+    GenerateContentRequest, GenerateContentResponse, GenerationConfig, InlineData, ThinkingConfig,
+    ThinkingTagParser, ToolConfig, ToolDeclaration, ANTIGRAVITY_IMAGE_MODELS, CONTENT_ORIGINS,
+    ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS, RPC_STREAM_GENERATE_CONTENT,
 };
 use nexus_antigravity::signatures::{seal_model_turns, signature_for_client};
-use nexus_antigravity::usage::{is_auth_expired, is_prompt_rejection, model_cooldown_ms};
-use nexus_antigravity::{AntigravityService, SignatureLedger};
+use nexus_antigravity::usage::{
+    classify_403, family_exhausted_reset_ms, is_auth_expired, is_model_capacity_exhausted,
+    is_prompt_rejection, is_waf_bare_429, model_cooldown_ms, ForbiddenKind,
+};
+use nexus_antigravity::{AntigravityAccount, AntigravityService, SignatureLedger};
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 /// 进程级共享签名账本：编辑通道 / 重建路由时不会把进行中多轮会话的 `thoughtSignature` 清空。
 static SHARED_SIGNATURE_LEDGER: LazyLock<SignatureLedger> = LazyLock::new(SignatureLedger::default);
+
+/// 全池 `403 TOS_VIOLATION` 熔断器截止时间戳（Unix 毫秒）：一旦某条异常请求触发封号，暂停全池重试 60 秒防止连坐。
+static TOS_CIRCUIT_BREAKER_UNTIL_MS: AtomicI64 = AtomicI64::new(0);
+const TOS_CIRCUIT_BREAKER_WINDOW_MS: i64 = 60_000;
+const MAX_CONTINUATION_LEGS: usize = 4;
+
+fn unix_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
 
 /// 一张图最多等多久。出图普遍十几到几十秒，2K / 4K 更慢；三分钟还没回来多半是上游卡住了。
 const IMAGE_TIMEOUT: Duration = Duration::from_secs(180);
@@ -88,6 +105,15 @@ impl AntigravityUpstream {
         accept_sse: bool,
         label: &str,
     ) -> Result<reqwest::Response, UpstreamError> {
+        let now_check = unix_now_ms();
+        let paused_until = TOS_CIRCUIT_BREAKER_UNTIL_MS.load(Ordering::Relaxed);
+        if paused_until > now_check {
+            return Err(UpstreamError::new(
+                UpstreamKind::Provider,
+                403,
+                "Antigravity 号池熔断保护中：刚检测到上游 403 TOS_VIOLATION 风控，暂停重试 60 秒以保护其余账号",
+            ));
+        }
         let mut last_detail = String::from("没有可用的 Cloud Code 端点");
         let scoped_client = self
             .endpoints
@@ -96,88 +122,118 @@ impl AntigravityUpstream {
             .then(|| {
                 crate::outbound::http1_client_for_account(
                     &format!("antigravity:{}", label.trim().to_ascii_lowercase()),
-                    Duration::from_secs(180),
+                    Duration::from_secs(60),
                 )
             });
         let http = scoped_client.as_ref().unwrap_or(&self.client);
         for (idx, origin) in self.endpoints.iter().enumerate() {
             let url = v1_url(origin, rpc);
             let has_next = idx + 1 < self.endpoints.len();
-            let mut builder = http
-                .post(&url)
-                .bearer_auth(access_token)
-                .header("User-Agent", upstream_user_agent())
-                .header("Content-Type", "application/json")
-                .timeout(self.max_turn)
-                .json(payload);
-            if accept_sse {
-                builder = builder.header("Accept", "text/event-stream");
-            }
-            if model.to_ascii_lowercase().contains("claude") {
-                builder = builder.header("anthropic-beta", CLAUDE_BETA);
-            }
-            match builder.send().await {
-                Ok(resp) => {
-                    let status = resp.status();
-                    if status.is_success() {
-                        if idx > 0 {
-                            tracing::info!(%url, "Antigravity 换端点后请求成功");
-                        }
-                        return Ok(resp);
-                    }
-                    let code = status.as_u16();
-                    let body = resp.text().await.unwrap_or_default();
-                    if is_auth_expired(code, &body) {
-                        return Err(UpstreamError::new(
-                            UpstreamKind::Auth,
-                            401,
-                            format!("Google Antigravity 账号 [{label}] 凭证失效，准备重新授权"),
-                        ));
-                    }
-                    if is_prompt_rejection(&body) {
-                        let head: String = body.chars().take(400).collect();
-                        return Err(UpstreamError::new(
-                            UpstreamKind::BadRequest,
-                            400,
-                            format!("Google Antigravity 拒绝了该提示词（内容策略拦截，不换号重放）：{head}"),
-                        ));
-                    }
-                    if let Some(wait_ms) = model_cooldown_ms(code, &body) {
-                        tracing::warn!(%code, %body, %label, %model, wait_ms, "Antigravity 上游模型限频/受限");
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_millis() as i64)
-                            .unwrap_or(0);
-                        return Err(UpstreamError::new(
-                            UpstreamKind::RateLimit,
-                            429,
-                            format!(
-                                "Google Antigravity 账号 [{label}] 的模型 {model} 暂时受限：{body}"
-                            ),
-                        )
-                        .with_reset_at_ms(now_ms.saturating_add(wait_ms as i64)));
-                    }
-                    let head: String = body.chars().take(400).collect();
-                    last_detail = format!("Google Antigravity 上游返回错误 ({status})：{head}");
-                    if has_next && should_try_next_endpoint(code) {
-                        tracing::warn!(%url, %status, "Antigravity 端点不可用，尝试下一个");
-                        continue;
-                    }
-                    // 403（项目没开通 / 权限不够）是这个号的问题，换号才有用；400 是这轮请求本身的
-                    // 问题，换号必然重现。两者都不能一概归成「上游抖动」——那样既不换号也不罚号，
-                    // 坏号会一直钉在队首。
-                    let kind = match code {
-                        400 | 422 => UpstreamKind::BadRequest,
-                        403 => UpstreamKind::Forbidden,
-                        _ => UpstreamKind::Upstream,
-                    };
-                    return Err(UpstreamError::new(kind, code, last_detail));
+            let mut capacity_retried = false;
+            loop {
+                // 严格对齐官方 `language_server` 出站请求头白名单：绝不向 Google 发送 `anthropic-beta` 等第三方头。
+                let mut builder = http
+                    .post(&url)
+                    .bearer_auth(access_token)
+                    .header("User-Agent", upstream_user_agent())
+                    .header("Content-Type", "application/json")
+                    .timeout(self.max_turn)
+                    .json(payload);
+                if accept_sse {
+                    builder = builder.header("Accept", "text/event-stream");
                 }
-                Err(err) => {
-                    last_detail = format!("连接 Google Antigravity 服务失败：{err}");
-                    if has_next {
-                        tracing::warn!(%url, %err, "Antigravity 端点连接失败，尝试下一个");
-                        continue;
+                match builder.send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if status.is_success() {
+                            if idx > 0 {
+                                tracing::info!(%url, "Antigravity 换端点后请求成功");
+                            }
+                            return Ok(resp);
+                        }
+                        let code = status.as_u16();
+                        let body = resp.text().await.unwrap_or_default();
+                        if is_auth_expired(code, &body) {
+                            return Err(UpstreamError::new(
+                                UpstreamKind::Auth,
+                                401,
+                                format!("Google Antigravity 账号 [{label}] 凭证失效，准备重新授权"),
+                            ));
+                        }
+                        if is_prompt_rejection(&body) {
+                            let head: String = body.chars().take(400).collect();
+                            return Err(UpstreamError::new(
+                                UpstreamKind::BadRequest,
+                                400,
+                                format!("Google Antigravity 拒绝了该提示词（内容策略拦截，不换号重放）：{head}"),
+                            ));
+                        }
+                        if is_waf_bare_429(code, &body) {
+                            tracing::warn!(%label, %model, %body, "Antigravity 命中上游提示词 WAF 假性裸 429，终止轮询防连坐");
+                            return Err(UpstreamError::new(
+                                UpstreamKind::BadRequest,
+                                429,
+                                format!(
+                                    "Google Antigravity 触发提示词特征风控（裸 429），已终止切号重放以保护号池：{body}"
+                                ),
+                            ));
+                        }
+                        if is_model_capacity_exhausted(code, &body) {
+                            if !capacity_retried {
+                                capacity_retried = true;
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                                continue;
+                            }
+                            let head: String = body.chars().take(300).collect();
+                            return Err(UpstreamError::new(
+                                UpstreamKind::Provider,
+                                503,
+                                format!("Google Antigravity 模型 {model} 全局算力挤兑（不扣账号健康度）：{head}"),
+                            ));
+                        }
+                        if let Some(wait_ms) = model_cooldown_ms(code, &body) {
+                            tracing::warn!(%code, %body, %label, %model, wait_ms, "Antigravity 上游模型限频/受限");
+                            let now_ms = unix_now_ms();
+                            return Err(UpstreamError::new(
+                                UpstreamKind::RateLimit,
+                                429,
+                                format!(
+                                    "Google Antigravity 账号 [{label}] 的模型 {model} 暂时受限：{body}"
+                                ),
+                            )
+                            .with_reset_at_ms(now_ms.saturating_add(wait_ms as i64)));
+                        }
+                        let head: String = body.chars().take(400).collect();
+                        last_detail = format!("Google Antigravity 上游返回错误 ({status})：{head}");
+                        if has_next
+                            && (should_try_next_endpoint(code) || is_sandbox_geo_block(code, &body))
+                        {
+                            tracing::warn!(%url, %status, "Antigravity 端点不可用或锁区，尝试下一个");
+                            break;
+                        }
+                        if code == 403 {
+                            return Err(self.classify_forbidden_error(label, model, &body));
+                        }
+                        if code == 404 {
+                            return Err(UpstreamError::new(
+                                UpstreamKind::ModelUnsupported,
+                                404,
+                                format!("Google Antigravity 账号 [{label}] 当前档位无模型 {model}：{head}"),
+                            ));
+                        }
+                        let kind = match code {
+                            400 | 422 => UpstreamKind::BadRequest,
+                            _ => UpstreamKind::Upstream,
+                        };
+                        return Err(UpstreamError::new(kind, code, last_detail));
+                    }
+                    Err(err) => {
+                        last_detail = format!("连接 Google Antigravity 服务失败：{err}");
+                        if has_next {
+                            tracing::warn!(%url, %err, "Antigravity 端点连接失败，尝试下一个");
+                            break;
+                        }
+                        return Err(UpstreamError::new(UpstreamKind::Upstream, 502, last_detail));
                     }
                 }
             }
@@ -194,35 +250,28 @@ impl Upstream for AntigravityUpstream {
         on_delta: DeltaSink<'a>,
     ) -> BoxFuture<'a, Result<Completion, UpstreamError>> {
         Box::pin(async move {
-            let model = upstream_model(&request.model);
+            let model =
+                upstream_model_with_effort(&request.model, request.requested_reasoning_effort());
+            self.preflight_account(&credential.label, &model)?;
             let project_name = self.project_for(&credential.label);
             let resolved = request.resolve_remote_media().await;
             let mut inner_req = build_request(&model, &resolved);
-            if let Some(session) = inner_req.session_id.clone() {
-                SHARED_SIGNATURE_LEDGER.restore(&session, &model, &mut inner_req.contents);
+            // 按出站账号隔离加盐并转换为官方原生的 63 位负整数 `sessionId`，同时隔离签名账本防跨号 400。
+            let scoped_session = inner_req
+                .session_id
+                .as_deref()
+                .map(|base| scope_account_session_id(&credential.label, base));
+            inner_req.session_id = scoped_session.clone();
+            if let Some(ref session) = scoped_session {
+                SHARED_SIGNATURE_LEDGER.restore(session, &model, &mut inner_req.contents);
             }
-            let session_for_sig = inner_req.session_id.clone();
+            let session_for_sig = scoped_session;
             let prior_turns = resolved
                 .messages
                 .iter()
                 .filter(|message| message.role == Role::Assistant)
                 .count();
-            let payload = envelope(&project_name, &model, &inner_req);
 
-            let resp = self
-                .post_v1(
-                    RPC_STREAM_GENERATE_CONTENT,
-                    &credential.access_token,
-                    &model,
-                    &payload,
-                    true,
-                    &credential.label,
-                )
-                .await?;
-
-            // 处理 SSE 流式响应
-            let mut resp = resp;
-            let mut decoder = SseDecoder::default();
             let mut thinking_parser = ThinkingTagParser::new();
 
             let mut final_text = String::new();
@@ -239,149 +288,187 @@ impl Upstream for AntigravityUpstream {
             // MALFORMED_FUNCTION_CALL 这类：模型想调工具但没写对，这一轮什么也没交出来。
             let mut broken_call: Option<String> = None;
 
-            loop {
-                let next = tokio::time::timeout(self.idle_timeout, resp.chunk())
-                    .await
-                    .map_err(|_| {
-                        UpstreamError::new(
-                            UpstreamKind::Timeout,
-                            504,
-                            "等待 Google Antigravity 流式响应超时",
-                        )
-                    })?
-                    .map_err(|err| {
-                        UpstreamError::new(
-                            UpstreamKind::Upstream,
-                            502,
-                            format!("读取 Google Antigravity 数据帧失败：{err}"),
-                        )
-                    })?;
-                // 流结束时缓冲里可能还剩最后一帧（没有收尾空行），那一帧常常带着
-                // finishReason 和用量，不能丢。
-                let (events, done) = match next {
-                    Some(chunk) => (decoder.push(&chunk), false),
-                    None => (decoder.finish(), true),
-                };
-                for ev in events {
-                    let data = ev.data.trim();
-                    if data.is_empty() || data == "[DONE]" {
-                        continue;
-                    }
+            for leg in 0..MAX_CONTINUATION_LEGS {
+                let payload = envelope_with_leg(&project_name, &model, &inner_req, leg as u64);
+                let mut resp = self
+                    .post_v1(
+                        RPC_STREAM_GENERATE_CONTENT,
+                        &credential.access_token,
+                        &model,
+                        &payload,
+                        true,
+                        &credential.label,
+                    )
+                    .await?;
 
-                    let parsed = match serde_json::from_str::<GenerateContentResponse>(data) {
-                        Ok(p) => p,
-                        Err(e) => {
-                            tracing::warn!(%e, len = data.len(), "解析 Antigravity SSE 数据帧失败");
+                let mut decoder = SseDecoder::default();
+                let mut leg_continuation: Option<String> = None;
+                let mut leg_candidates_tokens: u32 = 0;
+                let mut leg_reasoning_tokens: u32 = 0;
+
+                loop {
+                    let next = tokio::time::timeout(self.idle_timeout, resp.chunk())
+                        .await
+                        .map_err(|_| {
+                            UpstreamError::new(
+                                UpstreamKind::Timeout,
+                                504,
+                                "等待 Google Antigravity 流式响应超时",
+                            )
+                        })?
+                        .map_err(|err| {
+                            UpstreamError::new(
+                                UpstreamKind::Upstream,
+                                502,
+                                format!("读取 Google Antigravity 数据帧失败：{err}"),
+                            )
+                        })?;
+                    // 流结束时缓冲里可能还剩最后一帧（没有收尾空行），那一帧常常带着
+                    // finishReason 和用量，不能丢。
+                    let (events, done) = match next {
+                        Some(chunk) => (decoder.push(&chunk), false),
+                        None => (decoder.finish(), true),
+                    };
+                    for ev in events {
+                        let data = ev.data.trim();
+                        if data.is_empty() || data == "[DONE]" {
                             continue;
                         }
-                    };
-                    // 上游在 200 的流里报错：照实说出来。吞掉的话这一轮是个空的「成功」，
-                    // lane 还会把这个号记成好号。
-                    let outer_error = parsed.error.clone();
-                    let parsed = parsed.unwrap_envelope();
-                    if let Some(err) = outer_error.or_else(|| parsed.error.clone()) {
-                        return Err(stream_error(&err, &model, &credential.label));
-                    }
 
-                    if let Some(meta) = parsed.usage_metadata {
-                        if let Some(p) = meta.prompt_token_count {
-                            usage.input_tokens = p as u32;
-                        }
-                        if let Some(c) = meta.candidates_token_count {
-                            candidates_tokens = c.max(0) as u32;
-                        }
-                        if let Some(cached) = meta.cached_content_token_count {
-                            usage.cache_read_tokens = cached.max(0) as u32;
-                        }
-                        if let Some(thoughts) = meta.thoughts_token_count {
-                            usage.reasoning_tokens = thoughts.max(0) as u32;
-                        }
-                    }
-
-                    if let Some(candidates) = parsed.candidates {
-                        for cand in candidates {
-                            saw_candidate = true;
-                            if let Some(fr) = cand.finish_reason.as_deref() {
-                                finish_reason = match fr {
-                                    "MAX_TOKENS" => FinishReason::Length,
-                                    "SAFETY"
-                                    | "BLOCKLIST"
-                                    | "PROHIBITED_CONTENT"
-                                    | "SPII"
-                                    | "RECITATION"
-                                    | "IMAGE_SAFETY"
-                                    | "IMAGE_PROHIBITED_CONTENT" => FinishReason::ContentFilter,
-                                    "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
-                                        broken_call = Some(fr.to_string());
-                                        FinishReason::Stop
-                                    }
-                                    _ => FinishReason::Stop,
-                                };
+                        let parsed = match serde_json::from_str::<GenerateContentResponse>(data) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                tracing::warn!(%e, len = data.len(), "解析 Antigravity SSE 数据帧失败");
+                                continue;
                             }
+                        };
+                        // 上游在 200 的流里报错：照实说出来。吞掉的话这一轮是个空的「成功」，
+                        // lane 还会把这个号记成好号。
+                        let outer_error = parsed.error.clone();
+                        let parsed = parsed.unwrap_envelope();
+                        if let Some(err) = outer_error.or_else(|| parsed.error.clone()) {
+                            return Err(self.handle_stream_error(&err, &model, &credential.label));
+                        }
+                        if let Some(tok) = parsed.next_continuation_token() {
+                            leg_continuation = Some(tok.to_string());
+                        }
 
-                            if let Some(content) = cand.content {
-                                if let Some(parts) = content.parts {
-                                    for part in parts {
-                                        if let Some(sig) =
-                                            part.thought_signature.filter(|s| !s.trim().is_empty())
-                                        {
-                                            let client_sig = signature_for_client(&model, &sig);
-                                            thinking_signature = Some(client_sig.clone());
-                                            on_delta(Delta::ThinkingSignature(client_sig));
+                        if let Some(meta) = parsed.usage_metadata {
+                            if let Some(p) = meta.prompt_token_count {
+                                usage.input_tokens = p as u32;
+                            }
+                            if let Some(c) = meta.candidates_token_count {
+                                leg_candidates_tokens = c.max(0) as u32;
+                            }
+                            if let Some(cached) = meta.cached_content_token_count {
+                                usage.cache_read_tokens = cached.max(0) as u32;
+                            }
+                            if let Some(thoughts) = meta.thoughts_token_count {
+                                leg_reasoning_tokens = thoughts.max(0) as u32;
+                            }
+                        }
+
+                        if let Some(candidates) = parsed.candidates {
+                            for cand in candidates {
+                                saw_candidate = true;
+                                if let Some(fr) = cand.finish_reason.as_deref() {
+                                    finish_reason = match fr {
+                                        "MAX_TOKENS" => FinishReason::Length,
+                                        "SAFETY"
+                                        | "BLOCKLIST"
+                                        | "PROHIBITED_CONTENT"
+                                        | "SPII"
+                                        | "RECITATION"
+                                        | "IMAGE_SAFETY"
+                                        | "IMAGE_PROHIBITED_CONTENT" => FinishReason::ContentFilter,
+                                        "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL" => {
+                                            broken_call = Some(fr.to_string());
+                                            FinishReason::Stop
                                         }
-                                        // 1. 如果是原生思考块 (thought: true)
-                                        if part.thought.unwrap_or(false) {
-                                            if let Some(th) = part.text {
-                                                final_thinking.push_str(&th);
-                                                on_delta(Delta::Thinking(th));
+                                        _ => FinishReason::Stop,
+                                    };
+                                }
+
+                                if let Some(content) = cand.content {
+                                    if let Some(parts) = content.parts {
+                                        for part in parts {
+                                            if let Some(sig) = part
+                                                .thought_signature
+                                                .filter(|s| !s.trim().is_empty())
+                                            {
+                                                let client_sig =
+                                                    signature_for_client(&model, &sig);
+                                                thinking_signature = Some(client_sig.clone());
+                                                on_delta(Delta::ThinkingSignature(client_sig));
                                             }
-                                            continue;
-                                        }
-
-                                        // 2. 如果包含文本，经过思考标签解析器拆解
-                                        if let Some(txt) = part.text {
-                                            let (th_delta, tx_delta) = thinking_parser.push(&txt);
-                                            if let Some(th) = th_delta {
-                                                final_thinking.push_str(&th);
-                                                on_delta(Delta::Thinking(th));
+                                            // 1. 如果是原生思考块 (thought: true)
+                                            if part.thought.unwrap_or(false) {
+                                                if let Some(th) = part.text {
+                                                    final_thinking.push_str(&th);
+                                                    on_delta(Delta::Thinking(th));
+                                                }
+                                                continue;
                                             }
-                                            if let Some(tx) = tx_delta {
-                                                final_text.push_str(&tx);
-                                                on_delta(Delta::Text(tx));
+
+                                            // 2. 如果包含文本，经过思考标签解析器拆解
+                                            if let Some(txt) = part.text {
+                                                let (th_delta, tx_delta) =
+                                                    thinking_parser.push(&txt);
+                                                if let Some(th) = th_delta {
+                                                    final_thinking.push_str(&th);
+                                                    on_delta(Delta::Thinking(th));
+                                                }
+                                                if let Some(tx) = tx_delta {
+                                                    final_text.push_str(&tx);
+                                                    on_delta(Delta::Text(tx));
+                                                }
                                             }
-                                        }
 
-                                        // 3. 如果包含函数调用
-                                        if let Some(fc) = part.function_call {
-                                            let tc = ToolCall {
-                                                id: fc.id.unwrap_or_else(|| {
-                                                    format!(
-                                                        "call_{}",
-                                                        uuid::Uuid::new_v4().simple()
-                                                    )
-                                                }),
-                                                name: fc.name,
-                                                arguments: fc.args.to_string(),
-                                            };
-                                            tool_calls.push(tc);
-                                            finish_reason = FinishReason::ToolCalls;
-                                        }
+                                            // 3. 如果包含函数调用
+                                            if let Some(fc) = part.function_call {
+                                                let tc = ToolCall {
+                                                    id: fc.id.unwrap_or_else(|| {
+                                                        format!(
+                                                            "call_{}",
+                                                            uuid::Uuid::new_v4().simple()
+                                                        )
+                                                    }),
+                                                    name: fc.name,
+                                                    arguments: fc.args.to_string(),
+                                                };
+                                                tool_calls.push(tc);
+                                                finish_reason = FinishReason::ToolCalls;
+                                            }
 
-                                        if let Some(inline) = part.inline_data {
-                                            let piece =
-                                                inline_as_text(&inline.mime_type, &inline.data);
-                                            final_text.push_str(&piece);
-                                            on_delta(Delta::Text(piece));
+                                            if let Some(inline) = part.inline_data {
+                                                let piece =
+                                                    inline_as_text(&inline.mime_type, &inline.data);
+                                                final_text.push_str(&piece);
+                                                on_delta(Delta::Text(piece));
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    if done {
+                        break;
+                    }
                 }
-                if done {
-                    break;
+
+                candidates_tokens = candidates_tokens.saturating_add(leg_candidates_tokens);
+                usage.reasoning_tokens =
+                    usage.reasoning_tokens.saturating_add(leg_reasoning_tokens);
+
+                if let Some(tok) =
+                    leg_continuation.filter(|_| leg + 1 < MAX_CONTINUATION_LEGS && tool_calls.is_empty())
+                {
+                    tracing::debug!(%model, leg = leg + 1, "Antigravity 收到 continuationToken，同凭证自动续流");
+                    inner_req.continuation_token = Some(tok);
+                    continue;
                 }
+                break;
             }
 
             // 冲刷末尾缓存
@@ -456,11 +543,11 @@ impl Upstream for AntigravityUpstream {
         request: &'a ChatRequest,
     ) -> BoxFuture<'a, Result<u64, UpstreamError>> {
         Box::pin(async move {
-            let model = upstream_model(&request.model);
-            let project_name = self.project_for(&credential.label);
+            let model =
+                upstream_model_with_effort(&request.model, request.requested_reasoning_effort());
             let resolved = request.resolve_remote_media().await;
             let inner_req = build_request(&model, &resolved);
-            let payload = envelope(&project_name, &model, &inner_req);
+            let payload = count_tokens_envelope(&model, &inner_req);
 
             let resp = match self
                 .post_v1(
@@ -494,14 +581,18 @@ impl Upstream for AntigravityUpstream {
             }
 
             let val: Value = resp.json().await.unwrap_or(Value::Null);
-            let count = val.get("totalTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+            let count = val
+                .get("totalTokens")
+                .or_else(|| val.get("response").and_then(|r| r.get("totalTokens")))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             Ok(count)
         })
     }
 
-    /// 出**一张**图：`v1internal:generateContent`，信封标成 `image_gen`，画幅和清晰度写在
-    /// `generationConfig.imageConfig`，图以 `inlineData` 回来。参考图（改图）作为 `inlineData`
-    /// 跟在提示词后面。
+    /// 出**一张**图：`v1internal:streamGenerateContent?alt=sse`，信封标成 `image_gen`（无 `sessionId`，
+    /// 请求号 `image_gen/{毫秒}/{uuid}/12`），画幅和清晰度写在 `generationConfig.imageConfig`，
+    /// 图以 `inlineData` 回来；同时兼容非 SSE JSON 响应以便本地单测。
     fn image<'a>(
         &'a self,
         credential: &'a Credential,
@@ -516,6 +607,7 @@ impl Upstream for AntigravityUpstream {
                 ));
             }
             let model = image_model(&request.model)?;
+            self.preflight_account(&credential.label, &model)?;
             let project = self.project_for(&credential.label);
             let payload = image_envelope(&project, &model, request)?;
             let mut last: Option<UpstreamError> = None;
@@ -523,11 +615,11 @@ impl Upstream for AntigravityUpstream {
                 let run = async {
                     let resp = self
                         .post_v1(
-                            RPC_GENERATE_CONTENT,
+                            RPC_STREAM_GENERATE_CONTENT,
                             &credential.access_token,
                             &model,
                             &payload,
-                            false,
+                            true,
                             &credential.label,
                         )
                         .await?;
@@ -550,7 +642,7 @@ impl Upstream for AntigravityUpstream {
                             ),
                         ))
                     }
-                    Ok(Ok(body)) => read_image(&body, &model, &credential.label),
+                    Ok(Ok(body)) => self.read_image(&body, &model, &credential.label),
                     Ok(Err(err)) => Err(err),
                 };
                 match outcome {
@@ -570,22 +662,109 @@ impl Upstream for AntigravityUpstream {
 }
 
 impl AntigravityUpstream {
+    fn account_for(&self, label: &str) -> Option<AntigravityAccount> {
+        self.accounts.list().ok()?.into_iter().find(|a| {
+            a.label.eq_ignore_ascii_case(label)
+                || a.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(label))
+        })
+    }
+
     /// 这个号绑的 GCP 项目；没绑就用官方客户端的缺省项目。忽略大小写匹配 RelayLane 小写后的 label。
     fn project_for(&self, label: &str) -> String {
-        self.accounts
-            .list()
-            .ok()
-            .and_then(|list| {
-                list.into_iter()
-                    .find(|a| {
-                        a.label.eq_ignore_ascii_case(label)
-                            || a.email
-                                .as_deref()
-                                .is_some_and(|e| e.eq_ignore_ascii_case(label))
-                    })
-                    .and_then(|a| a.project_id)
-            })
+        self.account_for(label)
+            .and_then(|a| a.project_id)
             .unwrap_or_else(|| "aicode-consumers".to_string())
+    }
+
+    /// 发请求前的零网络开销预检：
+    /// 1. 若该账号已有 `fetchAvailableModels` 实测目录（非空）且不包含目标模型，直接回 `ModelUnsupported` 秒切高档位号；
+    /// 2. 若该账号在目标模型所属配额家族（`Argon` / `3P` / `Gemini`）的 `5h` 或 `weekly` 桶已耗尽且未到重置时刻，直接带恢复时间回 `RateLimit`。
+    fn preflight_account(&self, label: &str, model: &str) -> Result<(), UpstreamError> {
+        let Some(acc) = self.account_for(label) else {
+            return Ok(());
+        };
+        let Some(ref usage) = acc.usage else {
+            return Ok(());
+        };
+        if !usage.model_buckets.is_empty() && !is_image_model(model) {
+            let supported = usage
+                .model_buckets
+                .iter()
+                .any(|b| b.model_id.eq_ignore_ascii_case(model));
+            if !supported {
+                return Err(UpstreamError::new(
+                    UpstreamKind::ModelUnsupported,
+                    404,
+                    format!(
+                        "Google Antigravity 账号 [{label}] 当前订阅档位不支持模型 {model}，自动接力下一账号"
+                    ),
+                ));
+            }
+        }
+        let now_ms = unix_now_ms();
+        if let Some(reset_ms) = family_exhausted_reset_ms(Some(usage), model, now_ms) {
+            return Err(UpstreamError::new(
+                UpstreamKind::RateLimit,
+                429,
+                format!("Google Antigravity 账号 [{label}] 的 {model} 所属配额池已到线，自动接力下一账号"),
+            )
+            .with_reset_at_ms(reset_ms));
+        }
+        Ok(())
+    }
+
+    fn classify_forbidden_error(&self, label: &str, model: &str, body: &str) -> UpstreamError {
+        let head: String = body.chars().take(400).collect();
+        match classify_403(body) {
+            ForbiddenKind::TosViolation { appeal_url } => {
+                let appeal_hint = appeal_url
+                    .as_deref()
+                    .map(|u| format!("（申诉链接：{u}）"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "Google Antigravity 账号 [{label}] 触发 TOS_VIOLATION 封禁已自动停用{appeal_hint}：{head}"
+                );
+                tracing::error!(%label, %model, "Antigravity 检测到 403 TOS_VIOLATION，停用该账号并启动 60s 全池熔断");
+                self.accounts.record_runtime_block(label, true, msg.clone());
+                TOS_CIRCUIT_BREAKER_UNTIL_MS
+                    .store(unix_now_ms() + TOS_CIRCUIT_BREAKER_WINDOW_MS, Ordering::Relaxed);
+                UpstreamError::new(UpstreamKind::Provider, 403, msg)
+            }
+            ForbiddenKind::ValidationRequired { validation_url } => {
+                let url_hint = validation_url
+                    .as_deref()
+                    .map(|u| format!("（请在浏览器打开完成安全验证：{u}）"))
+                    .unwrap_or_default();
+                let msg = format!(
+                    "Google Antigravity 账号 [{label}] 需要完成安全验证{url_hint}：{head}"
+                );
+                tracing::warn!(%label, %model, "Antigravity 账号需要 VALIDATION_REQUIRED 人机验证，隔离该号并切换下一号");
+                self.accounts.record_runtime_block(label, false, msg.clone());
+                UpstreamError::new(UpstreamKind::Forbidden, 403, msg)
+            }
+            ForbiddenKind::ModelEntitlement => UpstreamError::new(
+                UpstreamKind::ModelUnsupported,
+                403,
+                format!("Google Antigravity 账号 [{label}] 无权使用模型 {model}，自动尝试其他账号：{head}"),
+            ),
+            ForbiddenKind::ProjectForbidden => UpstreamError::new(
+                UpstreamKind::Forbidden,
+                403,
+                format!("Google Antigravity 账号 [{label}] 项目权限受限：{head}"),
+            ),
+        }
+    }
+
+    fn handle_stream_error(&self, err: &Value, model: &str, label: &str) -> UpstreamError {
+        let code = err.get("code").and_then(Value::as_u64).unwrap_or(0) as u16;
+        let status = err.get("status").and_then(Value::as_str).unwrap_or("");
+        let body = err.to_string();
+        if code == 403 || status == "PERMISSION_DENIED" {
+            return self.classify_forbidden_error(label, model, &body);
+        }
+        stream_error(err, model, label)
     }
 }
 
@@ -609,7 +788,7 @@ fn image_model(requested: &str) -> Result<String, UpstreamError> {
     Ok(upstream_model(trimmed))
 }
 
-/// 出图的信封。会话 id 每张图各一个：同一句提示词连出几张时，上游不该把它们当成同一段对话。
+/// 出图的信封：按官方客户端 `image_gen` 协议不带 `sessionId`，请求号用 `image_gen/{毫秒}/{uuid}/12`。
 fn image_envelope(
     project: &str,
     model: &str,
@@ -619,30 +798,53 @@ fn image_envelope(
     for reference in &request.references {
         parts.push(reference_part(reference)?);
     }
-    let session = format!(
-        "session-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..16]
-    );
     let inner = GenerateContentRequest {
         contents: vec![ContentMessage::user(parts)],
         system_instruction: None,
+        tools: None,
+        tool_config: None,
         generation_config: Some(GenerationConfig {
             candidate_count: Some(1),
             image_config: image_config_for(request.size.as_deref()),
             ..GenerationConfig::default()
         }),
-        tools: None,
-        tool_config: None,
-        session_id: Some(session.clone()),
+        session_id: None,
+        continuation_token: None,
     };
-    Ok(json!({
-        "project": project,
-        "requestId": official_request_id(&session, 1),
-        "request": inner,
-        "model": model,
-        "userAgent": ENVELOPE_USER_AGENT,
-        "requestType": "image_gen",
-    }))
+    let mut body = serde_json::Map::new();
+    body.insert("project".into(), json!(project));
+    body.insert("requestId".into(), json!(official_image_request_id()));
+    body.insert(
+        "request".into(),
+        serde_json::to_value(inner).unwrap_or(Value::Null),
+    );
+    body.insert("model".into(), json!(model));
+    body.insert("userAgent".into(), json!(ENVELOPE_USER_AGENT));
+    body.insert("requestType".into(), json!("image_gen"));
+    Ok(Value::Object(body))
+}
+
+/// `v1internal:countTokens` 专用请求体：严禁套外层 `project`/`requestId`/`userAgent` 或内层 `sessionId`/`generationConfig`。
+fn count_tokens_envelope(model: &str, inner: &GenerateContentRequest) -> Value {
+    let mut req = serde_json::Map::new();
+    req.insert("model".into(), json!(format!("models/{model}")));
+    req.insert(
+        "contents".into(),
+        serde_json::to_value(&inner.contents).unwrap_or_else(|_| json!([])),
+    );
+    if let Some(ref sys) = inner.system_instruction {
+        req.insert(
+            "systemInstruction".into(),
+            serde_json::to_value(sys).unwrap_or(Value::Null),
+        );
+    }
+    if let Some(ref tools) = inner.tools {
+        req.insert(
+            "tools".into(),
+            serde_json::to_value(tools).unwrap_or(Value::Null),
+        );
+    }
+    json!({ "request": Value::Object(req) })
 }
 
 /// `data:image/png;base64,…` → `inlineData`。网关入口已经校验过形状，这里只拆。
@@ -673,83 +875,116 @@ fn reference_part(data_url: &str) -> Result<ContentPart, UpstreamError> {
     })
 }
 
-/// 读 `generateContent` 的结果，拿第一张图。没有图时分清是被内容策略拒了、模型只回了一段话，
-/// 还是上游什么都没给——三种的处置不一样（前两种换号也没用）。
-fn read_image(body: &str, model: &str, label: &str) -> Result<GeneratedImage, UpstreamError> {
-    let parsed = serde_json::from_str::<Value>(body.trim()).map_err(|err| {
-        UpstreamError::new(
-            UpstreamKind::Upstream,
-            502,
-            format!("Google Antigravity 的出图结果不是 JSON：{err}"),
-        )
-    })?;
-    // generateContent 回一个对象；流式口的非 SSE 形态是一组对象。两种都认。
-    let frames: Vec<GenerateContentResponse> = match parsed {
-        Value::Array(items) => items
-            .into_iter()
-            .filter_map(|item| serde_json::from_value(item).ok())
-            .collect(),
-        other => serde_json::from_value(other).into_iter().collect(),
-    };
-    let mut said = String::new();
-    let mut refusal: Option<String> = None;
-    for frame in frames {
-        let outer_error = frame.error.clone();
-        let frame = frame.unwrap_envelope();
-        if let Some(err) = outer_error.or_else(|| frame.error.clone()) {
-            return Err(stream_error(&err, model, label));
-        }
-        for cand in frame.candidates.unwrap_or_default() {
-            if let Some(reason) = cand.finish_reason.as_deref().filter(|r| is_refusal(r)) {
-                refusal = Some(reason.to_string());
+impl AntigravityUpstream {
+    /// 读 `:streamGenerateContent?alt=sse`（兼容单包 JSON / 数组）的出图结果，拿第一张图。
+    fn read_image(
+        &self,
+        body: &str,
+        model: &str,
+        label: &str,
+    ) -> Result<GeneratedImage, UpstreamError> {
+        let trimmed = body.trim();
+        let frames: Vec<GenerateContentResponse> = if trimmed.starts_with('{')
+            || trimmed.starts_with('[')
+        {
+            let parsed = serde_json::from_str::<Value>(trimmed).map_err(|err| {
+                UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    format!("Google Antigravity 的出图结果不是 JSON：{err}"),
+                )
+            })?;
+            match parsed {
+                Value::Array(items) => items
+                    .into_iter()
+                    .filter_map(|item| serde_json::from_value(item).ok())
+                    .collect(),
+                other => serde_json::from_value(other).into_iter().collect(),
             }
-            let parts = cand.content.and_then(|c| c.parts).unwrap_or_default();
-            for part in parts {
-                if let Some(inline) = part
-                    .inline_data
-                    .filter(|d| d.mime_type.starts_with("image/") && !d.data.is_empty())
-                {
-                    let size = crate::images::probe_dimensions_b64(&inline.data);
-                    tracing::info!(
-                        %model,
-                        size = %size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "未知".into()),
-                        "Antigravity 出图"
-                    );
-                    return Ok(GeneratedImage {
-                        b64: inline.data,
-                        mime: inline.mime_type,
-                        size,
-                        revised_prompt: None,
-                    });
+        } else {
+            let mut decoder = SseDecoder::default();
+            let mut events = decoder.push(trimmed.as_bytes());
+            events.extend(decoder.finish());
+            let mut out = Vec::new();
+            for ev in events {
+                let d = ev.data.trim();
+                if d.is_empty() || d == "[DONE]" {
+                    continue;
                 }
-                if part.thought != Some(true) {
-                    if let Some(text) = part.text {
-                        said.push_str(&text);
+                if let Ok(frame) = serde_json::from_str::<GenerateContentResponse>(d) {
+                    out.push(frame);
+                }
+            }
+            if out.is_empty() {
+                return Err(UpstreamError::new(
+                    UpstreamKind::Upstream,
+                    502,
+                    "Google Antigravity 的出图结果不是有效 SSE 或 JSON",
+                ));
+            }
+            out
+        };
+
+        let mut said = String::new();
+        let mut refusal: Option<String> = None;
+        for frame in frames {
+            let outer_error = frame.error.clone();
+            let frame = frame.unwrap_envelope();
+            if let Some(err) = outer_error.or_else(|| frame.error.clone()) {
+                return Err(self.handle_stream_error(&err, model, label));
+            }
+            for cand in frame.candidates.unwrap_or_default() {
+                if let Some(reason) = cand.finish_reason.as_deref().filter(|r| is_refusal(r)) {
+                    refusal = Some(reason.to_string());
+                }
+                let parts = cand.content.and_then(|c| c.parts).unwrap_or_default();
+                for part in parts {
+                    if let Some(inline) = part
+                        .inline_data
+                        .filter(|d| d.mime_type.starts_with("image/") && !d.data.is_empty())
+                    {
+                        let size = crate::images::probe_dimensions_b64(&inline.data);
+                        tracing::info!(
+                            %model,
+                            size = %size.map(|(w, h)| format!("{w}x{h}")).unwrap_or_else(|| "未知".into()),
+                            "Antigravity 出图"
+                        );
+                        return Ok(GeneratedImage {
+                            b64: inline.data,
+                            mime: inline.mime_type,
+                            size,
+                            revised_prompt: None,
+                        });
+                    }
+                    if part.thought != Some(true) {
+                        if let Some(text) = part.text {
+                            said.push_str(&text);
+                        }
                     }
                 }
             }
         }
+        if let Some(reason) = refusal {
+            return Err(UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                format!("上游拒绝了这个提示词（{reason}，多半是内容策略）"),
+            ));
+        }
+        let said: String = said.trim().chars().take(300).collect();
+        if !said.is_empty() {
+            return Err(UpstreamError::new(
+                UpstreamKind::BadRequest,
+                400,
+                format!("模型没有出图，只回了一段话：{said}"),
+            ));
+        }
+        Err(UpstreamError::new(
+            UpstreamKind::Upstream,
+            502,
+            "Google Antigravity 既没给图也没说原因",
+        ))
     }
-    if let Some(reason) = refusal {
-        return Err(UpstreamError::new(
-            UpstreamKind::BadRequest,
-            400,
-            format!("上游拒绝了这个提示词（{reason}，多半是内容策略）"),
-        ));
-    }
-    let said: String = said.trim().chars().take(300).collect();
-    if !said.is_empty() {
-        return Err(UpstreamError::new(
-            UpstreamKind::BadRequest,
-            400,
-            format!("模型没有出图，只回了一段话：{said}"),
-        ));
-    }
-    Err(UpstreamError::new(
-        UpstreamKind::Upstream,
-        502,
-        "Google Antigravity 既没给图也没说原因",
-    ))
 }
 
 /// 内容策略一类的收尾原因：换号必然重现。
@@ -783,8 +1018,13 @@ fn clarify_image_error(err: UpstreamError, model: &str) -> UpstreamError {
     )
 }
 
-fn envelope(project: &str, model: &str, request: &GenerateContentRequest) -> Value {
-    let step = request.contents.len() as u64;
+fn envelope_with_leg(
+    project: &str,
+    model: &str,
+    request: &GenerateContentRequest,
+    leg: u64,
+) -> Value {
+    let step = (request.contents.len() as u64).saturating_add(leg);
     let session = request.session_id.as_deref().unwrap_or("default");
     let mut body = serde_json::Map::new();
     body.insert("project".into(), json!(project));
@@ -812,8 +1052,6 @@ fn envelope(project: &str, model: &str, request: &GenerateContentRequest) -> Val
 }
 
 /// 流里的 Google 错误对象（`{code, message, status, details}`）→ 我们的错误。
-/// 和 HTTP 层同一套判据：配额 / 限流按模型冷却并带上恢复时刻，凭证失效换号，权限不够换号，
-/// 参数问题不罚号。
 fn stream_error(err: &Value, model: &str, label: &str) -> UpstreamError {
     let code = err.get("code").and_then(Value::as_u64).unwrap_or(0) as u16;
     let status = err.get("status").and_then(Value::as_str).unwrap_or("");
@@ -841,11 +1079,22 @@ fn stream_error(err: &Value, model: &str, label: &str) -> UpstreamError {
         );
     }
     let quota = status == "RESOURCE_EXHAUSTED" || code == 429;
+    if quota && is_waf_bare_429(429, &body) {
+        return UpstreamError::new(
+            UpstreamKind::BadRequest,
+            429,
+            format!("Google Antigravity 触发提示词特征风控（裸 429），已终止切号重放：{message}"),
+        );
+    }
+    if is_model_capacity_exhausted(code, &body) {
+        return UpstreamError::new(
+            UpstreamKind::Provider,
+            503,
+            format!("Google Antigravity 模型 {model} 全局算力挤兑：{message}"),
+        );
+    }
     if let Some(wait_ms) = model_cooldown_ms(if quota { 429 } else { code }, &body) {
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let now_ms = unix_now_ms();
         return UpstreamError::new(
             UpstreamKind::RateLimit,
             429,
@@ -854,6 +1103,9 @@ fn stream_error(err: &Value, model: &str, label: &str) -> UpstreamError {
         .with_reset_at_ms(now_ms.saturating_add(wait_ms as i64));
     }
     match (code, status) {
+        (404, _) | (_, "NOT_FOUND") => {
+            UpstreamError::new(UpstreamKind::ModelUnsupported, 404, detail)
+        }
         (403, _) | (_, "PERMISSION_DENIED") => {
             UpstreamError::new(UpstreamKind::Forbidden, 403, detail)
         }
@@ -941,12 +1193,13 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
             }
             Role::User => {
                 dialogue_started = true;
+                let clean_user = strip_billing_header_lines(&msg.text);
                 if first_user_text.is_empty() {
-                    first_user_text = msg.text.clone();
+                    first_user_text = clean_user.clone();
                 }
                 let mut text_parts = Vec::new();
-                if !msg.text.is_empty() {
-                    text_parts.push(ContentPart::text(&msg.text));
+                if !clean_user.is_empty() {
+                    text_parts.push(ContentPart::text(&clean_user));
                 }
                 for img in &msg.images {
                     if let Some(part) = inline_image(img) {
@@ -970,13 +1223,18 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
                 if !msg.text.is_empty() {
                     parts.push(ContentPart::text(&msg.text));
                 }
-                for tc in &msg.tool_calls {
+                for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
                     let args = match serde_json::from_str::<Value>(&tc.arguments) {
                         Ok(Value::Object(map)) => Value::Object(map),
                         Ok(other) => json!({ "raw": other }),
                         Err(_) => json!({ "raw": tc.arguments }),
                     };
-                    let id = normalize_tool_id(&tc.id);
+                    let id = normalize_tool_id(&tc.id).or_else(|| {
+                        model
+                            .to_ascii_lowercase()
+                            .contains("claude")
+                            .then(|| format!("toolu_vrtx_{}_{}", contents.len(), tc_idx))
+                    });
                     parts.push(ContentPart {
                         text: None,
                         thought: None,
@@ -1022,50 +1280,56 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
         None
     };
 
-    // 工具声明
+    // 工具声明：对齐官方 HAR（329/329）每个工具独立封装为一个 `{"functionDeclarations": [decl]}` 元素，保持客户端声明顺序。
     let tools = if !request.tools.is_empty() {
-        let decls = request
+        let slices = request
             .tools
             .iter()
-            .map(|t| FunctionDeclaration {
-                name: t.name.clone(),
-                description: if t.description.is_empty() {
-                    None
-                } else {
-                    Some(t.description.clone())
-                },
-                parameters: {
-                    let mut schema = t.parameters.clone();
-                    clean_tool_schema(&mut schema);
-                    Some(schema)
-                },
+            .map(|t| ToolDeclaration {
+                function_declarations: vec![FunctionDeclaration {
+                    name: t.name.clone(),
+                    description: if t.description.is_empty() {
+                        None
+                    } else {
+                        Some(t.description.clone())
+                    },
+                    parameters: {
+                        let mut schema = t.parameters.clone();
+                        clean_tool_schema(&mut schema);
+                        Some(schema)
+                    },
+                }],
             })
             .collect();
-        Some(vec![ToolDeclaration {
-            function_declarations: decls,
-        }])
+        Some(slices)
     } else {
         None
     };
 
+    let is_claude = model.to_ascii_lowercase().contains("claude");
+    let segmented_level = uses_segmented_thinking_level(model);
     let ceiling = output_ceiling(model);
     let mut max_output_tokens =
         cap_max_output(model, request.sampling.max_output_tokens.map(|v| v as i32));
     let mut thinking_config = thinking_config_for(model);
     if request.is_thinking_disabled() {
-        if model.to_ascii_lowercase().contains("claude") {
+        if is_claude {
             thinking_config = None;
+        } else if segmented_level {
+            thinking_config = Some(ThinkingConfig {
+                thinking_budget: None,
+                thinking_level: None,
+                include_thoughts: Some(false),
+            });
         } else {
             thinking_config = Some(ThinkingConfig {
                 thinking_budget: Some(0),
+                thinking_level: None,
                 include_thoughts: Some(false),
             });
         }
-    } else if let Some(req_budget) = request.requested_thinking_budget() {
-        let is_segmented_flash = thinking_config
-            .as_ref()
-            .is_some_and(|tc| tc.thinking_budget.is_none());
-        if !is_segmented_flash {
+    } else if !segmented_level {
+        if let Some(req_budget) = request.requested_thinking_budget() {
             let max_budget = (ceiling - 1024).max(1024);
             let budget = (req_budget as i32).clamp(1024, max_budget);
             if let Some(cur_max) = max_output_tokens {
@@ -1075,15 +1339,25 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
             }
             thinking_config = Some(ThinkingConfig {
                 thinking_budget: Some(budget),
+                thinking_level: None,
                 include_thoughts: Some(true),
             });
         }
     }
 
+    // Vertex / Cloud Code Claude 开启思考时严禁传 `topP` 或非缺省 `temperature`，也严禁强制工具 `mode: "ANY"`（均会直接 400）。
+    let claude_thinking_active = is_claude && thinking_config.is_some();
+    let (temperature, top_p) = if claude_thinking_active {
+        (None, None)
+    } else {
+        (request.sampling.temperature, request.sampling.top_p)
+    };
+    let (response_mime_type, response_schema) = extract_response_schema(request);
+
     let generation_config = Some(GenerationConfig {
-        temperature: request.sampling.temperature,
+        temperature,
         max_output_tokens,
-        top_p: request.sampling.top_p,
+        top_p,
         stop_sequences: if request.sampling.stop_sequences.is_empty() {
             None
         } else {
@@ -1092,6 +1366,8 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
         thinking_config,
         candidate_count: None,
         image_config: None,
+        response_mime_type,
+        response_schema,
     });
 
     let derived = derive_session_id(
@@ -1111,10 +1387,15 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
     let mut built = GenerateContentRequest {
         contents,
         system_instruction,
-        generation_config,
         tools,
-        tool_config: tool_config_for(&request.tool_choice, request.tools.is_empty()),
+        tool_config: tool_config_for(
+            &request.tool_choice,
+            request.tools.is_empty(),
+            claude_thinking_active,
+        ),
+        generation_config,
         session_id: Some(session_id),
+        continuation_token: None,
     };
     built.finalize();
     seal_model_turns(model, &mut built.contents);
@@ -1138,7 +1419,74 @@ fn normalize_tool_id(id: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn tool_config_for(choice: &ToolChoice, no_tools: bool) -> Option<ToolConfig> {
+fn strip_billing_header_lines(text: &str) -> String {
+    if !text.contains("billing-header:") && !text.contains("cc_version=") {
+        return text.to_string();
+    }
+    text.lines()
+        .filter(|line| {
+            let lower = line.trim_start().to_ascii_lowercase();
+            !(lower.starts_with("x-anthropic-billing-header:")
+                || lower.contains("-billing-header:")
+                || (lower.starts_with("x-") && lower.contains("cc_version=")))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// 提取客户端结构化输出约束，并将易被上游静默忽略的 `responseJsonSchema` 统一规整为 `responseSchema`。
+fn extract_response_schema(request: &ChatRequest) -> (Option<String>, Option<Value>) {
+    let Some(raw) = request
+        .raw_inbound
+        .as_ref()
+        .map(|r| r.body.as_ref())
+        .or(request.raw_responses.as_deref())
+    else {
+        return (None, None);
+    };
+    if let Some(rf) = raw.get("response_format").and_then(Value::as_object) {
+        let rtype = rf.get("type").and_then(Value::as_str).unwrap_or("");
+        if rtype.eq_ignore_ascii_case("json_schema") {
+            if let Some(schema) = rf
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| rf.get("schema"))
+                .cloned()
+            {
+                let mut cleaned = schema;
+                clean_tool_schema(&mut cleaned);
+                return (Some("application/json".to_string()), Some(cleaned));
+            }
+        } else if rtype.eq_ignore_ascii_case("json_object") {
+            return (Some("application/json".to_string()), None);
+        }
+    }
+    if let Some(gc) = raw.get("generationConfig").and_then(Value::as_object) {
+        if let Some(schema) = gc
+            .get("responseSchema")
+            .or_else(|| gc.get("responseJsonSchema"))
+            .cloned()
+        {
+            let mut cleaned = schema;
+            clean_tool_schema(&mut cleaned);
+            let mime = gc
+                .get("responseMimeType")
+                .and_then(Value::as_str)
+                .unwrap_or("application/json")
+                .to_string();
+            return (Some(mime), Some(cleaned));
+        }
+    }
+    (None, None)
+}
+
+fn tool_config_for(
+    choice: &ToolChoice,
+    no_tools: bool,
+    claude_thinking_active: bool,
+) -> Option<ToolConfig> {
     if no_tools {
         return None;
     }
@@ -1148,6 +1496,10 @@ fn tool_config_for(choice: &ToolChoice, no_tools: bool) -> Option<ToolConfig> {
             mode: "NONE".to_string(),
             allowed_function_names: None,
         },
+        ToolChoice::Required | ToolChoice::Tool(_) if claude_thinking_active => {
+            // Vertex / Cloud Code Claude 开启思考时传入强制工具模式 `ANY` 会直接返回 HTTP 400。
+            return None;
+        }
         ToolChoice::Required => FunctionCallingConfig {
             mode: "ANY".to_string(),
             allowed_function_names: None,
@@ -1573,8 +1925,15 @@ mod tests {
 
         let seen = seen.lock().unwrap();
         let (path, sent) = &seen[0];
-        assert_eq!(path, "/v1internal:generateContent");
+        assert_eq!(path, "/v1internal:streamGenerateContent?alt=sse");
         assert_eq!(sent["requestType"], "image_gen");
+        assert!(
+            sent["requestId"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("image_gen/")),
+            "{}",
+            sent["requestId"]
+        );
         assert_eq!(sent["model"], "gemini-3.1-flash-image");
         assert_eq!(sent["userAgent"], ENVELOPE_USER_AGENT);
         assert_eq!(
@@ -1588,9 +1947,10 @@ mod tests {
             parts[1]["inlineData"]["mimeType"], "image/jpeg",
             "参考图跟在提示词后面"
         );
-        assert!(sent["request"]["sessionId"]
-            .as_str()
-            .is_some_and(|s| s.starts_with("session-")));
+        assert!(
+            sent["request"].get("sessionId").is_none(),
+            "官方 image_gen 请求不带 sessionId"
+        );
     }
 
     #[tokio::test]
@@ -1728,5 +2088,177 @@ mod tests {
             .as_ref()
             .and_then(|g| g.thinking_config.as_ref())
             .is_none());
+    }
+
+    #[test]
+    fn claude_thinking_strips_temperature_top_p_and_forced_tool_choice_and_slices_tools() {
+        let mut req = ChatRequest {
+            model: "claude-opus-5-5-high".into(),
+            messages: vec![Message::text(Role::User, "analyze")],
+            tools: vec![
+                ToolDef {
+                    name: "read_file".into(),
+                    description: "read".into(),
+                    parameters: json!({"type": "object"}),
+                    ..ToolDef::default()
+                },
+                ToolDef {
+                    name: "edit_file".into(),
+                    description: "edit".into(),
+                    parameters: json!({"type": "object"}),
+                    ..ToolDef::default()
+                },
+            ],
+            tool_choice: ToolChoice::Required,
+            sampling: Sampling {
+                temperature: Some(0.2),
+                top_p: Some(0.9),
+                max_output_tokens: Some(32_000),
+                stop_sequences: Vec::new(),
+            },
+            ..ChatRequest::default()
+        };
+        let built = build_request("claude-opus-5-5-high", &req);
+        let gc = built.generation_config.as_ref().unwrap();
+        assert_eq!(gc.temperature, None, "Claude 开启思考时必须剥离 temperature 防 400");
+        assert_eq!(gc.top_p, None, "Claude 开启思考时必须剥离 topP 防 400");
+        assert_eq!(
+            gc.thinking_config.as_ref().unwrap().thinking_level.as_deref(),
+            Some("HIGH")
+        );
+        assert_eq!(gc.thinking_config.as_ref().unwrap().thinking_budget, None);
+        assert!(
+            built.tool_config.is_none(),
+            "Claude 开启思考时强制 ANY 工具模式必须降级为缺省 Auto 防 400"
+        );
+        assert_eq!(
+            built.tools.as_ref().unwrap().len(),
+            2,
+            "每个工具独立封装为一个 functionDeclarations 切片"
+        );
+
+        // 关闭思考时保留客户端指定的 temperature / top_p 与强制工具策略
+        req.raw_inbound = Some(crate::normalized::RawInbound {
+            dialect: crate::inbound::Dialect::AnthropicMessages,
+            body: Arc::new(json!({ "thinking": { "type": "disabled" } })),
+            stream: true,
+            headers: Vec::new(),
+        });
+        let built_no_think = build_request("claude-sonnet-4-6", &req);
+        let gc2 = built_no_think.generation_config.as_ref().unwrap();
+        assert_eq!(gc2.temperature, Some(0.2));
+        assert_eq!(gc2.top_p, Some(0.9));
+        assert_eq!(
+            built_no_think
+                .tool_config
+                .as_ref()
+                .unwrap()
+                .function_calling_config
+                .mode,
+            "ANY"
+        );
+    }
+
+    #[tokio::test]
+    async fn count_tokens_sends_clean_models_payload_and_never_leaks_anthropic_beta_header() {
+        let seen_headers = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let seen_body = Arc::new(std::sync::Mutex::new(Value::Null));
+        let hdr_log = seen_headers.clone();
+        let body_log = seen_body.clone();
+        let app = axum::Router::new().fallback(
+            move |headers: axum::http::HeaderMap, payload: axum::body::Bytes| {
+                let hdr_log = hdr_log.clone();
+                let body_log = body_log.clone();
+                async move {
+                    let mut collected = Vec::new();
+                    for (k, v) in &headers {
+                        collected.push((
+                            k.as_str().to_ascii_lowercase(),
+                            v.to_str().unwrap_or("").to_string(),
+                        ));
+                    }
+                    *hdr_log.lock().unwrap() = collected;
+                    *body_log.lock().unwrap() =
+                        serde_json::from_slice(&payload).unwrap_or(Value::Null);
+                    (
+                        axum::http::StatusCode::OK,
+                        [("content-type", "application/json")],
+                        r#"{"totalTokens": 421}"#,
+                    )
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets = Arc::new(nexus_store::MemorySecrets::new());
+        let accounts = Arc::new(AntigravityService::new(db, secrets));
+        let upstream = AntigravityUpstream::with_endpoint(accounts, format!("http://{addr}"));
+
+        let mut req = request(vec![Message::text(Role::User, "hello world")]);
+        req.model = "claude-opus-5-5".into();
+        let tokens = upstream.count_tokens(&credential(), &req).await.unwrap();
+        assert_eq!(tokens, 421);
+
+        let hdrs = seen_headers.lock().unwrap();
+        assert!(
+            !hdrs.iter().any(|(k, _)| k.starts_with("anthropic-")),
+            "绝不能向 Google Cloud Code 泄漏 anthropic-* 头: {hdrs:?}"
+        );
+        let sent = seen_body.lock().unwrap();
+        assert!(sent.get("project").is_none());
+        assert!(sent.get("requestId").is_none());
+        assert_eq!(sent["request"]["model"], "models/claude-opus-5-5-high");
+        assert!(sent["request"].get("sessionId").is_none());
+        assert!(sent["request"].get("generationConfig").is_none());
+    }
+
+    #[tokio::test]
+    async fn continuation_token_transparently_streams_multiple_legs_on_same_credential() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen_bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let calls_ref = calls.clone();
+        let bodies_ref = seen_bodies.clone();
+        let app = axum::Router::new().fallback(move |payload: axum::body::Bytes| {
+            let idx = calls_ref.fetch_add(1, Ordering::SeqCst);
+            let sent = serde_json::from_slice::<Value>(&payload).unwrap_or(Value::Null);
+            bodies_ref.lock().unwrap().push(sent);
+            async move {
+                let sse = if idx == 0 {
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Part 1 \"}]},\"continuationToken\":\"cont-tok-1\"}]}}\n\n"
+                } else {
+                    "data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Part 2\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":20,\"candidatesTokenCount\":6}}}\n\n"
+                };
+                ([("content-type", "text/event-stream")], sse)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let db = Arc::new(nexus_store::Db::open_in_memory().unwrap());
+        let secrets = Arc::new(nexus_store::MemorySecrets::new());
+        let accounts = Arc::new(AntigravityService::new(db, secrets));
+        let upstream = AntigravityUpstream::with_endpoint(accounts, format!("http://{addr}"));
+
+        let done = upstream
+            .stream(
+                &credential(),
+                &request(vec![Message::text(Role::User, "long task")]),
+                &mut |_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.text, "Part 1 Part 2");
+        let bodies = seen_bodies.lock().unwrap();
+        assert_eq!(bodies.len(), 2);
+        assert!(bodies[0]["request"].get("continuationToken").is_none());
+        assert_eq!(bodies[1]["request"]["continuationToken"], "cont-tok-1");
+        assert!(
+            bodies[0]["request"]["sessionId"]
+                .as_str()
+                .is_some_and(|s| s.starts_with('-')),
+            "出站电文必须使用按账号隔离的 63 位负整数 sessionId"
+        );
     }
 }

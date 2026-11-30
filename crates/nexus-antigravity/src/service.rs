@@ -847,7 +847,10 @@ impl AntigravityService {
             CloudReply::Ok(value) => value.clone(),
             _ => Value::Null,
         };
-        let project_id = project_id_from_load(&load_body);
+        let mut project_id = project_id_from_load(&load_body);
+        if project_id.is_none() && matches!(load, CloudReply::Ok(_)) {
+            project_id = onboard_project(&client, access_token, &load_body).await;
+        }
         let (tier, tier_name, tier_desc) = tier_from_load(&load_body);
 
         let quota_body = match project_id.as_deref() {
@@ -883,26 +886,44 @@ impl AntigravityService {
             CloudReply::Ok(value) => model_buckets_from_catalog(value),
             _ => Vec::new(),
         };
-        let quota_groups = match &summary {
+        let mut quota_groups = match &summary {
             CloudReply::Ok(value) => quota_groups_from_summary(value),
             _ => Vec::new(),
         };
+        // 2026-11 起免费体验号已无 Claude / GPT 权限，但 `retrieveUserQuotaSummary` 仍可能返回空壳 3P 组，过滤防误导。
+        if tier.as_deref() == Some("FREE")
+            && !model_buckets.is_empty()
+            && !model_buckets
+                .iter()
+                .any(|b| b.model_id.starts_with("claude") || b.model_id.starts_with("gpt"))
+        {
+            quota_groups.retain(|g| {
+                let lower = g.display_name.to_ascii_lowercase();
+                lower.contains("gemini") || lower.contains("argon")
+            });
+        }
 
-        let five_hour = quota_groups
+        let tracked_min = quota_groups
             .iter()
+            .filter(|g| !g.display_name.to_ascii_lowercase().contains("argon"))
             .flat_map(|group| group.buckets.iter())
-            .filter(|bucket| {
-                let window = bucket.window.to_ascii_lowercase();
-                window.contains("5h") || window.contains("5-h")
-            })
+            .filter(|bucket| crate::usage::is_tracked_window(&bucket.window))
             .map(|bucket| bucket.percent_remaining)
-            .min();
+            .min()
+            .or_else(|| {
+                quota_groups
+                    .iter()
+                    .flat_map(|group| group.buckets.iter())
+                    .filter(|bucket| crate::usage::is_tracked_window(&bucket.window))
+                    .map(|bucket| bucket.percent_remaining)
+                    .min()
+            });
         let resets_at = quota_groups
             .iter()
             .flat_map(|group| group.buckets.iter())
             .find_map(|bucket| bucket.reset_time.clone());
-        let percent_remaining = five_hour.map(|p| p as f64);
-        let percent_used = five_hour.map(|p| (100 - p) as f64);
+        let percent_remaining = tracked_min.map(|p| p as f64);
+        let percent_used = tracked_min.map(|p| (100u32.saturating_sub(p)) as f64);
         let now_iso = OffsetDateTime::now_utc().format(&Rfc3339).ok();
         let last_status = if forbidden {
             "forbidden"
@@ -1067,6 +1088,70 @@ impl AntigravityService {
         Ok(())
     }
 
+    /// 汇总对外暴露的对话模型目录：精选旗舰目录 + 当前活跃账号 `fetchAvailableModels` 实测可用模型并集。
+    pub fn active_catalog_models(&self) -> Vec<String> {
+        let mut out: Vec<String> = crate::protocol::ANTIGRAVITY_MODELS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        if let Ok(accounts) = self.accounts.list() {
+            for acc in accounts {
+                if !acc.enabled || acc.status != AntigravityStatus::Active {
+                    continue;
+                }
+                let Some(usage) = acc.usage else {
+                    continue;
+                };
+                for bucket in usage.model_buckets {
+                    let mid = bucket.model_id.trim();
+                    let lower = mid.to_ascii_lowercase();
+                    if mid.is_empty()
+                        || lower.ends_with("-disabled")
+                        || lower.starts_with("tab_")
+                        || crate::protocol::is_image_model(mid)
+                    {
+                        continue;
+                    }
+                    if !out.iter().any(|existing| existing.eq_ignore_ascii_case(mid)) {
+                        out.push(mid.to_string());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// 推理运行时捕获 `403 TOS_VIOLATION` 或 `403 VALIDATION_REQUIRED` 时立刻落库隔离，
+    /// 防止后台配额刷新把被封禁或待人机验证的号反复塞回接力池。
+    pub fn record_runtime_block(&self, label: &str, disable_permanently: bool, message: String) {
+        let Ok(list) = self.accounts.list() else {
+            return;
+        };
+        let Some(acc) = list.into_iter().find(|a| {
+            a.label.eq_ignore_ascii_case(label)
+                || a.email
+                    .as_deref()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(label))
+        }) else {
+            return;
+        };
+        if disable_permanently {
+            let mut blocked_usage = acc.usage.unwrap_or_default();
+            blocked_usage.last_status = Some("forbidden".to_string());
+            let _ = self
+                .accounts
+                .set_usage(&acc.id, &blocked_usage, acc.tier.as_deref());
+            let _ = self.accounts.set_enabled(&acc.id, false);
+            let _ = self
+                .accounts
+                .set_status(&acc.id, AntigravityStatus::Dead, Some(message));
+        } else {
+            let _ = self
+                .accounts
+                .set_status(&acc.id, AntigravityStatus::NeedsLogin, Some(message));
+        }
+    }
+
     /// 获取本机反重力客户端当前激活账号
     pub fn active_client(&self) -> Result<Option<crate::model::AntigravityActiveInfo>> {
         let accounts = self.accounts.list()?;
@@ -1196,14 +1281,60 @@ async fn post_cloud(
         if code == 403 {
             return CloudReply::Forbidden;
         }
-        let retry =
-            has_next && (should_try_next_endpoint(code) || (fallback_on_429 && code == 429));
+        let retry = has_next
+            && (should_try_next_endpoint(code)
+                || crate::protocol::is_sandbox_geo_block(code, &text)
+                || (fallback_on_429 && code == 429));
         if retry {
             continue;
         }
         return CloudReply::Failed;
     }
     CloudReply::Failed
+}
+
+/// 全新未进过官方客户端的 Google 账号在 `loadCodeAssist` 时没有 `cloudaicompanionProject`，
+/// 按官方初始化流程补调一次 `v1internal:onboardUser` 自动开通伴生项目。
+async fn onboard_project(
+    client: &reqwest::Client,
+    access_token: &str,
+    load_body: &Value,
+) -> Option<String> {
+    let tier_id = load_body
+        .get("allowedTiers")
+        .and_then(Value::as_array)
+        .and_then(|tiers| {
+            tiers
+                .iter()
+                .find(|t| t.get("isDefault").and_then(Value::as_bool) == Some(true))
+                .or_else(|| tiers.first())
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("free-tier");
+    let body = json!({
+        "tierId": tier_id,
+        "metadata": {
+            "ideType": crate::protocol::CLIENT_IDE_TYPE,
+            "ideVersion": crate::protocol::HUB_VERSION,
+            "ideName": crate::protocol::CLIENT_IDE_NAME,
+            "platform": "PLATFORM_UNSPECIFIED",
+            "pluginType": "GEMINI"
+        }
+    });
+    match post_cloud(
+        client,
+        access_token,
+        crate::protocol::RPC_ONBOARD_USER,
+        &body,
+        false,
+    )
+    .await
+    {
+        CloudReply::Ok(val) => project_id_from_load(&val)
+            .or_else(|| val.get("response").and_then(project_id_from_load)),
+        _ => None,
+    }
 }
 
 fn project_id_from_load(val: &Value) -> Option<String> {
@@ -1278,6 +1409,8 @@ fn model_buckets_from_catalog(val: &Value) -> Vec<ModelQuotaBucket> {
             || name.starts_with("gpt")
             || name.starts_with("carbon")
             || name.starts_with("argon")
+            || name.starts_with("neon")
+            || name.starts_with("hydrogen")
             || name.starts_with("image")
             || name.starts_with("imagen");
         if !keep {
@@ -1289,10 +1422,21 @@ fn model_buckets_from_catalog(val: &Value) -> Vec<ModelQuotaBucket> {
             continue;
         }
         let quota = info.get("quotaInfo");
-        let remaining_fraction = quota
-            .and_then(|q| q.get("remainingFraction"))
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0);
+        // Proto3 JSON 在 remainingFraction == 0.0 时会省略该字段（仅剩 resetTime）！
+        // 若直接 unwrap_or(1.0)，会把 0% 耗尽的模型误判成 100% 满额（CPA #7669）。
+        let remaining_fraction = match quota {
+            Some(q) => q
+                .get("remainingFraction")
+                .and_then(|v| v.as_f64())
+                .unwrap_or_else(|| {
+                    if q.get("resetTime").is_some() {
+                        0.0
+                    } else {
+                        1.0
+                    }
+                }),
+            None => 1.0,
+        };
         let percent_remaining = (remaining_fraction.clamp(0.0, 1.0) * 100.0).round() as u32;
         out.push(ModelQuotaBucket {
             model_id: name.clone(),
@@ -1326,7 +1470,21 @@ fn quota_groups_from_summary(val: &Value) -> Vec<QuotaGroup> {
                 .and_then(|b| b.as_array())?
                 .iter()
                 .filter_map(|bucket| {
-                    let remaining = bucket.get("remainingFraction").and_then(|v| v.as_f64())?;
+                    // Proto3 JSON 在 remainingFraction == 0.0 时会直接省略该字段（仅保留 window / resetTime）。
+                    // 绝不能用 `?` 把耗尽归零的桶丢弃，否则账号刚用完配额瞬间反而显示满血。
+                    let remaining = bucket
+                        .get("remainingFraction")
+                        .and_then(|v| v.as_f64())
+                        .or_else(|| {
+                            if bucket.get("resetTime").is_some()
+                                || bucket.get("window").is_some()
+                                || bucket.get("bucketId").is_some()
+                            {
+                                Some(0.0)
+                            } else {
+                                None
+                            }
+                        })?;
                     let window = bucket
                         .get("window")
                         .and_then(|v| v.as_str())
@@ -1360,16 +1518,24 @@ fn quota_groups_from_summary(val: &Value) -> Vec<QuotaGroup> {
 
 fn format_quota_model_name(model_id: &str) -> String {
     let lower = model_id.to_ascii_lowercase();
-    if lower.contains("claude-3-7-sonnet") || lower.contains("claude-3.7-sonnet") {
+    if lower.contains("claude-opus-5-5") {
+        "Claude Opus 5.5".to_string()
+    } else if lower.contains("claude-sonnet-5-5") {
+        "Claude Sonnet 5.5".to_string()
+    } else if lower.contains("claude-3-7-sonnet") || lower.contains("claude-3.7-sonnet") {
         "Claude 3.7 Sonnet".to_string()
     } else if lower.contains("claude-opus") {
         "Claude Opus".to_string()
     } else if lower.contains("claude-3-5-sonnet") || lower.contains("claude-3.5-sonnet") {
         "Claude 3.5 Sonnet".to_string()
+    } else if lower.contains("gemini-4-neon") || lower.contains("gemini-neon") {
+        "Gemini 4 Neon".to_string()
     } else if lower.contains("gemini-4-carbon") || lower.contains("gemini-carbon") {
         "Gemini 4 Carbon".to_string()
     } else if lower.contains("gemini-4-argon") || lower.contains("gemini-argon") {
         "Gemini 4 Argon".to_string()
+    } else if lower.contains("gemini-4-hydrogen") || lower.contains("gemini-hydrogen") {
+        "Gemini 4 Hydrogen".to_string()
     } else if lower.contains("gemini-3.1-pro") || lower.contains("gemini-3-pro") {
         "Gemini 3.1 Pro".to_string()
     } else if lower.contains("gemini-3.8-flash") || lower.contains("gemini-3-flash") {
@@ -1499,5 +1665,48 @@ mod tests {
 
         svc.cancel_login();
         assert!(svc.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn proto3_omitted_zero_remaining_fraction_is_parsed_as_zero_not_full_or_dropped() {
+        let catalog = json!({
+            "models": {
+                "claude-opus-5-5-high": {
+                    "displayName": "Claude Opus 5.5 (High)",
+                    "quotaInfo": { "resetTime": "2026-12-01T00:00:00Z" }
+                },
+                "gemini-4-neon-xhigh": {
+                    "quotaInfo": { "remainingFraction": 0.75, "resetTime": "2026-12-01T00:00:00Z" }
+                },
+                "gemini-4-argon-disabled": {
+                    "quotaInfo": { "remainingFraction": 1.0 }
+                }
+            }
+        });
+        let buckets = model_buckets_from_catalog(&catalog);
+        assert_eq!(buckets.len(), 2);
+        let opus = buckets
+            .iter()
+            .find(|b| b.model_id == "claude-opus-5-5-high")
+            .unwrap();
+        assert_eq!(opus.remaining_fraction, 0.0);
+        assert_eq!(opus.percent_remaining, 0);
+        assert_eq!(opus.percent_used, 100);
+
+        let summary = json!({
+            "groups": [{
+                "displayName": "Gemini",
+                "buckets": [
+                    { "window": "5h", "remainingFraction": 0.6 },
+                    { "window": "weekly", "resetTime": "2026-12-05T00:00:00Z" }
+                ]
+            }]
+        });
+        let groups = quota_groups_from_summary(&summary);
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].buckets.len(), 2, "不能把省略了 0.0 的周桶丢掉");
+        assert_eq!(groups[0].buckets[1].window, "weekly");
+        assert_eq!(groups[0].buckets[1].remaining_fraction, 0.0);
+        assert_eq!(groups[0].buckets[1].percent_remaining, 0);
     }
 }

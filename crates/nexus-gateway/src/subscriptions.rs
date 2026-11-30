@@ -806,13 +806,29 @@ impl SubscriptionAccounts for AntigravityService {
     }
 
     fn candidates(&self) -> Vec<SubscriptionCandidate> {
-        let list = match self.list() {
+        let mut list = match self.list() {
             Ok(l) => l,
             Err(err) => {
                 tracing::warn!(%err, "读 Antigravity 账号列表失败");
                 return Vec::new();
             }
         };
+        // 混合套餐号池按 ULTRA > PRO > 未知 > FREE 稳定排序（同档位内保持用户原有顺序），
+        // 优先让高档位账号承接 Claude 5.5 / Gemini 4 前沿模型，避免 Free 号排在队首白撞权限墙。
+        list.sort_by_key(|a| {
+            let tier = a
+                .tier
+                .as_deref()
+                .or_else(|| a.usage.as_ref().and_then(|u| u.tier.as_deref()))
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            match tier.as_str() {
+                t if t.contains("ULTRA") || t.contains("HELIUM") => 0u8,
+                t if t.contains("PRO") || t.contains("PREMIUM") || t.contains("ADVANCED") => 1u8,
+                t if t.contains("FREE") || t.contains("STARTER") => 3u8,
+                _ => 2u8,
+            }
+        });
         list.into_iter()
             .filter(|a| a.enabled && a.status == nexus_antigravity::AntigravityStatus::Active)
             .map(|a| {
@@ -859,12 +875,14 @@ impl ChannelGate for AntigravityGate {
     }
 
     fn models(&self, cap: Capability) -> Vec<String> {
-        let list: &[&str] = match cap {
-            Capability::Chat => nexus_antigravity::ANTIGRAVITY_MODELS,
-            Capability::Image => nexus_antigravity::ANTIGRAVITY_IMAGE_MODELS,
-            Capability::Video => &[],
-        };
-        list.iter().map(|s| (*s).to_string()).collect()
+        match cap {
+            Capability::Chat => self.accounts.active_catalog_models(),
+            Capability::Image => nexus_antigravity::ANTIGRAVITY_IMAGE_MODELS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            Capability::Video => Vec::new(),
+        }
     }
 }
 

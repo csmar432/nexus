@@ -25,11 +25,16 @@ pub use model::{
 };
 pub use oauth::{TokenSet, OAUTH_CLIENT_ID, OAUTH_SCOPES};
 pub use protocol::{
-    derive_session_id, image_config_for, is_image_model, owns_model, upstream_model,
-    GenerateContentRequest, GenerateContentResponse, ImageConfig, ThinkingTagParser,
-    ANTIGRAVITY_IMAGE_MODELS, ANTIGRAVITY_MODELS, DEFAULT_ENDPOINT, ROUTE_PREFIXES,
+    derive_session_id, image_config_for, is_image_model, official_image_request_id, owns_model,
+    scope_account_session_id, upstream_model, upstream_model_with_effort,
+    uses_segmented_thinking_level, GenerateContentRequest, GenerateContentResponse, ImageConfig,
+    ThinkingTagParser, ANTIGRAVITY_IMAGE_MODELS, ANTIGRAVITY_MODELS, DEFAULT_ENDPOINT,
+    ROUTE_PREFIXES,
 };
 pub use repo::AntigravityAccounts;
 pub use service::{AntigravityService, REFRESH_AHEAD};
 pub use signatures::SignatureLedger;
-pub use usage::{is_auth_expired, is_quota_exhausted, model_cooldown_ms, quota_hint};
+pub use usage::{
+    classify_403, family_exhausted_reset_ms, is_auth_expired, is_model_capacity_exhausted,
+    is_quota_exhausted, is_waf_bare_429, model_cooldown_ms, quota_hint, ForbiddenKind,
+};

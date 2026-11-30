@@ -69,6 +69,7 @@ const UNPRICED_VIDEO: PriceCard = { id: "*", mode: "video" };
 export const CURATED_PRICES: PriceCard[] = [
   // ── Anthropic Claude ──
   { id: "claude-opus-5-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
+  { id: "claude-sonnet-5-5", mode: "token", inputUsdPerMtok: 3, outputUsdPerMtok: 15, cacheReadUsdPerMtok: 0.3, cacheWriteUsdPerMtok: 3.75 },
   { id: "claude-opus-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
   { id: "claude-fable-5-1", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
   { id: "claude-fable-5", mode: "token", inputUsdPerMtok: 15, outputUsdPerMtok: 75, cacheReadUsdPerMtok: 1.5, cacheWriteUsdPerMtok: 18.75 },
@@ -126,8 +127,12 @@ export const CURATED_PRICES: PriceCard[] = [
   { id: "chatgpt-4o", mode: "token", inputUsdPerMtok: 2.5, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 1.25, cacheWriteUsdPerMtok: 2.5 },
 
   // ── Google Gemini & Antigravity ──
+  { id: "gemini-4-neon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gemini-4-carbon-thinking", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gemini-4-carbon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 10, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
   { id: "gemini-4-argon-thinking", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
   { id: "gemini-4-argon", mode: "token", inputUsdPerMtok: 1.25, outputUsdPerMtok: 5, cacheReadUsdPerMtok: 0.3125, cacheWriteUsdPerMtok: 1.25 },
+  { id: "gemini-4-hydrogen", mode: "token", inputUsdPerMtok: 0.5, outputUsdPerMtok: 3, cacheReadUsdPerMtok: 0.125, cacheWriteUsdPerMtok: 0.5 },
   { id: "gemini-3.8-flash-high", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
   { id: "gemini-3.8-flash-medium", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },
   { id: "gemini-3.8-flash-low", mode: "token", inputUsdPerMtok: 0.15, outputUsdPerMtok: 0.6, cacheReadUsdPerMtok: 0.0375, cacheWriteUsdPerMtok: 0.15 },

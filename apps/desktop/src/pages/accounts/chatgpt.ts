@@ -166,7 +166,7 @@ export function chatgptProblem(a: ChatGptAccount, now = Date.now()): ChatGptProb
   if (!chatgptUsable(a)) return { label: "需要重新授权", tone: "warn" };
   if (chatgptSubscriptionExpired(a.billing, now)) return { label: "订阅已过期", tone: "bad" };
   const u = a.usage;
-  if (u && windowIsFull(u.primary) && windowIsFull(u.secondary)) return { label: "额度用尽", tone: "bad" };
+  if (u && (windowIsFull(u.primary) || windowIsFull(u.secondary))) return { label: "额度用尽", tone: "bad" };
   return null;
 }
 
@@ -265,16 +265,18 @@ export interface ChatGptWindowView {
   group: string;
 }
 
-/** 卡片上的条子。主窗口缺了也占一行；附加桶（Spark）只画上游给了的。 */
+/** 卡片上的条子。主窗口缺了也占一行；副窗口和附加桶（Spark）只画上游真给了的（Pro Lite / Free 是单窗口套餐，secondary 恒为 null）。 */
 export function chatgptWindowViews(usage: ChatGptUsage): ChatGptWindowView[] {
   const extras = usage.additional ?? [];
   const prefix = extras.length ? "Codex " : "";
   const primarySpan = windowLabel(usage.primary?.windowMinutes, "5 小时");
-  const secondarySpan = windowLabel(usage.secondary?.windowMinutes, "7 天");
   const main: ChatGptWindowView[] = [
     windowView("primary", usage.primary, `${prefix}${primarySpan}`, primarySpan, "Codex"),
-    windowView("secondary", usage.secondary, `${prefix}${secondarySpan}`, secondarySpan, "Codex"),
   ];
+  if (usage.secondary) {
+    const secondarySpan = windowLabel(usage.secondary.windowMinutes, "7 天");
+    main.push(windowView("secondary", usage.secondary, `${prefix}${secondarySpan}`, secondarySpan, "Codex"));
+  }
   return [...main, ...extras.flatMap((bucket, i) => extraViews(bucket, i))];
 }
 

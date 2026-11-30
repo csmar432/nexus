@@ -176,6 +176,21 @@ fn seal_model_turn(model: &str, parts: &mut Vec<ContentPart>) {
         }
         return;
     }
+    // 官方语言服务在 Gemini 多轮历史中不回传历史 `thought: true` 文本块（54,373 条抓包中为 0），
+    // 仅在首个非思考 part（正文或首个 functionCall）上保留 `thoughtSignature`。
+    if parts.iter().any(|part| part.thought != Some(true)) {
+        parts.retain(|part| part.thought != Some(true));
+    } else {
+        for part in parts.iter_mut() {
+            part.thought = None;
+            if part.text.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                part.text = Some("...".to_string());
+            }
+        }
+        if parts.is_empty() {
+            parts.push(ContentPart::text("..."));
+        }
+    }
     let calls: Vec<usize> = parts
         .iter()
         .enumerate()
@@ -349,9 +364,13 @@ mod tests {
             }]),
         ];
         ledger.restore("sess", "gemini-pro-agent", &mut contents);
-        assert!(contents[1].parts[0].thought_signature.is_none());
+        assert!(
+            contents[1].parts.iter().all(|p| p.thought != Some(true)),
+            "Gemini 历史轮剥离 thought:true 文本，仅留签名在首个非思考 part"
+        );
+        assert_eq!(contents[1].parts.len(), 1);
         assert_eq!(
-            contents[1].parts[1].thought_signature.as_deref(),
+            contents[1].parts[0].thought_signature.as_deref(),
             Some("EqUrealSignature")
         );
         assert_eq!(

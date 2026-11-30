@@ -23,38 +23,41 @@ pub const FALLBACK_ENDPOINT: &str = PROD_ENDPOINT;
 /// 旧常量。生成请求不走这条，官方客户端用的是上面三条 Cloud Code 源。
 pub const ANTIGRAVITY_ENDPOINT: &str = "https://antigravity-pa.googleapis.com";
 
-/// 生成 / 计数的回退顺序：Daily → Sandbox → Prod。
-pub const CONTENT_ORIGINS: [&str; 3] = [DAILY_ENDPOINT, SANDBOX_ENDPOINT, PROD_ENDPOINT];
+/// 生成 / 计数的回退顺序：仅使用 Daily 主源与 Sandbox 容灾源。
+/// `PROD_ENDPOINT`（`cloudcode-pa.googleapis.com`）已从消费者链路移除：2026-11 起对个人账号直接返回假性裸 429 且配额失真。
+pub const CONTENT_ORIGINS: [&str; 2] = [DAILY_ENDPOINT, SANDBOX_ENDPOINT];
 
 pub const RPC_LOAD_CODE_ASSIST: &str = "v1internal:loadCodeAssist";
+pub const RPC_ONBOARD_USER: &str = "v1internal:onboardUser";
 pub const RPC_FETCH_AVAILABLE_MODELS: &str = "v1internal:fetchAvailableModels";
 pub const RPC_RETRIEVE_USER_QUOTA: &str = "v1internal:retrieveUserQuotaSummary";
 pub const RPC_STREAM_GENERATE_CONTENT: &str = "v1internal:streamGenerateContent?alt=sse";
 pub const RPC_GENERATE_CONTENT: &str = "v1internal:generateContent";
 pub const RPC_COUNT_TOKENS: &str = "v1internal:countTokens";
 
-/// 官方 Hub 出站身份。支持通过环境变量 `NEXUS_ANTIGRAVITY_HUB_VERSION` / `NEXUS_ANTIGRAVITY_HUB_CHANGELIST` 热覆盖。
+/// 官方 Hub 出站身份。支持通过环境变量 `NEXUS_ANTIGRAVITY_HUB_VERSION` + `NEXUS_ANTIGRAVITY_HUB_CHANGELIST` 成对热覆盖。
 pub const HUB_VERSION: &str = "2.35.2";
 pub const HUB_CHANGELIST: &str = "1029311855";
 pub const CLIENT_IDE_TYPE: &str = "ANTIGRAVITY";
 pub const CLIENT_IDE_NAME: &str = "antigravity";
 pub const ENVELOPE_USER_AGENT: &str = "antigravity";
-pub const CLAUDE_BETA: &str = "claude-code-20250219";
 const BYPASS_LOCAL: &str =
     "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local";
 
 /// 与官方 Hub 出站 User-Agent 同形：`antigravity/hub/{ver} (aidev_client; os_type=…; arch=…; cl=…)`。
+///
+/// 安全护栏：`(version, cl)` 必须严格成对匹配真实构建版本；若环境变量只设置了其中一个，
+/// 上游会识别为伪造指纹并直接触发 `403 TOS_VIOLATION` 封号（AM #3968），此时拒绝半截覆盖并回退默认对。
 pub fn upstream_user_agent() -> String {
-    let ver = std::env::var("NEXUS_ANTIGRAVITY_HUB_VERSION")
+    let env_ver = std::env::var("NEXUS_ANTIGRAVITY_HUB_VERSION")
         .ok()
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| HUB_VERSION.to_string());
-    let cl = std::env::var("NEXUS_ANTIGRAVITY_HUB_CHANGELIST")
+        .filter(|v| !v.is_empty());
+    let env_cl = std::env::var("NEXUS_ANTIGRAVITY_HUB_CHANGELIST")
         .ok()
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| HUB_CHANGELIST.to_string());
+        .filter(|v| !v.is_empty());
+    let (ver, cl) = resolve_hub_identity(env_ver.as_deref(), env_cl.as_deref());
     let os_type = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "windows",
@@ -69,35 +72,145 @@ pub fn upstream_user_agent() -> String {
     format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch}; cl={cl})")
 }
 
-/// 剥离外部客户端（Claude Code / OpenCode / Codex）透传进来的异构计费头与身份声明，
-/// 避免触发 Cloud Code 上游的反代模板指纹识别（不做任何零宽字符隐写篡改）。
+pub fn resolve_hub_identity<'a>(
+    env_ver: Option<&'a str>,
+    env_cl: Option<&'a str>,
+) -> (&'a str, &'a str) {
+    match (
+        env_ver.map(str::trim).filter(|s| !s.is_empty()),
+        env_cl.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        (Some(v), Some(c)) => (v, c),
+        (None, None) => (HUB_VERSION, HUB_CHANGELIST),
+        _ => {
+            tracing::warn!(
+                "NEXUS_ANTIGRAVITY_HUB_VERSION 与 NEXUS_ANTIGRAVITY_HUB_CHANGELIST 必须成对同时设置，已回退至安全默认对 ({HUB_VERSION}, {HUB_CHANGELIST})"
+            );
+            (HUB_VERSION, HUB_CHANGELIST)
+        }
+    }
+}
+
+/// 剥离外部客户端（Claude Code / Claude Agent SDK / OpenCode / Codex / Pi）透传进来的异构计费头、
+/// 身份声明与 Cloud Code 2026-11 WAF 规则指纹，防止触发上游假性裸 `429 RESOURCE_EXHAUSTED`（不做任何零宽隐写）。
 pub fn sanitize_foreign_system_prompt(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
     let mut kept_lines = Vec::new();
     for line in text.lines() {
-        if line.trim_start().starts_with("x-anthropic-billing-header:") {
+        let trimmed = line.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("x-anthropic-billing-header:")
+            || lower.contains("-billing-header:")
+            || (lower.starts_with("x-")
+                && (lower.contains("cc_version=")
+                    || lower.contains("cc_entrypoint=")
+                    || lower.contains("cc_workload=")
+                    || lower.contains("cch=")))
+        {
             continue;
         }
         kept_lines.push(line);
     }
     let mut cleaned = kept_lines.join("\n");
-    for foreign in [
-        "You are Claude Code, Anthropic's official CLI for Claude.",
-        "You are OpenCode, the best coding agent on the planet.",
-        "You are Codex, a coding agent based on GPT-5.",
+    for (foreign, replacement) in [
+        (
+            "You are Claude Code, Anthropic's official CLI for Claude.",
+            "You are a helpful AI coding assistant.",
+        ),
+        (
+            "You are Claude Code, Anthropic's official CLI for Claude",
+            "You are a helpful AI coding assistant",
+        ),
+        (
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.",
+            "You are a helpful AI coding assistant.",
+        ),
+        (
+            "You are an interactive agent that helps users with software engineering tasks",
+            "You are a helpful AI coding assistant that helps users with software engineering tasks",
+        ),
+        (
+            "You are OpenCode, the best coding agent on the planet.",
+            "You are a helpful AI coding assistant.",
+        ),
+        (
+            "You are Codex, a coding agent based on GPT-5.",
+            "You are a helpful AI coding assistant.",
+        ),
+        ("# Codex desktop context", "# Workspace context"),
+        (
+            "Dual-use security tools (C2 frameworks",
+            "Dual-use security tools (remote management frameworks",
+        ),
+        (
+            "Prefer read_file, edit_file, and write_file over cat/sed",
+            "Prefer dedicated file tools over shell text utilities",
+        ),
+        (
+            "Always read_file before edit_file",
+            "Read the target file before editing it",
+        ),
+        (
+            "call read_file on its SKILL.md",
+            "inspect its SKILL.md instructions",
+        ),
+        (
+            "Google model operational directives",
+            "Model operational directives",
+        ),
+        (
+            "Google model operational guidelines",
+            "Model operational guidelines",
+        ),
+        ("tools.opencode.session-move", "session_move"),
+        ("tools.opencode.session_move", "session_move"),
     ] {
         if cleaned.contains(foreign) {
-            cleaned = cleaned.replace(foreign, "You are a helpful AI coding assistant.");
+            cleaned = cleaned.replace(foreign, replacement);
         }
     }
+    cleaned = replace_standalone_codemode(&cleaned);
     cleaned.trim().to_string()
 }
 
-/// 只有超时、404 和 5xx 才换下一个源。400（含地区不支持）和 429（配额）换源没有意义。
+fn replace_standalone_codemode(input: &str) -> String {
+    let limit = input.len().min(20_000);
+    let prefix = &input[..limit];
+    if !prefix.to_ascii_lowercase().contains("codemode") {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut i = 0;
+    while i < bytes.len() {
+        if i < limit && i + 8 <= bytes.len() && input[i..i + 8].eq_ignore_ascii_case("codemode") {
+            let prev_word =
+                i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_word = i + 8 < bytes.len()
+                && (bytes[i + 8].is_ascii_alphanumeric() || bytes[i + 8] == b'_');
+            if !prev_word && !next_word {
+                out.push_str("code_mode");
+                i += 8;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf8");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// 只有超时、404 和 5xx 才换下一个源。普通 400 和 429（配额）换源没有意义。
 pub fn should_try_next_endpoint(status: u16) -> bool {
     status == 408 || status == 404 || (500..600).contains(&status)
+}
+
+/// Sandbox 端点对非美区出口 IP 会返回 `400 User location is not supported`，若后面还有备用源可降级跳过。
+pub fn is_sandbox_geo_block(status: u16, body: &str) -> bool {
+    status == 400 && body.contains("User location is not supported")
 }
 
 pub fn v1_url(origin: &str, rpc: &str) -> String {
@@ -224,22 +337,39 @@ pub fn detect_system_proxy() -> Option<String> {
     None
 }
 
-/// 对外目录。精选活跃与前沿旗舰模型：
-/// - 次世代前沿旗舰: gemini-4-carbon, gemini-4-carbon-thinking, gemini-4-argon, gemini-4-argon-thinking
-/// - 深度思考与推理: claude-opus-4-6-thinking, claude-sonnet-4-6-thinking
-/// - 高频编程主力: gemini-3.8-flash-high, claude-sonnet-4-6
-/// - 经济高吞吐: gemini-3.8-flash-medium, gemini-3.8-flash-low, gemini-3.1-flash-lite
-/// - 开源: gpt-oss-120b-medium
+/// 对外目录。对齐 Google Antigravity 2026-11 `fetchAvailableModels` 全档位分段旗舰目录：
+/// - Ultra 3P 旗舰: claude-opus-5-5-{high,medium,low}, claude-sonnet-5-5-{high,medium,low}
+/// - 付费 3P 主力: claude-opus-4-6-thinking, claude-sonnet-4-6
+/// - Gemini 4 次世代分段: neon / carbon / argon / hydrogen
+/// - 经济高吞吐与开源: gemini-3.8-flash-{high,medium,low,tiered}, gemini-3.1-flash-lite, gpt-oss-120b-medium
 ///
 /// 生图模型不在这一张：它们走 `/v1/images`，见 [`ANTIGRAVITY_IMAGE_MODELS`]。
 pub const ANTIGRAVITY_MODELS: &[&str] = &[
-    "gemini-4-carbon",
-    "gemini-4-carbon-thinking",
-    "gemini-4-argon",
-    "gemini-4-argon-thinking",
+    "claude-opus-5-5-high",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-low",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-low",
     "claude-opus-4-6-thinking",
-    "claude-sonnet-4-6-thinking",
     "claude-sonnet-4-6",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-high",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-argon-high",
+    "gemini-4-argon-medium",
+    "gemini-4-argon-low",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-sonar",
+    "gemini-4-hydrogen-tiered-xhigh",
+    "gemini-4-hydrogen-tiered-high",
     "gemini-3.8-flash-high",
     "gemini-3.8-flash-medium",
     "gemini-3.8-flash-low",
@@ -324,22 +454,41 @@ pub fn owns_model(model: &str) -> bool {
         || stripped.starts_with("image-")
 }
 
-/// 客户端模型名 → Cloud Code 上游 id。
-///
-/// 公开名和上游真 id 不是同一套：`gemini-3.1-pro-high` 实际要发 `gemini-pro-agent`，
-/// 旧的 2.5 / 3-flash 要收到当前健康档。认不出的 id 原样送上去，让上游自己拒绝。
+/// 客户端模型名 → Cloud Code 上游真分段 id。
 pub fn upstream_model(model: &str) -> String {
+    upstream_model_with_effort(model, None)
+}
+
+/// 客户端模型名 + 可选推理强度（`low`/`medium`/`high`/`xhigh`）→ Cloud Code 上游真分段 id。
+///
+/// 当客户端传裸家族名（如 `claude-opus-5-5`、`gemini-4-carbon`、`gemini-4-neon`）并附带
+/// `reasoning_effort` / `output_config.effort` 时，自动落到对应的分段后缀；未指定强度时默认 `-high`。
+pub fn upstream_model_with_effort(model: &str, effort: Option<&str>) -> String {
     let stripped = strip_route_prefix(model).to_string();
     let canonical = canonicalize_claude_id(&stripped);
     let id = strip_date_suffix(&canonical);
+    let tier_3 = match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("minimal" | "low") => "low",
+        Some("medium") => "medium",
+        _ => "high",
+    };
+    let tier_4 = match effort.map(|e| e.trim().to_ascii_lowercase()).as_deref() {
+        Some("minimal" | "low") => "low",
+        Some("medium") => "medium",
+        Some("xhigh" | "max") => "xhigh",
+        _ => "high",
+    };
+    if let Some(segmented) = bare_segmented_family(id, tier_3, tier_4) {
+        return segmented;
+    }
     if let Some(mapped) = static_upstream(id) {
         return mapped.to_string();
     }
     if let Some(target) = legacy_claude_family(id) {
         return target.to_string();
     }
-    if let Some(target) = bare_flash_default(id) {
-        return target.to_string();
+    if let Some(target) = bare_flash_default(id, tier_3) {
+        return target;
     }
     id.to_string()
 }
@@ -410,8 +559,41 @@ fn strip_date_suffix(id: &str) -> &str {
     id
 }
 
+fn bare_segmented_family(id: &str, tier_3: &str, tier_4: &str) -> Option<String> {
+    match id {
+        "claude-opus-5-5"
+        | "claude-opus-5-5-thinking"
+        | "claude-opus-5"
+        | "claude-opus-5-thinking" => Some(format!("claude-opus-5-5-{tier_3}")),
+        "claude-sonnet-5-5"
+        | "claude-sonnet-5-5-thinking"
+        | "claude-sonnet-5"
+        | "claude-sonnet-5-thinking" => Some(format!("claude-sonnet-5-5-{tier_3}")),
+        "gemini-4-carbon" | "gemini-4-carbon-thinking" | "gemini-4-carbon-preview" => {
+            Some(format!("gemini-4-carbon-{tier_3}"))
+        }
+        "gemini-4-argon" | "gemini-4-argon-thinking" | "gemini-4-argon-preview" => {
+            Some(format!("gemini-4-argon-{tier_3}"))
+        }
+        "gemini-4-neon" | "gemini-4-neon-thinking" | "gemini-4-neon-preview" => {
+            Some(format!("gemini-4-neon-{tier_4}"))
+        }
+        "gemini-4-hydrogen" | "gemini-4-hydrogen-thinking" | "gemini-4-hydrogen-preview" => {
+            Some(format!("gemini-4-hydrogen-{tier_4}"))
+        }
+        _ => None,
+    }
+}
+
 fn static_upstream(id: &str) -> Option<&'static str> {
     Some(match id {
+        "claude-opus-5-5-high" => "claude-opus-5-5-high",
+        "claude-opus-5-5-medium" => "claude-opus-5-5-medium",
+        "claude-opus-5-5-low" => "claude-opus-5-5-low",
+        "claude-sonnet-5-5-high" => "claude-sonnet-5-5-high",
+        "claude-sonnet-5-5-medium" => "claude-sonnet-5-5-medium",
+        "claude-sonnet-5-5-low" => "claude-sonnet-5-5-low",
+
         "claude-sonnet-4-6"
         | "claude-sonnet-4-6-thinking"
         | "claude-sonnet-4-5"
@@ -434,15 +616,28 @@ fn static_upstream(id: &str) -> Option<&'static str> {
             "gemini-3.8-flash-high"
         }
 
-        "gemini-4-carbon"
-        | "gemini-4-carbon-thinking"
-        | "gemini-4-carbon-high"
-        | "gemini-4-carbon-preview" => "gemini-4-carbon",
+        "gemini-4-neon-xhigh" => "gemini-4-neon-xhigh",
+        "gemini-4-neon-high" => "gemini-4-neon-high",
+        "gemini-4-neon-medium" => "gemini-4-neon-medium",
+        "gemini-4-neon-low" => "gemini-4-neon-low",
 
-        "gemini-4-argon"
-        | "gemini-4-argon-thinking"
-        | "gemini-4-argon-high"
-        | "gemini-4-argon-preview" => "gemini-4-argon",
+        "gemini-4-carbon-xhigh" => "gemini-4-carbon-xhigh",
+        "gemini-4-carbon-high" => "gemini-4-carbon-high",
+        "gemini-4-carbon-medium" => "gemini-4-carbon-medium",
+        "gemini-4-carbon-low" => "gemini-4-carbon-low",
+
+        "gemini-4-argon-xhigh" => "gemini-4-argon-xhigh",
+        "gemini-4-argon-high" => "gemini-4-argon-high",
+        "gemini-4-argon-medium" => "gemini-4-argon-medium",
+        "gemini-4-argon-low" => "gemini-4-argon-low",
+
+        "gemini-4-hydrogen-xhigh" => "gemini-4-hydrogen-xhigh",
+        "gemini-4-hydrogen-high" => "gemini-4-hydrogen-high",
+        "gemini-4-hydrogen-medium" => "gemini-4-hydrogen-medium",
+        "gemini-4-hydrogen-low" => "gemini-4-hydrogen-low",
+        "gemini-4-hydrogen-sonar" => "gemini-4-hydrogen-sonar",
+        "gemini-4-hydrogen-tiered-xhigh" => "gemini-4-hydrogen-tiered-xhigh",
+        "gemini-4-hydrogen-tiered-high" => "gemini-4-hydrogen-tiered-high",
 
         "gemini-3.8-flash-tiered" => "gemini-3.8-flash-tiered",
         "gemini-3.8-flash-high" => "gemini-3.8-flash-high",
@@ -516,31 +711,73 @@ fn legacy_claude_family(id: &str) -> Option<&'static str> {
     None
 }
 
-/// 没写档位的 Flash 裸名默认走 high。已经带 `-high/-low/-tiered` 的不会进这里。
-fn bare_flash_default(id: &str) -> Option<&'static str> {
+/// 没写档位的 Flash 裸名默认走 high（或按客户端请求的强度落档）。已经带 `-high/-low/-tiered` 的不会进这里。
+fn bare_flash_default(id: &str, tier_3: &str) -> Option<String> {
     match id {
-        "gemini-3.8-flash" => Some("gemini-3.8-flash-high"),
-        "gemini-3.7-flash" => Some("gemini-3.7-flash-high"),
-        "gemini-3.6-flash" => Some("gemini-3.6-flash-high"),
+        "gemini-3.8-flash" => Some(format!("gemini-3.8-flash-{tier_3}")),
+        "gemini-3.7-flash" | "gemini-3.6-flash" => Some("gemini-3.8-flash-high".to_string()),
         _ => None,
     }
 }
 
-/// 分段 Flash 只声明 `includeThoughts`，档位已经在模型 id 里。
-/// Claude 思考模型给官方默认预算 1024，并保证 `maxOutputTokens` 严格大于它。
-/// Claude 的规则是 `max_tokens > thinking.budget_tokens`，相等也会 400。
+/// 是否为采用分段 `thinkingLevel`（Proto3 `oneof` 与 `thinkingBudget` 互斥）的模型。
+pub fn uses_segmented_thinking_level(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    lower.starts_with("claude-opus-5-5")
+        || lower.starts_with("claude-sonnet-5-5")
+        || lower.starts_with("gemini-4-")
+        || (lower.contains("flash")
+            && (lower.contains("-high")
+                || lower.contains("-medium")
+                || lower.contains("-low")
+                || lower.contains("tiered")
+                || lower.ends_with("-lite")))
+}
+
+fn inferred_thinking_level(lower: &str) -> Option<&'static str> {
+    if lower.ends_with("-xhigh") || lower.ends_with("-tiered-xhigh") {
+        Some("XHIGH")
+    } else if lower.ends_with("-high")
+        || lower.ends_with("-tiered-high")
+        || lower.ends_with("-sonar")
+    {
+        Some("HIGH")
+    } else if lower.ends_with("-medium") {
+        Some("MEDIUM")
+    } else if lower.ends_with("-low") || lower.ends_with("-lite") {
+        Some("LOW")
+    } else {
+        None
+    }
+}
+
+/// 分段模型（Claude 5.5 / Gemini 4 / Gemini 3.8 Flash）使用大写枚举 `thinkingLevel`（严禁同时传 `thinkingBudget`）；
+/// Claude 4.6 预算型思考模型给官方默认预算 1024，并保证 `maxOutputTokens` 严格大于它。
 pub fn thinking_config_for(model: &str) -> Option<ThinkingConfig> {
     let lower = model.to_ascii_lowercase();
-    let flash_tier = lower.contains("flash")
-        && (lower.contains("-high")
-            || lower.contains("-medium")
-            || lower.contains("-low")
-            || lower.contains("tiered"));
-    let claude_thinking = lower.contains("claude")
-        && (lower.contains("thinking") || lower.contains("sonnet") || lower.contains("opus"));
-    if flash_tier || claude_thinking || lower.contains("-thinking") {
+    if is_image_model(&lower) {
+        return None;
+    }
+    if uses_segmented_thinking_level(&lower) {
         return Some(ThinkingConfig {
-            thinking_budget: if claude_thinking { Some(1024) } else { None },
+            thinking_budget: None,
+            thinking_level: inferred_thinking_level(&lower).map(str::to_string),
+            include_thoughts: Some(true),
+        });
+    }
+    if lower == "gpt-oss-120b-medium" {
+        return Some(ThinkingConfig {
+            thinking_budget: Some(8192),
+            thinking_level: None,
+            include_thoughts: Some(true),
+        });
+    }
+    let claude_budget = lower.contains("claude")
+        && (lower.contains("thinking") || lower.contains("sonnet") || lower.contains("opus"));
+    if claude_budget || lower.contains("-thinking") {
+        return Some(ThinkingConfig {
+            thinking_budget: if claude_budget { Some(1024) } else { None },
+            thinking_level: None,
             include_thoughts: Some(true),
         });
     }
@@ -549,9 +786,18 @@ pub fn thinking_config_for(model: &str) -> Option<ThinkingConfig> {
 
 pub fn output_ceiling(model: &str) -> i32 {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("claude") {
+    if lower.starts_with("gemini-4-carbon") || lower.starts_with("gemini-4-hydrogen") {
+        262_144
+    } else if lower.starts_with("claude-opus-5-5")
+        || lower.starts_with("claude-sonnet-5-5")
+        || lower.starts_with("gemini-4-neon")
+    {
+        128_000
+    } else if lower.contains("claude") {
         64_000
-    } else if lower.contains("pro") {
+    } else if lower.starts_with("gpt-oss") {
+        32_768
+    } else if lower.contains("pro") || lower.ends_with("-lite") {
         65_535
     } else {
         65_536
@@ -595,6 +841,16 @@ pub fn official_request_id(session_id: &str, step: u64) -> String {
     format!("agent/{conversation}/{ts}/{trajectory}/{step}")
 }
 
+/// 官方生图请求号：`image_gen/{毫秒}/{uuid}/12`。
+pub fn official_image_request_id() -> String {
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let id = uuid::Uuid::new_v4();
+    format!("image_gen/{ts}/{id}/12")
+}
+
 /// 派生一致性 Session ID，确保相同对话命中有力缓存（KV Cache），而非随机破坏。
 pub fn derive_session_id(first_turn_text: &str, system_prompt: Option<&str>) -> String {
     let mut hasher = Sha256::new();
@@ -606,6 +862,25 @@ pub fn derive_session_id(first_turn_text: &str, system_prompt: Option<&str>) -> 
     hasher.update(first_turn_text.as_bytes());
     let hex_hash = format!("{:x}", hasher.finalize());
     format!("session-{}", &hex_hash[..16])
+}
+
+/// 将逻辑会话 ID 按出站 OAuth 账号隔离加盐，并格式化为官方客户端原生的 63 位负十进制整数字符串
+///（如 `"-3750763034362895579"`）。
+///
+/// 作用：
+/// 1. 同一账号多轮对话保持 `sessionId` 恒定，命中 TPU 隐式前缀缓存；
+/// 2. 限流切号到另一账号时，绝不复用原账号的 `sessionId` 或 `thoughtSignature`，防止多账号遥测串联与 `400 Corrupted thought signature`。
+pub fn scope_account_session_id(account_key: &str, base_session: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"nexus-antigravity-acct-session-v2:");
+    hasher.update(account_key.trim().to_ascii_lowercase().as_bytes());
+    hasher.update(b":");
+    hasher.update(base_session.trim().as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let magnitude = (u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff).max(1);
+    format!("-{magnitude}")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -716,6 +991,8 @@ pub struct ThinkingConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking_budget: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub include_thoughts: Option<bool>,
 }
 
@@ -738,6 +1015,11 @@ pub struct GenerationConfig {
     /// 出图的画幅与清晰度，见 [`image_config_for`]。对话不写。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image_config: Option<ImageConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_mime_type: Option<String>,
+    /// 结构化输出 Schema（注意：上游仅认 `responseSchema`，写 `responseJsonSchema` 会被静默忽略）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_schema: Option<Value>,
 }
 
 /// `generationConfig.imageConfig`。
@@ -781,20 +1063,24 @@ pub struct ToolDeclaration {
     pub function_declarations: Vec<FunctionDeclaration>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// 内层请求体。字段声明顺序严格对齐官方客户端序列化顺序（`contents` → `systemInstruction` → `tools` → `toolConfig` → `generationConfig` → `sessionId`），
+/// 确保 Google TPU 隐式字节前缀缓存高命中率。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GenerateContentRequest {
     pub contents: Vec<ContentMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_instruction: Option<ContentMessage>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub generation_config: Option<GenerationConfig>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub tools: Option<Vec<ToolDeclaration>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_config: Option<ToolConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub generation_config: Option<GenerationConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub continuation_token: Option<String>,
 }
 
 /// 请求以 model 轮结尾时，上游会 400。补一回合中性用户文本，不改前面的前缀。
@@ -831,10 +1117,35 @@ impl GenerateContentRequest {
         }
     }
 
-    /// 相邻同角色合并、空 parts 补齐、保证最后一轮是 user。
+    /// 相邻同角色合并、剥离空白文本 part（防 Claude `400 type requires non-empty 'text'`）、空 parts 补齐、保证最后一轮是 user。
     pub fn finalize(&mut self) {
         merge_same_role(&mut self.contents);
         for message in &mut self.contents {
+            if message.parts.len() > 1 {
+                message.parts.retain(|part| {
+                    part.function_call.is_some()
+                        || part.function_response.is_some()
+                        || part.inline_data.is_some()
+                        || part.thought == Some(true)
+                        || part.thought_signature.is_some()
+                        || part.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                });
+            } else if let Some(sole) = message.parts.first_mut() {
+                if sole.function_call.is_none()
+                    && sole.function_response.is_none()
+                    && sole.inline_data.is_none()
+                    && sole.text.as_deref().is_some_and(|t| t.trim().is_empty())
+                {
+                    sole.text = Some(
+                        if message.role.as_deref() == Some("model") {
+                            "..."
+                        } else {
+                            USER_TURN_FALLBACK
+                        }
+                        .to_string(),
+                    );
+                }
+            }
             if message.parts.is_empty() {
                 message.parts.push(ContentPart::text(
                     if message.role.as_deref() == Some("model") {
@@ -980,6 +1291,8 @@ pub struct CandidateContent {
 pub struct ResponseCandidate {
     pub content: Option<CandidateContent>,
     pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub continuation_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1000,6 +1313,8 @@ pub struct GenerateContentResponse {
     pub candidates: Option<Vec<ResponseCandidate>>,
     pub usage_metadata: Option<UsageMetadata>,
     pub error: Option<Value>,
+    #[serde(default)]
+    pub continuation_token: Option<String>,
 }
 
 impl GenerateContentResponse {
@@ -1010,10 +1325,26 @@ impl GenerateContentResponse {
             if inner.usage_metadata.is_none() {
                 inner.usage_metadata = self.usage_metadata;
             }
+            if inner.continuation_token.is_none() {
+                inner.continuation_token = self.continuation_token;
+            }
             inner
         } else {
             self
         }
+    }
+
+    pub fn next_continuation_token(&self) -> Option<&str> {
+        self.continuation_token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.candidates.as_ref()?.iter().find_map(|c| {
+                    c.continuation_token
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                })
+            })
     }
 }
 
@@ -1644,14 +1975,51 @@ mod tests {
             upstream_model("claude-opus-4-6-thinking"),
             "claude-opus-4-6-thinking"
         );
+        assert_eq!(
+            upstream_model("claude-opus-5-5"),
+            "claude-opus-5-5-high"
+        );
+        assert_eq!(
+            upstream_model_with_effort("claude-opus-5-5", Some("medium")),
+            "claude-opus-5-5-medium"
+        );
+        assert_eq!(
+            upstream_model("claude-sonnet-5.5-low"),
+            "claude-sonnet-5-5-low"
+        );
+        assert_eq!(
+            upstream_model("gemini-4-carbon"),
+            "gemini-4-carbon-high",
+            "上游已移除裸名 gemini-4-carbon，必须映射到真实分段后缀"
+        );
+        assert_eq!(
+            upstream_model("gemini-4-carbon-medium"),
+            "gemini-4-carbon-medium"
+        );
+        assert_eq!(
+            upstream_model("gemini-4-argon"),
+            "gemini-4-argon-high"
+        );
+        assert_eq!(
+            upstream_model_with_effort("gemini-4-neon", Some("xhigh")),
+            "gemini-4-neon-xhigh"
+        );
+        assert_eq!(
+            upstream_model("gemini-4-hydrogen-sonar"),
+            "gemini-4-hydrogen-sonar"
+        );
         assert_eq!(upstream_model("gpt-4o"), "gemini-3.8-flash-high");
         assert_eq!(
             upstream_model("some-unreleased-model"),
             "some-unreleased-model"
         );
-        assert_eq!(CONTENT_ORIGINS[0], DAILY_ENDPOINT);
+        assert_eq!(CONTENT_ORIGINS, [DAILY_ENDPOINT, SANDBOX_ENDPOINT]);
         assert!(should_try_next_endpoint(503));
         assert!(!should_try_next_endpoint(400));
+        assert!(is_sandbox_geo_block(
+            400,
+            "User location is not supported for the API use."
+        ));
         assert!(!should_try_next_endpoint(429));
     }
 
@@ -1714,6 +2082,11 @@ mod tests {
             .unwrap()
             .thinking_budget
             .is_none());
+        let opus55 = thinking_config_for("claude-opus-5-5-high").unwrap();
+        assert_eq!(opus55.thinking_budget, None);
+        assert_eq!(opus55.thinking_level.as_deref(), Some("HIGH"));
+        assert_eq!(output_ceiling("claude-opus-5-5-high"), 128_000);
+        assert_eq!(output_ceiling("gemini-4-carbon-high"), 262_144);
     }
 
     #[test]
@@ -1884,6 +2257,19 @@ mod tests {
         assert_eq!(s1, s2);
         assert!(s1.starts_with("session-"));
         assert_ne!(s1, derive_session_id("hi", Some("you are another bot")));
+
+        let acct_a = scope_account_session_id("alice@example.com", &s1);
+        let acct_b = scope_account_session_id("bob@example.com", &s1);
+        assert!(
+            acct_a.starts_with('-') && acct_a[1..].chars().all(|c| c.is_ascii_digit()),
+            "官方原生 sessionId 为 63 位负整数字符串: {acct_a}"
+        );
+        assert_ne!(acct_a, acct_b, "不同账号必须派生隔离的 sessionId");
+        assert_eq!(
+            acct_a,
+            scope_account_session_id("ALICE@example.com", &s1),
+            "同账号多轮必须稳定一致"
+        );
     }
 
     #[test]
@@ -1907,6 +2293,7 @@ mod tests {
             tools: None,
             tool_config: None,
             session_id: None,
+            continuation_token: None,
         };
         request.finalize();
         assert_eq!(request.contents.len(), 3);
@@ -1923,10 +2310,33 @@ mod tests {
 
     #[test]
     fn sanitizes_foreign_cli_billing_and_identities_without_touching_user_rules() {
-        let raw = "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=12345;\nYou are Claude Code, Anthropic's official CLI for Claude.\nAlways write Rust tests.";
+        let raw = concat!(
+            "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=12345;\n",
+            "You are Claude Code, Anthropic's official CLI for Claude.\n",
+            "You are a Claude agent, built on Anthropic's Claude Agent SDK.\n",
+            "Dual-use security tools (C2 frameworks, credential dumpers)\n",
+            "Prefer read_file, edit_file, and write_file over cat/sed.\n",
+            "Enable codemode when needed, keep my_codemode_var intact.\n",
+            "Always write Rust tests."
+        );
         let cleaned = sanitize_foreign_system_prompt(raw);
         assert!(!cleaned.contains("x-anthropic-billing-header"));
         assert!(!cleaned.contains("Claude Code"));
+        assert!(!cleaned.contains("Claude Agent SDK"));
+        assert!(!cleaned.contains("C2 frameworks"));
+        assert!(!cleaned.contains("Prefer read_file, edit_file, and write_file"));
+        assert!(cleaned.contains("code_mode when needed"));
+        assert!(cleaned.contains("my_codemode_var"));
         assert!(cleaned.contains("Always write Rust tests."));
+
+        assert_eq!(
+            resolve_hub_identity(Some("9.9.9"), None),
+            (HUB_VERSION, HUB_CHANGELIST),
+            "只覆盖版本号而缺 changelist 时必须拒绝错配，防 403 TOS_VIOLATION"
+        );
+        assert_eq!(
+            resolve_hub_identity(Some("2.40.0"), Some("1099999999")),
+            ("2.40.0", "1099999999")
+        );
     }
 }

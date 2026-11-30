@@ -121,8 +121,21 @@ describe("chatgptProblem / membership / tone", () => {
       chatgptProblem(
         account({
           usage: {
+            primary: { usedPercent: 100, resetAtMs: 1, windowMinutes: 10080 },
+            secondary: null,
+            planType: "prolite",
+            checkedAt: "t",
+            source: "wham/usage",
+          },
+        }),
+      ),
+    ).toEqual({ label: "额度用尽", tone: "bad" });
+    expect(
+      chatgptProblem(
+        account({
+          usage: {
             primary: { usedPercent: 100, resetAtMs: 1, windowMinutes: 300 },
-            secondary: { usedPercent: 100, resetAtMs: 2, windowMinutes: 10080 },
+            secondary: { usedPercent: 40, resetAtMs: 2, windowMinutes: 10080 },
             planType: "plus",
             checkedAt: "t",
             source: "wham/usage",
@@ -182,16 +195,35 @@ describe("chatgptProblem / membership / tone", () => {
     expect(chatgptUsable(account({ status: "needs_login" }))).toBe(false);
   });
 
-  it("keeps both Codex windows even when one is missing", () => {
-    const rows = chatgptWindowViews({
-      primary: { usedPercent: 8, resetAtMs: 1, windowMinutes: 300 },
+  it("renders only a single window bar on single-window plans (Pro Lite 7d / Free 30d) instead of duplicating 7 天", () => {
+    const proliteRows = chatgptWindowViews({
+      primary: { usedPercent: 9, resetAtMs: 1, windowMinutes: 10080 },
+      secondary: null,
+      planType: "prolite",
+      checkedAt: "t",
+      source: "wham/usage",
+    });
+    expect(proliteRows.map((r) => r.label)).toEqual(["7 天"]);
+    expect(proliteRows[0]?.percent).toBe(9);
+
+    const freeRows = chatgptWindowViews({
+      primary: { usedPercent: 0, resetAtMs: 1, windowMinutes: 43200 },
+      secondary: null,
+      planType: "free",
+      checkedAt: "t",
+      source: "wham/usage",
+    });
+    expect(freeRows.map((r) => r.label)).toEqual(["30 天"]);
+
+    const emptyRows = chatgptWindowViews({
+      primary: null,
       secondary: null,
       planType: "plus",
       checkedAt: "t",
       source: "wham/usage",
     });
-    expect(rows.map((r) => r.label)).toEqual(["5 小时", "7 天"]);
-    expect(rows[1]?.percent).toBeNull();
+    expect(emptyRows.map((r) => r.label)).toEqual(["5 小时"]);
+    expect(emptyRows[0]?.percent).toBeNull();
   });
 
   it("names Spark buckets without turning a missing extra window into 0%", () => {
