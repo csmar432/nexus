@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Roviix Nexus — Open-Source Local AI Subscription Gateway, Zero-Patch Cursor Relay &amp; E2EE Mesh Pool</title>
+  <meta name="description" content="Roviix Nexus (roviix/nexus) is an open-source (MIT) local AI API gateway &amp; P2P mesh pool for macOS, Windows, and Linux (nexusd). Turn ChatGPT, Claude, Cursor, Kiro, Gemini &amp; Grok subscriptions into unified OpenAI &amp; Anthropic endpoints for Claude Code, Cursor IDE &amp; Codex CLI." />
+  <meta name="keywords" content="Roviix Nexus, roviix/nexus, AI gateway, local LLM gateway, Claude Code subscription proxy, Cursor zero-patch relay, Codex CLI gateway, Kiro proxy, Google Antigravity, OpenAI compatible gateway, Anthropic Messages proxy, nexusd, E2EE P2P AI mesh" />
+  <link rel="canonical" href="https://roviix.github.io/nexus/" />
+  <link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
+  <link rel="alternate" hreflang="x-default" href="https://roviix.github.io/nexus/" />
+  <link rel="icon" type="image/png" href="./logo.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Roviix Nexus" />
+  <meta property="og:title" content="Roviix Nexus — Local AI Subscription Gateway &amp; Zero-Patch Cursor Relay" />
+  <meta property="og:description" content="Aggregate ChatGPT, Claude, Cursor, Kiro, Gemini &amp; Grok subscriptions into local OpenAI &amp; Anthropic endpoints. 1-click setup for Claude Code, Cursor IDE &amp; Codex CLI + Noise_X E2EE P2P Mesh." />
+  <meta property="og:url" content="https://roviix.github.io/nexus/" />
+  <meta property="og:image" content="https://roviix.github.io/nexus/images/channels.png" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Roviix Nexus — Open-Source Local AI Subscription Gateway" />
+  <meta name="twitter:description" content="Turn your AI subscriptions into unified local OpenAI &amp; Anthropic APIs for Claude Code, Cursor &amp; Codex CLI. Built in Rust + Tauri v2." />
+  <meta name="twitter:image" content="https://roviix.github.io/nexus/images/channels.png" />
+
+  <link rel="stylesheet" href="./styles.css" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Roviix Nexus",
+        "alternateName": ["Nexus AI Gateway", "roviix/nexus", "nexusd"],
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS 10.15+, Windows 10/11 (x64), Linux (x86_64, aarch64)",
+        "softwareVersion": "0.10.0",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "USD"
+        },
+        "url": "https://roviix.github.io/nexus/",
+        "downloadUrl": "https://github.com/roviix/nexus/releases/latest",
+        "codeRepository": "https://github.com/roviix/nexus",
+        "screenshot": "https://roviix.github.io/nexus/images/channels.png",
+        "description": "Open-source local-first AI subscription gateway, zero-patch dual-track Cursor Connect-RPC relay, headless server (nexusd), and Noise_X end-to-end encrypted P2P mesh pool.",
+        "featureList": [
+          "Unified localhost OpenAI Chat, Responses, Images, and Anthropic Messages gateway",
+          "9 native upstream subscription drivers: ChatGPT, Claude, Cursor, Kiro, Google Antigravity, Gemini Web, Grok, ZCode, Qoder",
+          "Zero-patch Cursor IDE dual-track Connect-RPC pool relay and external models in Cursor Composer Agent",
+          "1-click client configuration with backup/restore for Claude Code, Codex CLI, Cursor, OpenCode, Grok CLI, Pi, and DeepSeek Harness",
+          "Noise_X end-to-end encrypted P2P Mesh quota sharing over HTTPS port 443 without public IP",
+          "Scoped sub-keys with USD spending limits, RPM caps, channel multipliers, and headless nexusd Web Admin"
+        ]
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "How can I use my ChatGPT Plus, Claude Pro, or Kiro subscription in Claude Code and Codex CLI?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Install Roviix Nexus, sign in or import your subscription tokens under Accounts, create a channel under Channels, and click Connect next to Claude Code or Codex CLI. Nexus runs a local OpenAI and Anthropic compatible gateway on 127.0.0.1:8787 with automatic sticky quota failover."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "How does Roviix Nexus connect to Cursor IDE without modifying Cursor.app?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Nexus uses Cursor's official --test-backend-url launch flag (or nexusd cursor connect) combined with local Connect-RPC control-plane rewriting. It modifies zero bytes on disk, survives Cursor updates, relays native Cursor features across pooled accounts, and lets external models drive Cursor's Composer Agent."
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Can Roviix Nexus run headless on a Linux VPS, Docker container, or NAS?",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "Yes. The nexusd binary bundles the unified inference gateway (:8787), an embedded Web Admin console (:8788, mobile QR and PWA ready), and a complete CLI with Docker Compose, systemd, and launchd support."
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="./">
+        <img src="./logo.png" alt="Roviix Nexus Logo" />
+        <span>Roviix Nexus</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary">
+        <a class="keycap" href="#features">Features</a>
+        <a class="keycap" href="#compare">Compare</a>
+        <a class="keycap" href="#faq">FAQ</a>
+        <a class="keycap" href="./llms.txt">llms.txt</a>
+        <a class="keycap" href="./zh/" hreflang="zh-CN">中文</a>
+        <a class="keycap primary" href="https://github.com/roviix/nexus">GitHub ★</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="hero">
+      <span class="eyebrow">Open Source · MIT License · Rust + Tauri v2 · v0.10.0</span>
+      <h1>Turn Your AI Subscriptions Into One Local OpenAI &amp; Anthropic Gateway</h1>
+      <p class="lead">
+        <strong>Roviix Nexus</strong> aggregates ChatGPT, Claude, Cursor, Kiro, Google Antigravity, Gemini, Grok, ZCode, and Qoder accounts—plus custom API keys—into unified localhost endpoints for <strong>Claude Code, Cursor IDE, Codex CLI, and OpenCode</strong>, with zero-patch Cursor Composer relay and <code>Noise_X</code> E2EE P2P sharing.
+      </p>
+      <div class="cta-row">
+        <a class="keycap primary" href="https://github.com/roviix/nexus/releases/latest">📥 Download for macOS &amp; Windows</a>
+        <a class="keycap" href="https://github.com/roviix/nexus">View on GitHub (roviix/nexus)</a>
+        <a class="keycap" href="#headless">Run Headless on Linux (nexusd)</a>
+      </div>
+      <div class="hero-shot">
+        <img src="./images/channels.png" alt="Roviix Nexus Channels, Sub-Keys, and E2EE Mesh Dashboard" width="980" />
+      </div>
+    </div>
+
+    <section id="features">
+      <h2>Engineered for Daily Coding Agents</h2>
+      <p class="sec-sub">Local-first Rust architecture (~18 MB desktop installer + single-file headless server) with zero cloud account and zero telemetry.</p>
+      <div class="grid-3">
+        <article class="card">
+          <h3>🔀 Multi-Dialect Gateway</h3>
+          <p>Exposes <code>/v1/chat/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code>, and <code>/v1/images/generations</code> on <code>127.0.0.1:8787</code> with SSE streaming, Thinking budgets, Prompt Caching, and hot-reloadable SOCKS5/HTTP outbound proxy.</p>
+        </article>
+        <article class="card">
+          <h3>🎯 Zero-Patch Cursor Dual-Track</h3>
+          <p>Connects via <code>--test-backend-url</code> without touching <code>Cursor.app</code>. Relays native Cursor RPCs (<code>@Codebase</code>, <code>⌘K</code>, FastApply, Tab) across pooled accounts AND runs external models natively inside Cursor Composer Agent.</p>
+        </article>
+        <article class="card">
+          <h3>🔄 Sticky Quota Auto-Relay</h3>
+          <p>Stays pinned to one healthy account to maximize upstream prompt cache hits, failing over automatically on HTTP 429 or quota exhaustion with single-flight token refresh deduplication.</p>
+        </article>
+        <article class="card">
+          <h3>⚡ 1-Click CLI Onboarding</h3>
+          <p>Snapshot-backed config injection and instant restore for Claude Code, Codex CLI, Cursor IDE, OpenCode, Grok CLI, Pi, and DeepSeek Harness.</p>
+        </article>
+        <article class="card">
+          <h3>🌐 Noise_X E2EE P2P Mesh</h3>
+          <p>Share idle channels across personal computers or trusted teammates via 16-character one-time codes over HTTPS port 443. Raw tokens never leave the lender's machine.</p>
+        </article>
+        <article class="card">
+          <h3>🔑 Sub-Keys &amp; Headless <code>nexusd</code></h3>
+          <p>Mint scoped <code>nx-...</code> sub-keys with USD caps, RPM limits, and <code>0.01x–100x</code> channel multipliers. Deploy <code>nexusd</code> on Linux/Docker with an embedded mobile-ready Web Admin.</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="compare">
+      <h2>How Roviix Nexus Compares</h2>
+      <p class="sec-sub">Built specifically to bridge personal/team AI subscriptions, desktop IDEs, and terminal coding agents.</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Capability</th>
+              <th>Roviix Nexus</th>
+              <th>LiteLLM / New-API</th>
+              <th>CLIProxyAPI</th>
+              <th>CC-Switch</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>9 Native Subscription Drivers + Custom API Keys</td>
+              <td><strong>Yes (GUI + CLI)</strong></td>
+              <td>Mostly API Keys</td>
+              <td>Selected CLI OAuth</td>
+              <td>Config switching only</td>
+            </tr>
+            <tr>
+              <td>Zero-Patch Cursor Pool Relay + Composer External Models</td>
+              <td><strong>Dual-track Connect-RPC</strong></td>
+              <td>No</td>
+              <td>No</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <td>1-Click CLI Injection &amp; Backup (Claude Code, Codex, OpenCode, Pi)</td>
+              <td><strong>Yes</strong></td>
+              <td>Manual</td>
+              <td>Manual</td>
+              <td>Desktop switcher</td>
+            </tr>
+            <tr>
+              <td>E2EE P2P Mesh Sharing (No public IP, tokens stay local)</td>
+              <td><strong>Built-in Noise_X</strong></td>
+              <td>Self-hosted public server</td>
+              <td>Port exposure needed</td>
+              <td>No</td>
+            </tr>
+            <tr>
+              <td>Scoped Sub-Keys, Rate Multipliers &amp; Running-Tab Ledger</td>
+              <td><strong>Built-in SQLite WAL</strong></td>
+              <td>Heavy external DB</td>
+              <td>Static keys</td>
+              <td>No</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="headless">
+      <h2>Quick Start: Desktop &amp; Headless Linux (<code>nexusd</code>)</h2>
+      <p class="sec-sub">Install the native macOS universal <code>.dmg</code> or Windows <code>.exe</code>, or run <code>nexusd</code> on any Linux server / Docker host:</p>
+      <pre><code># Call your local unified gateway from any OpenAI or Anthropic SDK
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $NEXUS_GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"Hello from Roviix Nexus!"}]}'
+
+# Or run headless daemon + embedded Web Admin (:8788) on Linux / Docker
+docker compose -f deploy/docker-compose.server.yml up -d --build
+nexusd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
+    </section>
+
+    <section id="faq">
+      <h2>Frequently Asked Questions</h2>
+      <div class="faq-list">
+        <details class="faq" open>
+          <summary>Can I use ChatGPT Plus, Claude Pro, or Kiro subscriptions in Claude Code and Codex CLI?</summary>
+          <p>Yes. Add your accounts via browser OAuth or token paste, group them into a channel, and click Connect next to Claude Code or Codex CLI. Nexus translates OpenAI Chat/Responses and Anthropic Messages locally and fails over across accounts automatically when one hits a rate limit.</p>
+        </details>
+        <details class="faq">
+          <summary>Does Cursor takeover modify Cursor.app or require disabling macOS SIP?</summary>
+          <p>No. Default zero-patch takeover launches Cursor with its official <code>--test-backend-url</code> flag and rewrites Connect-RPC routing in flight—zero bytes modified on disk, survives Cursor updates, and detaches cleanly in one click.</p>
+        </details>
+        <details class="faq">
+          <summary>Where are my tokens stored? Does Roviix Nexus upload credentials?</summary>
+          <p>All tokens, settings, and usage ledgers stay in your local SQLite database (<code>0700</code>/<code>0600</code> on macOS/Linux, <code>%APPDATA%</code> ACL on Windows) with zero telemetry. Even when optional Mesh sharing is enabled, upstream tokens never leave the lender's machine.</p>
+        </details>
+        <details class="faq">
+          <summary>Is this project related to Sonatype Nexus Repository or Nexus Mods?</summary>
+          <p>No. <strong>Roviix Nexus</strong> (<code>github.com/roviix/nexus</code>) is an independent MIT-licensed AI developer tool for routing LLM subscriptions and coding agents.</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>MIT License © 2026 Roviix · Independent open-source project</span>
+      <div class="footer-links">
+        <a href="https://github.com/roviix/nexus">GitHub</a>
+        <a href="https://github.com/roviix/nexus/releases/latest">Releases</a>
+        <a href="https://github.com/roviix/nexus/discussions">Discussions</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="./llms-full.txt">llms-full.txt</a>
+        <a href="./zh/">中文文档</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

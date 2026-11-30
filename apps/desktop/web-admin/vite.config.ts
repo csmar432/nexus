@@ -6,7 +6,11 @@
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
-const here = (p: string) => decodeURIComponent(new URL(p, import.meta.url).pathname);
+const here = (p: string) =>
+  decodeURIComponent(new URL(p, import.meta.url).pathname).replace(
+    /^\/([A-Za-z]:\/)/,
+    "$1",
+  );
 
 export default defineConfig({
   root: here("."),

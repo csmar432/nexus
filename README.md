@@ -1,171 +1,235 @@
 <div align="center">
 
-<img src="apps/desktop/src-tauri/icons/128x128@2x.png" width="96" alt="Nexus Logo" />
+<img src="apps/desktop/src-tauri/icons/128x128@2x.png" width="96" alt="Roviix Nexus Logo" />
 
 # Nexus
 
-**一站式本地 AI 聚合网关与去中心化号池调度中枢**
+**开源本地 AI 订阅聚合网关 · Cursor 零改包双轨中枢 · 去中心化 P2P 算力共享 (Mesh)**
 
-将你拥有的各类 AI 订阅号与 API 供应商，聚合为本机标准的 OpenAI 与 Anthropic 兼容端点。
+把你手头的 ChatGPT、Claude、Cursor、Kiro、Gemini、Grok 等订阅号与 API Key，聚合为本机标准的 OpenAI / Anthropic 兼容接口。
 
-[![Release](https://img.shields.io/github/v/release/roviix/nexus?include_prereleases&sort=semver&style=flat-square)](https://github.com/roviix/nexus/releases)
+[![Release](https://img.shields.io/github/v/release/roviix/nexus?include_prereleases&sort=semver&style=flat-square)](https://github.com/roviix/nexus/releases/latest)
 [![CI](https://github.com/roviix/nexus/actions/workflows/ci.yml/badge.svg?style=flat-square)](https://github.com/roviix/nexus/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](./LICENSE)
-![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows-lightgrey?style=flat-square)
+![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux%20(nexusd)-lightgrey?style=flat-square)
+[![Website](https://img.shields.io/badge/Docs%20%26%20Web-roviix.github.io%2Fnexus-0f172a?style=flat-square)](https://roviix.github.io/nexus/zh/)
+[![LLMs.txt](https://img.shields.io/badge/GEO-llms.txt-10b981?style=flat-square)](./llms.txt)
 
-[**📥 立即下载最新版**](https://github.com/roviix/nexus/releases/latest) · **中文** · [English](./README.en.md)
+[**📥 下载最新版 (macOS / Windows)**](https://github.com/roviix/nexus/releases/latest) · [**🌐 官网概览**](https://roviix.github.io/nexus/zh/) · **中文** · [English](./README.en.md)
 
 <br/>
 
 <a href="https://github.com/roviix/nexus/releases/latest">
-  <img src="docs/images/channels.png" width="850" alt="Nexus Channels & Mesh Dashboard" style="border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,0.25);" />
+  <img src="docs/images/channels.png" width="850" alt="Roviix Nexus 本地 AI 网关通道、子密钥与 Mesh 控制台" style="border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,0.25);" />
 </a>
 
 </div>
 
 ---
 
-## 💡 为什么你需要 Nexus？
+> **什么是 Roviix Nexus（`roviix/nexus`）？**  
+> **Roviix Nexus** 是一款基于 Rust + Tauri v2 构建的**开源（MIT）、本地优先（Local-First）AI 订阅聚合网关与多账号调度中枢**，提供 **macOS / Windows 原生桌面客户端**以及 **Linux / Docker 无头服务端 `nexusd`（内置 Web 管理台）**。它在本地统一暴露标准的 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`）与 Anthropic（`/v1/messages`）接口，支持 **Claude Code、Cursor IDE、Codex CLI、OpenCode、Grok CLI、Pi、DeepSeek Harness** 一键无损接入，并内置端到端加密（`Noise_X`）的去中心化 P2P 号池出借网络（Nexus Mesh）。
 
-如果你在日常开发中使用 **Claude Code**、**Cursor**、**Codex CLI** 或各类 AI 客户端，你一定遇到过这些痛点：
+---
 
-- 💸 **API Key 昂贵且容易风控**：明明手头有 ChatGPT Plus、Claude Pro、Kiro 等网页端/官方订阅，却无法直接在本地 CLI 工具中使用；
-- 🛑 **单账号额度频繁受限 (Rate Limit / 429)**：写代码到关键时刻遇到额度耗尽，不得不停下工作手动换号，极大打断心流；
-- ⚙️ **客户端配置极其繁琐**：每个 CLI 工具的配置文件位置、格式（JSON / TOML / 环境变量）各不相同，修改稍有不慎就导致报错；
-- 🌐 **跨设备与好友共享困难**：想把公司电脑或空闲的账号额度借给家里电脑或团队伙伴，却受限于局域网和繁琐的代理设置。
+## 💡 为什么选择 Nexus？
 
-👉 **Nexus 为解决这些问题而生**。它在你本地启动一个标准 OpenAI / Anthropic 兼容网关，把多个账号聚合为一个超级管道，自动接力轮转，还支持端端加密的去中心化 P2P 共享（Mesh）。
+日常使用 **Claude Code**、**Cursor**、**Codex CLI** 等 AI 编程工具时，开发者普遍面临四大痛点：
+
+- 💸 **订阅额度与 CLI 工具割裂**：明明已经付费开通了 ChatGPT Plus/Pro、Claude Pro/Max、Cursor、Kiro、Google Antigravity 等订阅，却无法在终端 Agent 中统一调度，额外购买按量 API Key 成本高昂；
+- 🛑 **单号 429 限流与切号打断心流**：编码到关键时刻触发 5 小时窗口或周配额上限，手动登出、换号、改配置严重破坏上下文；
+- 🧩 **Cursor 原生面板封闭难接管**：传统反代改不了 Cursor 内置 Composer 面板，而直接修改 `Cursor.app` 安装包不仅需要系统特权，每次升级还会失效；
+- 🌐 **跨设备与团队共享繁琐且不安全**：想把家里台式机闲置额度借给笔记本或同伴使用，往往要折腾公网 IP、内网穿透或暴露原始凭证。
+
+👉 **Nexus 在本机一次解决上述全部问题**：多平台号池自动接力、零字节修改接管 Cursor 双轨协议、一键注入主流 CLI 配置、子密钥独立计量对账，以及单 443 端口端到端加密的 P2P 算力共享。
 
 ---
 
 ## ✨ 核心特性
 
-### 1. 🔀 统一双协议网关 (Unified Gateway)
-一个本地端口（默认 `8787`），同时转译 **OpenAI**（`/v1/chat/completions`）与 **Anthropic**（`/v1/messages`）两种协议标准。支持流式打字机 SSE 输出、Thinking 深度思考 Tokens、Prompt 缓存与 Tool Calls。
+### 1. 🔀 统一多方言本地网关 (Unified Multi-Dialect Gateway)
+单个端口（默认 `127.0.0.1:8787`）同时解析并互转 **OpenAI Chat Completions**、**OpenAI Responses**、**Anthropic Messages**（含 `count_tokens`）与 **OpenAI Images** 四种协议：
+- 完整支持流式 SSE、Thinking / Reasoning 思考强度档位、Prompt Caching 与跨协议工具调用历史无损清洗；
+- 支持配置热生效的**本地出站代理**（`HTTP / HTTPS / SOCKS5 / SOCKS5H`），回环与局域网自动直连；Claude 订阅通道在走代理的同时完整保留原生 BoringSSL TLS 指纹。
 
-### 2. 🔄 智能号池与额度无感接力 (Quota Auto-Relay)
-支持多平台多账号统一调度。当某个账号额度耗尽或遭遇限流时，Nexus 自动切入同一渠道的下一个可用账号，告别手动换号；长会话自动保持账号粘性，保障上下文连贯。
-
-<div align="center">
-  <img src="docs/images/accounts.png" width="800" alt="Nexus Accounts" style="border-radius: 8px;" />
-</div>
-
-### 3. 🌐 Nexus Mesh 去中心化对等共享 (P2P Mesh Network)
-通过反向隧道，一键将本地多余通道“出借”给自己的多台设备（如家庭台式机）或你信任的好友。
-- **极简配对**：勾选想要共享的模型通道，一键生成 16 位动态配对码（如 `NX-ABCD-EFGH-JKMN-PQRT`，10 分钟有效、只能用一次），对方设备输入即可配对；
-- **零网络门槛**：无需公网 IP，无需配置内网穿透与路由器端口映射，出借方主动连出到协调服务器即可；
-- **凭证不出本机**：出借方的账号 Token 只留在本机，对方只拿到模型的输入输出，上游调用由出借方代发；
-- **端到端加密**：请求和回复只有你们两台设备能读，协调服务器只搬运密文；出借隧道走 HTTPS（443 端口，不需要额外开端口）。出借方可以随时在「通道」页撤销某台设备的授权；
-- **并发保护**：每条出借通道可单独限制同时服务的外部请求数（1 / 2 / 4 / 8 路），超出的直接被拒，本机自用不受限制。
-
-> 协调服务器是盲中继：看不到对话内容，也换不掉你们的密钥；它仍能看到谁在线、设备名、开放了哪些通道和模型、谁在调谁以及请求大小。对方设备拿到的是你订阅的推理能力，请只和你信任的人共享。信任模型与局限见 [docs/MESH.md](docs/MESH.md)。
-
-### 4. ⚡ 客户端一键无损接入 (One-Click Client Injection)
-告别繁琐的手动编辑配置文件。Nexus 深度适配主流开发工具，改动前自动创建完整快照备份，随时一键还原：
-- **Claude Code**：自动配置 `~/.claude/settings.json`，跳过登录引导，支持 Sonnet / Opus / Haiku / Fable 四档分流；
-- **Codex CLI**：自动写入 `~/.codex/config.toml`；
-- **Pi**：在 `~/.pi/agent/models.json` 加一个 `nexus` 供应商并设为启动默认，Pi 自带的供应商与登录态不动；
-- **DeepSeek Harness**：在 `~/.dsh/profiles/web/cordis.patch.yml` 加一个 `nexus` 自定义供应商，口令存进 dsh 自己的凭证文件；
-- **OpenCode** / **Grok CLI** / **Cursor IDE** 等开箱即用。
+### 2. 🔄 多平台号池、会话粘性与无感接力 (Smart Account Pools & Auto-Relay)
+支持自建多条逻辑通道（客户端写 `{通道前缀}/{模型名}` 精准路由，或走默认通道）：
+- **粘性接力而非盲目轮询**：默认钉住当前可用账号以最大化 Prompt Cache 命中率与会话连贯性；仅在触发限流（429）或配额耗尽时毫秒级无感切换到池内下一账号，并发刷新自动走单飞锁（Singleflight）；
+- **原生客户端切号器**：内置 **Cursor 切号本**（直写 `state.vscdb` + 一号一套专属机器码，切换前自动备份可还原）与 **Google Antigravity 切号**。
 
 <div align="center">
-  <img src="docs/images/connect.png" width="800" alt="Nexus Connect" style="border-radius: 8px;" />
+  <img src="docs/images/accounts.png" width="800" alt="Nexus 多平台 AI 账号池与实时额度看板" style="border-radius: 8px;" />
 </div>
 
-### 5. 🔒 100% 本地优先与隐私安全 (Local-First)
-所有账号凭据、Token、请求日志与配置均严格保存在你本地的 SQLite 数据库中。**没有云端账户、零数据遥测**；日常使用时请求只从你的电脑直接发往各厂商官方接口，不经过任何第三方服务器。例外只有你主动开启的 Mesh 共享：那部分流量端到端加密后经协调服务器中继。
+### 3. 🎯 Cursor IDE 零改包双轨原生网关 (Zero-Patch Dual-Track Cursor Gateway)
+无需修改 `Cursor.app` 任何磁盘字节（免 macOS App 管理权限，Cursor 升级永不失效），通过官方 `--test-backend-url`、`nexusd cursor connect` CLI 或跨平台免装脚本（macOS / Windows / Linux）一键接管：
+- **轨道一 · 原生号池直通 (`Cursor → Cursor`)**：对话流、模型目录、`@Codebase` 语义索引、`⌘K`、FastApply、Tab 补全与 MCP 服务自动从本地号池或远端 Mesh 节点换票，剥离本机占位/子密钥凭证并统一出借号静态设备指纹，杜绝多机风控；
+- **轨道二 · 异构模型驱动 Composer (`External Models → Cursor Agent`)**：在 Cursor 模型选择器中直接选用 Claude、ChatGPT、Kiro、Gemini 4、ZCode 或任意第三方 API 模型，经 `AgentService/Run` 与 `RunSSE + BidiAppend` 原生驱动本地终端、文件读写编辑、代码搜索、IDE Lints 诊断、本地 MCP 工具与 Plan 模式。
+
+### 4. ⚡ 主流编程 CLI 一键无损接入 (One-Click Client Onboarding)
+改动前自动创建完整快照，随时一键还原，不污染原有配置：
+- **Claude Code**：自动配置 `~/.claude/settings.json`，支持主模型及 Opus / Sonnet / Haiku / Fable 分档映射；
+- **Codex CLI**：自动注入 `~/.codex/config.toml`；
+- **Cursor IDE**：一键以零补丁原生中继模式拉起并持久化冷启动垫片（亦可选传统 CRSR 补丁，见 [docs/CRSR.md](docs/CRSR.md)）；
+- **OpenCode** / **Grok CLI** / **Pi**（`~/.pi/agent/models.json`） / **DeepSeek Harness (`dsh`)** 开箱即用。
+
+<div align="center">
+  <img src="docs/images/connect.png" width="800" alt="Nexus 客户端一键接入与移动端扫码面板" style="border-radius: 8px;" />
+</div>
+
+### 5. 🌐 Nexus Mesh 端到端加密对等共享 (E2EE P2P Mesh Network)
+通过反向长连接隧道，把空闲通道安全出借给自己的多台电脑或信任的伙伴：
+- **一次性 16 位动态配对码**：形如 `NX-ABCD-EFGH-JKMN-PQRT`（10 分钟有效、用后即焚），支持同时生成多个配对码分发多人，已授权设备可随时在线增减通道权限或一键撤销；
+- **零公网 IP、单 443 端口穿透**：经 `HTTPS Upgrade: nexus-tunnel/2` 建立长连接、以 `nexus-rpc/2` 全双工加密字节流承载双向 Agent RPC，轻松穿过企业防火墙与 HTTP 代理；
+- **盲中继与端到端加密**：基于长期密钥指纹钉扎与 `Noise_X` 加密，出借方原始 Token 永不出本机，协调服务器（`nexus-broker`）只转发密文、无法窥探提示词与回复；每条通道可独立设置外部并发上限（1 / 2 / 4 / 8 路）。详见 [docs/MESH.md](docs/MESH.md)。
+
+### 6. 🔑 子密钥分发、倍率账本与无头服务端 `nexusd` (Sub-Keys & Headless Server)
+- **子密钥与跑付对账单**：支持签发多把 `nx-...` 子密钥，独立限制可用通道、美元总额度与每分钟请求数（RPM），支持按通道设置 `0.01x ~ 100x` 费率倍率、子密钥免密受限登录 Web 管理台查账、一键结清归零与导出对账回执；
+- **无头服务端 `nexusd` + 内嵌 Web 管理台**：单二进制同时提供推理网关（`:8787`）、内嵌钛白 Web 管理控制台（`:8788`，支持手机扫码与移动端 PWA）及全功能运维 CLI，支持 Docker 与 Linux `systemd` / macOS `launchd` 常驻部署。
 
 ---
 
-## 🧩 支持渠道与客户端生态
+## 📊 同类开源方案对比
 
-| 支持的上游账号 / 平台 | 接入方式 | 适用场景与能力 |
+| 能力维度 | **Roviix Nexus** (`roviix/nexus`) | **LiteLLM / New-API** | **CLIProxyAPI** | **CC-Switch** |
+| :--- | :---: | :---: | :---: | :---: |
+| **原生订阅号池接入**（ChatGPT / Claude / Cursor / Kiro / Antigravity / Grok / ZCode / Qoder / Gemini） | ✅ **9 大平台原生驱动 + API Key** | ⚠️ 以标准 API Key 为主 | ✅ 部分 CLI 订阅 | ⚠️ 本地配置切换为主 |
+| **CLI 工具一键注入与快照还原**（Claude Code / Codex / OpenCode / Pi / DSH） | ✅ **GUI + CLI 双端一键备份还原** | ❌ 需手动改各工具配置 | ❌ 需手动配置 | ✅ 桌面端配置切换 |
+| **Cursor IDE 零改包原生号池中继 + 外部模型跑 Composer Agent** | ✅ **双轨 Connect-RPC 完整支持** | ❌ 不支持 `agent.v1` 双向流 | ❌ 不支持 | ❌ 不支持 |
+| **跨设备 P2P 端到端加密共享（无需公网 IP / 凭证不出本机）** | ✅ **内置 `Noise_X` E2EE Mesh** | ❌ 需自行搭公网服务器 | ❌ 需自行暴露端口 | ❌ 无网关共享 |
+| **子密钥配额 / RPM / 通道倍率与跑付对账单** | ✅ **内置微美元账本与对账回执** | ✅ 重型多租户中心化系统 | ⚠️ 基础鉴权口令 | ❌ 无 |
+| **部署形态与资源占用** | ✅ **~18MB Tauri 桌面端 + 单文件 `nexusd`** | ⚠️ Python / Go + 外部数据库 | ✅ 轻量无头命令行 | ✅ 轻量桌面端 |
+
+---
+
+## 🧩 支持的上游渠道与下游客户端
+
+| 支持的上游平台 | 接入方式 | 核心能力与协议亮点 |
 | :--- | :--- | :--- |
-| **ChatGPT** | OAuth 浏览器授权 / Session 导入 | 原生 Codex CLI 接入，支持 o1 / o3 / gpt-5 等全系模型 |
-| **Claude** | 网页 OAuth 授权 / 凭据导入 | 完整 Anthropic Messages 协议，支持 Thinking 思考流式输出 |
-| **Kiro** | AWS SSO 授权 / CLI Token 导入 | 聚合全系主流顶级编程模型，极高稳定性与并发能力 |
-| **Grok** | xAI 账号授权 / Refresh Token | 原生支持超长上下文窗口与深度推理分析 |
-| **智谱 ZCode** | 自动提取官方客户端凭证 / API Key | 智谱 GLM 编程专项模型，国内直连低延迟 |
-| **Qoder** | PAT 个人访问令牌导入 | 区分国际版与国内版独立高速专线 |
-| **Google Antigravity** | 授权凭证对接 | Google 反重力开发系列模型调度 |
-| **API 供应商 (Provider)** | 填入 Base URL + API Key | 支持 DeepSeek、Kimi、OpenRouter、硅基流动等任意兼容地址 |
+| **ChatGPT (Codex)** | 浏览器 OAuth / Session JSON 批量导入 | 直连 Codex 后端，支持 GPT-5 / GPT-6.1 全系对话、Responses 与 `gpt-image-2` 出图 |
+| **Claude** | 网页 OAuth 授权 / 凭证导入 | 原生 Anthropic Messages 协议、Thinking 思考流、Prompt Cache 与 BoringSSL 原生指纹 |
+| **Cursor** | OAuth / Refresh Token / `crsr_` Key | 原生 Connect-RPC 号池直通、机器码隔离切号本、`RunGenerateImage` 出图 |
+| **Kiro** | AWS SSO 授权 / CLI Token 导入 | 聚合主流旗舰编程模型，高并发稳定接力与跨协议工具流适配 |
+| **Google Antigravity** | OAuth / 授权凭证导入 + 本机切号 | 支持 Gemini 4（Carbon / Neon / Argon）与 Claude / GPT 多分桶额度追踪与一键切号 |
+| **Google Gemini Web** | 网页会话凭证导入 | 支持 Gemini 对话推理与原生网页端图片生成桥接 |
+| **Grok (xAI)** | xAI 账号授权 / Refresh Token | 长上下文窗口、深度推理流与 Grok CLI 对接 |
+| **智谱 ZCode** | 自动读取 `~/.zcode` 凭证 / API Key | 区分个人版与团队版独立额度池，GLM 编码模型国内低延迟直连 |
+| **Qoder** | PAT 个人访问令牌导入 | 独立支持国际版（Global）与国内版（CN）双后端专线 |
+| **自定义 API 供应商** | 自定义 Base URL + API Key | 兼容 OpenRouter、DeepSeek、Kimi、硅基流动及任意 OpenAI / Anthropic 端点 |
 
-**支持连接的下游**：Claude Code CLI、Codex CLI、OpenCode、Grok CLI、Pi、DeepSeek Harness、Cursor、Chatbox、NextChat、官方 Python/Node.js SDK 及任意支持自定义 Base URL 的应用。
+**下游开箱即用客户端**：Claude Code、Cursor IDE、Codex CLI、OpenCode、Grok CLI、Pi、DeepSeek Harness (`dsh`)、Chatbox、Cherry Studio、NextChat、Python / TypeScript 官方 OpenAI & Anthropic SDK。
 
 ---
 
-## 🚀 3 步快速上手
+## 🚀 快速上手
 
-### 第 1 步：下载并安装
-前往 [GitHub Releases](https://github.com/roviix/nexus/releases/latest) 下载适合你系统的安装包：
-- **macOS**：下载 `.dmg` 并拖入 Applications（原生支持 Apple Silicon 与 Intel 芯片）
-- **Windows**：下载 `.exe` 安装程序一键安装
-
-### 第 2 步：绑定账号
-启动 Nexus，在 **「账号」** 页面点击对应平台卡片，通过浏览器一键登录或粘贴 Token 导入。
-
-### 第 3 步：一键连接客户端
-在 **「接入」** 页面找到你正在使用的客户端（如 Claude Code），点击 **「一键接入」**。打开你的终端，直接尽情写代码！
-
-你也可以通过任何标准 HTTP 客户端直接调用本机网关：
+### 方式一：桌面客户端（macOS / Windows）
+1. **下载安装**：前往 [GitHub Releases](https://github.com/roviix/nexus/releases/latest) 下载对应安装包：
+   - **macOS**：`Nexus_<version>_macOS_universal.dmg`（Apple Silicon 与 Intel 通用包）
+   - **Windows**：`Nexus_<version>_Windows_x64-setup.exe`（64 位一键安装包）
+2. **添加账号并建通道**：打开「账号」页登录或批量粘贴凭证，在「通道」页勾选账号创建路由通道。
+3. **一键接入客户端**：在「接入」页点击对应工具的「一键接入」，或直接通过标准 SDK 调用：
 
 ```bash
 curl http://127.0.0.1:8787/v1/chat/completions \
   -H "Authorization: Bearer $NEXUS_GATEWAY_TOKEN" \
   -H "Content-Type: application/json" \
   -d '{
-    "model": "kiro/claude-sonnet-4.5",
+    "model": "claude-sonnet-4-5",
     "messages": [{"role": "user", "content": "你好，Nexus！"}]
   }'
+```
+
+### 方式二：无头服务端 `nexusd`（Linux / Docker / 远程开发机）
+在云服务器、NAS 或无桌面 Linux 主机上，用单二进制同时运行网关（`:8787`）与内嵌 Web 管理台（`:8788`）：
+
+```bash
+# Docker Compose 一键启动（源码构建，含内嵌 Web 管理控制台）
+docker compose -f deploy/docker-compose.server.yml up -d --build
+
+# 或使用 nexusd CLI 直接管理守护服务与本机工具接入
+nexusd serve --bind 127.0.0.1 --port 8787 --admin-port 8788
+nexusd admin-token                       # 查看 Web 管理台登录口令
+nexusd service install                   # 注册为 Linux systemd / macOS launchd 自启服务
+nexusd cursor connect --url http://127.0.0.1:8787 --shim
 ```
 
 ---
 
 <details>
-<summary>🛠️ 开发者指南：源码构建与架构文档（点击展开）</summary>
+<summary>🛠️ 开发者指南：从源码构建与仓库架构（点击展开）</summary>
 
 ### 环境要求
-- **Node.js** >= 20
-- **Rust** stable (推荐通过 `rustup` 安装)
-- **Tauri v2** 开发环境要求（详见 [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/)）
+- **Node.js** >= 22
+- **Rust** >= 1.85 stable（推荐通过 `rustup` 安装）
+- **Tauri v2** 平台前置依赖（详见 [Tauri Prerequisites](https://v2.tauri.app/start/prerequisites/)）
 
-### 本地运行与打包
+### 本地开发与全量门禁
 ```bash
-# 克隆仓库
 git clone https://github.com/roviix/nexus.git
-cd nexus/apps/desktop
+cd nexus
 
-# 安装依赖并启动本地开发 (含热重载)
-npm ci
-npm run dev
+# 启动桌面端热重载开发
+cd apps/desktop && npm ci && npm run dev
 
-# 打包当前平台安装包
-npm run tauri build
+# 构建无头服务端单文件二进制（自动编译内嵌 Web 管理台 dist-web）
+./scripts/build-server.sh
+
+# 运行 CI 同款工程门禁
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cd apps/desktop && npm run build:vite && npm run build:web && npm test
 ```
 
-### 仓库架构
-```
+### 仓库结构
+```text
 nexus/
-├── Cargo.toml                  # Workspace 配置
+├── Cargo.toml                  # Rust Workspace 配置（22 个成员 crate）
 ├── crates/
-│   ├── nexus-core/             # 领域实体、全局错误与时间工具
-│   ├── nexus-store/            # 本地 SQLite 存储、凭证加密与状态迁移
-│   ├── nexus-gateway/          # 本地统一网关服务、协议转译与路由分流
-│   ├── nexus-mesh/             # 去中心化 P2P 共享网络与反向加密隧道
-│   ├── nexus-connect/          # 客户端配置读写、自动注入与快照备份
-│   ├── nexus-accounts/         # 账号池调度逻辑、额度计算与生命周期管理
-│   └── nexus-*/                # 各平台适配驱动 (chatgpt, claude, kiro, grok, zcode, qoder...)
-├── apps/desktop/               # Tauri v2 + React 桌面客户端源码
-└── docs/                       # 架构设计深入文档 (ARCHITECTURE.md, MESH.md)
+│   ├── nexus-core/             # 领域模型、错误码与时间原语（零 IO）
+│   ├── nexus-store/            # 本地 SQLite WAL 读写池、状态迁移与活动日志
+│   ├── nexus-gateway/          # 多方言统一网关、双轨 Cursor Connect-RPC、子密钥账本与额度接力
+│   ├── nexus-server/           # 无头守护进程 nexusd、内嵌 Web 管理台与全功能运维 CLI
+│   ├── nexus-mesh/             # Noise_X 端到端加密共享网络、反向隧道与盲中继 nexus-broker
+│   ├── nexus-connect/          # Claude Code / Codex / OpenCode / Pi / DSH 配置注入与备份还原
+│   ├── nexus-cursor/           # Cursor 定位、state.vscdb 读写、机器码隔离与 --test-backend-url 接管
+│   ├── nexus-switcher/         # Cursor 独立切号本与快照还原
+│   ├── nexus-accounts/         # Cursor 账号池、OAuth 轮询与用量账单解析
+│   └── nexus-*/                # 各上游原生驱动（chatgpt, claude, kiro, antigravity, gemini-web, grok, zcode, qoder...）
+├── apps/desktop/               # Tauri v2 桌面端（src/）与内嵌 Web 管理台前端（web-admin/）
+├── deploy/                     # nexusd 与 nexus-broker 的 Docker / Caddy / systemd 部署脚本
+└── docs/                       # 深度架构与协议设计文档：
+                                # ARCHITECTURE.md / MESH.md / CLOUD_DEPLOYMENT.md / CRSR.md / SAND.md
 ```
+
+</details>
+
+<details>
+<summary>❓ 常见问题 (FAQ)（点击展开）</summary>
+
+### 1. 我可以把自己的 ChatGPT Plus、Claude Pro 或 Kiro 订阅直接给 Claude Code / Codex CLI 用吗？
+可以。在 Nexus「账号」页通过浏览器 OAuth 或导入凭证绑定账号，在「通道」页新建对应通道后，前往「接入」页点击 Claude Code 或 Codex CLI 的「一键接入」即可。Nexus 会在本地自动完成 OpenAI / Anthropic 协议互转、Thinking 参数映射与多账号 429 无感接力。
+
+### 2. Cursor 零改包接管（`--test-backend-url`）会修改 `Cursor.app` 安装文件吗？
+**完全不修改任何字节。** 默认零补丁模式使用 Cursor 官方支持的命令行参数配合本地 Connect-RPC 控制面重写，不需要 macOS「App 管理」权限，也不会因 Cursor 自动更新而失效；断开后一键恢复原状。
+
+### 3. 我的账号 Token 存在哪里？会不会上传到云端？
+全部凭证、请求账本与配置均仅存储在你本机的 SQLite 数据库中（macOS 权限收紧为 `0700` / `0600`，Windows 遵循 `%APPDATA%` 用户目录 ACL），**无云端账户体系、零遥测上报**。即使开启可选的 Nexus Mesh 共享，原始凭证也永远留在出借方本机，经协调服务器转发的仅为 `Noise_X` 端到端加密密文。
+
+### 4. 如何把家里电脑闲置的订阅额度分享给公司电脑或团队伙伴？
+既可以在同一局域网/公网用 `nexusd` 签发受配额和 RPM 限制的 `nx-...` 子密钥，也可以在零公网 IP 环境下开启 **Nexus Mesh** 生成一次性 16 位配对码发给对方设备，随时在通道页调整权限或一键撤销设备授权。
+
+### 5. macOS 首次打开提示“无法验证开发者”怎么办？
+当前开源社区版 macOS 安装包采用 ad-hoc 签名（以保证系统权限记忆稳定）但未做 Apple 商业公证；首次打开若遇 Gatekeeper 拦截，在「系统设置 → 隐私与安全性」中点击「仍要打开」即可，后续支持应用内 Tauri 签名校验更新。
 
 </details>
 
 ---
 
-## 💬 AI 探索与交流 (AI Sharing & Community)
+## 💬 AI 探索与交流 (Community)
 
-欢迎加入我们的 AI 探索与技术交流群，围绕大模型应用落地、Claude Code / Cursor 实战心得、AI 前沿分享与工程经验进行自由探讨！
+欢迎加入 AI 探索与技术交流群，或前往 [GitHub Discussions](https://github.com/roviix/nexus/discussions) 围绕大模型工程落地、Claude Code / Cursor 实战工作流与多设备 Mesh 组网自由探讨！
 
 <div align="center">
   <img src="docs/images/wechat_qr.jpg" width="220" alt="WeChat Community QR Code" style="border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.15);" />
@@ -178,13 +242,13 @@ nexus/
 
 ## ⚠️ 免责声明 (Disclaimer)
 
-- Nexus 仅供个人合法学习、研究与个人多设备统一工作流调度使用。
-- 本工具通过调用用户自身具备合法授权的账户会话或开放客户端接口对外供能。用户需严格遵守相关平台的服务条款（Terms of Service），请勿将其用于高频滥用或未经授权的商业转售。
-- 本项目与 OpenAI、Anthropic、Cursor、xAI、AWS 等公司无任何商业隶属或背书关系。
-- 软件基于 MIT 许可证按“现状”分发，作者不对使用过程中产生的账号状态变动或任何直接/间接损失承担责任。
+- Nexus 仅供个人合法学习、技术研究与个人多设备统一工作流调度使用。
+- 本软件通过调用用户自身拥有合法授权的账户会话或客户端接口工作。请严格遵守各上游平台的服务条款（Terms of Service），切勿用于高频滥用或未经授权的商业转售，账号限流或封禁风险由使用者自行评估承担。
+- 本项目与 OpenAI、Anthropic、Cursor (Anysphere)、xAI、AWS、Google、智谱等公司无任何商业隶属或背书关系。
+- 软件基于 [MIT 许可证](./LICENSE) 按“原样（AS IS）”提供，不附带任何明示或暗示担保。
 
 ---
 
 ## 📄 开源协议
 
-本项目采用 [MIT 许可证](./LICENSE) 开源。欢迎提交 Issue 与 Star 支持！
+本项目采用 [MIT 许可证](./LICENSE) 开源。如果 Nexus 帮到了你的日常开发工作流，欢迎点亮右上角 **Star ⭐** 支持项目演进！

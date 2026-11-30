@@ -1,0 +1,259 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Roviix Nexus — 开源本地 AI 订阅聚合网关、Cursor 零改包双轨中继与 P2P 算力号池</title>
+  <meta name="description" content="Roviix Nexus (roviix/nexus) 是基于 Rust + Tauri v2 的开源（MIT）本地 AI 聚合网关与无头服务端 nexusd。支持将 ChatGPT、Claude、Cursor、Kiro、Google 反重力、Gemini、Grok、ZCode、Qoder 订阅转为标准 OpenAI / Anthropic 接口，一键接入 Claude Code、Cursor IDE 与 Codex CLI。" />
+  <meta name="keywords" content="Roviix Nexus, roviix/nexus, 本地 AI 网关, AI 订阅转 API, Claude Code 接入, Cursor 免改包, Cursor 切号器, Cursor 号池, Codex CLI 代理, Kiro 反代, Google Antigravity 反重力, OpenAI 兼容网关, Anthropic 代理, nexusd, 去中心化号池" />
+  <link rel="canonical" href="https://roviix.github.io/nexus/zh/" />
+  <link rel="alternate" hreflang="en" href="https://roviix.github.io/nexus/" />
+  <link rel="alternate" hreflang="zh-CN" href="https://roviix.github.io/nexus/zh/" />
+  <link rel="alternate" hreflang="x-default" href="https://roviix.github.io/nexus/" />
+  <link rel="icon" type="image/png" href="../logo.png" />
+
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="Roviix Nexus" />
+  <meta property="og:title" content="Roviix Nexus — 开源本地 AI 订阅聚合网关与 Cursor 零改包双轨中枢" />
+  <meta property="og:description" content="把 ChatGPT、Claude、Cursor、Kiro、Gemini、Grok 订阅聚合为本机标准 OpenAI / Anthropic 接口，Claude Code、Cursor IDE、Codex CLI 一键接入，支持 Noise_X 端到端加密共享。" />
+  <meta property="og:url" content="https://roviix.github.io/nexus/zh/" />
+  <meta property="og:image" content="https://roviix.github.io/nexus/images/channels.png" />
+
+  <meta name="twitter:card" content="summary_large_image" />
+  <meta name="twitter:title" content="Roviix Nexus — 开源本地 AI 订阅聚合网关 (macOS / Windows / Linux)" />
+  <meta name="twitter:description" content="Rust + Tauri v2 构建：9 大原生订阅驱动、Cursor 零补丁双轨接管、子密钥跑付账本与 E2EE P2P 算力共享。" />
+  <meta name="twitter:image" content="https://roviix.github.io/nexus/images/channels.png" />
+
+  <link rel="stylesheet" href="../styles.css" />
+
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "SoftwareApplication",
+        "name": "Roviix Nexus",
+        "alternateName": ["Nexus 本地 AI 网关", "roviix/nexus", "nexusd"],
+        "applicationCategory": "DeveloperApplication",
+        "operatingSystem": "macOS 10.15+, Windows 10/11 (x64), Linux (x86_64, aarch64)",
+        "softwareVersion": "0.10.0",
+        "inLanguage": "zh-CN",
+        "license": "https://opensource.org/licenses/MIT",
+        "isAccessibleForFree": true,
+        "offers": {
+          "@type": "Offer",
+          "price": "0",
+          "priceCurrency": "CNY"
+        },
+        "url": "https://roviix.github.io/nexus/zh/",
+        "downloadUrl": "https://github.com/roviix/nexus/releases/latest",
+        "codeRepository": "https://github.com/roviix/nexus",
+        "screenshot": "https://roviix.github.io/nexus/images/channels.png",
+        "description": "开源本地优先的 AI 订阅聚合网关、零改包双轨 Cursor Connect-RPC 中继、无头服务端 nexusd 与 Noise_X 端到端加密 P2P 算力号池。"
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          {
+            "@type": "Question",
+            "name": "如何把 ChatGPT Plus、Claude Pro 或 Kiro 订阅接入 Claude Code 和 Codex CLI？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "安装 Roviix Nexus 后，在「账号」页通过浏览器 OAuth 或导入凭证绑定账号，在「通道」页创建通道，随后在「接入」页点击 Claude Code 或 Codex CLI 的「一键接入」即可。Nexus 在本机 127.0.0.1:8787 自动完成协议互转与 429 额度无感接力。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "Cursor 零改包接管是否会修改 Cursor.app 安装包文件？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "完全不修改任何字节。Nexus 通过官方支持的 --test-backend-url 启动参数配合本地 Connect-RPC 控制面重写，无需系统特权、升级不失效，同时支持原生 Cursor 号池换票与外部模型驱动 Composer Agent。"
+            }
+          },
+          {
+            "@type": "Question",
+            "name": "可以在无桌面的 Linux 云服务器、Docker 或 NAS 上部署吗？",
+            "acceptedAnswer": {
+              "@type": "Answer",
+              "text": "可以。单文件无头服务端 nexusd 同时集成推理网关（:8787）、内嵌 Web 管理控制台（:8788，支持手机扫码与 PWA）以及完整运维 CLI，支持 Docker Compose 与 systemd 常驻。"
+            }
+          }
+        ]
+      }
+    ]
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="./">
+        <img src="../logo.png" alt="Roviix Nexus Logo" />
+        <span>Roviix Nexus</span>
+      </a>
+      <nav class="nav-links" aria-label="主导航">
+        <a class="keycap" href="#features">核心特性</a>
+        <a class="keycap" href="#compare">方案对比</a>
+        <a class="keycap" href="#faq">常见问题</a>
+        <a class="keycap" href="../llms.txt">llms.txt</a>
+        <a class="keycap" href="../" hreflang="en">English</a>
+        <a class="keycap primary" href="https://github.com/roviix/nexus">GitHub ★</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="hero">
+      <span class="eyebrow">MIT 开源 · Rust + Tauri v2 · macOS / Windows / Linux · v0.10.0</span>
+      <h1>把你手头的 AI 订阅变成统一的本机 OpenAI 与 Anthropic 接口</h1>
+      <p class="lead">
+        <strong>Roviix Nexus</strong> 将 ChatGPT、Claude、Cursor、Kiro、Google 反重力、Gemini、Grok、智谱 ZCode、Qoder 等订阅号与 API Key 聚合为单一本地网关，支持 <strong>Claude Code、Cursor IDE、Codex CLI、OpenCode</strong> 一键无损接入、Cursor 零改包双轨中继与 <code>Noise_X</code> 端到端加密共享。
+      </p>
+      <div class="cta-row">
+        <a class="keycap primary" href="https://github.com/roviix/nexus/releases/latest">📥 下载桌面版 (macOS / Windows)</a>
+        <a class="keycap" href="https://github.com/roviix/nexus">访问 GitHub 仓库</a>
+        <a class="keycap" href="#headless">Linux 无头部署 (nexusd)</a>
+      </div>
+      <div class="hero-shot">
+        <img src="../images/channels.png" alt="Roviix Nexus 通道、子密钥与 Mesh 控制台界面" width="980" />
+      </div>
+    </div>
+
+    <section id="features">
+      <h2>为高频 AI 编程工作流打磨</h2>
+      <p class="sec-sub">100% 本地优先架构（~18 MB 原生桌面安装包 + 单二进制服务端），无云端账号体系、零遥测上报。</p>
+      <div class="grid-3">
+        <article class="card">
+          <h3>🔀 多方言统一网关</h3>
+          <p>单端口（<code>127.0.0.1:8787</code>）同时兼容 OpenAI Chat、Responses、Images 与 Anthropic Messages，支持流式 SSE、Thinking 思考强度、Prompt 缓存及热生效本地代理。</p>
+        </article>
+        <article class="card">
+          <h3>🎯 Cursor 零改包双轨接管</h3>
+          <p>通过 <code>--test-backend-url</code> 零字节修改接入：既能走本地/远端 Cursor 号池换票（含 <code>@Codebase</code>、<code>⌘K</code>、Tab），也能让外部通道模型原生驱动 Cursor Composer Agent。</p>
+        </article>
+        <article class="card">
+          <h3>🔄 粘性号池与无感接力</h3>
+          <p>默认钉住健康账号提升上游缓存命中率，遇到 429 限流或配额耗尽毫秒级自动接力；内置 Cursor 独立机器码切号本与反重力切号器。</p>
+        </article>
+        <article class="card">
+          <h3>⚡ 客户端一键无损注入</h3>
+          <p>自动快照备份并一键配置 Claude Code、Codex CLI、Cursor IDE、OpenCode、Grok CLI、Pi 与 DeepSeek Harness，随时一键无损还原。</p>
+        </article>
+        <article class="card">
+          <h3>🌐 Noise_X 端到端加密 Mesh</h3>
+          <p>无需公网 IP 与端口映射，经 HTTPS 443 反向隧道与一次性 16 位动态配对码将空闲算力借给其他设备或同伴，原始凭证永不出本机。</p>
+        </article>
+        <article class="card">
+          <h3>🔑 子密钥账本与无头 <code>nexusd</code></h3>
+          <p>签发独立配额、RPM 与通道倍率（<code>0.01x–100x</code>）的 <code>nx-...</code> 子密钥并导出跑付对账单；<code>nexusd</code> 内嵌支持手机扫码与 PWA 的钛白 Web 管理台。</p>
+        </article>
+      </div>
+    </section>
+
+    <section id="compare">
+      <h2>与常见开源工具对比</h2>
+      <p class="sec-sub">同时打通「个人/团队订阅号池 + CLI 自动配置 + Cursor 原生双向流 + 跨设备 E2EE 共享」。</p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>能力维度</th>
+              <th>Roviix Nexus</th>
+              <th>LiteLLM / New-API</th>
+              <th>CLIProxyAPI</th>
+              <th>CC-Switch</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>9 大原生订阅驱动 + 自定义 API Key</td>
+              <td><strong>支持（桌面 + CLI）</strong></td>
+              <td>以标准 API Key 为主</td>
+              <td>部分 CLI OAuth</td>
+              <td>仅本地配置切换</td>
+            </tr>
+            <tr>
+              <td>Cursor 零改包号池直通 + 外部模型跑 Composer</td>
+              <td><strong>双轨 Connect-RPC</strong></td>
+              <td>不支持</td>
+              <td>不支持</td>
+              <td>不支持</td>
+            </tr>
+            <tr>
+              <td>主流 CLI 一键注入与备份还原</td>
+              <td><strong>支持</strong></td>
+              <td>手动改配置</td>
+              <td>手动改配置</td>
+              <td>支持桌面端切换</td>
+            </tr>
+            <tr>
+              <td>免公网 IP 端到端加密 P2P 共享</td>
+              <td><strong>内置 Noise_X Mesh</strong></td>
+              <td>需自建公网服务器</td>
+              <td>需暴露端口</td>
+              <td>无</td>
+            </tr>
+            <tr>
+              <td>子密钥配额 / 倍率计费 / 跑付对账单</td>
+              <td><strong>内置微美元账本</strong></td>
+              <td>重型外部数据库</td>
+              <td>静态口令</td>
+              <td>无</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section id="headless">
+      <h2>快速开始：桌面端与无头 Linux (<code>nexusd</code>)</h2>
+      <p class="sec-sub">下载 macOS 通用 <code>.dmg</code> 或 Windows <code>.exe</code>，或在云服务器 / Docker / NAS 一键运行：</p>
+      <pre><code># 任意兼容 OpenAI / Anthropic 的客户端或 SDK 直接调用本机网关
+curl http://127.0.0.1:8787/v1/chat/completions \
+  -H "Authorization: Bearer $NEXUS_GATEWAY_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"你好，Roviix Nexus！"}]}'
+
+# Linux / Docker 启动无头网关 + 内嵌 Web 管理控制台 (:8788)
+docker compose -f deploy/docker-compose.server.yml up -d --build
+nexusd cursor connect --url http://127.0.0.1:8787 --shim</code></pre>
+    </section>
+
+    <section id="faq">
+      <h2>常见问题 (FAQ)</h2>
+      <div class="faq-list">
+        <details class="faq" open>
+          <summary>可以把手头的 ChatGPT Plus、Claude Pro 或 Kiro 订阅直接给 Claude Code / Codex CLI 用吗？</summary>
+          <p>可以。在「账号」页通过 OAuth 或粘贴凭证添加账号，建好通道后到「接入」页点一下 Claude Code 或 Codex CLI 的「一键接入」即可自动完成协议转换、思考强度映射与多号 429 自动接力。</p>
+        </details>
+        <details class="faq">
+          <summary>Cursor 零改包接管会改动 Cursor.app 吗？升级后会失效吗？</summary>
+          <p>不会修改任何磁盘字节。默认采用官方支持的 <code>--test-backend-url</code> 参数与本地 Connect-RPC 控制面重写，无需 macOS App 管理权限，Cursor 升级不失效，断开即可一键还原。</p>
+        </details>
+        <details class="faq">
+          <summary>账号凭证保存在哪里？会不会上传云端？</summary>
+          <p>所有凭证与请求账本仅保存在本机 SQLite 数据库中（macOS 权限收为 <code>0700</code>/<code>0600</code>），零云端账户、零遥测。即使开启可选的 Mesh 共享，原始 Token 也永不出借方本机，中继节点仅能看到端到端加密密文。</p>
+        </details>
+        <details class="faq">
+          <summary>Roviix Nexus 和 Sonatype Nexus 制品库或 Nexus Mods 有关系吗？</summary>
+          <p>没有关系。<strong>Roviix Nexus</strong>（<code>github.com/roviix/nexus</code>）是独立的 MIT 开源本地 AI 订阅聚合网关与编程工具调度中枢。</p>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap footer-row">
+      <span>MIT License © 2026 Roviix · 独立开源项目</span>
+      <div class="footer-links">
+        <a href="https://github.com/roviix/nexus">GitHub 仓库</a>
+        <a href="https://github.com/roviix/nexus/releases/latest">下载安装包</a>
+        <a href="https://github.com/roviix/nexus/discussions">社区讨论</a>
+        <a href="../llms.txt">llms.txt</a>
+        <a href="../llms-full.txt">llms-full.txt</a>
+        <a href="../">English</a>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

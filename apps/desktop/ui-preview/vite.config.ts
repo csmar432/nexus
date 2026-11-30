@@ -14,7 +14,11 @@ import { defineConfig } from "vite";
 
 // 不引 node:url：这个 tsconfig 没带 Node 类型。`import.meta.url` 是 file:// 绝对地址，
 // 直接拼相对路径再去掉协议头就是磁盘路径。
-const here = (p: string) => decodeURIComponent(new URL(p, import.meta.url).pathname);
+const here = (p: string) =>
+  decodeURIComponent(new URL(p, import.meta.url).pathname).replace(
+    /^\/([A-Za-z]:\/)/,
+    "$1",
+  );
 
 export default defineConfig({
   root: here("."),

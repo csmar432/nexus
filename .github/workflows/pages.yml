@@ -1,0 +1,61 @@
+name: pages
+
+# 构建并发布静态双语官网与 GEO 索引文件（https://roviix.github.io/nexus/）：
+# 包含中英文落地页、Schema.org JSON-LD、sitemap.xml、robots.txt 以及 llms.txt / llms-full.txt。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "llms.txt"
+      - "README.md"
+      - "README.en.md"
+      - "docs/images/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    name: 发布 GitHub Pages 官网与 GEO 索引
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 组装静态站点与 llms-full.txt
+        shell: bash
+        run: |
+          rm -rf _site
+          mkdir -p _site/images
+          cp -R site/* _site/
+          cp apps/desktop/src-tauri/icons/128x128@2x.png _site/logo.png
+          cp docs/images/*.png _site/images/
+          cp llms.txt _site/llms.txt
+          {
+            cat llms.txt
+            printf '\n\n---\n\n# Full English Documentation (README.en.md)\n\n'
+            cat README.en.md
+            printf '\n\n---\n\n# 完整中文文档 (README.md)\n\n'
+            cat README.md
+          } > _site/llms-full.txt
+
+      - uses: actions/configure-pages@v5
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: 部署到 GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -272,11 +272,7 @@ pub fn is_custom_agent_run_request_for(
         }
     }
 
-    if req.action.is_some() && !is_cursor_route_direct_or_mesh_for(gw, principal) {
-        return true;
-    }
-
-    false
+    req.action.is_some() && !is_cursor_route_direct_or_mesh_for(gw, principal)
 }
 
 /// 结合请求头与会话注册表解析 `AgentRunRequest` 是否走自定义模型引擎，并自动补全缺失的 `conversation_id` 与模型名。
