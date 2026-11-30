@@ -8,6 +8,31 @@
 
 ## [未发布]
 
+## [0.10.0] — 2026-11-30
+
+### 新增
+
+- **无头服务端 `nexusd` 与内嵌 Web 管理控制台（含移动端扫码与 PWA 适配）。**
+  - 单二进制集成统一网关、内嵌静态管理台与 CLI，支持 Docker 部署以及 `nexusd service` 一键安装/管理 `systemd` 与 `launchd` 守护服务。
+  - 「接入」页新增移动端扫码面板与免依赖纯 SVG 二维码，手机或平板扫码即可在浏览器/PWA 中管理网关与使用游乐场。
+- **子密钥（Sub-Keys）分发、通道倍率计费与跑付对账单。**
+  - 「通道」页拆分为「路由通道 / 分发密钥」双页签：支持创建多把子密钥并分别限制可用通道、总额度上限与每分钟请求数（RPM）。
+  - 路由通道支持配置 `0.01x ~ 100x` 自定义费率倍率，实时折算记入微美元账本；支持用子密钥受限登录 Web 管理台自助查账，出借方支持一键结清归零与导出对账单文本。
+- **Cursor 双轨 Connect-RPC 网关与跨平台云端直连。**
+  - **原生直通轨（Cursor → Cursor）**：通过 `--test-backend-url` 零补丁接管、`nexusd cursor connect` CLI 或跨平台免装直连脚本（兼容 macOS / Windows `%APPDATA%` / Linux）直连本地或远端网关；除对话流外完整覆盖模型目录、`@Codebase` 索引、`⌘K`、FastApply、Tab 补全与 MCP 服务号池换票，自动剥离本机占位或子密钥凭证并统一出借号静态设备指纹。
+  - **异构 Composer 轨（外部模型 → Cursor Agent）**：在 Cursor 模型列表中动态广播 Nexus 自选通道模型（含思考强度与上下文档位），经 `AgentService/Run` 与 `RunSSE + BidiAppend` 完整驱动本地终端、文件读写编辑、搜索、IDE Lints 诊断、本地 MCP 工具、Plan 模式与子代理多步循环。
+- **全平台出站代理贯通与模型目录更新。** 各上游平台的 OAuth 登录、Token 刷新、额度查询与推理请求统一遵循本地出站代理设置；Google Antigravity 补齐 Gemini 4 Carbon 等新模型支持。
+
+### 变更
+
+- **全站钛白视觉统一、导航顺排与零闪烁切页。** 侧栏顶部内置 `⌘K` 快速命令入口，导航按「概览 → 号源与通道 → 接入与使用」顺排；统一亮/暗双主题钛白键帽材质，并为概览、通道、接入、模型、设置及各账号页引入内存快照缓存（SWR），消除切页闪烁。
+- **SQLite WAL 读写池与单飞刷新锁。** 本地数据库改为写连接配合只读连接池并发读取，高并发请求下读操作不再被写锁阻塞；同账号并发触发 Token 刷新时自动合并为单次请求。
+
+### 修复
+
+- **子密钥计费与 RPM 限流去重。** 区分 Cursor 认证透传服务与实际消耗模型额度的推理轮次，`AvailableModels`、代码库同步握手及 `RunSSE` 建流不再重复扣减子密钥配额与 RPM。
+- **号池选路计数与跨协议消息清洗。** 修复 `RelayLane` 按首选/排除标签选号时可能遗留幽灵 `inflight` 计数的问题；补强 OpenAI / Anthropic / Cursor 跨协议工具调用与历史消息的无损消毒。
+
 ## [0.9.3] — 2026-11-12
 
 ### 新增
@@ -927,7 +952,10 @@ Cursor，下一次续期就会掉登录，而这类号没密码、接不了验�
 
 - 第一个能装的包：切号、账号池、本地网关、游乐场、接入向导、Sand 补丁的首个完整形态。
 
-[未发布]: https://github.com/roviix/nexus/compare/v0.9.1...HEAD
+[未发布]: https://github.com/roviix/nexus/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/roviix/nexus/releases/tag/v0.10.0
+[0.9.3]: https://github.com/roviix/nexus/releases/tag/v0.9.3
+[0.9.2]: https://github.com/roviix/nexus/releases/tag/v0.9.2
 [0.9.1]: https://github.com/roviix/nexus/releases/tag/v0.9.1
 [0.9.0]: https://github.com/roviix/nexus/releases/tag/v0.9.0
 [0.8.0]: https://github.com/roviix/nexus/releases/tag/v0.8.0
