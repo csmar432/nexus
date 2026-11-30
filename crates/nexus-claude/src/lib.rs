@@ -9,6 +9,7 @@
 //! 真实 Claude Code 客户端自己已经带齐的，只换认证和账号身份，不重写它的 system。
 
 mod callback;
+pub mod cch;
 pub mod fingerprint;
 mod http1;
 pub mod model;

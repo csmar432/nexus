@@ -12,10 +12,29 @@
 //! - 本机回环与内网地址（`127.0.0.1`、`localhost`、`::1`、局域网 Ollama）自动绕过代理。
 
 use serde::Serialize;
-use std::sync::{OnceLock, RwLock};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-const BYPASS_LOCAL: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+pub const BYPASS_LOCAL: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
+/// 按账号分桶隔离的最大出站连接池数量（超出时按 FIFO 淘汰最老槽位）。
+const MAX_SCOPED_CLIENTS: usize = 64;
+
+/// 允许跨 HTTPS / WSS 共享的基础设施与边缘负载均衡白名单 Cookie。
+/// 严禁混入业务会话 Cookie，防止多路径状态串扰（对齐官方 `codex-rs` 的受控 Cookie 罐）。
+const INFRA_COOKIE_ALLOWLIST: &[&str] = &[
+    "__cf_bm",
+    "__cflb",
+    "__cfruid",
+    "__cfseq",
+    "__cfwaitingroom",
+    "__oailb",
+    "_cfuvid",
+    "cf_clearance",
+    "cf_ob_info",
+    "cf_use_ob",
+];
 
 #[derive(Default)]
 struct CachedSlot {
@@ -24,9 +43,50 @@ struct CachedSlot {
     client: Option<reqwest::Client>,
 }
 
+#[derive(Default)]
+struct ScopedPool {
+    proxy_url: Option<String>,
+    order: VecDeque<String>,
+    clients: BTreeMap<String, reqwest::Client>,
+}
+
+impl ScopedPool {
+    fn clear(&mut self) {
+        self.order.clear();
+        self.clients.clear();
+    }
+
+    fn get_or_insert(
+        &mut self,
+        wanted_proxy: Option<String>,
+        key: &str,
+        build: impl FnOnce(Option<&str>) -> reqwest::Client,
+    ) -> reqwest::Client {
+        if self.proxy_url != wanted_proxy {
+            self.clear();
+            self.proxy_url = wanted_proxy.clone();
+        }
+        if let Some(existing) = self.clients.get(key) {
+            return existing.clone();
+        }
+        let client = build(wanted_proxy.as_deref());
+        if self.clients.len() >= MAX_SCOPED_CLIENTS {
+            if let Some(oldest) = self.order.pop_front() {
+                self.clients.remove(&oldest);
+            }
+        }
+        self.order.push_back(key.to_string());
+        self.clients.insert(key.to_string(), client.clone());
+        client
+    }
+}
+
 static MAIN_SLOT: OnceLock<RwLock<CachedSlot>> = OnceLock::new();
 static H2C_SLOT: OnceLock<RwLock<CachedSlot>> = OnceLock::new();
 static MEDIA_SLOT: OnceLock<RwLock<CachedSlot>> = OnceLock::new();
+static SCOPED_H2_POOL: OnceLock<Mutex<ScopedPool>> = OnceLock::new();
+static SCOPED_H1_POOL: OnceLock<Mutex<ScopedPool>> = OnceLock::new();
+static INFRA_COOKIES: OnceLock<Mutex<BTreeMap<String, BTreeMap<String, String>>>> = OnceLock::new();
 static CONFIGURED_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
 
 /// 校验并规整用户输入的出站代理地址。空字符串返回 `Ok(None)`（表示直连）。
@@ -99,22 +159,34 @@ pub fn set_outbound_proxy(proxy_url: Option<String>) -> bool {
     }
     nexus_claude::transport::set_outbound_proxy(normalized.clone());
     nexus_gemini_web::set_outbound_proxy(normalized);
+    if let Some(pool) = SCOPED_H2_POOL.get() {
+        pool.lock().expect("scoped h2 pool").clear();
+    }
+    if let Some(pool) = SCOPED_H1_POOL.get() {
+        pool.lock().expect("scoped h1 pool").clear();
+    }
     true
 }
 
+/// 应用出站代理策略。
+///
+/// **Fail-Closed 铁律**：一旦配置了非空 `proxy_url`，若代理解析异常，绝不静默回退 `no_proxy()`
+/// 暴露宿主机真实直连 IP（CPA #7026 / sub2api #9111），而是强制指向本机死端口 `127.0.0.1:1` 立即阻断。
 fn apply_proxy(builder: reqwest::ClientBuilder, proxy_url: Option<&str>) -> reqwest::ClientBuilder {
-    match proxy_url {
+    match proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         Some(url) => match reqwest::Proxy::all(url) {
             Ok(proxy) => {
                 let proxy = match reqwest::NoProxy::from_string(BYPASS_LOCAL) {
                     Some(no_proxy) => proxy.no_proxy(Some(no_proxy)),
                     None => proxy,
                 };
-                builder.proxy(proxy)
+                builder.no_proxy().proxy(proxy)
             }
             Err(err) => {
-                tracing::warn!(%err, proxy = url, "出站代理配置无效，回退为直连");
-                builder.no_proxy()
+                tracing::error!(%err, proxy = url, "出站代理配置无效，按 Fail-Closed 阻断外部直连");
+                let dead = reqwest::Proxy::all("http://127.0.0.1:1")
+                    .expect("static fail-closed proxy URL is valid");
+                builder.no_proxy().proxy(dead)
             }
         },
         None => builder.no_proxy(),
@@ -148,7 +220,7 @@ fn get_or_build(
     built
 }
 
-/// 网关主出站客户端（ChatGPT / Grok / Kiro / ZCode / Qoder / Antigravity / Provider / Cursor）。
+/// 网关主出站客户端（无账号态的供应商或公共探测使用）。
 pub fn http_client() -> reqwest::Client {
     get_or_build(&MAIN_SLOT, |proxy| {
         let b = reqwest::Client::builder()
@@ -160,6 +232,108 @@ pub fn http_client() -> reqwest::Client {
             .build()
             .expect("reqwest 客户端初始化（只在 TLS 后端缺失时失败）")
     })
+}
+
+/// 按 `(通道, 账号)` 隔离的 HTTP/2 出站客户端池：杜绝不同订阅账号的 Bearer Token 在同一条
+/// TCP/TLS 多路复用连接上交错发送（CPA #7961）。
+pub fn http_client_for_account(scope_key: &str) -> reqwest::Client {
+    let key = scope_key.trim();
+    if key.is_empty() {
+        return http_client();
+    }
+    let wanted = current_proxy();
+    let pool = SCOPED_H2_POOL.get_or_init(|| Mutex::new(ScopedPool::default()));
+    pool.lock()
+        .expect("scoped h2 pool")
+        .get_or_insert(wanted, key, |proxy| {
+            let b = reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(15))
+                .http2_keep_alive_interval(Duration::from_secs(10))
+                .http2_keep_alive_timeout(Duration::from_secs(10))
+                .http2_keep_alive_while_idle(true);
+            apply_proxy(b, proxy)
+                .build()
+                .expect("reqwest 按账号客户端初始化失败")
+        })
+}
+
+/// 按 `(通道, 账号)` 隔离的纯 HTTP/1.1 Keep-Alive 客户端池（不宣告 `h2` ALPN，对齐 Antigravity
+/// 官方 `language_server` 行为；`idle_timeout` 建议 `<= 210s` 低于 Google GFE 240s 断连线）。
+pub fn http1_client_for_account(scope_key: &str, idle_timeout: Duration) -> reqwest::Client {
+    let key = format!("{}:{}s", scope_key.trim(), idle_timeout.as_secs());
+    let wanted = current_proxy();
+    let pool = SCOPED_H1_POOL.get_or_init(|| Mutex::new(ScopedPool::default()));
+    pool.lock()
+        .expect("scoped h1 pool")
+        .get_or_insert(wanted, &key, |proxy| {
+            let b = reqwest::Client::builder()
+                .http1_only()
+                .pool_idle_timeout(idle_timeout)
+                .connect_timeout(Duration::from_secs(15));
+            apply_proxy(b, proxy)
+                .build()
+                .expect("reqwest HTTP/1.1 按账号客户端初始化失败")
+        })
+}
+
+fn is_allowed_infra_cookie(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    INFRA_COOKIE_ALLOWLIST.contains(&lower.as_str()) || lower.starts_with("cf_chl_")
+}
+
+/// 从上游 HTTP / WebSocket 握手响应头中吸收白名单边缘路由 Cookie（如 `__oailb`, `__cflb`, `__cf_bm`）。
+pub fn absorb_infra_set_cookies<'a, I>(scope_key: &str, set_cookies: I)
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let scope = scope_key.trim();
+    if scope.is_empty() {
+        return;
+    }
+    let store = INFRA_COOKIES.get_or_init(|| Mutex::new(BTreeMap::new()));
+    let mut guard = store.lock().expect("infra cookie jar");
+    if guard.len() >= 256 && !guard.contains_key(scope) {
+        if let Some(first_key) = guard.keys().next().cloned() {
+            guard.remove(&first_key);
+        }
+    }
+    let jar = guard.entry(scope.to_string()).or_default();
+    for raw in set_cookies {
+        let first_pair = raw.split(';').next().unwrap_or("").trim();
+        let Some((name, value)) = first_pair.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() || !is_allowed_infra_cookie(name) {
+            continue;
+        }
+        if value.is_empty() {
+            jar.remove(name);
+        } else {
+            jar.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
+/// 取出该账号当前积累的边缘路由 `Cookie` 请求头值（跨 HTTPS 与 WSS 共享边缘亲和性）。
+pub fn infra_cookie_header(scope_key: &str) -> Option<String> {
+    let scope = scope_key.trim();
+    if scope.is_empty() {
+        return None;
+    }
+    let store = INFRA_COOKIES.get()?;
+    let guard = store.lock().expect("infra cookie jar");
+    let jar = guard.get(scope)?;
+    if jar.is_empty() {
+        return None;
+    }
+    let joined = jar
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(joined)
 }
 
 /// 强制 HTTP/2 prior-knowledge（或 ALPN h2）的 Cursor 分流客户端。
@@ -321,5 +495,49 @@ mod tests {
             seen.lock().unwrap().contains("example.com"),
             "外部请求应当经过本地代理"
         );
+    }
+
+    #[tokio::test]
+    async fn invalid_proxy_url_fails_closed_instead_of_leaking_direct_connection() {
+        let local_ext = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let b = reqwest::Client::builder().connect_timeout(Duration::from_millis(500));
+        // 故意传入非法代理串：apply_proxy 必须 Fail-Closed 指向死端口，绝不直连外网。
+        let client = apply_proxy(b, Some("not-a-valid-proxy-url"))
+            .build()
+            .unwrap();
+        let res = client.get("http://example.com/should-not-leak").send().await;
+        assert!(res.is_err(), "非法代理配置必须 Fail-Closed 阻断请求");
+        drop(local_ext);
+    }
+
+    #[test]
+    fn infra_cookie_jar_filters_allowlist_and_isolates_accounts() {
+        absorb_infra_set_cookies(
+            "chatgpt:acct_unit_1",
+            [
+                "__oailb=edge-a; Path=/; HttpOnly",
+                "__cflb=lb-1; SameSite=None; Secure",
+                "cf_chl_2=tok123; Path=/",
+                "__Secure-next-auth.session-token=secret; Path=/",
+                "random_tracking=xyz",
+            ],
+        );
+        absorb_infra_set_cookies("chatgpt:acct_unit_2", ["__oailb=edge-b; Path=/"]);
+
+        let c1 = infra_cookie_header("chatgpt:acct_unit_1").expect("acct 1 cookies");
+        assert!(c1.contains("__oailb=edge-a"), "{c1}");
+        assert!(c1.contains("__cflb=lb-1"), "{c1}");
+        assert!(c1.contains("cf_chl_2=tok123"), "{c1}");
+        assert!(
+            !c1.contains("session-token") && !c1.contains("random_tracking"),
+            "非基础设施 Cookie 必须被过滤：{c1}"
+        );
+
+        let c2 = infra_cookie_header("chatgpt:acct_unit_2").expect("acct 2 cookies");
+        assert_eq!(c2, "__oailb=edge-b", "不同账号的边缘路由 Cookie 必须严格隔离");
+
+        // 空值应清除该键
+        absorb_infra_set_cookies("chatgpt:acct_unit_2", ["__oailb=; Max-Age=0"]);
+        assert!(infra_cookie_header("chatgpt:acct_unit_2").is_none());
     }
 }

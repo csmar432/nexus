@@ -20,9 +20,17 @@ use std::time::Duration;
 
 pub const CLI_CHAT_PROXY: &str = "https://cli-chat-proxy.grok.com/v1";
 pub const XAI_API: &str = "https://api.x.ai/v1";
-pub const CLIENT_VERSION: &str = "0.2.114";
+pub const CLIENT_VERSION: &str = "1.0.15";
 pub const TOKEN_AUTH: &str = "xai-grok-cli";
 pub const CLIENT_IDENTIFIER: &str = "grok-shell";
+
+pub fn effective_client_version() -> String {
+    std::env::var("NEXUS_GROK_CLIENT_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| CLIENT_VERSION.to_string())
+}
 
 /// access token 提前这么久续。xAI 的 access 通常一小时级，按 5 分钟提前。
 pub const REFRESH_AHEAD: Duration = Duration::from_secs(5 * 60);
@@ -111,15 +119,17 @@ pub fn split_route_prefix(model: &str) -> (&str, bool) {
 }
 
 pub fn user_agent() -> String {
-    format!("xai-grok-workspace/{CLIENT_VERSION}")
+    let ver = effective_client_version();
+    format!("xai-grok-workspace/{ver}")
 }
 
 /// Grok CLI 的身份头。chat-proxy 靠这几个认出「官方客户端」；缺一个就 426 / 402。
 pub fn cli_headers(access_token: &str) -> Vec<(String, String)> {
+    let ver = effective_client_version();
     vec![
         ("authorization".into(), format!("Bearer {access_token}")),
         ("x-xai-token-auth".into(), TOKEN_AUTH.into()),
-        ("x-grok-client-version".into(), CLIENT_VERSION.into()),
+        ("x-grok-client-version".into(), ver),
         ("x-grok-client-identifier".into(), CLIENT_IDENTIFIER.into()),
         (
             "x-authenticateresponse".into(),

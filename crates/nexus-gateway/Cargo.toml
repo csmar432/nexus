@@ -47,6 +47,15 @@ prost-types = "0.14.3"
 # multipart：OpenAI 的 `/v1/images/edits` 是 multipart/form-data（图片文件 + 字段）。
 axum = { version = "0.8", default-features = false, features = ["http1", "http2", "json", "tokio", "multipart"] }
 flate2 = "1.0"
+zstd = "0.13.3"
+boring2 = "4.15.15"
+tokio-boring2 = "4.15.15"
+ring.workspace = true
+rand.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+rustls-native-certs = "0.8"
+rustls-pki-types = "1"
 tokio-stream = { version = "0.1", default-features = false }
 futures-util = { version = "0.3", default-features = false }
 # 入站截图按长边和字节上限缩小后再发给 Amazon Q，否则单字段超限会 400。

@@ -33,16 +33,28 @@ pub const RPC_STREAM_GENERATE_CONTENT: &str = "v1internal:streamGenerateContent?
 pub const RPC_GENERATE_CONTENT: &str = "v1internal:generateContent";
 pub const RPC_COUNT_TOKENS: &str = "v1internal:countTokens";
 
-/// 官方 Hub 出站身份。低于 3.0 的 `antigravity/1.x` 会被分段模型（`*-high/medium/low`）直接 404。
-pub const HUB_VERSION: &str = "2.17.0";
-pub const HUB_CHANGELIST: &str = "986210228";
+/// 官方 Hub 出站身份。支持通过环境变量 `NEXUS_ANTIGRAVITY_HUB_VERSION` / `NEXUS_ANTIGRAVITY_HUB_CHANGELIST` 热覆盖。
+pub const HUB_VERSION: &str = "2.35.2";
+pub const HUB_CHANGELIST: &str = "1029311855";
 pub const CLIENT_IDE_TYPE: &str = "ANTIGRAVITY";
 pub const CLIENT_IDE_NAME: &str = "antigravity";
 pub const ENVELOPE_USER_AGENT: &str = "antigravity";
 pub const CLAUDE_BETA: &str = "claude-code-20250219";
+const BYPASS_LOCAL: &str =
+    "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local";
 
 /// 与官方 Hub 出站 User-Agent 同形：`antigravity/hub/{ver} (aidev_client; os_type=…; arch=…; cl=…)`。
 pub fn upstream_user_agent() -> String {
+    let ver = std::env::var("NEXUS_ANTIGRAVITY_HUB_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| HUB_VERSION.to_string());
+    let cl = std::env::var("NEXUS_ANTIGRAVITY_HUB_CHANGELIST")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| HUB_CHANGELIST.to_string());
     let os_type = match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "windows",
@@ -54,9 +66,33 @@ pub fn upstream_user_agent() -> String {
         "aarch64" => "arm64",
         other => other,
     };
-    format!(
-        "antigravity/hub/{HUB_VERSION} (aidev_client; os_type={os_type}; arch={arch}; cl={HUB_CHANGELIST})"
-    )
+    format!("antigravity/hub/{ver} (aidev_client; os_type={os_type}; arch={arch}; cl={cl})")
+}
+
+/// 剥离外部客户端（Claude Code / OpenCode / Codex）透传进来的异构计费头与身份声明，
+/// 避免触发 Cloud Code 上游的反代模板指纹识别（不做任何零宽字符隐写篡改）。
+pub fn sanitize_foreign_system_prompt(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut kept_lines = Vec::new();
+    for line in text.lines() {
+        if line.trim_start().starts_with("x-anthropic-billing-header:") {
+            continue;
+        }
+        kept_lines.push(line);
+    }
+    let mut cleaned = kept_lines.join("\n");
+    for foreign in [
+        "You are Claude Code, Anthropic's official CLI for Claude.",
+        "You are OpenCode, the best coding agent on the planet.",
+        "You are Codex, a coding agent based on GPT-5.",
+    ] {
+        if cleaned.contains(foreign) {
+            cleaned = cleaned.replace(foreign, "You are a helpful AI coding assistant.");
+        }
+    }
+    cleaned.trim().to_string()
 }
 
 /// 只有超时、404 和 5xx 才换下一个源。400（含地区不支持）和 429（配额）换源没有意义。
@@ -85,23 +121,32 @@ pub fn current_outbound_proxy() -> Option<String> {
         .and_then(|slot| slot.read().unwrap_or_else(|e| e.into_inner()).clone())
 }
 
-/// 按显式代理地址构造 HTTP 客户端；未传显式代理时才回退到环境变量与 macOS 系统代理探测。
+/// 按显式代理地址构造 HTTP/1.1 客户端；显式代理格式错误时严格 Fail-Closed 阻断，绝不退回本机直连。
 pub fn http_client_with_proxy(proxy_url: Option<&str>) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(std::time::Duration::from_secs(25));
+    let mut builder = reqwest::Client::builder()
+        .http1_only()
+        .pool_idle_timeout(std::time::Duration::from_secs(180))
+        .timeout(std::time::Duration::from_secs(25));
     if let Some(explicit) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         match reqwest::Proxy::all(explicit) {
             Ok(proxy) => {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                let proxy = proxy.no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
                 builder = builder.no_proxy().proxy(proxy);
             }
             Err(err) => {
-                tracing::warn!(%err, proxy = %explicit, "Antigravity 出站代理地址无效，忽略");
+                tracing::error!(
+                    %err,
+                    proxy = %explicit,
+                    "Antigravity 出站代理地址无效，启用 Fail-Closed 阻断防直连泄漏"
+                );
+                let dead =
+                    reqwest::Proxy::all("http://127.0.0.1:1").expect("static dead proxy url");
+                builder = builder.no_proxy().proxy(dead);
             }
         }
     } else if let Some(sys_proxy) = detect_system_proxy() {
         if let Ok(proxy) = reqwest::Proxy::all(&sys_proxy) {
-            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+            let proxy = proxy.no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
             builder = builder.proxy(proxy);
         }
     }
@@ -1874,5 +1919,14 @@ mod tests {
             request.contents.last().unwrap().parts[0].text.as_deref(),
             Some(USER_TURN_FALLBACK)
         );
+    }
+
+    #[test]
+    fn sanitizes_foreign_cli_billing_and_identities_without_touching_user_rules() {
+        let raw = "x-anthropic-billing-header: cc_version=2.1.321.abc; cc_entrypoint=cli; cch=12345;\nYou are Claude Code, Anthropic's official CLI for Claude.\nAlways write Rust tests.";
+        let cleaned = sanitize_foreign_system_prompt(raw);
+        assert!(!cleaned.contains("x-anthropic-billing-header"));
+        assert!(!cleaned.contains("Claude Code"));
+        assert!(cleaned.contains("Always write Rust tests."));
     }
 }

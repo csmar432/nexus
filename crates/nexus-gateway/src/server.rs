@@ -270,6 +270,8 @@ pub fn pick_client_headers(headers: &HeaderMap) -> std::collections::HashMap<Str
             || matches!(
                 key.as_str(),
                 "originator"
+                    | "user-agent"
+                    | "session-id"
                     | "session_id"
                     | "conversation_id"
                     | "thread-id"
@@ -761,6 +763,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/messages", post(messages))
         .route("/messages/count_tokens", post(count_tokens))
         .route("/responses", post(responses))
+        .route("/responses/compact", post(responses_compact))
         .route("/images/generations", post(image_generations))
         .route("/images/edits", post(image_edits))
         .route("/videos/generations", post(video_generations))
@@ -775,6 +778,7 @@ fn v1_routes(gw: Shared, scope: Scope) -> Router {
         .route("/v1/messages", post(messages))
         .route("/v1/messages/count_tokens", post(count_tokens))
         .route("/v1/responses", post(responses))
+        .route("/v1/responses/compact", post(responses_compact))
         .route("/v1/images/generations", post(image_generations))
         .route("/v1/images/edits", post(image_edits))
         .route("/v1/videos/generations", post(video_generations))
@@ -1139,6 +1143,94 @@ async fn responses(
     body: Bytes,
 ) -> Response {
     handle(gw, scope, Dialect::OpenAiResponses, headers, body).await
+}
+
+/// Codex 远程上下文压缩（`POST /v1/responses/compact`）：非流式 JSON 转发给支持压缩的上游。
+async fn responses_compact(
+    State(gw): State<Shared>,
+    Extension(scope): Extension<Scope>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let client = scope.0;
+    let dialect = Dialect::OpenAiResponses;
+    let principal = match authenticate_billable(&gw, &headers) {
+        Ok(p) => p,
+        Err(err) => {
+            gw.reject(client, dialect, "", err.status(), err.message());
+            return err_json(dialect, err.status(), err.message());
+        }
+    };
+    let raw_body: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let message = format!("invalid JSON body: {e}");
+            gw.reject(client, dialect, "", 400, &message);
+            return err_json(dialect, 400, &message);
+        }
+    };
+    let requested = raw_body
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let target = gw.scoped_model_for(&principal, client, &requested);
+    let reg = gw.registry();
+    let (route, _, did_fallback) =
+        resolve_for_capability(&reg, &target, &requested, Capability::Chat);
+    if let Some(sk) = principal.sub_key() {
+        if !sk.allows_channel(route.id) {
+            let msg = format!("sub-key is not allowed to access channel '{}'", route.id);
+            gw.reject(client, dialect, &requested, 403, &msg);
+            return err_json(dialect, 403, &msg);
+        }
+    }
+    if let Some(reason) = route.gate.unavailable_reason() {
+        let error = UpstreamError::new(UpstreamKind::Upstream, 503, reason);
+        return error_response(dialect, 503, &error);
+    }
+    let model_label = if target.trim().is_empty() || did_fallback {
+        qualify(route.id, &requested)
+    } else {
+        target
+    };
+    let client_headers = pick_client_headers(&headers);
+    let mut last_err: Option<UpstreamError> = None;
+    let mut tried: Vec<String> = Vec::new();
+    for _ in 1..=MAX_ACCOUNT_ATTEMPTS {
+        let cred = match route.lane.acquire(&model_label).await {
+            Ok(c) => c,
+            Err(e) => return error_response(dialect, e.status, &last_err.unwrap_or(e)),
+        };
+        if let (Some(e), true) = (&last_err, tried.contains(&cred.label)) {
+            return error_response(dialect, e.status, e);
+        }
+        tried.push(cred.label.clone());
+        match route
+            .upstream
+            .compact_responses(&cred, &raw_body, &client_headers)
+            .await
+        {
+            Ok((json_out, relayed_headers)) => {
+                route.lane.report(&cred, &model_label, Outcome::Ok(&Usage::default()));
+                let mut res = (StatusCode::OK, Json(json_out)).into_response();
+                attach_headers(&mut res, &relayed_headers);
+                return res;
+            }
+            Err(e) => {
+                route.lane.report(&cred, &model_label, Outcome::Err(&e));
+                if e.kind.blames_account() {
+                    last_err = Some(e);
+                    continue;
+                }
+                return error_response(dialect, e.status, &e);
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| {
+        UpstreamError::new(UpstreamKind::Upstream, 502, "compact 请求未能在任何账号上完成")
+    });
+    error_response(dialect, err.status, &err)
 }
 
 /// 原样转发的流半路出错时回给客户端的那一帧，照客户端方言的错误形状写。
@@ -1598,7 +1690,17 @@ async fn relay(
             }
             on_delta(d);
         };
-        let result = route.upstream.stream(&credential, request, &mut sink).await;
+        let failover_cleaned;
+        let effective_req = if attempt > 1 {
+            failover_cleaned = sanitize_request_for_account_failover(request);
+            &failover_cleaned
+        } else {
+            request
+        };
+        let result = route
+            .upstream
+            .stream(&credential, effective_req, &mut sink)
+            .await;
         if let Some(p) = progress {
             p.mark_settled();
         }
@@ -1633,6 +1735,31 @@ async fn relay(
         }
     }
     Err(last.expect("循环至少跑过一轮，退出时一定带着最后一条错误"))
+}
+
+/// 跨账号接力（`attempt > 1`）前，主动剥离与上一个账号强绑定的加密推理密文（如 OpenAI Codex
+/// 按账号/组织密钥加密的 Fernet `gAAAAA...` `encrypted_content` 与 `compaction` 块），避免备用号
+/// 先白撞一次 `400 invalid_encrypted_content` 才降级重试（CPA #8137 / sub2api #9112）。
+/// Anthropic 的 `thinking.signature` 跨同模型账号通用，予以保留。
+fn sanitize_request_for_account_failover(
+    request: &crate::normalized::ChatRequest,
+) -> crate::normalized::ChatRequest {
+    let mut cloned = request.clone();
+    if let Some(serde_json::Value::Object(mut map)) = cloned.raw_responses.as_deref().cloned() {
+        crate::codex::protocol::strip_encrypted_reasoning(&mut map);
+        cloned.raw_responses = Some(std::sync::Arc::new(serde_json::Value::Object(map)));
+    }
+    for msg in &mut cloned.messages {
+        for r in &mut msg.reasoning {
+            if r.signature
+                .as_deref()
+                .is_some_and(|sig| sig.starts_with("gAAAAA"))
+            {
+                r.signature = None;
+            }
+        }
+    }
+    cloned
 }
 
 /// 这一份增量会不会真往客户端写字节。不会的（响应头、思考签名、空串：序列化层对空串一帧都不发）

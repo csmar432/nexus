@@ -14,6 +14,9 @@ use crate::normalized::{ChatRequest, Completion, Delta};
 /// 增量回调。`Send` 是因为流跑在独立任务里。
 pub type DeltaSink<'a> = &'a mut (dyn FnMut(Delta) + Send);
 
+/// `/v1/responses/compact` 远程压缩返回值：`(响应 JSON, 透传响应头)`。
+pub type CompactResponse = (serde_json::Value, Vec<(String, String)>);
+
 pub trait Upstream: Send + Sync {
     fn stream<'a>(
         &'a self,
@@ -87,6 +90,24 @@ pub trait Upstream: Send + Sync {
                 UpstreamKind::BadRequest,
                 400,
                 "这个后端不支持生视频",
+            ))
+        })
+    }
+
+    /// OpenAI Codex `/v1/responses/compact` 远程上下文压缩（非流式 JSON）。
+    /// 默认返回 404，仅支持远程压缩的上游（如 `CodexUpstream`）覆写。
+    fn compact_responses<'a>(
+        &'a self,
+        credential: &'a Credential,
+        raw_body: &'a serde_json::Value,
+        client_headers: &'a std::collections::HashMap<String, String>,
+    ) -> BoxFuture<'a, Result<CompactResponse, UpstreamError>> {
+        let _ = (credential, raw_body, client_headers);
+        Box::pin(async {
+            Err(UpstreamError::new(
+                UpstreamKind::BadRequest,
+                404,
+                "unknown route: POST /v1/responses/compact",
             ))
         })
     }

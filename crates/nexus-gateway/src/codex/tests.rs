@@ -290,10 +290,35 @@ async fn spawn_with_models(ready: bool, extra_models: Vec<String>) -> Harness {
     spawn_with_lane(ready, extra_models, Box::new(StaticLane::new(credential))).await
 }
 
+async fn responses_compact(State(f): State<Arc<Fake>>, headers: HeaderMap, body: Bytes) -> Response {
+    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let hs: HashMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
+        .collect();
+    f.calls.lock().unwrap().push((hs, body));
+    (
+        axum::http::StatusCode::OK,
+        [("content-type", "application/json")],
+        json!({
+            "id": "cmp_1",
+            "object": "response.compaction",
+            "output": [{ "type": "compaction", "encrypted_content": "gAAAAAcompacted" }],
+            "usage": { "input_tokens": 200, "output_tokens": 20 }
+        })
+        .to_string(),
+    )
+        .into_response()
+}
+
 async fn spawn_with_lane(ready: bool, extra_models: Vec<String>, inner: Box<dyn Lane>) -> Harness {
     let fake = Arc::new(Fake::default());
     let app = Router::new()
         .route("/backend-api/codex/responses", post(responses))
+        .route(
+            "/backend-api/codex/responses/compact",
+            post(responses_compact),
+        )
         .with_state(fake.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let up_addr = listener.local_addr().unwrap();
@@ -424,12 +449,19 @@ async fn responses_passthrough_reaches_upstream_as_codex_and_comes_back_verbatim
     );
     let text = res.text().await.unwrap();
 
-    // 到达上游的形状。
+    // 到达上游的形状（对齐官方 codex-rs v0.172+ 头契约）。
     let (headers, body) = h.fake.calls.lock().unwrap()[0].clone();
     assert_eq!(headers["chatgpt-account-id"], "acct_A");
-    assert_eq!(headers["originator"], "codex-tui");
-    assert!(headers["user-agent"].starts_with("codex-tui/"));
-    assert_eq!(headers["openai-beta"], "responses=experimental");
+    assert_eq!(
+        headers["originator"], "codex_cli_rs",
+        "codex-tui 归一化为 codex_cli_rs 避开降载桶"
+    );
+    assert!(headers["user-agent"].starts_with("codex_cli_rs/"));
+    assert!(
+        !headers.contains_key("openai-beta"),
+        "HTTP 路径不再发废弃的 responses=experimental"
+    );
+    assert_eq!(headers["x-codex-routing-hint"], "model=gpt-5.4");
     assert_eq!(
         headers["x-codex-beta-features"], "remote_compaction_v2,foo",
         "客户端声明了就原样"
@@ -451,9 +483,9 @@ async fn responses_passthrough_reaches_upstream_as_codex_and_comes_back_verbatim
     assert!(body.get("temperature").is_none());
     assert_eq!(body["instructions"], "You are Codex.");
     assert_eq!(
-        headers["session_id"],
+        headers["session-id"],
         body["prompt_cache_key"].as_str().unwrap(),
-        "session_id 与 prompt_cache_key 一致"
+        "连字符 session-id 与 prompt_cache_key 一致"
     );
     assert_ne!(
         body["prompt_cache_key"], "7d1e9c1a-1111-4222-8333-444455556666",
@@ -1108,4 +1140,579 @@ async fn a_quota_failure_right_after_response_created_switches_accounts() {
         "第一个号失败后换第二个号重来"
     );
     assert_eq!(h.lane.reports.lock().unwrap()[0].0, "quota");
+}
+
+#[tokio::test]
+async fn cross_account_failover_proactively_strips_fernet_encrypted_reasoning() {
+    let account = |label: &str, id: &str| Credential {
+        label: label.into(),
+        access_token: jwt_with_account(id),
+        identity: DeviceIdentity::derived(label),
+    };
+    let lane = RotatingLane {
+        accounts: vec![account("a@x", "acct_A"), account("b@x", "acct_B")],
+        next: Default::default(),
+    };
+    let h = spawn_with_lane(true, vec![], Box::new(lane)).await;
+    h.fake.queue.lock().unwrap().push(Plan::error(
+        429,
+        json!({ "error": { "code": "insufficient_quota", "message": "quota exhausted" } }),
+    ));
+    h.fake.queue.lock().unwrap().push(Plan::ok(happy(false)));
+
+    let res = http()
+        .post(format!("{}/v1/responses", h.base))
+        .json(&json!({
+            "model": "gpt-5.4",
+            "include": ["reasoning.encrypted_content"],
+            "input": [
+                {
+                    "type": "reasoning",
+                    "id": "rs_prev",
+                    "summary": [{ "type": "summary_text", "text": "prior plan" }],
+                    "encrypted_content": "gAAAAAaccountA_secret"
+                },
+                {
+                    "type": "compaction",
+                    "encrypted_content": "gAAAAAaccountA_compaction"
+                },
+                { "role": "user", "content": "continue" }
+            ],
+            "stream": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let _ = res.text().await.unwrap();
+
+    let calls = h.fake.calls.lock().unwrap();
+    assert_eq!(
+        calls.len(),
+        2,
+        "备用号首轮直接脱敏成功，无需白撞一次 400 invalid_encrypted_content"
+    );
+    assert_eq!(calls[0].0.get("chatgpt-account-id").unwrap(), "acct_A");
+    assert_eq!(calls[1].0.get("chatgpt-account-id").unwrap(), "acct_B");
+    let first_input_str = calls[0].1["input"].to_string();
+    let second_input_str = calls[1].1["input"].to_string();
+    assert!(first_input_str.contains("gAAAAAaccountA_secret"));
+    assert!(
+        !second_input_str.contains("gAAAAA"),
+        "备用号请求体不得残留原号 Fernet 密文：{second_input_str}"
+    );
+}
+
+#[tokio::test]
+async fn responses_compact_endpoint_forwards_to_codex_compact() {
+    let h = spawn(true).await;
+    let res = http()
+        .post(format!("{}/v1/responses/compact", h.base))
+        .header("session_id", "sess-compact-1")
+        .json(&json!({
+            "model": "gpt-5.4",
+            "instructions": "You are Codex.",
+            "input": [{ "role": "user", "content": "summarize context" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(body["object"], "response.compaction");
+    let calls = h.fake.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0.get("chatgpt-account-id").unwrap(), "acct_A");
+    assert!(calls[0].0.contains_key("session-id"));
+    assert!(
+        calls[0].1.get("stream").is_none(),
+        "compact 请求体按官方 CompactionInput 不带 stream 字段"
+    );
+}
+
+#[tokio::test]
+async fn websocket_v2_and_zstd_http_transport_work_end_to_end() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. WebSocket v2 primary path (ws://127.0.0.1:0/backend-api/codex/responses)
+    let ws_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let seen_create: Arc<Mutex<Option<(String, Value, bool)>>> = Arc::new(Mutex::new(None));
+    let seen_clone = seen_create.clone();
+
+    tokio::spawn(async move {
+        let (mut sock, _) = ws_listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !req_buf.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req_buf.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&req_buf).to_string();
+        let ws_key = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut sha_input = ws_key.into_bytes();
+        sha_input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &sha_input);
+        let accept = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSet-Cookie: __oailb=lb_ws_1; Path=/\r\n\r\n"
+        );
+        sock.write_all(upgrade.as_bytes()).await.unwrap();
+
+        // Read masked client text frame (`response.create`)
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len_code = (hdr[1] & 0x7F) as usize;
+        let payload_len = if len_code == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            len_code
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut masked = vec![0u8; payload_len];
+        sock.read_exact(&mut masked).await.unwrap();
+        for (i, byte) in masked.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        let create_json: Value = serde_json::from_slice(&masked).unwrap();
+
+        // Send a server Ping frame and verify immediate Pong response
+        sock.write_all(&[0x89, 0x04, b'k', b'e', b'e', b'p'])
+            .await
+            .unwrap();
+        let mut pong_hdr = [0u8; 2];
+        sock.read_exact(&mut pong_hdr).await.unwrap();
+        let got_pong = (pong_hdr[0] & 0x0F) == 0x0A;
+        let pong_len = (pong_hdr[1] & 0x7F) as usize;
+        let mut pong_rest = vec![0u8; 4 + pong_len];
+        sock.read_exact(&mut pong_rest).await.unwrap();
+
+        *seen_clone.lock().unwrap() = Some((head, create_json, got_pong));
+
+        // Send codex.rate_limits + standard Responses events + Close frame
+        let events = [
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": { "used_percent": 15.0, "window_minutes": 300, "resets_at": 1_900_000_000 }
+                }
+            }),
+            json!({ "type": "response.created", "response": { "id": "resp_ws", "model": "gpt-5.4", "status": "in_progress" } }),
+            json!({ "type": "response.output_text.delta", "delta": "WS-OK" }),
+            json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_ws",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "WS-OK" }] }],
+                    "usage": { "input_tokens": 10, "output_tokens": 2 }
+                }
+            }),
+        ];
+        for ev in events {
+            let bytes = ev.to_string().into_bytes();
+            let mut frame = vec![0x81];
+            if bytes.len() < 126 {
+                frame.push(bytes.len() as u8);
+            } else {
+                frame.push(126);
+                frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+            }
+            frame.extend_from_slice(&bytes);
+            sock.write_all(&frame).await.unwrap();
+        }
+        sock.write_all(&[0x88, 0x00]).await.unwrap();
+    });
+
+    let ws_upstream = CodexUpstream::new(
+        CodexConfig {
+            backend_url: format!("ws://{ws_addr}/backend-api"),
+            force_websockets: true,
+            ..CodexConfig::default()
+        },
+        None,
+    );
+    let cred = Credential {
+        label: "ws@example.com".into(),
+        access_token: jwt_with_account("acct_WS"),
+        identity: DeviceIdentity::derived("ws"),
+    };
+    let mut deltas = Vec::new();
+    let req = ChatRequest {
+        model: "gpt-5.4".into(),
+        messages: vec![crate::normalized::Message::text(
+            crate::normalized::Role::User,
+            "hello over ws",
+        )],
+        ..ChatRequest::default()
+    };
+    let done = ws_upstream
+        .stream(&cred, &req, &mut |d| {
+            if let Delta::Text(t) = d {
+                deltas.push(t);
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(done.text, "WS-OK");
+    assert_eq!(deltas.concat(), "WS-OK");
+    let (ws_head, create_payload, got_pong) = seen_create.lock().unwrap().clone().unwrap();
+    assert!(
+        ws_head
+            .to_ascii_lowercase()
+            .contains("openai-beta: responses_websockets=2026-02-06"),
+        "{ws_head}"
+    );
+    assert_eq!(create_payload["type"], "response.create");
+    assert_eq!(create_payload["stream"], true);
+    let keys: Vec<&str> = create_payload
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .take(3)
+        .collect();
+    assert_eq!(keys, vec!["type", "model", "stream"]);
+    assert!(got_pong, "WS 客户端收到 Ping 必须立即回复 Pong");
+
+    // 2. Zstd HTTP request compression when WS returns 426 Upgrade Required
+    let seen_zstd: Arc<Mutex<Option<(String, Value)>>> = Arc::new(Mutex::new(None));
+    let seen_zstd_clone = seen_zstd.clone();
+    let zstd_app = Router::new().route(
+        "/backend-api/codex/responses",
+        axum::routing::any(move |headers: HeaderMap, body: Bytes| {
+            let seen_zstd_clone = seen_zstd_clone.clone();
+            async move {
+                if headers
+                    .get("upgrade")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+                {
+                    return (axum::http::StatusCode::METHOD_NOT_ALLOWED, "no ws").into_response();
+                }
+                let enc = headers
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let decoded_bytes = if enc == "zstd" {
+                    zstd::stream::decode_all(std::io::Cursor::new(&body)).unwrap()
+                } else {
+                    body.to_vec()
+                };
+                let parsed: Value = serde_json::from_slice(&decoded_bytes).unwrap();
+                *seen_zstd_clone.lock().unwrap() = Some((enc, parsed));
+                let sse = format!(
+                    "event: response.output_text.delta\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+                    json!({ "type": "response.output_text.delta", "delta": "ZSTD-OK" }),
+                    json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "r_zstd",
+                            "model": "gpt-5.4",
+                            "status": "completed",
+                            "output": [{ "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "ZSTD-OK" }] }],
+                            "usage": { "input_tokens": 5, "output_tokens": 2 }
+                        }
+                    })
+                );
+                (
+                    axum::http::StatusCode::OK,
+                    [("content-type", "text/event-stream")],
+                    sse,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let zstd_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let zstd_addr = zstd_listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(zstd_listener, zstd_app).await.unwrap() });
+
+    let zstd_upstream = CodexUpstream::new(
+        CodexConfig {
+            backend_url: format!("http://{zstd_addr}/backend-api"),
+            force_websockets: true,
+            compress_http_requests: true,
+            ..CodexConfig::default()
+        },
+        None,
+    );
+    let long_req = ChatRequest {
+        model: "gpt-5.4".into(),
+        messages: vec![crate::normalized::Message::text(
+            crate::normalized::Role::User,
+            "compress me ".repeat(40),
+        )],
+        ..ChatRequest::default()
+    };
+    let done_zstd = zstd_upstream
+        .stream(&cred, &long_req, &mut |_| {})
+        .await
+        .unwrap();
+    assert_eq!(done_zstd.text, "ZSTD-OK");
+    let (enc_hdr, zstd_body) = seen_zstd.lock().unwrap().clone().unwrap();
+    assert_eq!(enc_hdr, "zstd");
+    assert_eq!(zstd_body["model"], "gpt-5.4");
+}
+
+#[tokio::test]
+async fn websocket_pool_reuses_session_with_incremental_delta_and_recovers_on_stale_state() {
+    use base64::Engine as _;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn accept_plain_ws(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut b = [0u8; 1];
+        while !req_buf.ends_with(b"\r\n\r\n") {
+            sock.read_exact(&mut b).await.unwrap();
+            req_buf.push(b[0]);
+        }
+        let head = String::from_utf8_lossy(&req_buf);
+        let ws_key = head
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim()
+                    .eq_ignore_ascii_case("sec-websocket-key")
+                    .then(|| v.trim().to_string())
+            })
+            .unwrap();
+        let mut sha_input = ws_key.into_bytes();
+        sha_input.extend_from_slice(b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let digest = ring::digest::digest(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY, &sha_input);
+        let accept = base64::engine::general_purpose::STANDARD.encode(digest.as_ref());
+        let upgrade = format!(
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+        );
+        sock.write_all(upgrade.as_bytes()).await.unwrap();
+        sock
+    }
+
+    async fn read_ws_json(sock: &mut tokio::net::TcpStream) -> Value {
+        let mut hdr = [0u8; 2];
+        sock.read_exact(&mut hdr).await.unwrap();
+        let len_code = (hdr[1] & 0x7F) as usize;
+        let payload_len = if len_code == 126 {
+            let mut ext = [0u8; 2];
+            sock.read_exact(&mut ext).await.unwrap();
+            u16::from_be_bytes(ext) as usize
+        } else {
+            len_code
+        };
+        let mut mask = [0u8; 4];
+        sock.read_exact(&mut mask).await.unwrap();
+        let mut masked = vec![0u8; payload_len];
+        sock.read_exact(&mut masked).await.unwrap();
+        for (i, byte) in masked.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        serde_json::from_slice(&masked).unwrap()
+    }
+
+    async fn write_ws_json(sock: &mut tokio::net::TcpStream, ev: &Value) {
+        let bytes = ev.to_string().into_bytes();
+        let mut frame = vec![0x81];
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&bytes);
+        sock.write_all(&frame).await.unwrap();
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = listener.local_addr().unwrap();
+    let observed_frames: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_clone = observed_frames.clone();
+
+    let server = tokio::spawn(async move {
+        // 第 1 条 TCP/WS 连接：承载第 1 轮（全量）、第 2 轮（增量 previous_response_id）与第 3 轮（模拟服务端缓存失效）
+        let mut sock1 = accept_plain_ws(&listener).await;
+
+        let f1 = read_ws_json(&mut sock1).await;
+        observed_clone.lock().unwrap().push(f1);
+        write_ws_json(&mut sock1, &json!({ "type": "response.output_text.delta", "delta": "A1" })).await;
+        write_ws_json(
+            &mut sock1,
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_turn_1",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{
+                        "id": "msg_out_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{ "type": "output_text", "text": "A1" }]
+                    }],
+                    "usage": { "input_tokens": 8, "output_tokens": 2 }
+                }
+            }),
+        )
+        .await;
+
+        // 第 2 轮直接复用同一条 sock1，无需重新 accept！
+        let f2 = read_ws_json(&mut sock1).await;
+        observed_clone.lock().unwrap().push(f2);
+        write_ws_json(&mut sock1, &json!({ "type": "response.output_text.delta", "delta": "A2" })).await;
+        write_ws_json(
+            &mut sock1,
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_turn_2",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "A2" }]
+                    }],
+                    "usage": { "input_tokens": 12, "output_tokens": 2 }
+                }
+            }),
+        )
+        .await;
+
+        // 第 3 轮仍在 sock1 上收到增量请求，模拟上游报 previous_response_not_found
+        let f3_stale = read_ws_json(&mut sock1).await;
+        observed_clone.lock().unwrap().push(f3_stale);
+        write_ws_json(
+            &mut sock1,
+            &json!({
+                "type": "error",
+                "error": { "code": "previous_response_not_found", "message": "Previous response expired" }
+            }),
+        )
+        .await;
+        drop(sock1);
+
+        // 客户端应透明发起第 2 条新鲜连接并重发全量历史完成第 3 轮
+        let mut sock2 = accept_plain_ws(&listener).await;
+        let f3_fresh = read_ws_json(&mut sock2).await;
+        observed_clone.lock().unwrap().push(f3_fresh);
+        write_ws_json(&mut sock2, &json!({ "type": "response.output_text.delta", "delta": "A3" })).await;
+        write_ws_json(
+            &mut sock2,
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_turn_3",
+                    "model": "gpt-5.4",
+                    "status": "completed",
+                    "output": [{
+                        "type": "message",
+                        "role": "assistant",
+                        "content": [{ "type": "output_text", "text": "A3" }]
+                    }],
+                    "usage": { "input_tokens": 20, "output_tokens": 2 }
+                }
+            }),
+        )
+        .await;
+    });
+
+    let upstream = CodexUpstream::new(
+        CodexConfig {
+            backend_url: format!("ws://{ws_addr}/backend-api"),
+            force_websockets: true,
+            ..CodexConfig::default()
+        },
+        None,
+    );
+    let cred = Credential {
+        label: "pool@example.com".into(),
+        access_token: jwt_with_account("acct_POOL"),
+        identity: DeviceIdentity::derived("pool"),
+    };
+
+    let make_passthrough = |items: Value| ChatRequest {
+        model: "gpt-5.4".into(),
+        conversation_id: Some("conv-pool-1".into()),
+        raw_responses: Some(Arc::new(json!({
+            "model": "gpt-5.4",
+            "instructions": "You are Codex.",
+            "input": items,
+            "stream": true
+        }))),
+        ..ChatRequest::default()
+    };
+
+    // Turn 1
+    let r1 = upstream
+        .stream(
+            &cred,
+            &make_passthrough(json!([{ "type": "message", "role": "user", "content": "Q1" }])),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.text, "A1");
+
+    // Turn 2（客户端发来完整 3 条历史：Q1 + A1 + Q2，网关应只向温热 WS 发送增量 Q2 + previous_response_id）
+    let r2 = upstream
+        .stream(
+            &cred,
+            &make_passthrough(json!([
+                { "type": "message", "role": "user", "content": "Q1" },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "A1" }] },
+                { "type": "message", "role": "user", "content": "Q2" }
+            ])),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.text, "A2");
+
+    // Turn 3（温热连接报 previous_response_not_found，网关零感知重连并重发全量 5 条历史）
+    let r3 = upstream
+        .stream(
+            &cred,
+            &make_passthrough(json!([
+                { "type": "message", "role": "user", "content": "Q1" },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "A1" }] },
+                { "type": "message", "role": "user", "content": "Q2" },
+                { "type": "message", "role": "assistant", "content": [{ "type": "output_text", "text": "A2" }] },
+                { "type": "message", "role": "user", "content": "Q3" }
+            ])),
+            &mut |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.text, "A3");
+
+    server.await.unwrap();
+    let frames = observed_frames.lock().unwrap();
+    assert_eq!(frames.len(), 4);
+    assert!(frames[0].get("previous_response_id").is_none());
+    assert_eq!(frames[0]["input"].as_array().unwrap().len(), 1);
+
+    assert_eq!(frames[1]["previous_response_id"], "resp_turn_1");
+    assert_eq!(frames[1]["input"].as_array().unwrap().len(), 1, "第 2 轮仅发增量 Q2");
+    assert_eq!(frames[1]["input"][0]["content"], "Q2");
+
+    assert_eq!(frames[2]["previous_response_id"], "resp_turn_2");
+    assert_eq!(frames[2]["input"].as_array().unwrap().len(), 1);
+
+    assert!(frames[3].get("previous_response_id").is_none(), "自愈重连必须发送全量请求");
+    assert_eq!(frames[3]["input"].as_array().unwrap().len(), 5);
 }

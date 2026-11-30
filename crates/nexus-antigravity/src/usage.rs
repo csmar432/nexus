@@ -45,12 +45,27 @@ pub fn is_quota_exhausted(status: u16, error_body: &str) -> bool {
         || error_body.contains("Quota exceeded")
 }
 
+/// 识别提示词/安全策略拒绝型错误（无 `retryDelay`，含内容安全/拦截标记）。
+/// 此类请求若按 429 换号重放，会把毒化 Prompt 依次打遍健康号池导致连坐封号（CPA #6766）。
+pub fn is_prompt_rejection(error_body: &str) -> bool {
+    if parse_retry_delay_ms(error_body).is_some() {
+        return false;
+    }
+    let upper = error_body.to_ascii_uppercase();
+    upper.contains("PROHIBITED_CONTENT")
+        || upper.contains("PROMPT_BLOCKED")
+        || upper.contains("CONTENT_FILTER")
+        || upper.contains("SAFETY")
+        || upper.contains("BLOCKLIST")
+        || upper.contains("SPII")
+}
+
 /// 这个错误应该让「这个号 + 这个模型」冷却多久。
 ///
 /// 401/403 不在这里，那是整个号的授权问题。429 和配额耗尽只挡住当前模型，
-/// 同一个号的其他模型还可以接。
+/// 同一个号的其他模型还可以接；安全/策略拦截（无 `retryDelay`）不冷却号也不换号。
 pub fn model_cooldown_ms(status: u16, error_body: &str) -> Option<u64> {
-    if status == 401 || status == 403 {
+    if status == 401 || status == 403 || is_prompt_rejection(error_body) {
         return None;
     }
     let quota_words = error_body.contains("RESOURCE_EXHAUSTED")
@@ -132,5 +147,6 @@ mod tests {
         assert!(model_cooldown_ms(401, "invalid_grant").is_none());
         assert!(model_cooldown_ms(403, "ACCESS_TOKEN_EXPIRED").is_none());
         assert_eq!(model_cooldown_ms(429, "RESOURCE_EXHAUSTED"), Some(60_000));
+        assert!(model_cooldown_ms(429, r#"{"reason":"PROHIBITED_CONTENT"}"#).is_none());
     }
 }

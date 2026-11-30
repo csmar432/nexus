@@ -958,12 +958,30 @@ pub fn antigravity_channel(lane: Arc<dyn Lane>, accounts: Arc<AntigravityService
     }
 }
 
+/// ChatGPT 订阅单号默认最大并发在途请求数（对齐真实人类单机 Codex CLI 并发密度，防风控限流）。
+pub const DEFAULT_CHATGPT_MAX_INFLIGHT: usize = 2;
+
+/// 读取 ChatGPT 单号最大并发上限（环境变量 `NEXUS_CHATGPT_MAX_INFLIGHT_PER_ACCOUNT`，钳制在 `1..=16`，默认 `2`）。
+pub fn chatgpt_max_inflight() -> usize {
+    std::env::var("NEXUS_CHATGPT_MAX_INFLIGHT_PER_ACCOUNT")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 16))
+        .unwrap_or(DEFAULT_CHATGPT_MAX_INFLIGHT)
+}
+
 /// 不挑号的接力队：平台里开着的号全部进队。只剩测试和探针在用——用户建的通道走 [`channel_lane`]。
 pub fn subscription_lane(accounts: Arc<dyn SubscriptionAccounts>) -> RelayLane {
-    RelayLane::new(
+    let is_chatgpt = accounts.channel() == CHATGPT;
+    let lane = RelayLane::new(
         vec![Arc::new(SubscriptionSource::new(accounts)) as Arc<dyn crate::lane::Source>],
         Arc::new(Roster::open()),
-    )
+    );
+    if is_chatgpt {
+        lane.with_max_inflight(chatgpt_max_inflight())
+    } else {
+        lane
+    }
 }
 
 /// 用户建的一条通道的接力队：平台的号都是候选，只有挑进这条通道的那几个真进队。
@@ -972,10 +990,16 @@ pub fn channel_lane(
     accounts: Arc<dyn SubscriptionAccounts>,
     members: Arc<ChannelMembers>,
 ) -> RelayLane {
-    RelayLane::new(
+    let is_chatgpt = accounts.channel() == CHATGPT;
+    let lane = RelayLane::new(
         vec![Arc::new(SubscriptionSource::new(accounts)) as Arc<dyn crate::lane::Source>],
         Arc::new(Roster::bound(members)),
-    )
+    );
+    if is_chatgpt {
+        lane.with_max_inflight(chatgpt_max_inflight())
+    } else {
+        lane
+    }
 }
 
 /// 用户建的通道的门禁：目录、认领照平台的来，「此刻能不能接」看这条通道自己队里的号——

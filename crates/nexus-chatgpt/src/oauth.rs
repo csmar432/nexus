@@ -31,19 +31,22 @@ pub const TOKEN_URL: &str = "https://auth.openai.com/oauth/token";
 pub const REDIRECT_URI: &str = "http://localhost:1455/auth/callback";
 /// 回调地址里的端口。桌面端就在这个口上收授权码。
 pub const CALLBACK_PORT: u16 = 1455;
-pub const SCOPE: &str = "openid profile email offline_access";
+pub const SCOPE: &str =
+    "openid profile email offline_access api.connectors.read api.connectors.invoke";
 pub const REFRESH_SCOPE: &str = "openid profile email";
 
 const AUTH_CLAIM: &str = "https://api.openai.com/auth";
 const PROFILE_CLAIM: &str = "https://api.openai.com/profile";
 
-/// 对 auth.openai.com 的超时。它偶尔慢，但不该拖住界面半分钟。
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// 对 auth.openai.com 的超时（对齐 `codex-rs` 45s 刷新超时上限）。
+const HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// 上游用这些 error code 表示「这把凭证到头了」——重试多少次都一样，该标失效等人重新授权。
 const FATAL_CODES: &[&str] = &[
     "invalid_grant",
     "refresh_token_reused",
+    "refresh_token_expired",
+    "refresh_token_invalidated",
     "invalid_client",
     "unauthorized_client",
 ];
@@ -150,6 +153,7 @@ pub fn authorize_url(state: &str, challenge: &str) -> String {
         ("code_challenge_method", "S256"),
         ("id_token_add_organizations", "true"),
         ("codex_cli_simplified_flow", "true"),
+        ("originator", crate::protocol::ORIGINATOR),
     ];
     let qs: Vec<String> = params
         .iter()
@@ -310,43 +314,58 @@ impl TokenClient {
         &self.token_url
     }
 
-    /// 授权码换 token。`redirect_uri` 必须和发起授权时的一致。
+    /// 授权码换 token。`redirect_uri` 必须和发起授权时的一致（对齐 `codex-rs` Form 编码）。
     pub async fn exchange_code(
         &self,
         code: &str,
         verifier: &Secret,
     ) -> std::result::Result<TokenSet, OauthError> {
-        self.post(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", CLIENT_ID),
-            ("code", code),
-            ("redirect_uri", REDIRECT_URI),
-            ("code_verifier", verifier.expose()),
-        ])
-        .await
-    }
-
-    /// 刷新。调用方负责同一把 refresh token 不并发刷（见 service 层的按账号互斥）。
-    pub async fn refresh(
-        &self,
-        refresh_token: &Secret,
-    ) -> std::result::Result<TokenSet, OauthError> {
-        self.post(&[
-            ("grant_type", "refresh_token"),
-            ("client_id", CLIENT_ID),
-            ("refresh_token", refresh_token.expose()),
-            ("scope", REFRESH_SCOPE),
-        ])
-        .await
-    }
-
-    async fn post(&self, form: &[(&str, &str)]) -> std::result::Result<TokenSet, OauthError> {
-        let res = self
+        let req = self
             .http
             .post(&self.token_url)
             .timeout(HTTP_TIMEOUT)
             .header("accept", "application/json")
-            .form(form)
+            .header("user-agent", crate::protocol::user_agent())
+            .header("originator", crate::protocol::ORIGINATOR)
+            .form(&[
+                ("grant_type", "authorization_code"),
+                ("client_id", CLIENT_ID),
+                ("code", code),
+                ("redirect_uri", REDIRECT_URI),
+                ("code_verifier", verifier.expose()),
+            ]);
+        self.send_token_request(req).await
+    }
+
+    /// 刷新（对齐 `codex-rs` `TokenEncoding::Json`：字典序 JSON + `refresh_reason` + 默认身份头，
+    /// 严禁带 `version` 头）。调用方负责同一把 refresh token 不并发刷（见 service 层的按账号互斥）。
+    pub async fn refresh(
+        &self,
+        refresh_token: &Secret,
+    ) -> std::result::Result<TokenSet, OauthError> {
+        let payload = serde_json::json!({
+            "client_id": CLIENT_ID,
+            "grant_type": "refresh_token",
+            "refresh_reason": "proactive_expiry",
+            "refresh_token": refresh_token.expose(),
+        });
+        let req = self
+            .http
+            .post(&self.token_url)
+            .timeout(HTTP_TIMEOUT)
+            .header("accept", "application/json")
+            .header("content-type", "application/json")
+            .header("user-agent", crate::protocol::user_agent())
+            .header("originator", crate::protocol::ORIGINATOR)
+            .body(payload.to_string());
+        self.send_token_request(req).await
+    }
+
+    async fn send_token_request(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> std::result::Result<TokenSet, OauthError> {
+        let res = req
             .send()
             .await
             .map_err(|e| OauthError::transient(format!("无法连接 auth.openai.com：{e}")))?;
@@ -565,9 +584,12 @@ mod tests {
         assert!(url.starts_with("https://auth.openai.com/oauth/authorize?"));
         assert!(url.contains("client_id=app_EMoamEEZ73f0CkXaXp7hrann"));
         assert!(url.contains("redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback"));
-        assert!(url.contains("scope=openid%20profile%20email%20offline_access"));
+        assert!(url.contains(
+            "scope=openid%20profile%20email%20offline_access%20api.connectors.read%20api.connectors.invoke"
+        ));
         assert!(url.contains("id_token_add_organizations=true"));
         assert!(url.contains("codex_cli_simplified_flow=true"));
+        assert!(url.contains("originator=codex_cli_rs"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("state=st"));
     }

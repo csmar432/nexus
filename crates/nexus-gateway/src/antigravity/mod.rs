@@ -19,16 +19,16 @@ use crate::sse::SseDecoder;
 use crate::upstream::{DeltaSink, Upstream};
 use nexus_antigravity::protocol::{
     cap_max_output, clean_tool_schema, derive_session_id, image_config_for, is_image_model,
-    official_request_id, output_ceiling, should_try_next_endpoint, thinking_config_for,
-    upstream_model, upstream_user_agent, v1_url, wrap_system_reminder, ContentMessage, ContentPart,
-    FunctionCall, FunctionCallingConfig, FunctionDeclaration, FunctionResponse,
-    GenerateContentRequest, GenerateContentResponse, GenerationConfig, InlineData, ThinkingConfig,
-    ThinkingTagParser, ToolConfig, ToolDeclaration, ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA,
-    CONTENT_ORIGINS, ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS, RPC_GENERATE_CONTENT,
-    RPC_STREAM_GENERATE_CONTENT,
+    official_request_id, output_ceiling, sanitize_foreign_system_prompt, should_try_next_endpoint,
+    thinking_config_for, upstream_model, upstream_user_agent, v1_url, wrap_system_reminder,
+    ContentMessage, ContentPart, FunctionCall, FunctionCallingConfig, FunctionDeclaration,
+    FunctionResponse, GenerateContentRequest, GenerateContentResponse, GenerationConfig,
+    InlineData, ThinkingConfig, ThinkingTagParser, ToolConfig, ToolDeclaration,
+    ANTIGRAVITY_IMAGE_MODELS, CLAUDE_BETA, CONTENT_ORIGINS, ENVELOPE_USER_AGENT, RPC_COUNT_TOKENS,
+    RPC_GENERATE_CONTENT, RPC_STREAM_GENERATE_CONTENT,
 };
 use nexus_antigravity::signatures::{seal_model_turns, signature_for_client};
-use nexus_antigravity::usage::{is_auth_expired, model_cooldown_ms};
+use nexus_antigravity::usage::{is_auth_expired, is_prompt_rejection, model_cooldown_ms};
 use nexus_antigravity::{AntigravityService, SignatureLedger};
 use serde_json::{json, Value};
 use std::sync::{Arc, LazyLock};
@@ -89,11 +89,21 @@ impl AntigravityUpstream {
         label: &str,
     ) -> Result<reqwest::Response, UpstreamError> {
         let mut last_detail = String::from("没有可用的 Cloud Code 端点");
+        let scoped_client = self
+            .endpoints
+            .iter()
+            .any(|o| o.starts_with("https://"))
+            .then(|| {
+                crate::outbound::http1_client_for_account(
+                    &format!("antigravity:{}", label.trim().to_ascii_lowercase()),
+                    Duration::from_secs(180),
+                )
+            });
+        let http = scoped_client.as_ref().unwrap_or(&self.client);
         for (idx, origin) in self.endpoints.iter().enumerate() {
             let url = v1_url(origin, rpc);
             let has_next = idx + 1 < self.endpoints.len();
-            let mut builder = self
-                .client
+            let mut builder = http
                 .post(&url)
                 .bearer_auth(access_token)
                 .header("User-Agent", upstream_user_agent())
@@ -122,6 +132,14 @@ impl AntigravityUpstream {
                             UpstreamKind::Auth,
                             401,
                             format!("Google Antigravity 账号 [{label}] 凭证失效，准备重新授权"),
+                        ));
+                    }
+                    if is_prompt_rejection(&body) {
+                        let head: String = body.chars().take(400).collect();
+                        return Err(UpstreamError::new(
+                            UpstreamKind::BadRequest,
+                            400,
+                            format!("Google Antigravity 拒绝了该提示词（内容策略拦截，不换号重放）：{head}"),
                         ));
                     }
                     if let Some(wait_ms) = model_cooldown_ms(code, &body) {
@@ -785,7 +803,7 @@ fn envelope(project: &str, model: &str, request: &GenerateContentRequest) -> Val
     {
         Some("image_gen")
     } else {
-        None
+        request.request_type()
     };
     if let Some(kind) = kind {
         body.insert("requestType".into(), json!(kind));
@@ -813,6 +831,13 @@ fn stream_error(err: &Value, model: &str, label: &str) -> UpstreamError {
             UpstreamKind::Auth,
             401,
             format!("Google Antigravity 账号 [{label}] 凭证失效：{message}"),
+        );
+    }
+    if is_prompt_rejection(&body) {
+        return UpstreamError::new(
+            UpstreamKind::BadRequest,
+            400,
+            format!("Google Antigravity 拒绝了该提示词（内容策略拦截）：{message}"),
         );
     }
     let quota = status == "RESOURCE_EXHAUSTED" || code == 429;
@@ -989,7 +1014,8 @@ fn build_request(model: &str, request: &ChatRequest) -> GenerateContentRequest {
         }
     }
 
-    // 系统指令
+    // 系统指令（剥离跨端泄漏的 Claude Code / OpenCode / Codex 计费头与身份串）
+    let system_text = sanitize_foreign_system_prompt(&system_text);
     let system_instruction = if !system_text.is_empty() {
         Some(ContentMessage::system(system_text.clone()))
     } else {

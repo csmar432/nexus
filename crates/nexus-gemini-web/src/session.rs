@@ -17,6 +17,95 @@ const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// 换票、开页这类一次性请求的总时长上限。生成请求只等到响应头，正文按 `STREAM_IDLE` 管。
 const QUICK_REQUEST: std::time::Duration = std::time::Duration::from_secs(30);
+/// 同一份登录态的 `(xsrf, bl)` 温热缓存时长，避免每轮对话都重抓 `GET /app` 整张 HTML 页面。
+const WARM_APP_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+const MAX_WARM_SESSIONS: usize = 64;
+const BYPASS_LOCAL: &str =
+    "127.0.0.1,localhost,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,.local";
+
+struct WarmAppEntry {
+    key: String,
+    fetched_at: std::time::Instant,
+    cookie: String,
+    xsrf: String,
+    bl: String,
+}
+
+static WARM_APP_CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<WarmAppEntry>>> =
+    std::sync::OnceLock::new();
+
+fn cookie_cache_key(cookie: &str) -> String {
+    let norm = normalize_cookie(cookie);
+    // Deterministic 128-bit FNV-1a (two seeded 64-bit lanes) — zero external crate needed.
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
+    for &b in norm.as_bytes() {
+        h1 ^= b as u64;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 = h2.wrapping_mul(0x0100_0000_01b3) ^ (b as u64);
+    }
+    format!("{h1:016x}{h2:016x}")
+}
+
+fn warm_app_get(cookie: &str) -> Option<(String, String, String)> {
+    let key = cookie_cache_key(cookie);
+    let lock = WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    guard.retain(|e| now.saturating_duration_since(e.fetched_at) < WARM_APP_TTL);
+    guard
+        .iter()
+        .find(|e| e.key == key)
+        .map(|e| (e.cookie.clone(), e.xsrf.clone(), e.bl.clone()))
+}
+
+fn warm_app_put(raw_cookie: &str, merged_cookie: &str, xsrf: &str, bl: &str) {
+    let lock = WARM_APP_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()));
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    for key in [cookie_cache_key(raw_cookie), cookie_cache_key(merged_cookie)] {
+        guard.retain(|e| e.key != key);
+        if guard.len() >= MAX_WARM_SESSIONS {
+            guard.pop_front();
+        }
+        guard.push_back(WarmAppEntry {
+            key,
+            fetched_at: now,
+            cookie: merged_cookie.to_string(),
+            xsrf: xsrf.to_string(),
+            bl: bl.to_string(),
+        });
+    }
+}
+
+fn warm_app_invalidate(cookie: &str) {
+    let key = cookie_cache_key(cookie);
+    if let Some(lock) = WARM_APP_CACHE.get() {
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|e| e.key != key);
+    }
+}
+
+fn apply_proxy_fail_closed(
+    mut builder: reqwest::ClientBuilder,
+    proxy: Option<&str>,
+) -> reqwest::ClientBuilder {
+    let Some(url) = proxy.map(str::trim).filter(|s| !s.is_empty()) else {
+        return builder;
+    };
+    match reqwest::Proxy::all(url) {
+        Ok(p) => {
+            let p = p.no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
+            builder = builder.no_proxy().proxy(p);
+        }
+        Err(err) => {
+            tracing::error!(%err, proxy = %url, "Gemini Web 出站代理配置无效，启用 Fail-Closed 阻断");
+            let dead = reqwest::Proxy::all("http://127.0.0.1:1").expect("static dead proxy");
+            builder = builder.no_proxy().proxy(dead);
+        }
+    }
+    builder
+}
 
 #[derive(Default)]
 struct ProxyClientSlot {
@@ -76,14 +165,12 @@ fn client_from_slot(
 /// 进程里按当前代理配置只建一次，之后都是同一个客户端的克隆（`reqwest::Client` 内部是 `Arc`）。
 pub fn http_client() -> reqwest::Client {
     client_from_slot(&SESSION_SLOT, |proxy| {
-        let mut b = reqwest::Client::builder()
-            .http1_only()
-            .connect_timeout(std::time::Duration::from_secs(15));
-        if let Some(url) = proxy {
-            if let Ok(p) = reqwest::Proxy::all(url) {
-                b = b.proxy(p);
-            }
-        }
+        let b = apply_proxy_fail_closed(
+            reqwest::Client::builder()
+                .http1_only()
+                .connect_timeout(std::time::Duration::from_secs(15)),
+            proxy,
+        );
         b.build().unwrap_or_else(|_| reqwest::Client::new())
     })
 }
@@ -162,16 +249,29 @@ pub async fn generate(
     follow: Option<&FollowUp>,
     on_piece: &mut (dyn FnMut(bool, String) + Send),
 ) -> Result<TurnOutput, String> {
-    let (cookie, xsrf, bl) = open_app(client, cookie).await?;
+    let raw_cookie = cookie;
+    let (mut cookie, xsrf, bl) = match warm_app_get(raw_cookie) {
+        Some(cached) => cached,
+        None => {
+            let fresh = open_app(client, raw_cookie).await?;
+            warm_app_put(raw_cookie, &fresh.0, &fresh.1, &fresh.2);
+            fresh
+        }
+    };
     let mut prepared = prepare_follow(prompt, model, &cookie, &xsrf, &bl, follow);
     let mut resp = post(client, &prepared).await?;
     if resp.status().as_u16() == 400 {
         let set_cookies = set_cookie_headers(&resp);
-        let cookie = merge_set_cookie(&cookie, &set_cookies);
+        let merged = merge_set_cookie(&cookie, &set_cookies);
         let body = resp.text().await.unwrap_or_default();
         if is_xsrf_error(&body) {
-            let (cookie, xsrf, bl) = open_app(client, &cookie).await?;
-            prepared = prepare_follow(prompt, model, &cookie, &xsrf, &bl, follow);
+            warm_app_invalidate(raw_cookie);
+            warm_app_invalidate(&cookie);
+            warm_app_invalidate(&merged);
+            let fresh = open_app(client, &merged).await?;
+            warm_app_put(raw_cookie, &fresh.0, &fresh.1, &fresh.2);
+            cookie = fresh.0;
+            prepared = prepare_follow(prompt, model, &cookie, &fresh.1, &fresh.2, follow);
             resp = post(client, &prepared).await?;
         } else {
             return Err(format!("Gemini 网页返回 400：{}", clip(&body, 240)));
@@ -179,6 +279,8 @@ pub async fn generate(
     }
     let status = resp.status();
     if status.as_u16() == 401 || status.as_u16() == 403 {
+        warm_app_invalidate(raw_cookie);
+        warm_app_invalidate(&cookie);
         return Err("Cookie 已被 Gemini 拒绝".into());
     }
     if !status.is_success() {
@@ -297,15 +399,13 @@ const MAX_IMAGE_HOPS: usize = 5;
 /// Google 的域名，再带上登录态。
 fn image_client() -> reqwest::Client {
     client_from_slot(&IMAGE_SLOT, |proxy| {
-        let mut b = reqwest::Client::builder()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(15));
-        if let Some(url) = proxy {
-            if let Ok(p) = reqwest::Proxy::all(url) {
-                b = b.proxy(p);
-            }
-        }
+        let b = apply_proxy_fail_closed(
+            reqwest::Client::builder()
+                .http1_only()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(std::time::Duration::from_secs(15)),
+            proxy,
+        );
         b.build().unwrap_or_else(|_| reqwest::Client::new())
     })
 }
@@ -437,4 +537,34 @@ fn cookie_subset(cookie: &str, names: &[&str]) -> String {
 
 fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_app_cache_reuses_and_invalidates_xsrf_per_cookie() {
+        let raw = "__Secure-1PSID=abc123";
+        let merged = "__Secure-1PSID=abc123; __Secure-1PSIDTS=ts456";
+        warm_app_put(raw, merged, "xsrf-tok", "boq_assistant_2026");
+        assert_eq!(
+            warm_app_get(raw),
+            Some((
+                merged.to_string(),
+                "xsrf-tok".to_string(),
+                "boq_assistant_2026".to_string()
+            ))
+        );
+        assert_eq!(
+            warm_app_get(merged),
+            Some((
+                merged.to_string(),
+                "xsrf-tok".to_string(),
+                "boq_assistant_2026".to_string()
+            ))
+        );
+        warm_app_invalidate(raw);
+        assert!(warm_app_get(raw).is_none());
+    }
 }

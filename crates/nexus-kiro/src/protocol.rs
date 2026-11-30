@@ -13,6 +13,7 @@ pub const SOCIAL_REFRESH: &str = "https://prod.us-east-1.auth.desktop.kiro.dev/r
 pub const SOCIAL_AUTH_BASE: &str = "https://prod.us-east-1.auth.desktop.kiro.dev";
 pub const SOCIAL_REDIRECT_URI: &str = "kiro://kiro.kiroAgent/authenticate-success";
 pub const CLIENT_NAME: &str = "Kiro IDE";
+pub const KIRO_IDE_VERSION: &str = "0.11.132";
 pub const REGION: &str = "us-east-1";
 
 pub fn social_authorize_url(provider: &str, state: &str, code_challenge: &str) -> String {
@@ -473,7 +474,7 @@ pub fn chat_headers(
         _ => "6.8.0",
     };
     const SDK: &str = "1.0.34";
-    const KIRO: &str = "0.11.132";
+    const KIRO: &str = KIRO_IDE_VERSION;
     const NODE: &str = "22.22.0";
     let user_agent = format!(
         "aws-sdk-js/{SDK} ua/2.1 os/{os}#{os_ver} lang/js md/nodejs#{NODE} api/codewhispererstreaming#{SDK} m/E KiroIDE-{KIRO}-{machine_id}"

@@ -410,9 +410,31 @@ fn apply_claude_oauth(body: &mut Value, target: &Target) -> OauthOut {
         upsert_header(
             &mut extra_headers,
             "x-claude-code-session-id",
-            session,
+            &session,
             true,
         );
+    }
+    if !tune.native {
+        upsert_header(
+            &mut extra_headers,
+            "x-claude-code-request-class",
+            "main",
+            false,
+        );
+        upsert_header(
+            &mut extra_headers,
+            "x-claude-code-prompt-id",
+            &uuid::Uuid::new_v4().to_string(),
+            false,
+        );
+        if let Some(plover) = fingerprint::sandy_plover_header(body) {
+            upsert_header(
+                &mut extra_headers,
+                "x-claude-code-sandy-plover",
+                &plover,
+                false,
+            );
+        }
     }
     if !header_present(&extra_headers, "x-client-request-id") {
         extra_headers.push((
@@ -492,14 +514,26 @@ fn prepare_count(target: &Target, request: &ChatRequest) -> CountPrep {
     } else {
         Vec::new()
     };
-    // Claude Code 的 count_tokens 不带 X-Stainless-Timeout。真实 CLI 自己带了就留着。
+    // Claude Code 的 count_tokens 不带 X-Stainless-Timeout / prompt-id / sandy-plover，
+    // 请求类别标为 auxiliary。真实 CLI 自己带了就留着。
     if target
         .claude_oauth
         .as_ref()
         .is_some_and(|tune| !tune.native)
     {
-        extra_headers.retain(|(k, _)| !k.eq_ignore_ascii_case("x-stainless-timeout"));
-        forwarded.retain(|(k, _)| !k.eq_ignore_ascii_case("x-stainless-timeout"));
+        let drop_aux = |k: &str| {
+            k.eq_ignore_ascii_case("x-stainless-timeout")
+                || k.eq_ignore_ascii_case("x-claude-code-prompt-id")
+                || k.eq_ignore_ascii_case("x-claude-code-sandy-plover")
+        };
+        extra_headers.retain(|(k, _)| !drop_aux(k));
+        forwarded.retain(|(k, _)| !drop_aux(k));
+        upsert_header(
+            &mut extra_headers,
+            "x-claude-code-request-class",
+            "auxiliary",
+            true,
+        );
     }
     let base = target.base_url.trim_end_matches('/');
     CountPrep {
@@ -664,9 +698,14 @@ async fn send_claude(
     {
         headers.push(("content-type".into(), "application/json".into()));
     }
-    let bytes = serde_json::to_vec(body).map_err(|e| {
+    let mut bytes = serde_json::to_vec(body).map_err(|e| {
         UpstreamError::new(UpstreamKind::Upstream, 502, format!("请求体编码失败：{e}"))
     })?;
+    if target.claude_oauth.is_some() && !url.contains("/count_tokens") {
+        if let Ok(signed) = nexus_claude::cch::sign_anthropic_messages_body(&bytes) {
+            bytes = signed;
+        }
+    }
     let resp = transport::request(
         transport::Profile::Inference,
         "POST",
@@ -738,11 +777,26 @@ fn reset_at_ms(header: impl Fn(&str) -> Option<String>) -> Option<i64> {
     if let Some(at) = relative("retry-after-ms", 1.0).or_else(|| relative("retry-after", 1000.0)) {
         return Some(at);
     }
-    for name in [
-        "anthropic-ratelimit-unified-reset",
-        "anthropic-ratelimit-requests-reset",
-        "anthropic-ratelimit-tokens-reset",
-    ] {
+    let claim = header("anthropic-ratelimit-unified-representative-claim")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let candidates: &[&str] = if claim.contains("seven_day") {
+        &[
+            "anthropic-ratelimit-unified-7d-reset",
+            "anthropic-ratelimit-unified-reset",
+            "anthropic-ratelimit-requests-reset",
+            "anthropic-ratelimit-tokens-reset",
+        ]
+    } else {
+        // 默认优先读取 5h 滚动窗口重置时刻，防止 5h 限流误读 7d 重置头把好号错锁 7 天（sub2api #8896）。
+        &[
+            "anthropic-ratelimit-unified-5h-reset",
+            "anthropic-ratelimit-unified-reset",
+            "anthropic-ratelimit-requests-reset",
+            "anthropic-ratelimit-tokens-reset",
+        ]
+    };
+    for &name in candidates {
         let Some(v) = header(name) else { continue };
         let v = v.trim();
         if let Ok(secs) = v.parse::<i64>() {
@@ -2433,6 +2487,15 @@ mod tests {
         assert_eq!(at, 1_893_456_000_000);
         assert!(reset_at_ms(|_| None).is_none());
         assert!(reset_at_ms(one("retry-after", "soon")).is_none());
+        // 5h 窗口限流同时带 5h-reset 与 7d unified-reset 时，必须按 5h 恢复时刻冷却（sub2api #8896）。
+        let at_5h = reset_at_ms(|h| match h {
+            "anthropic-ratelimit-unified-representative-claim" => Some("five_hour".into()),
+            "anthropic-ratelimit-unified-5h-reset" => Some("1900003600".into()),
+            "anthropic-ratelimit-unified-reset" => Some("1900604800".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(at_5h, 1_900_003_600_000);
     }
 
     #[test]
@@ -2495,16 +2558,30 @@ mod tests {
         assert!(body["system"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("cc_entrypoint=cli"));
+            .contains("cc_entrypoint=cli; cch=00000;"));
         let uid = body["metadata"]["user_id"].as_str().unwrap();
-        assert!(uid.starts_with("user_"));
+        let parsed_uid: Value = serde_json::from_str(uid).unwrap();
         let session = map
             .extra_headers
             .iter()
             .find(|(k, _)| k == "x-claude-code-session-id")
             .map(|(_, v)| v.as_str())
             .unwrap();
-        assert!(uid.ends_with(session));
+        assert_eq!(parsed_uid["session_id"].as_str(), Some(session));
+        assert!(map
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "x-claude-code-request-class" && v == "main"));
+        assert!(map
+            .extra_headers
+            .iter()
+            .any(|(k, v)| k == "x-claude-code-prompt-id" && v.len() == 36));
+        let signed =
+            nexus_claude::cch::sign_anthropic_messages_body(&serde_json::to_vec(&body).unwrap())
+                .unwrap();
+        let signed_str = String::from_utf8(signed).unwrap();
+        assert!(!signed_str.contains("cch=00000;"), "{signed_str}");
+        assert!(signed_str.contains("cch="), "{signed_str}");
         let request_id = map
             .extra_headers
             .iter()

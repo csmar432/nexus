@@ -1,12 +1,15 @@
 //! Nexus Mesh (去中心化共享网络) 通道后端与门禁。
 
+pub mod codex_bidi;
+
 use crate::channel::{Capability, Channel, ChannelGate, MESH};
 use crate::error::UpstreamError;
 use crate::lane::{BoxFuture, Credential, Lane};
 use crate::normalized::{ChatRequest, Completion, Delta};
-use crate::upstream::{DeltaSink, Upstream};
+use crate::upstream::{CompactResponse, DeltaSink, Upstream};
 use nexus_mesh::protocol::TunnelFrame;
 use nexus_mesh::MeshService;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -221,6 +224,64 @@ impl MeshUpstream {
     pub fn new(service: Arc<MeshService>) -> Self {
         Self { service }
     }
+
+    fn resolve_peer_and_channel(
+        &self,
+        raw_m: &str,
+    ) -> Result<(nexus_mesh::MeshPeer, String, String), UpstreamError> {
+        let stripped = raw_m.trim().strip_prefix("mesh/").unwrap_or(raw_m.trim());
+        let m_lower = stripped.to_ascii_lowercase();
+
+        let peers = self.service.blocking_peers();
+        let mut target_peer: Option<nexus_mesh::MeshPeer> = None;
+        let mut sub_model = stripped.to_string();
+
+        for peer in &peers {
+            let name_clean = peer.device_name.trim().to_ascii_lowercase();
+            let dev_prefix = format!("{name_clean}/");
+            let dev_prefix_slug = format!("{}/", name_clean.replace(' ', "-"));
+            let node_prefix = format!("{}/", peer.node_id.trim().to_ascii_lowercase());
+            if m_lower.starts_with(&dev_prefix) {
+                sub_model = stripped[dev_prefix.len()..].to_string();
+                target_peer = Some(peer.clone());
+                break;
+            } else if m_lower.starts_with(&dev_prefix_slug) {
+                sub_model = stripped[dev_prefix_slug.len()..].to_string();
+                target_peer = Some(peer.clone());
+                break;
+            } else if m_lower.starts_with(&node_prefix) {
+                sub_model = stripped[node_prefix.len()..].to_string();
+                target_peer = Some(peer.clone());
+                break;
+            }
+        }
+
+        if target_peer.is_none() {
+            for peer in &peers {
+                if peer
+                    .remote_models
+                    .iter()
+                    .any(|rm| rm.trim().eq_ignore_ascii_case(stripped))
+                {
+                    target_peer = Some(peer.clone());
+                    break;
+                }
+            }
+        }
+
+        let Some(peer) = target_peer else {
+            return Err(UpstreamError::new(
+                crate::error::UpstreamKind::BadRequest,
+                400,
+                format!(
+                    "模型 {raw_m} 没有对应的 Mesh 节点。请先在「通道」页配对一台出借设备，\
+                     再用「设备名/模型名」调用"
+                ),
+            ));
+        };
+        let channel_id = nexus_mesh::guess_channel(&peer.shared_channels, &sub_model);
+        Ok((peer, sub_model, channel_id))
+    }
 }
 
 /// 一次调用里收齐的内容。本机回环与远端节点产出的是同一种事件流，走同一套收集逻辑。
@@ -249,7 +310,7 @@ fn parse_finish(reason: &str) -> crate::normalized::FinishReason {
 ///
 /// 不能把 401 / 403 原样往外传：Claude Code 见到 401 就让人 `/login`，而这里的问题是 Mesh 的
 /// 授权，跟 Claude 登录毫无关系。一律是 502。
-fn remote_error(code: &str, message: &str) -> UpstreamError {
+pub(crate) fn remote_error(code: &str, message: &str) -> UpstreamError {
     let text = match code {
         "UNAUTHORIZED" | "CHANNEL_DENIED" | "FORBIDDEN" => {
             format!("出借方拒绝了这次调用：{message}")
@@ -263,7 +324,7 @@ fn remote_error(code: &str, message: &str) -> UpstreamError {
 }
 
 /// 发起调用本身就失败了（还没有任何事件）。
-fn invoke_error(message: &str) -> UpstreamError {
+pub(crate) fn invoke_error(message: &str) -> UpstreamError {
     let status = if message.contains("离线") { 503 } else { 502 };
     UpstreamError::new(
         crate::error::UpstreamKind::Upstream,
@@ -282,44 +343,43 @@ impl Upstream for MeshUpstream {
         Box::pin(async move {
             let started = std::time::Instant::now();
             let raw_m = request.model.trim();
-            let stripped = raw_m.strip_prefix("mesh/").unwrap_or(raw_m);
-            let m_lower = stripped.to_ascii_lowercase();
+            let (peer, sub_model, channel_id) = self.resolve_peer_and_channel(raw_m)?;
 
-            let peers = self.service.blocking_peers();
-            let mut target_peer: Option<nexus_mesh::MeshPeer> = None;
-            let mut sub_model = stripped.to_string();
-
-            for peer in &peers {
-                let name_clean = peer.device_name.trim().to_ascii_lowercase();
-                let dev_prefix = format!("{name_clean}/");
-                let dev_prefix_slug = format!("{}/", name_clean.replace(' ', "-"));
-                let node_prefix = format!("{}/", peer.node_id.trim().to_ascii_lowercase());
-                if m_lower.starts_with(&dev_prefix) {
-                    sub_model = stripped[dev_prefix.len()..].to_string();
-                    target_peer = Some(peer.clone());
-                    break;
-                } else if m_lower.starts_with(&dev_prefix_slug) {
-                    sub_model = stripped[dev_prefix_slug.len()..].to_string();
-                    target_peer = Some(peer.clone());
-                    break;
-                } else if m_lower.starts_with(&node_prefix) {
-                    sub_model = stripped[node_prefix.len()..].to_string();
-                    target_peer = Some(peer.clone());
-                    break;
+            // 原生 Codex Responses 隧道：当入站携带 `raw_responses`（或 Responses 原始体）且目标为
+            // ChatGPT 通道时，优先走 E2EE `SealedStream` 原生 SSE 通道以无损保留 encrypted_content / apply_patch。
+            // 若对端为旧版本未注册原生钩子，自动无缝回退至下方 `invoke_remote`。
+            let raw_responses_body = request.raw_responses.as_deref().or_else(|| {
+                request
+                    .raw_inbound
+                    .as_ref()
+                    .filter(|r| r.dialect == crate::inbound::Dialect::OpenAiResponses)
+                    .map(|r| r.body.as_ref())
+            });
+            if let Some(raw_body) = raw_responses_body {
+                if codex_bidi::is_chatgpt_mesh_channel(&channel_id, &sub_model) {
+                    let emit_raw = request
+                        .raw_inbound
+                        .as_ref()
+                        .is_none_or(|r| r.dialect == crate::inbound::Dialect::OpenAiResponses);
+                    match codex_bidi::stream_codex_via_bidi(
+                        &self.service,
+                        &peer.node_id,
+                        &channel_id,
+                        &sub_model,
+                        raw_m,
+                        request,
+                        raw_body,
+                        emit_raw,
+                        started,
+                        &mut *on_delta,
+                    )
+                    .await?
+                    {
+                        codex_bidi::BidiStreamAttempt::Completed(done) => return Ok(*done),
+                        codex_bidi::BidiStreamAttempt::FallbackLegacy => {}
+                    }
                 }
             }
-
-            let Some(peer) = target_peer else {
-                return Err(UpstreamError::new(
-                    crate::error::UpstreamKind::BadRequest,
-                    400,
-                    format!(
-                        "模型 {raw_m} 没有对应的 Mesh 节点。请先在「通道」页配对一台出借设备，\
-                         再用「设备名/模型名」调用"
-                    ),
-                ));
-            };
-            let channel_id = nexus_mesh::guess_channel(&peer.shared_channels, &sub_model);
 
             // 本机自配（回环）直接在本地执行钩子，免去云端跳数与离线隐患；
             // 其余走端到端加密的中继。两条路产出同一种事件流。
@@ -475,11 +535,36 @@ impl Upstream for MeshUpstream {
             })
         })
     }
+
+    fn compact_responses<'a>(
+        &'a self,
+        _credential: &'a Credential,
+        raw_body: &'a serde_json::Value,
+        client_headers: &'a HashMap<String, String>,
+    ) -> BoxFuture<'a, Result<CompactResponse, UpstreamError>> {
+        Box::pin(async move {
+            let raw_m = raw_body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let (peer, sub_model, channel_id) = self.resolve_peer_and_channel(raw_m)?;
+            codex_bidi::compact_codex_via_bidi(
+                &self.service,
+                &peer.node_id,
+                &channel_id,
+                &sub_model,
+                raw_body,
+                client_headers,
+            )
+            .await
+        })
+    }
 }
 
 /// Mesh 回包里的用量。输出 token 有出借方上报的就用它，否则按文本估；输入没有回传，按请求估。
 /// 一律是估算，调用方要把 `usage_measured` 标成 false。
-fn mesh_usage(
+pub(crate) fn mesh_usage(
     request: &ChatRequest,
     reply: &str,
     reported_output: Option<u32>,
@@ -507,7 +592,7 @@ pub fn mesh_channel(lane: Arc<dyn Lane>, service: Arc<MeshService>) -> Channel {
         lane,
         upstream: Arc::new(MeshUpstream::new(service.clone())),
         gate: Arc::new(MeshGate::new(service)),
-        passthrough: false,
+        passthrough: true,
     }
 }
 

@@ -41,6 +41,8 @@ pub const MODEL_UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60
 pub const EXHAUSTED_TTL: Duration = Duration::from_secs(30 * 60);
 /// 上游短暂故障 / 超时（5xx / 504）：短暂绕行，让同次请求的自动重试立即换下一个号。
 pub const UPSTREAM_COOLDOWN: Duration = Duration::from_secs(10);
+/// 单号并发槽位全满时的最长排队等待时长，超时后返回 429 让客户端退避重试。
+pub const DEFAULT_CONCURRENCY_WAIT: Duration = Duration::from_secs(15);
 /// 在途请求槽位兜底超时：防止客户端异常断开未调 `report` 时永久占位。
 const INFLIGHT_MAX_AGE: Duration = Duration::from_secs(120);
 
@@ -104,6 +106,11 @@ enum Block {
     Tried,
 }
 
+enum PickOutcome {
+    Picked((Arc<dyn Source>, Candidate)),
+    AllBusy { eligible_count: usize, limit: usize },
+}
+
 pub struct RelayLane {
     sources: Vec<Arc<dyn Source>>,
     roster: Arc<Roster>,
@@ -111,6 +118,9 @@ pub struct RelayLane {
     rate_limit_cooldown: Duration,
     model_unsupported_cooldown: Duration,
     exhausted_ttl: Duration,
+    max_inflight_per_account: Option<usize>,
+    concurrency_wait: Duration,
+    slot_notify: tokio::sync::Notify,
 }
 
 impl RelayLane {
@@ -123,7 +133,22 @@ impl RelayLane {
             rate_limit_cooldown: RATE_LIMIT_COOLDOWN,
             model_unsupported_cooldown: MODEL_UNSUPPORTED_COOLDOWN,
             exhausted_ttl: EXHAUSTED_TTL,
+            max_inflight_per_account: None,
+            concurrency_wait: DEFAULT_CONCURRENCY_WAIT,
+            slot_notify: tokio::sync::Notify::new(),
         }
+    }
+
+    /// 设置单个账号的最大并发在途请求数（`>= 1`）。超出时优先溢流到池内空闲号；全池均满则排队等待。
+    pub fn with_max_inflight(mut self, max_per_account: usize) -> Self {
+        self.max_inflight_per_account = Some(max_per_account.max(1));
+        self
+    }
+
+    /// 设置全池单号并发已满时的最大排队等待时间。
+    pub fn with_concurrency_wait(mut self, wait: Duration) -> Self {
+        self.concurrency_wait = wait;
+        self
     }
 
     pub fn roster(&self) -> &Roster {
@@ -145,10 +170,13 @@ impl RelayLane {
 
     /// 清掉全部耗尽 / 冷却记录（用户手动，或知道额度刚重置）。当前号保留。
     pub fn reset(&self) {
-        let mut st = self.state.lock().expect("lane state");
-        st.exhausted.clear();
-        st.cooldowns.clear();
-        st.inflight.clear();
+        {
+            let mut st = self.state.lock().expect("lane state");
+            st.exhausted.clear();
+            st.cooldowns.clear();
+            st.inflight.clear();
+        }
+        self.slot_notify.notify_waiters();
     }
 
     /// 手动指定当前号（界面上点「用这个」）。不存在的号也记下——下次它出现就用它。
@@ -160,13 +188,16 @@ impl RelayLane {
     /// 下次再加回来，从干净状态开始。
     pub fn forget(&self, label: &str) {
         let k = label.trim().to_lowercase();
-        let mut st = self.state.lock().expect("lane state");
-        if st.current.as_deref() == Some(k.as_str()) {
-            st.current = None;
+        {
+            let mut st = self.state.lock().expect("lane state");
+            if st.current.as_deref() == Some(k.as_str()) {
+                st.current = None;
+            }
+            st.exhausted.remove(&k);
+            st.cooldowns.retain(|(l, _), _| *l != k);
+            st.inflight.remove(&k);
         }
-        st.exhausted.remove(&k);
-        st.cooldowns.retain(|(l, _), _| *l != k);
-        st.inflight.remove(&k);
+        self.slot_notify.notify_waiters();
     }
 
     /// 合并各来源的候选：按邮箱去重，先到的赢，只把后来者的额度线索合并进去。
@@ -238,7 +269,7 @@ impl RelayLane {
         tried: &HashSet<String>,
         preferred_label: Option<&str>,
         exclude_labels: &[String],
-    ) -> Result<(Arc<dyn Source>, Candidate), UpstreamError> {
+    ) -> Result<PickOutcome, UpstreamError> {
         let mut st = self.state.lock().expect("lane state");
         let now = Instant::now();
         st.sweep(now);
@@ -264,27 +295,42 @@ impl RelayLane {
             return Err(no_account_error(cands, &blocks, model, &self.roster));
         }
 
-        // 会话亲和性优先：若调用方指定了同一会话绑定的健康账号，单次加锁直接命中并只记一次 inflight。
+        let available: Vec<usize> = match self.max_inflight_per_account {
+            Some(limit) => eligible
+                .iter()
+                .copied()
+                .filter(|&i| st.inflight_count(&cands[i].1.label) < limit)
+                .collect(),
+            None => eligible.clone(),
+        };
+        if available.is_empty() {
+            return Ok(PickOutcome::AllBusy {
+                eligible_count: eligible.len(),
+                limit: self.max_inflight_per_account.unwrap_or(1),
+            });
+        }
+
+        // 会话亲和性优先：若调用方指定了同一会话绑定的健康且未满载账号，单次加锁直接命中并只记一次 inflight。
         if let Some(pref) = preferred_label.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(&pref_idx) = eligible
+            if let Some(&pref_idx) = available
                 .iter()
                 .find(|&&i| cands[i].1.label.eq_ignore_ascii_case(pref))
             {
                 let hit = cands[pref_idx].clone();
                 st.push_inflight(&hit.1.label, now);
-                return Ok(hit);
+                return Ok(PickOutcome::Picked(hit));
             }
         }
 
         let least_loaded = |st: &State| -> usize {
-            *eligible
+            *available
                 .iter()
                 .min_by_key(|&&idx| st.inflight_count(&cands[idx].1.label))
-                .expect("eligible is non-empty")
+                .expect("available is non-empty")
         };
 
         if let Some(cur) = st.current.clone() {
-            if let Some(&cur_idx) = eligible.iter().find(|&&i| cands[i].1.label == cur) {
+            if let Some(&cur_idx) = available.iter().find(|&&i| cands[i].1.label == cur) {
                 let cur_load = st.inflight_count(&cur);
                 if cur_load > 0 {
                     let best_idx = least_loaded(&st);
@@ -299,11 +345,23 @@ impl RelayLane {
                             "当前号有在途并发请求，临时分流到空闲号"
                         );
                         st.push_inflight(&alt.1.label, now);
-                        return Ok(alt);
+                        return Ok(PickOutcome::Picked(alt));
                     }
                 }
                 st.push_inflight(&cur, now);
-                return Ok(cands[cur_idx].clone());
+                return Ok(PickOutcome::Picked(cands[cur_idx].clone()));
+            }
+            // 当前号健康可用，仅因达到单号并发上限而暂不可选：临时溢流到未满账号，不改写粘性当前号。
+            if eligible.iter().any(|&i| cands[i].1.label == cur) {
+                let best_idx = least_loaded(&st);
+                let alt = cands[best_idx].clone();
+                tracing::debug!(
+                    current = %cur,
+                    detour = %alt.1.label,
+                    "当前号并发已达单号上限，本次溢流到空闲账号"
+                );
+                st.push_inflight(&alt.1.label, now);
+                return Ok(PickOutcome::Picked(alt));
             }
             // 当前号只是对这个模型冷却中：绕行，不换当前号。
             let cur_block = cands
@@ -318,7 +376,7 @@ impl RelayLane {
                     "当前号对此模型冷却中，本次绕行"
                 );
                 st.push_inflight(&alt.1.label, now);
-                return Ok(alt);
+                return Ok(PickOutcome::Picked(alt));
             }
             // 当前号耗尽 / 不在了 → 往下接力。
         }
@@ -328,7 +386,7 @@ impl RelayLane {
         tracing::info!(from = ?st.current, to = %next.1.label, source = next.0.name(), "接力");
         st.current = Some(next.1.label.clone());
         st.push_inflight(&next.1.label, now);
-        Ok(next)
+        Ok(PickOutcome::Picked(next))
     }
 
     pub fn snapshot(&self) -> LaneSnapshot {
@@ -545,11 +603,49 @@ impl Lane for RelayLane {
         exclude_labels: &'a [String],
     ) -> BoxFuture<'a, Result<Credential, UpstreamError>> {
         Box::pin(async move {
-            let cands = self.merged_candidates();
+            let mut cands = self.merged_candidates();
             let mut tried: HashSet<String> = HashSet::new();
+            let wait_deadline = Instant::now() + self.concurrency_wait;
             loop {
-                let (source, cand) =
-                    self.pick_with_hints(&cands, model, &tried, preferred_label, exclude_labels)?;
+                let notified = self.slot_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                let (source, cand) = match self.pick_with_hints(
+                    &cands,
+                    model,
+                    &tried,
+                    preferred_label,
+                    exclude_labels,
+                )? {
+                    PickOutcome::Picked(pair) => pair,
+                    PickOutcome::AllBusy {
+                        eligible_count,
+                        limit,
+                    } => {
+                        let now = Instant::now();
+                        if now >= wait_deadline {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_millis() as i64)
+                                .unwrap_or(0);
+                            return Err(UpstreamError::new(
+                                UpstreamKind::RateLimit,
+                                429,
+                                format!(
+                                    "当前通道 {} 个账号并发已满（单号上限 {}），请稍后重试",
+                                    eligible_count, limit
+                                ),
+                            )
+                            .with_reset_at_ms(now_ms + 3_000));
+                        }
+                        let remaining = wait_deadline.saturating_duration_since(now);
+                        let sleep_dur = remaining.min(Duration::from_secs(1));
+                        let _ = tokio::time::timeout(sleep_dur, notified).await;
+                        cands = self.merged_candidates();
+                        continue;
+                    }
+                };
                 match resolve_detached(&source, &cand).await {
                     Ok(token) => {
                         let identity = match &cand.pinned_machine_id {
@@ -579,6 +675,7 @@ impl Lane for RelayLane {
                                 );
                             }
                         }
+                        self.slot_notify.notify_waiters();
                         if tried.len() >= cands.len() {
                             return Err(err);
                         }
@@ -626,85 +723,89 @@ impl Lane for RelayLane {
                 src.invalidate(&key);
             }
         }
-        let mut st = self.state.lock().expect("lane state");
-        st.pop_inflight(&key);
-        match outcome {
-            Outcome::Ok(_) => {
-                // 第一次成功就钉住；成功了也说明这对（号, 模型）不再冷却。
-                st.current.get_or_insert(key.clone());
-                st.cooldowns.remove(&(key, model.to_string()));
-            }
-            Outcome::Err(e) => match e.kind {
-                UpstreamKind::Quota => {
-                    tracing::warn!(account = %key, kind = e.kind.as_str(), "号额度耗尽，下次接力");
-                    let ttl = e
-                        .reset_at_ms
-                        .and_then(|at| {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
-                            (at > now_ms).then(|| {
-                                Duration::from_millis((at - now_ms).min(7 * 86_400_000) as u64)
-                                    .max(Duration::from_secs(30))
+        {
+            let mut st = self.state.lock().expect("lane state");
+            st.pop_inflight(&key);
+            match outcome {
+                Outcome::Ok(_) => {
+                    // 第一次成功就钉住；成功了也说明这对（号, 模型）不再冷却。
+                    st.current.get_or_insert(key.clone());
+                    st.cooldowns.remove(&(key, model.to_string()));
+                }
+                Outcome::Err(e) => match e.kind {
+                    UpstreamKind::Quota => {
+                        tracing::warn!(account = %key, kind = e.kind.as_str(), "号额度耗尽，下次接力");
+                        let ttl = e
+                            .reset_at_ms
+                            .and_then(|at| {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                (at > now_ms).then(|| {
+                                    Duration::from_millis((at - now_ms).min(7 * 86_400_000) as u64)
+                                        .max(Duration::from_secs(30))
+                                })
                             })
-                        })
-                        .unwrap_or(self.exhausted_ttl);
-                    st.exhausted
-                        .insert(key, (Instant::now() + ttl, e.message.clone()));
-                }
-                UpstreamKind::Auth | UpstreamKind::Forbidden => {
-                    tracing::warn!(account = %key, kind = e.kind.as_str(), "号鉴权 / 权限失效，下次接力");
-                    st.exhausted.insert(
-                        key,
-                        (Instant::now() + self.exhausted_ttl, e.message.clone()),
-                    );
-                }
-                UpstreamKind::RateLimit => {
-                    // 上游说了几点恢复就听它的（ChatGPT 的窗口限额会给）；没说按固定时长。
-                    // 上限一天：一个离谱的重置时刻不该把号钉死。
-                    let until = match e.reset_at_ms {
-                        Some(at) => {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_millis() as i64)
-                                .unwrap_or(0);
-                            let wait =
-                                Duration::from_millis((at - now_ms).clamp(0, 86_400_000) as u64);
-                            Instant::now() + wait.max(Duration::from_secs(30))
-                        }
-                        None => Instant::now() + self.rate_limit_cooldown,
-                    };
-                    st.cooldowns.insert(
-                        (key, model.to_string()),
-                        Cooldown {
-                            until,
-                            kind: e.kind,
-                        },
-                    );
-                }
-                UpstreamKind::ModelUnsupported => {
-                    st.cooldowns.insert(
-                        (key, model.to_string()),
-                        Cooldown {
-                            until: Instant::now() + self.model_unsupported_cooldown,
-                            kind: e.kind,
-                        },
-                    );
-                }
-                UpstreamKind::Upstream | UpstreamKind::Timeout | UpstreamKind::Provider => {
-                    st.cooldowns.insert(
-                        (key, model.to_string()),
-                        Cooldown {
-                            until: Instant::now() + UPSTREAM_COOLDOWN,
-                            kind: e.kind,
-                        },
-                    );
-                }
-                // 请求本身的问题 / 客户端取消：不怪号。
-                UpstreamKind::BadRequest | UpstreamKind::Canceled => {}
-            },
+                            .unwrap_or(self.exhausted_ttl);
+                        st.exhausted
+                            .insert(key, (Instant::now() + ttl, e.message.clone()));
+                    }
+                    UpstreamKind::Auth | UpstreamKind::Forbidden => {
+                        tracing::warn!(account = %key, kind = e.kind.as_str(), "号鉴权 / 权限失效，下次接力");
+                        st.exhausted.insert(
+                            key,
+                            (Instant::now() + self.exhausted_ttl, e.message.clone()),
+                        );
+                    }
+                    UpstreamKind::RateLimit => {
+                        // 上游说了几点恢复就听它的（ChatGPT 的窗口限额会给）；没说按固定时长。
+                        // 上限一天：一个离谱的重置时刻不该把号钉死。
+                        let until = match e.reset_at_ms {
+                            Some(at) => {
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let wait = Duration::from_millis(
+                                    (at - now_ms).clamp(0, 86_400_000) as u64,
+                                );
+                                Instant::now() + wait.max(Duration::from_secs(30))
+                            }
+                            None => Instant::now() + self.rate_limit_cooldown,
+                        };
+                        st.cooldowns.insert(
+                            (key, model.to_string()),
+                            Cooldown {
+                                until,
+                                kind: e.kind,
+                            },
+                        );
+                    }
+                    UpstreamKind::ModelUnsupported => {
+                        st.cooldowns.insert(
+                            (key, model.to_string()),
+                            Cooldown {
+                                until: Instant::now() + self.model_unsupported_cooldown,
+                                kind: e.kind,
+                            },
+                        );
+                    }
+                    UpstreamKind::Upstream | UpstreamKind::Timeout | UpstreamKind::Provider => {
+                        st.cooldowns.insert(
+                            (key, model.to_string()),
+                            Cooldown {
+                                until: Instant::now() + UPSTREAM_COOLDOWN,
+                                kind: e.kind,
+                            },
+                        );
+                    }
+                    // 请求本身的问题 / 客户端取消：不怪号。
+                    UpstreamKind::BadRequest | UpstreamKind::Canceled => {}
+                },
+            }
         }
+        self.slot_notify.notify_waiters();
     }
 
     fn switch_helps_on_upstream_error(&self) -> bool {
@@ -1369,5 +1470,82 @@ mod tests {
         let st = lane.state.lock().unwrap();
         assert_eq!(st.inflight_count("b@x.com"), 0);
         assert_eq!(st.inflight_count("c@x.com"), 0);
+    }
+
+    #[tokio::test]
+    async fn max_inflight_waits_for_slot_release_then_immediately_succeeds() {
+        let src = FakeSource::new("fake", &["a@x.com"]);
+        let lane = Arc::new(
+            lane_of(vec![src])
+                .with_max_inflight(2)
+                .with_concurrency_wait(Duration::from_secs(2)),
+        );
+
+        let c1 = lane.acquire("m").await.unwrap();
+        let c2 = lane.acquire("m").await.unwrap();
+        assert_eq!(c1.label, "a@x.com");
+        assert_eq!(c2.label, "a@x.com");
+
+        let lane_waiter = lane.clone();
+        let waiter = tokio::spawn(async move { lane_waiter.acquire("m").await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !waiter.is_finished(),
+            "单号并发已达上限 2 时，第 3 个请求应排队等待而非穿透或立即报错"
+        );
+
+        lane.report(&c1, "m", Outcome::Ok(&usage()));
+        let c3 = tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("释放槽位后应立即唤醒等待者")
+            .unwrap()
+            .unwrap();
+        assert_eq!(c3.label, "a@x.com");
+
+        lane.report(&c2, "m", Outcome::Ok(&usage()));
+        lane.report(&c3, "m", Outcome::Ok(&usage()));
+    }
+
+    #[tokio::test]
+    async fn max_inflight_spills_over_to_second_account_automatically() {
+        let src = FakeSource::new("fake", &["a@x.com", "b@x.com"]);
+        let lane = lane_of(vec![src]).with_max_inflight(1);
+
+        let c1 = lane.acquire("m").await.unwrap();
+        assert_eq!(c1.label, "a@x.com");
+
+        // 即使指定了 preferred_label = a@x.com 且当前粘性号是 a@x.com，因 a 已满 1 槽位，自动溢流到 b@x.com
+        let c2 = lane
+            .acquire_preferred("m", Some("a@x.com"), &[])
+            .await
+            .unwrap();
+        assert_eq!(c2.label, "b@x.com");
+
+        lane.report(&c1, "m", Outcome::Ok(&usage()));
+        lane.report(&c2, "m", Outcome::Ok(&usage()));
+        assert_eq!(
+            lane.snapshot().current.as_deref(),
+            Some("a@x.com"),
+            "临时并发溢流不应改写粘性当前号"
+        );
+    }
+
+    #[tokio::test]
+    async fn max_inflight_returns_429_rate_limit_when_wait_times_out() {
+        let src = FakeSource::new("fake", &["a@x.com"]);
+        let lane = lane_of(vec![src])
+            .with_max_inflight(1)
+            .with_concurrency_wait(Duration::from_millis(80));
+
+        let c1 = lane.acquire("m").await.unwrap();
+        assert_eq!(c1.label, "a@x.com");
+
+        let err = lane.acquire("m").await.unwrap_err();
+        assert_eq!(err.status, 429);
+        assert_eq!(err.kind, UpstreamKind::RateLimit);
+        assert!(err.message.contains("并发已满"), "{}", err.message);
+        assert!(err.retry_after_secs().is_some());
+
+        lane.report(&c1, "m", Outcome::Ok(&usage()));
     }
 }

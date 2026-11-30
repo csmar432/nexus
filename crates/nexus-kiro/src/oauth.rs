@@ -299,7 +299,10 @@ impl TokenClient {
                 )
                 .header(
                     "user-agent",
-                    "aws-sdk-js/1.0.0 KiroIDE-0.11.132 ua/2.1 api/codewhispererruntime#1.0.0 m/N,E",
+                    format!(
+                        "aws-sdk-js/1.0.0 KiroIDE-{} ua/2.1 api/codewhispererruntime#1.0.0 m/N,E",
+                        crate::protocol::KIRO_IDE_VERSION
+                    ),
                 )
                 .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
                 .header("amz-sdk-request", "attempt=1; max=1")
@@ -414,7 +417,10 @@ impl TokenClient {
             .timeout(HTTP_TIMEOUT)
             .header(
                 "user-agent",
-                "aws-sdk-js/1.0.0 KiroIDE-0.6.18 ua/2.1 api/codewhispererruntime#1.0.0 m/N,E",
+                format!(
+                    "aws-sdk-js/1.0.0 KiroIDE-{} ua/2.1 api/codewhispererruntime#1.0.0 m/N,E",
+                    crate::protocol::KIRO_IDE_VERSION
+                ),
             )
             .header("amz-sdk-invocation-id", uuid::Uuid::new_v4().to_string())
             .header("amz-sdk-request", "attempt=1; max=1")

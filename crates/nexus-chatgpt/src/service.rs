@@ -378,21 +378,27 @@ fn normalize_proxy(proxy_url: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+const BYPASS_LOCAL: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
 fn build_http_client(proxy_url: Option<&str>) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_secs(30));
-    if let Some(url) = proxy_url {
+    if let Some(url) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         match reqwest::Proxy::all(url) {
             Ok(proxy) => {
-                let proxy =
-                    proxy.no_proxy(reqwest::NoProxy::from_string("127.0.0.1,localhost,::1"));
+                let proxy = proxy.no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
                 builder = builder.no_proxy().proxy(proxy);
             }
             Err(err) => {
-                tracing::warn!(%err, proxy = %url, "ChatGPT 出站代理地址无效，忽略");
+                tracing::error!(%err, proxy = %url, "ChatGPT 出站代理地址无效，按 Fail-Closed 阻断直连");
+                let dead = reqwest::Proxy::all("http://127.0.0.1:1")
+                    .expect("static fail-closed proxy URL is valid");
+                builder = builder.no_proxy().proxy(dead);
             }
         }
+    } else {
+        builder = builder.no_proxy();
     }
     builder
         .build()
@@ -463,10 +469,10 @@ impl ChatGptService {
         let access = self.access_token(id).await?;
         let account = self.repo.get(id)?;
         let http = self.http_client();
+        let ver = protocol::whole_client_version(&protocol::effective_client_version());
         let mut req = http.get(format!(
             "{}/codex/models?client_version={}",
-            self.backend_url,
-            protocol::CLIENT_VERSION
+            self.backend_url, ver
         ));
         for (k, v) in protocol::identity_headers(access.expose(), Some(&account.account_ref)) {
             req = req.header(k, v);
@@ -488,11 +494,7 @@ impl ChatGptService {
         }
         let manifest: serde_json::Value = serde_json::from_str(&text)
             .map_err(|_| AppError::upstream("模型目录返回的不是 JSON"))?;
-        let selected = protocol::select_models(
-            &manifest,
-            account.plan_type.as_deref(),
-            protocol::CLIENT_VERSION,
-        );
+        let selected = protocol::select_models(&manifest, account.plan_type.as_deref(), &ver);
         if selected.is_empty() {
             // 空清单是「一个都不能派」，比「承诺多了」更糟——保留上一次的，只记一笔。
             return Err(AppError::upstream(
@@ -1135,7 +1137,7 @@ fn backend_error(label: &str, status: u16, text: &str) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::extract::{Form, Query, State};
+    use axum::extract::{Query, State};
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use nexus_store::MemorySecrets;
@@ -1184,9 +1186,36 @@ mod tests {
 
     async fn token(
         State(f): State<Arc<Fake>>,
-        Form(form): Form<HashMap<String, String>>,
+        headers: axum::http::HeaderMap,
+        body: axum::body::Bytes,
     ) -> (axum::http::StatusCode, Json<serde_json::Value>) {
-        f.token_calls.lock().unwrap().push(form.clone());
+        // 验证 OAuth 端点绝不裸奔：必须带 User-Agent 与 originator，且严禁带 version 头。
+        assert!(
+            headers
+                .get("user-agent")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|u| u.starts_with("codex_cli_rs/")),
+            "auth.openai.com 请求必须带官方形态 User-Agent"
+        );
+        assert_eq!(
+            headers.get("originator").and_then(|v| v.to_str().ok()),
+            Some("codex_cli_rs")
+        );
+        assert!(
+            headers.get("version").is_none(),
+            "auth.openai.com 请求严禁带 version 头"
+        );
+        let content_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let form: HashMap<String, String> = if content_type.contains("application/json") {
+            serde_json::from_slice(&body).expect("valid json token body")
+        } else {
+            let raw = std::str::from_utf8(&body).unwrap_or("");
+            crate::oauth::parse_query(raw).into_iter().collect()
+        };
+        f.token_calls.lock().unwrap().push(form);
         let mut q = f.token_queue.lock().unwrap();
         let (status, body) = if q.is_empty() {
             (
@@ -1510,8 +1539,12 @@ mod tests {
         assert_eq!(calls[0]["grant_type"], "refresh_token");
         assert_eq!(calls[0]["refresh_token"], RT);
         assert_eq!(
-            calls[0]["scope"], "openid profile email",
-            "刷新不带 offline_access"
+            calls[0]["refresh_reason"], "proactive_expiry",
+            "对齐官方 codex-rs JSON 刷新载荷"
+        );
+        assert!(
+            !calls[0].contains_key("scope"),
+            "刷新 JSON 不带 scope 字段"
         );
         drop(calls);
         // 轮换后的 refresh token 落了库。
@@ -1579,8 +1612,8 @@ mod tests {
             "离过期还远，不刷"
         );
 
-        // 换成只剩 1 小时的：要刷；十个并发只刷一次。
-        let soon = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+        // 换成只剩 5 分钟的（落在 10 分钟 REFRESH_AHEAD 窗口内）：要刷；十个并发只刷一次。
+        let soon = OffsetDateTime::now_utc().unix_timestamp() + 300;
         svc.repo
             .store_tokens(
                 &up.account.id,
@@ -1620,7 +1653,7 @@ mod tests {
     async fn a_revoked_refresh_token_marks_needs_login_but_a_blip_keeps_the_old_token() {
         let (fake, base) = spawn_fake().await;
         let svc = service(&base);
-        let soon = OffsetDateTime::now_utc().unix_timestamp() + 3600;
+        let soon = OffsetDateTime::now_utc().unix_timestamp() + 300;
         let up = svc
             .import_text(&format!("{}----{RT}", access_token("acct_1", soon)), None)
             .await
@@ -1700,8 +1733,8 @@ mod tests {
             let seen = fake.usage_headers.lock().unwrap();
             let h = &seen[0];
             assert_eq!(h["chatgpt-account-id"], "acct_1");
-            assert_eq!(h["originator"], "codex-tui");
-            assert!(h["user-agent"].starts_with("codex-tui/"));
+            assert_eq!(h["originator"], "codex_cli_rs");
+            assert!(h["user-agent"].starts_with("codex_cli_rs/"));
             assert!(h["authorization"].starts_with("Bearer "));
         }
 
@@ -1751,7 +1784,7 @@ mod tests {
                 "带上我们自称的版本"
             );
             assert_eq!(h["chatgpt-account-id"], "acct_1");
-            assert_eq!(h["originator"], "codex-tui");
+            assert_eq!(h["originator"], "codex_cli_rs");
         }
         // 落库了：另起一个 service 也读得到。
         let again = ChatGptService::new(svc.repo_db(), Arc::new(MemorySecrets::new()));

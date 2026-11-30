@@ -168,6 +168,10 @@ const INFERENCE_HEAD: &[&str] = &[
     "x-api-key",
     "anthropic-beta",
     "anthropic-dangerous-direct-browser-access",
+    "anthropic-dispatch-id",
+    "x-claude-code-prompt-id",
+    "x-claude-code-request-class",
+    "x-claude-code-sandy-plover",
     "anthropic-version",
     "x-app",
     "x-client-request-id",
@@ -740,6 +744,44 @@ mod tests {
         assert!(text.contains("Content-Length: 2\r\n\r\n{}"));
         assert!(text.contains("X-Stainless-OS:"));
         assert!(!text.contains("x-stainless-os:"));
+    }
+
+    #[test]
+    fn claude_21321_telemetry_headers_keep_lowercase_and_order() {
+        let headers = vec![
+            ("anthropic-version".into(), "2023-06-01".into()),
+            ("x-claude-code-sandy-plover".into(), "Bash,Read,mcp".into()),
+            ("x-claude-code-request-class".into(), "main".into()),
+            ("x-claude-code-prompt-id".into(), "p-1".into()),
+            ("anthropic-dispatch-id".into(), "v2d".into()),
+            (
+                "anthropic-dangerous-direct-browser-access".into(),
+                "true".into(),
+            ),
+        ];
+        let raw = encode_request(
+            Profile::Inference,
+            "POST",
+            "/v1/messages?beta=true",
+            "api.anthropic.com",
+            &headers,
+            Some(b"{}"),
+        )
+        .unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        assert_eq!(
+            &lines[..7],
+            &[
+                "POST /v1/messages?beta=true HTTP/1.1",
+                "anthropic-dangerous-direct-browser-access: true",
+                "anthropic-dispatch-id: v2d",
+                "x-claude-code-prompt-id: p-1",
+                "x-claude-code-request-class: main",
+                "x-claude-code-sandy-plover: Bash,Read,mcp",
+                "anthropic-version: 2023-06-01",
+            ]
+        );
     }
 
     #[test]

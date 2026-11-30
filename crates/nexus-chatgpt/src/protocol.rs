@@ -11,21 +11,122 @@ use time::OffsetDateTime;
 /// 推理与目录、额度接口共用的根。测试时换成假上游。
 pub const DEFAULT_BACKEND_URL: &str = "https://chatgpt.com/backend-api";
 
-/// `originator` 与 User-Agent 首段必须配套（错配是 404），两者从同一个常量派生。
-pub const ORIGINATOR: &str = "codex-tui";
+/// `originator` 与 User-Agent 首段必须严格配对（错配部分模型直接 404）。
+///
+/// 对齐 `codex-rs` 默认 `DEFAULT_ORIGINATOR = "codex_cli_rs"`：上游在容量紧张时会将 `codex-tui`
+/// 划入优先降载桶（HTTP 200 后秒返 `server_is_overloaded`，见 sub2api #5198），而 `codex_cli_rs`
+/// 处于标准 CLI 主容量桶。
+pub const ORIGINATOR: &str = "codex_cli_rs";
 
-/// 我们自称的 Codex CLI 版本。低于 `0.144.0` 直接 404，陈旧版本高峰期会被优先降载
-/// （HTTP 200 + 流内 `server_is_overloaded`），模型目录里每个模型还有 `minimal_client_version`。
-/// 桌面端跟着应用发版一起升；云端网关那边是从 npm 自动同步的。
-pub const CLIENT_VERSION: &str = "0.153.4";
+/// 我们自称的 Codex CLI 基线版本（对齐官方 `openai/codex` `rust-v0.172.0`）。
+/// 低于 `0.144.0` 直接 404，陈旧版本高峰期会被优先降载且拉不到新梯队模型；支持通过环境变量
+/// `NEXUS_CODEX_CLIENT_VERSION` 在不发版的情况下热覆盖。
+pub const CLIENT_VERSION: &str = "0.172.0";
 
-/// 提前多久续 access token。它约十天有效；按天提前，网关拿号时几乎永远不用现刷。
-pub const REFRESH_AHEAD: Duration = Duration::from_secs(24 * 60 * 60);
+/// 官方认可的一方 `originator` 全集（对齐 `codex-rs` `default_client.rs` & `otel/tags.rs`）。
+pub const ALLOWED_ORIGINATORS: &[&str] = &[
+    "codex_cli_rs",
+    "codex-tui",
+    "codex_exec",
+    "codex_vscode",
+    "Codex Desktop",
+    "codex-app-server",
+    "codex_mcp_server",
+    "codex-cli",
+    "codex_sdk_ts",
+    "codex-app-server-sdk",
+    "codex_atlas",
+    "codex_chatgpt_desktop",
+];
 
-/// codex-rs 的 UA 形态：`{originator}/{ver} ({os}; {arch}) {terminal} ({name}; {ver})`。
-/// 中段的 OS / 架构 / 终端指纹不能省，尾部括号组是新版客户端才有的，两处版本号一致。
+/// 提前多久主动续 access token。对齐 `codex-rs` 的 `CHATGPT_ACCESS_TOKEN_REFRESH_WINDOW_MINUTES`
+///（官方提前 5 分钟，这里留 10 分钟安全余量），避免过早频繁轮换单次 `refresh_token`。
+pub const REFRESH_AHEAD: Duration = Duration::from_secs(10 * 60);
+
+/// 当前生效的 Codex 客户端版本号（环境变量 `NEXUS_CODEX_CLIENT_VERSION` 优先）。
+pub fn effective_client_version() -> String {
+    std::env::var("NEXUS_CODEX_CLIENT_VERSION")
+        .ok()
+        .map(|s| s.trim().trim_start_matches("rust-v").trim_start_matches('v').to_string())
+        .filter(|s| !s.is_empty() && s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+        .unwrap_or_else(|| CLIENT_VERSION.to_string())
+}
+
+/// 对齐 `codex-rs` `client_version_to_whole`：请求 `/codex/models?client_version=` 时剥离
+/// `-alpha.x` / `-beta.x` 预发布后缀，仅保留 `MAJOR.MINOR.PATCH`，防止后端版本比较器异常。
+pub fn whole_client_version(ver: &str) -> String {
+    ver.trim()
+        .trim_start_matches("rust-v")
+        .trim_start_matches('v')
+        .split(['-', '+'])
+        .next()
+        .unwrap_or(CLIENT_VERSION)
+        .to_string()
+}
+
+fn host_os_and_arch() -> (&'static str, &'static str) {
+    let os = if cfg!(target_os = "macos") {
+        "Mac OS 15.4.0"
+    } else if cfg!(target_os = "windows") {
+        "Windows 10.0.22631"
+    } else {
+        "Ubuntu 24.04"
+    };
+    let arch = if cfg!(target_arch = "aarch64") {
+        if cfg!(target_os = "macos") {
+            "arm64"
+        } else {
+            "aarch64"
+        }
+    } else {
+        "x86_64"
+    };
+    (os, arch)
+}
+
+/// 归一化出站 `(originator, user_agent)`，严格保证 `originator` 与 `User-Agent` `/` 前首段一致。
+///
+/// - 若客户端自带白名单内的非 `codex-tui` 一方 `originator`（如 `Codex Desktop`、`codex_vscode`），
+///   保留其身份并构造配对 UA；
+/// - 若未带、不在白名单、或是易进降载桶的 `codex-tui`，统一收敛为 `codex_cli_rs`。
+pub fn resolve_client_identity(
+    client_originator: Option<&str>,
+    client_ua: Option<&str>,
+) -> (String, String) {
+    let ver = effective_client_version();
+    if let Some(orig) = client_originator.map(str::trim).filter(|s| !s.is_empty()) {
+        if orig != "codex-tui" && ALLOWED_ORIGINATORS.contains(&orig) {
+            if let Some(ua) = client_ua.map(str::trim).filter(|u| {
+                u.starts_with(&format!("{orig}/"))
+            }) {
+                return (orig.to_string(), ua.to_string());
+            }
+            return (orig.to_string(), user_agent_for(orig, &ver));
+        }
+    }
+    (ORIGINATOR.to_string(), user_agent_for(ORIGINATOR, &ver))
+}
+
+/// 对齐 `codex-rs` `get_codex_user_agent()`：
+/// `{originator}/{ver} ({os}; {arch}) {terminal}[ ({originator}; {ver})]`。
+pub fn user_agent_for(originator: &str, version: &str) -> String {
+    let (os, arch) = host_os_and_arch();
+    let term = if cfg!(target_os = "macos") {
+        "iTerm.app/3.5.11"
+    } else if cfg!(target_os = "windows") {
+        "WindowsTerminal"
+    } else {
+        "xterm-256color"
+    };
+    if originator == "codex-tui" {
+        format!("{originator}/{version} ({os}; {arch}) {term} ({originator}; {version})")
+    } else {
+        format!("{originator}/{version} ({os}; {arch}) {term}")
+    }
+}
+
 pub fn user_agent() -> String {
-    format!("{ORIGINATOR}/{CLIENT_VERSION} (Ubuntu 22.4.0; x86_64) xterm-256color ({ORIGINATOR}; {CLIENT_VERSION})")
+    user_agent_for(ORIGINATOR, &effective_client_version())
 }
 
 /// 账号侧对 `chatgpt.com/backend-api/*`（额度、目录）说话时的一组头。`account_id` 是
@@ -34,11 +135,12 @@ pub fn identity_headers(
     access_token: &str,
     account_id: Option<&str>,
 ) -> Vec<(&'static str, String)> {
+    let ver = effective_client_version();
     let mut h = vec![
         ("authorization", format!("Bearer {access_token}")),
-        ("user-agent", user_agent()),
+        ("user-agent", user_agent_for(ORIGINATOR, &ver)),
         ("originator", ORIGINATOR.to_string()),
-        ("version", CLIENT_VERSION.to_string()),
+        ("version", whole_client_version(&ver)),
         ("accept", "application/json".to_string()),
     ];
     if let Some(a) = account_id.map(str::trim).filter(|a| !a.is_empty()) {
@@ -485,9 +587,18 @@ mod tests {
     #[test]
     fn user_agent_and_originator_come_from_the_same_constant() {
         let ua = user_agent();
-        assert!(ua.starts_with(
-            "codex-tui/0.153.4 (Ubuntu 22.4.0; x86_64) xterm-256color (codex-tui; 0.153.4)"
-        ));
+        assert!(
+            ua.starts_with(&format!("{ORIGINATOR}/{CLIENT_VERSION} (")),
+            "{ua}"
+        );
+        assert_eq!(whole_client_version("rust-v0.174.0-alpha.7"), "0.174.0");
+        assert_eq!(whole_client_version("0.172.0"), "0.172.0");
+        let (norm_orig, norm_ua) = resolve_client_identity(Some("codex-tui"), None);
+        assert_eq!(norm_orig, "codex_cli_rs", "codex-tui 应归一化避开降载桶");
+        assert!(norm_ua.starts_with("codex_cli_rs/"));
+        let (desk_orig, desk_ua) = resolve_client_identity(Some("Codex Desktop"), None);
+        assert_eq!(desk_orig, "Codex Desktop");
+        assert!(desk_ua.starts_with("Codex Desktop/"));
         let h = identity_headers("tok", Some(" acct_1 "));
         assert!(h.iter().any(|(k, v)| *k == "originator" && v == ORIGINATOR));
         assert!(h

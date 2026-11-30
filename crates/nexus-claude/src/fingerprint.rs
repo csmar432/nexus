@@ -12,11 +12,20 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-/// 与 sub2API `CLICurrentVersion` / CLIProxyAPI 2.1.258 抓包对齐。
+/// 与官方 Claude Code 2.1.321 / `@anthropic-ai/sdk` 0.128.0 抓包对齐。
+/// 支持通过环境变量 `NEXUS_CLAUDE_CLI_VERSION` 在不发版的情况下热覆盖。
 /// User-Agent 和 billing 的 `cc_version` 必须是同一个数。
-pub const CLI_VERSION: &str = "2.1.280";
-pub const SDK_VERSION: &str = "0.94.0";
+pub const CLI_VERSION: &str = "2.1.321";
+pub const SDK_VERSION: &str = "0.128.0";
 pub const NODE_VERSION: &str = "v24.3.0";
+
+pub fn effective_cli_version() -> String {
+    std::env::var("NEXUS_CLAUDE_CLI_VERSION")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| CLI_VERSION.to_string())
+}
 
 pub const IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
 const OPENCODE_IDENTITY: &str = "You are OpenCode, the best coding agent on the planet.";
@@ -53,7 +62,8 @@ pub const BETA_FALLBACK_CREDIT: &str = "fallback-credit-2026-06-01";
 pub const BETA_STRUCTURED: &str = "structured-outputs-2025-12-15";
 
 pub fn user_agent() -> String {
-    format!("claude-cli/{CLI_VERSION} (external, cli)")
+    let ver = effective_cli_version();
+    format!("claude-cli/{ver} (external, cli)")
 }
 
 pub fn identity_headers() -> Vec<(String, String)> {
@@ -72,6 +82,7 @@ pub fn identity_headers() -> Vec<(String, String)> {
             "anthropic-dangerous-direct-browser-access".into(),
             "true".into(),
         ),
+        ("anthropic-dispatch-id".into(), "v2d".into()),
         ("anthropic-version".into(), "2023-06-01".into()),
     ];
     h.sort_by(|a, b| a.0.cmp(&b.0));
@@ -107,6 +118,7 @@ pub fn is_identity_header(name: &str) -> bool {
             | "anthropic-beta"
             | "anthropic-version"
             | "anthropic-dangerous-direct-browser-access"
+            | "anthropic-dispatch-id"
     ) || k.starts_with("x-stainless-")
 }
 
@@ -206,17 +218,26 @@ pub fn first_user_text(body: &Value) -> String {
 
 pub fn billing_header(first_user: &str, version: &str) -> String {
     let fp = compute_fingerprint(first_user, version);
-    format!("x-anthropic-billing-header: cc_version={version}.{fp}; cc_entrypoint=cli;")
+    format!("x-anthropic-billing-header: cc_version={version}.{fp}; cc_entrypoint=cli; cch=00000;")
 }
 
-/// `user_{64hex}_account_{uuid}_session_{uuid}`。session 由账号 + 首条用户消息派生，
-/// 同一段对话追加消息时保持不变，贴近真实 CLI 进程级稳定的 session。
-/// `metadata.user_id` 末尾的 `session_{uuid}`。`X-Claude-Code-Session-Id` 用的就是这一个。
-pub fn session_from_user_id(user_id: &str) -> Option<&str> {
+/// 从 `metadata.user_id`（支持 `>= 2.1.78` 的 JSON 字符串与旧版 `_session_` 格式）提取 `session_id`。
+/// `X-Claude-Code-Session-Id` 用的就是这一个。
+pub fn session_from_user_id(user_id: &str) -> Option<String> {
+    if let Ok(v) = serde_json::from_str::<Value>(user_id) {
+        if let Some(session) = v.get("session_id").and_then(Value::as_str) {
+            if looks_like_uuid(session) {
+                return Some(session.to_string());
+            }
+        }
+    }
     let session = user_id.rsplit_once("_session_")?.1;
-    looks_like_uuid(session).then_some(session)
+    looks_like_uuid(session).then(|| session.to_string())
 }
 
+/// 对齐 Claude Code `>= 2.1.78` 的 JSON 字符串格式：
+/// `{"device_id":"<64hex>","account_uuid":"<uuid>","session_id":"<uuid>"}`。
+/// session 由账号 + 首条用户消息派生，同一段对话追加消息时保持不变。
 pub fn metadata_user_id(account_ref: &str, first_user: &str) -> String {
     let user = hex_lower(&Sha256::digest(
         format!("nexus:claude:user:{account_ref}").as_bytes(),
@@ -227,7 +248,51 @@ pub fn metadata_user_id(account_ref: &str, first_user: &str) -> String {
         String::new()
     };
     let session = uuid_from_digest(&format!("nexus:claude:session:{account_ref}:{first_user}"));
-    format!("user_{user}_account_{account}_session_{session}")
+    let mut obj = Map::new();
+    obj.insert("device_id".into(), json!(user));
+    obj.insert("account_uuid".into(), json!(account));
+    obj.insert("session_id".into(), json!(session));
+    Value::Object(obj).to_string()
+}
+
+/// 采集历史 `messages` 中 `tool_use` 块实际调用过的工具名序列（去重保序，`mcp__*` 折成 `"mcp"`），
+/// 用于填充 Claude Code 2.1.321 的 `x-claude-code-sandy-plover` 请求头。
+pub fn sandy_plover_header(body: &Value) -> Option<String> {
+    let messages = body.get("messages")?.as_array()?;
+    let mut seen: Vec<String> = Vec::new();
+    for msg in messages {
+        let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        for part in parts {
+            if part.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let Some(raw) = part
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let label = if raw.starts_with("mcp__") {
+                "mcp".to_string()
+            } else {
+                raw.to_string()
+            };
+            if !seen.contains(&label) {
+                seen.push(label);
+                if seen.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        if seen.len() >= 64 {
+            break;
+        }
+    }
+    (!seen.is_empty()).then(|| seen.join(","))
 }
 
 fn looks_like_uuid(s: &str) -> bool {
@@ -443,7 +508,10 @@ pub fn prepare(
             body["model"] = json!(normalized);
         }
     }
+    crate::cch::normalize_dateline(body);
     if native {
+        crate::cch::ensure_cch_placeholder_in_value(body);
+        crate::cch::normalize_cache_control_ttl_order(body);
         let first = first_user_text(body);
         ensure_metadata(body, account_ref, &first);
         return Prepare {
@@ -455,6 +523,7 @@ pub fn prepare(
     sanitize_system(body);
     inject_system(body);
     let tools = rewrite_tools(body);
+    crate::cch::normalize_cache_control_ttl_order(body);
     ensure_defaults(body);
     let first = first_user_text(body);
     ensure_metadata(body, account_ref, &first);
@@ -465,8 +534,9 @@ pub fn prepare(
     }
 }
 
-/// 按这一次请求拼 `anthropic-beta`。顺序对齐 Claude Code 2.1.280：常驻的在前，
-/// body 或客户端点名才带的跟在后面。没列进清单的客户端 beta 原样附在末尾。
+/// 按这一次请求拼 `anthropic-beta`。顺序对齐 Claude Code 2.1.321：常驻的在前，
+/// Haiku 模型将 `claude-code-20250219` 移至 `prompt-caching-scope` 之后，
+/// `advisor-tool-2026-03-01` 置于 `thinking-token-count` 之前。
 pub fn assemble_betas(body: &Value, requested: &[String], wants_1m: bool) -> String {
     let asked = |token: &str| requested.iter().any(|b| b.eq_ignore_ascii_case(token));
     let model = body
@@ -474,6 +544,7 @@ pub fn assemble_betas(body: &Value, requested: &[String], wants_1m: bool) -> Str
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let haiku = model.contains("haiku");
     let legacy = model.contains("claude-3-");
     let sonnet5 = model.starts_with("claude-sonnet-5");
     let per_turn = model.contains("claude-opus-5-5") || model.contains("claude-fable-5-1");
@@ -482,7 +553,11 @@ pub fn assemble_betas(body: &Value, requested: &[String], wants_1m: bool) -> Str
         .and_then(Value::as_str)
         .unwrap_or("");
     let display_set = body.pointer("/thinking/display").is_some();
-    let mut out: Vec<&str> = vec![BETA_CLAUDE_CODE, BETA_OAUTH];
+    let mut out: Vec<&str> = if haiku {
+        vec![BETA_OAUTH]
+    } else {
+        vec![BETA_CLAUDE_CODE, BETA_OAUTH]
+    };
     if wants_1m || asked(BETA_CONTEXT_1M) {
         out.push(BETA_CONTEXT_1M);
     }
@@ -490,9 +565,15 @@ pub fn assemble_betas(body: &Value, requested: &[String], wants_1m: bool) -> Str
     if !display_set {
         out.push(BETA_REDACT);
     }
+    if asked("advisor-tool-2026-03-01") || body_has_tool_type(body, "advisor") {
+        out.push("advisor-tool-2026-03-01");
+    }
     out.push(BETA_THINKING_COUNT);
     out.push(BETA_CONTEXT_MGMT);
     out.push(BETA_PROMPT_CACHE);
+    if haiku {
+        out.push(BETA_CLAUDE_CODE);
+    }
     if !legacy {
         out.push(BETA_MID_SYSTEM);
         if per_turn || asked(BETA_PER_TURN) {
@@ -501,9 +582,6 @@ pub fn assemble_betas(body: &Value, requested: &[String], wants_1m: bool) -> Str
         if !sonnet5 {
             out.push(BETA_MID_TOOLS);
         }
-    }
-    if asked("advisor-tool-2026-03-01") || body_has_tool_type(body, "advisor") {
-        out.push("advisor-tool-2026-03-01");
     }
     if asked("advanced-tool-use-2025-11-20") || known_tool_present(body, "ToolSearch") {
         out.push("advanced-tool-use-2025-11-20");
@@ -661,7 +739,8 @@ fn inject_system(body: &mut Value) {
         body["messages"] = Value::Array(messages);
     }
     // 计费指纹按**发出去的**第一条 user 算。插过说明之后，第一条已经不是原来的那句。
-    let billing = billing_header(&first_user_text(body), CLI_VERSION);
+    let ver = effective_cli_version();
+    let billing = billing_header(&first_user_text(body), &ver);
     let mut blocks = vec![text_block(&billing, None), text_block(IDENTITY, None)];
     if !fable {
         blocks.push(text_block(EXPANSION, None));
@@ -961,13 +1040,13 @@ mod tests {
     }
 
     #[test]
-    fn billing_header_has_version_fingerprint_and_cli_entrypoint() {
+    fn billing_header_has_version_fingerprint_cli_entrypoint_and_cch_placeholder() {
         let h = billing_header("ping", CLI_VERSION);
         assert!(h.starts_with(&format!(
             "x-anthropic-billing-header: cc_version={CLI_VERSION}."
         )));
         assert!(h.contains("cc_entrypoint=cli;"));
-        assert!(!h.contains("cch="));
+        assert!(h.ends_with("cch=00000;"));
     }
 
     #[test]
@@ -1028,10 +1107,18 @@ mod tests {
         assert_eq!(body["tools"][0]["name"], "Bash");
         assert_eq!(prep.tools.restore("Bash"), "bash");
         let uid = body["metadata"]["user_id"].as_str().unwrap();
-        assert!(uid.starts_with("user_"));
+        let parsed_uid: Value = serde_json::from_str(uid).unwrap();
+        assert_eq!(parsed_uid["device_id"].as_str().unwrap().len(), 64);
+        assert_eq!(parsed_uid["account_uuid"], "");
         assert_eq!(
-            session_from_user_id(uid).map(|s| format!("_session_{s}")),
-            Some(uid[uid.rfind("_session_").unwrap()..].to_string())
+            session_from_user_id(uid).as_deref(),
+            parsed_uid["session_id"].as_str()
+        );
+        // Legacy user_id format still extracts session_id cleanly.
+        let legacy = "user_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef_account__session_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        assert_eq!(
+            session_from_user_id(legacy).as_deref(),
+            Some("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
         );
     }
 
@@ -1066,7 +1153,43 @@ mod tests {
         assert_eq!(body["system"][1]["text"], "project rules");
         assert_eq!(body["tools"][0]["name"], "Bash");
         let uid = body["metadata"]["user_id"].as_str().unwrap();
-        assert!(uid.contains("account_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
+        let parsed_uid: Value = serde_json::from_str(uid).unwrap();
+        assert_eq!(
+            parsed_uid["account_uuid"],
+            "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        );
+    }
+
+    #[test]
+    fn haiku_beta_order_and_sandy_plover_match_claude_code_21321() {
+        let body = json!({
+            "model": "claude-haiku-4-5-20251001",
+            "tools": [{ "type": "advisor", "name": "advisor" }],
+            "messages": [
+                { "role": "assistant", "content": [
+                    { "type": "tool_use", "id": "t1", "name": "Read", "input": {} },
+                    { "type": "tool_use", "id": "t2", "name": "mcp__github__search", "input": {} },
+                    { "type": "tool_use", "id": "t3", "name": "Read", "input": {} },
+                    { "type": "tool_use", "id": "t4", "name": "Bash", "input": {} }
+                ]}
+            ]
+        });
+        let betas = assemble_betas(&body, &[], false);
+        let list: Vec<&str> = betas.split(',').collect();
+        assert_eq!(list[0], BETA_OAUTH);
+        let prompt_cache_pos = list.iter().position(|b| *b == BETA_PROMPT_CACHE).unwrap();
+        let claude_code_pos = list.iter().position(|b| *b == BETA_CLAUDE_CODE).unwrap();
+        assert_eq!(claude_code_pos, prompt_cache_pos + 1);
+        let advisor_pos = list
+            .iter()
+            .position(|b| *b == "advisor-tool-2026-03-01")
+            .unwrap();
+        let count_pos = list.iter().position(|b| *b == BETA_THINKING_COUNT).unwrap();
+        assert!(advisor_pos < count_pos);
+        assert_eq!(
+            sandy_plover_header(&body).as_deref(),
+            Some("Read,mcp,Bash")
+        );
     }
 
     #[test]

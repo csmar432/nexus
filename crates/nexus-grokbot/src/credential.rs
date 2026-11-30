@@ -16,6 +16,74 @@ use std::time::Duration;
 
 pub const STREAM_CREDENTIAL_FILENAME: &str = "grokbot-stream-credential.json";
 pub const RENEWAL_URL: &str = "https://api2.cursor.sh/sand-box/inference-credential";
+const BYPASS_LOCAL: &str = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+
+#[derive(Default)]
+struct RenewalClientSlot {
+    configured: bool,
+    proxy_url: Option<String>,
+    client: Option<reqwest::Client>,
+}
+
+static OUTBOUND_PROXY: std::sync::OnceLock<std::sync::RwLock<Option<String>>> =
+    std::sync::OnceLock::new();
+static RENEWAL_CLIENT: std::sync::OnceLock<std::sync::RwLock<RenewalClientSlot>> =
+    std::sync::OnceLock::new();
+
+/// 同步网关出站代理配置，避免 GrokBot 10 分钟一次的 `sbi_*` 续签绕过代理直连超时或暴露本机 IP。
+pub fn set_outbound_proxy(proxy_url: Option<String>) {
+    let clean = proxy_url
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let slot = OUTBOUND_PROXY.get_or_init(|| std::sync::RwLock::new(None));
+    *slot.write().unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+fn current_outbound_proxy() -> Option<String> {
+    OUTBOUND_PROXY
+        .get()
+        .and_then(|s| s.read().unwrap_or_else(|e| e.into_inner()).clone())
+}
+
+fn renewal_http_client() -> Result<reqwest::Client> {
+    let wanted = current_outbound_proxy();
+    let cell = RENEWAL_CLIENT.get_or_init(|| std::sync::RwLock::new(RenewalClientSlot::default()));
+    {
+        let guard = cell.read().unwrap_or_else(|e| e.into_inner());
+        if guard.configured && guard.proxy_url == wanted {
+            if let Some(c) = &guard.client {
+                return Ok(c.clone());
+            }
+        }
+    }
+    let mut guard = cell.write().unwrap_or_else(|e| e.into_inner());
+    if guard.configured && guard.proxy_url == wanted {
+        if let Some(c) = &guard.client {
+            return Ok(c.clone());
+        }
+    }
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .http2_keep_alive_interval(Duration::from_secs(10))
+        .http2_keep_alive_timeout(Duration::from_secs(10))
+        .http2_keep_alive_while_idle(true);
+    builder = match wanted.as_deref() {
+        Some(url) => {
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|e| AppError::invalid(format!("GrokBot 出站代理地址无效（Fail-Closed 阻断）：{e}")))?
+                .no_proxy(reqwest::NoProxy::from_string(BYPASS_LOCAL));
+            builder.no_proxy().proxy(proxy)
+        }
+        None => builder.no_proxy(),
+    };
+    let built = builder
+        .build()
+        .map_err(|e| AppError::internal(format!("建 HTTP 客户端失败：{e}")))?;
+    guard.configured = true;
+    guard.proxy_url = wanted;
+    guard.client = Some(built.clone());
+    Ok(built)
+}
 pub const DEFAULT_CLIENT_VERSION: &str = "0.65.0";
 pub const DEFAULT_CLIENT_SOURCE: &str = "sand-desktop";
 pub const DEFAULT_CLIENT_OS: &str = "linux";
@@ -190,14 +258,7 @@ struct RenewalBody {
 
 /// `sbi_*` → 新 token。免鉴权。
 pub async fn renew(renewal_credential: &str) -> Result<Renewed> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .no_proxy()
-        .http2_keep_alive_interval(Duration::from_secs(10))
-        .http2_keep_alive_timeout(Duration::from_secs(10))
-        .http2_keep_alive_while_idle(true)
-        .build()
-        .map_err(|e| AppError::internal(format!("建 HTTP 客户端失败：{e}")))?;
+    let client = renewal_http_client()?;
     let resp = client
         .post(RENEWAL_URL)
         .header("content-type", "application/json")

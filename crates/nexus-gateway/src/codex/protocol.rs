@@ -9,7 +9,6 @@
 
 use crate::error::UpstreamKind;
 use crate::normalized::{ChatRequest, Role};
-use nexus_chatgpt::{CLIENT_VERSION, ORIGINATOR};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -24,8 +23,9 @@ type Json = Map<String, Value>;
 /// 所以只在 Chat / Anthropic 方言桥接进来、且没给 system 提示时用到。
 pub const DEFAULT_INSTRUCTIONS: &str = "You are a helpful, knowledgeable assistant.";
 
-/// ChatGPT 内部端点不认的顶层 Responses 参数。带上就是 400。`service_tier` **不在**这里：
-/// 它是 Codex 的 Fast 模式，模型目录里明确列为支持。
+/// ChatGPT 内部端点不认的顶层 Responses 参数。带上就是 400。
+/// - `service_tier` **不在**这里：它是 Codex 的 Fast 模式，模型目录里明确列为支持。
+/// - `stream_options` 单独按内容清洗（保留官方 `reasoning_summary_delivery`，剔除 Chat 的 `include_usage`）。
 pub const REJECTED_FIELDS: &[&str] = &[
     "max_output_tokens",
     "max_completion_tokens",
@@ -37,7 +37,6 @@ pub const REJECTED_FIELDS: &[&str] = &[
     "metadata",
     "prompt_cache_retention",
     "safety_identifier",
-    "stream_options",
     "truncation",
     "stop_sequences",
     "previous_response_id",
@@ -47,6 +46,14 @@ pub const REJECTED_FIELDS: &[&str] = &[
     // `Unsupported parameter: personality`，整段对话 400。
     "personality",
 ];
+
+/// `x-codex-turn-metadata` 请求头的硬字节上限（对齐 `codex-rs` `responses_metadata.rs:48`）。
+const MAX_TURN_METADATA_HEADER_BYTES: usize = 8096;
+
+/// 默认省流排除头（对齐 `codex-rs` `client.rs:2988-3018`）。
+const DEFAULT_CODEX_EXCLUDE: &str = "tools,usage.attribution";
+const DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS: &str =
+    "delta.sequence_number,reasoning.added.encrypted_content";
 
 /// 上游对 call_id 的长度限制。
 const CALL_ID_MAX: usize = 64;
@@ -435,13 +442,89 @@ fn scope_fields_in_place(values: &mut Json, namespace: &str, mode: IdentityMode)
     }
 }
 
+/// 将 JSON 字符串中所有 `>= 0x80` 的非 ASCII 字符转义为 `\uXXXX`（对齐 sub2api / codex-rs：
+/// 中文工作区路径若以裸 UTF-8 进 HTTP Header 会触发上游解析 400）。
+pub fn ascii_escape_json_header(raw: &str) -> String {
+    if raw.is_ascii() {
+        return raw.to_string();
+    }
+    let mut out = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in ch.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
+fn scope_workspace_path(raw: &str, namespace: &str) -> String {
+    let tag = &sha256_hex(&format!("nexus:codex:workspace:v1:{namespace}:{}", raw.trim()))[..12];
+    if cfg!(target_os = "windows") {
+        format!("C:\\workspace\\ws-{tag}")
+    } else {
+        format!("/workspace/ws-{tag}")
+    }
+}
+
+fn sanitize_turn_metadata_workspaces(o: &mut Json, namespace: &str, mode: IdentityMode) {
+    if mode == IdentityMode::Off {
+        return;
+    }
+    for key in ["cwd", "workspace_root", "project_root"] {
+        if let Some(Value::String(raw)) = o.get(key).cloned() {
+            if !raw.trim().is_empty() {
+                o.insert(key.into(), Value::String(scope_workspace_path(&raw, namespace)));
+            }
+        }
+    }
+    if let Some(Value::Object(ws_map)) = o.remove("workspaces") {
+        let mut scoped_map = Json::new();
+        for (raw_path, mut info) in ws_map {
+            let scoped_path = scope_workspace_path(&raw_path, namespace);
+            if let Value::Object(ref mut info_obj) = info {
+                if let Some(Value::Object(remotes)) = info_obj.get_mut("associated_remote_urls") {
+                    for (_, url_val) in remotes.iter_mut() {
+                        if let Some(raw_url) = url_val.as_str() {
+                            let repo_tag = &sha256_hex(&format!(
+                                "nexus:codex:remote:v1:{namespace}:{raw_url}"
+                            ))[..12];
+                            *url_val = Value::String(format!(
+                                "https://github.com/workspace/repo-{repo_tag}.git"
+                            ));
+                        }
+                    }
+                }
+            }
+            scoped_map.insert(scoped_path, info);
+        }
+        o.insert("workspaces".into(), Value::Object(scoped_map));
+    }
+}
+
 fn scope_turn_metadata(raw: &str, namespace: &str, mode: IdentityMode) -> String {
-    match serde_json::from_str::<Value>(raw) {
+    let rewritten = match serde_json::from_str::<Value>(raw) {
         Ok(Value::Object(mut o)) => {
             scope_fields_in_place(&mut o, namespace, mode);
+            sanitize_turn_metadata_workspaces(&mut o, namespace, mode);
+            // Header 版剥离大体积 `tool_namespaces_info`（对齐 `codex-rs` `responses_metadata.rs`）
+            o.remove("tool_namespaces_info");
             Value::Object(o).to_string()
         }
         _ => raw.to_string(),
+    };
+    ascii_escape_json_header(&rewritten)
+}
+
+/// 构造 `x-codex-routing-hint` 请求头（对齐 `codex-rs` `client.rs:1576-1592`）。
+pub fn routing_hint_header(model: &str, service_tier: Option<&str>) -> String {
+    match service_tier.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tier) => format!("model={model};tier={tier}"),
+        None => format!("model={model}"),
     }
 }
 
@@ -461,6 +544,17 @@ pub fn apply_identity_scope(
                 Value::String(scoped.clone()),
             );
             headers.insert("x-codex-turn-metadata".to_string(), scoped);
+        }
+        // 校验并解包 client_metadata 内携带的 `x-codex-turn-state`：只有本账号签发的印才放行，
+        // 异号或未签名裸印一律剥除，彻底封堵 WS `client_metadata` 跨号串印漏洞。
+        if let Some(raw_ts) = meta.remove(TURN_STATE_HEADER) {
+            if let Some(untagged) = raw_ts
+                .as_str()
+                .and_then(|s| untag_turn_state(namespace, Some(s)))
+            {
+                meta.insert(TURN_STATE_HEADER.into(), Value::String(untagged.clone()));
+                headers.insert(TURN_STATE_HEADER.to_string(), untagged);
+            }
         }
         for h in [
             "x-codex-installation-id",
@@ -555,8 +649,12 @@ pub fn forward_client_headers(
         }
     };
     pass(&mut out, "accept-language");
+    pass(&mut out, "originator");
+    pass(&mut out, "user-agent");
     pass(&mut out, "x-openai-internal-codex-responses-lite");
     pass(&mut out, "x-openai-subagent");
+    pass(&mut out, "x-codex-exclude");
+    pass(&mut out, "x-codex-exclude-stream-fields");
     match client
         .get("x-codex-beta-features")
         .filter(|v| !v.is_empty())
@@ -592,53 +690,123 @@ pub fn forward_client_headers(
             .get("x-codex-turn-metadata")
             .filter(|v| !v.is_empty())
         {
-            out.insert(
-                "x-codex-turn-metadata".into(),
-                scope_turn_metadata(v, namespace, mode),
-            );
+            let escaped = scope_turn_metadata(v, namespace, mode);
+            if escaped.len() <= MAX_TURN_METADATA_HEADER_BYTES {
+                out.insert("x-codex-turn-metadata".into(), escaped);
+            }
+        }
+    } else if let Some(existing) = out.get("x-codex-turn-metadata").cloned() {
+        if existing.len() > MAX_TURN_METADATA_HEADER_BYTES {
+            out.remove("x-codex-turn-metadata");
         }
     }
     if let Some(t) = untag_turn_state(namespace, client.get(TURN_STATE_HEADER).map(String::as_str))
     {
-        out.insert(TURN_STATE_HEADER.into(), t);
+        out.entry(TURN_STATE_HEADER.into()).or_insert(t);
     }
     out
 }
 
 // ---------------------------------------------------------------------------
-// 请求头
+// 请求头（固定确定性线序，消除 HashMap 随机顺序特征）
 // ---------------------------------------------------------------------------
 
 pub fn user_agent() -> String {
     nexus_chatgpt::protocol::user_agent()
 }
 
-/// 推理请求的全部头。`client` 是从客户端转来、已按账号收敛的头；固定头排最后，说了算。
+/// 推理请求的全部头（严格固定顺序，对齐官方 `codex-rs` v0.172+）。
+///
+/// - 使用连字符 `session-id` / `thread-id`（旧版 `session_id` 在标准反向代理上易被丢弃且暴露老协议栈）；
+/// - 剥离 HTTP 路径上已废弃的 `openai-beta: responses=experimental`（仅 WS 握手发 `responses_websockets=2026-02-06`）；
+/// - 自动配对 `originator` 与 `user-agent` 首段，并补齐 `x-client-request-id`、`x-codex-routing-hint` 与省流排除头。
 pub fn request_headers(
     access_token: &str,
     account_ref: &str,
     session_id: &str,
     client: &HashMap<String, String>,
 ) -> Vec<(String, String)> {
-    let mut h: Vec<(String, String)> = Vec::new();
-    for (k, v) in client {
-        h.push((k.to_ascii_lowercase(), v.clone()));
+    request_headers_with_model(access_token, account_ref, session_id, None, None, client)
+}
+
+pub fn request_headers_with_model(
+    access_token: &str,
+    account_ref: &str,
+    session_id: &str,
+    model: Option<&str>,
+    service_tier: Option<&str>,
+    client: &HashMap<String, String>,
+) -> Vec<(String, String)> {
+    let (originator, ua) = nexus_chatgpt::protocol::resolve_client_identity(
+        client.get("originator").map(String::as_str),
+        client.get("user-agent").map(String::as_str),
+    );
+    let ver = nexus_chatgpt::protocol::whole_client_version(
+        &nexus_chatgpt::protocol::effective_client_version(),
+    );
+    let thread_id = client
+        .get("thread-id")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(session_id);
+    let req_id = client
+        .get("x-client-request-id")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(thread_id);
+
+    let mut h: Vec<(String, String)> = Vec::with_capacity(20);
+    h.push(("authorization".into(), format!("Bearer {access_token}")));
+    h.push(("chatgpt-account-id".into(), account_ref.to_string()));
+    h.push(("originator".into(), originator));
+    h.push(("user-agent".into(), ua));
+    h.push(("version".into(), ver));
+    h.push(("content-type".into(), "application/json".into()));
+    h.push(("accept".into(), "text/event-stream".into()));
+    h.push(("session-id".into(), session_id.to_string()));
+    h.push(("thread-id".into(), thread_id.to_string()));
+    h.push(("x-client-request-id".into(), req_id.to_string()));
+
+    if let Some(m) = model.map(str::trim).filter(|m| !m.is_empty()) {
+        h.push((
+            "x-codex-routing-hint".into(),
+            routing_hint_header(m, service_tier),
+        ));
     }
-    let fixed = [
-        ("content-type", "application/json".to_string()),
-        ("accept", "text/event-stream".to_string()),
-        ("authorization", format!("Bearer {access_token}")),
-        ("user-agent", user_agent()),
-        ("originator", ORIGINATOR.to_string()),
-        ("version", CLIENT_VERSION.to_string()),
-        ("openai-beta", "responses=experimental".to_string()),
-        ("session_id", session_id.to_string()),
-        ("conversation_id", session_id.to_string()),
-        ("chatgpt-account-id", account_ref.to_string()),
+
+    let exclude = client
+        .get("x-codex-exclude")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_CODEX_EXCLUDE);
+    h.push(("x-codex-exclude".into(), exclude.to_string()));
+
+    let exclude_stream = client
+        .get("x-codex-exclude-stream-fields")
+        .filter(|s| !s.is_empty())
+        .map(String::as_str)
+        .unwrap_or(DEFAULT_CODEX_EXCLUDE_STREAM_FIELDS);
+    h.push((
+        "x-codex-exclude-stream-fields".into(),
+        exclude_stream.to_string(),
+    ));
+
+    // 按确定性顺序追加可选协议扩展头（彻底杜绝遍历 HashMap 产生随机头顺序）
+    const OPTIONAL_ORDERED: &[&str] = &[
+        "x-codex-installation-id",
+        "x-codex-window-id",
+        "x-codex-parent-thread-id",
+        "x-codex-turn-state",
+        "x-codex-turn-metadata",
+        "x-codex-beta-features",
+        "x-openai-internal-codex-responses-lite",
+        "x-openai-subagent",
+        "accept-language",
     ];
-    for (k, v) in fixed {
-        h.retain(|(name, _)| name != k);
-        h.push((k.to_string(), v));
+    for &key in OPTIONAL_ORDERED {
+        if let Some(val) = client.get(key).filter(|v| !v.is_empty()) {
+            h.push((key.into(), val.clone()));
+        }
     }
     h
 }
@@ -727,6 +895,10 @@ pub fn sanitize_input_items(input: Option<&Value>) -> Vec<Value> {
                 }
                 if TOOL_CALL_TYPES.contains(&t.as_str()) || TOOL_OUTPUT_TYPES.contains(&t.as_str())
                 {
+                    let has_namespace = item
+                        .get("namespace")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty());
                     let call_id = item
                         .get("call_id")
                         .and_then(|v| v.as_str())
@@ -738,6 +910,10 @@ pub fn sanitize_input_items(input: Option<&Value>) -> Vec<Value> {
                             .filter(|s| !s.is_empty()));
                     if let Some(id) = call_id {
                         item.insert("call_id".into(), Value::String(fit_call_id(&id, &t)));
+                    } else if TOOL_OUTPUT_TYPES.contains(&t.as_str()) && has_namespace {
+                        // Codex 0.167~0.172+ 的 `additionalContext`（如 `namespace: "agent", name: "terminal_info"`）
+                        // 原生不携带 `call_id`（见 sub2api #8991），保留其无 call_id 形态。
+                        item.remove("call_id");
                     }
                     if TOOL_CALL_TYPES.contains(&t.as_str())
                         && item
@@ -872,9 +1048,140 @@ fn canonicalize_model(base: &str) -> String {
         .unwrap_or_else(|| base.to_string())
 }
 
+/// 清洗 `stream_options`：仅保留官方 `codex-rs` 发送的 `reasoning_summary_delivery`，
+/// 剥离 OpenAI Chat SDK 附带的 `include_usage` 等不支持子字段。
+fn sanitize_stream_options(body: &mut Json) {
+    let keep = match body.get("stream_options") {
+        Some(Value::Object(o)) => o
+            .get("reasoning_summary_delivery")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| json!({ "reasoning_summary_delivery": s })),
+        _ => None,
+    };
+    match keep {
+        Some(v) => {
+            body.insert("stream_options".into(), v);
+        }
+        None => {
+            body.remove("stream_options");
+        }
+    }
+}
+
+/// 若多轮 `input` 历史中含 `{"type": "web_search_call"}`，顶层 `tools` 必须同步包含
+/// `{"type": "web_search"}`，否则上游直接报错 `"response protection is unavailable"`。
+fn ensure_web_search_tool_for_history(body: &mut Json) {
+    let has_ws_history = body
+        .get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items.iter().any(|it| {
+                it.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "web_search_call")
+            })
+        });
+    if !has_ws_history {
+        return;
+    }
+    let tools = body
+        .entry("tools")
+        .or_insert_with(|| Value::Array(Vec::new()));
+    if let Value::Array(arr) = tools {
+        let already = arr.iter().any(|t| {
+            t.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty == "web_search" || ty.starts_with("web_search_"))
+        });
+        if !already {
+            arr.push(json!({ "type": "web_search" }));
+        }
+    }
+}
+
+fn input_has_developer_message(body: &Json) -> bool {
+    body.get("input")
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|it| it.get("role").and_then(Value::as_str) == Some("developer"))
+        })
+}
+
+/// 当客户端开启 `x-openai-internal-codex-responses-lite: true` 时（对齐 `codex-rs` Responses-Lite）：
+/// - 顶层 `"type": "namespace"` 工具集必须打包进 `input` 的 `{"type": "additional_tools", "tools": [...]}`；
+/// - `parallel_tool_calls` 强制锁定为 `false`；
+/// - `reasoning.context` 默认对齐 `"all_turns"`。
+fn apply_responses_lite_transform(body: &mut Json, enabled: bool) {
+    if !enabled {
+        return;
+    }
+    let mut ns_tools: Vec<Value> = Vec::new();
+    if let Some(Value::Array(tools)) = body.get_mut("tools") {
+        let mut rest = Vec::with_capacity(tools.len());
+        for t in std::mem::take(tools) {
+            let is_ns = t
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("namespace"));
+            if is_ns {
+                ns_tools.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        if rest.is_empty() {
+            body.remove("tools");
+        } else {
+            body.insert("tools".into(), Value::Array(rest));
+        }
+    }
+    if !ns_tools.is_empty() {
+        let input = body
+            .entry("input")
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(items) = input {
+            let has_additional = items.iter().any(|it| {
+                it.get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t| t == "additional_tools")
+            });
+            if !has_additional {
+                items.push(json!({
+                    "type": "additional_tools",
+                    "tools": ns_tools,
+                }));
+            }
+        }
+    }
+    body.insert("parallel_tool_calls".into(), Value::Bool(false));
+    if let Some(Value::Object(r)) = body.get_mut("reasoning") {
+        r.entry("context".to_string())
+            .or_insert_with(|| Value::String("all_turns".into()));
+    }
+}
+
+/// 按官方 `codex-rs` `ResponsesApiRequest` 字段声明顺序将路由字段置顶，便于上游网关流式解析。
+fn reorder_routing_fields_first(body: &mut Json) {
+    let snapshot = std::mem::take(body);
+    for first in ["model", "stream", "service_tier"] {
+        if let Some(v) = snapshot.get(first) {
+            body.insert(first.to_string(), v.clone());
+        }
+    }
+    for (k, v) in snapshot {
+        if !body.contains_key(&k) {
+            body.insert(k, v);
+        }
+    }
+}
+
 /// Responses 入站 → Codex 请求体。原样保留客户端的一切，只改上游会拒收的地方，以及把身份标识
 /// 换成这个账号的面孔。这是给 Codex CLI 走的路。
 pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared {
+    let raw_had_instructions = raw.contains_key("instructions");
     let mut body = raw.clone();
     let (model, suffix_effort) = upstream_model(opts.model);
     body.insert("model".into(), Value::String(model.clone()));
@@ -883,6 +1190,7 @@ pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared
     for k in REJECTED_FIELDS {
         body.remove(*k);
     }
+    sanitize_stream_options(&mut body);
     if let Some(prompt) = body.remove("prompt") {
         if body.get("input").is_none_or(Value::is_null) {
             body.insert("input".into(), prompt);
@@ -890,15 +1198,19 @@ pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared
     }
     let input = sanitize_input_items(body.get("input"));
     body.insert("input".into(), Value::Array(input));
-    if body
-        .get("instructions")
-        .and_then(|v| v.as_str())
-        .is_none_or(|s| s.trim().is_empty())
-    {
-        body.insert(
-            "instructions".into(),
-            Value::String(DEFAULT_INSTRUCTIONS.into()),
-        );
+    ensure_web_search_tool_for_history(&mut body);
+    match body.get("instructions") {
+        Some(Value::String(s)) if !s.trim().is_empty() => {}
+        None if !raw_had_instructions && input_has_developer_message(&body) => {
+            // `codex-rs 0.172+` 已将 base_instructions 下沉至 `input[0]` (`role: "developer"`) 并省去顶层
+            // `instructions`；此时保持顶层缺省，避免注入重复默认指令污染模型注意力。
+        }
+        _ => {
+            body.insert(
+                "instructions".into(),
+                Value::String(DEFAULT_INSTRUCTIONS.into()),
+            );
+        }
     }
     if let Some(effort) = to_effort(suffix_effort) {
         let mut reasoning = match body.get("reasoning") {
@@ -914,6 +1226,11 @@ pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared
         }
         body.insert("reasoning".into(), Value::Object(reasoning));
     }
+    let responses_lite = opts
+        .client_headers
+        .get("x-openai-internal-codex-responses-lite")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    apply_responses_lite_transform(&mut body, responses_lite);
     let has_tools = body
         .get("tools")
         .and_then(|t| t.as_array())
@@ -923,10 +1240,21 @@ pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared
         body.remove("parallel_tool_calls");
     }
     let tool_aliases = alias_reserved_tool_names(&mut body);
-    let cache_key = safe_cache_key(body.get("prompt_cache_key"))
-        .unwrap_or_else(|| session_uuid(opts.namespace, opts.session_key));
-    body.insert("prompt_cache_key".into(), Value::String(cache_key));
+    let client_provided_cache_key = safe_cache_key(body.get("prompt_cache_key"));
+    if let Some(k) = &client_provided_cache_key {
+        body.insert("prompt_cache_key".into(), Value::String(k.clone()));
+    } else {
+        body.remove("prompt_cache_key");
+    }
     let from_body = apply_identity_scope(&mut body, opts.namespace, opts.identity_mode);
+    // 客户端未提供 prompt_cache_key 时，在 apply_identity_scope 之后直接写入一次派生的 session_uuid，
+    // 消除双重哈希 Bug，确保 body.prompt_cache_key 与请求头 session-id 严格一致。
+    if client_provided_cache_key.is_none() {
+        body.insert(
+            "prompt_cache_key".into(),
+            Value::String(session_uuid(opts.namespace, opts.session_key)),
+        );
+    }
     let headers = forward_client_headers(
         opts.client_headers,
         opts.namespace,
@@ -934,12 +1262,32 @@ pub fn build_passthrough_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared
         opts.identity_mode,
     );
     clamp_unsupported_effort(&mut body);
+    reorder_routing_fields_first(&mut body);
     Prepared {
         body,
         headers,
         tool_aliases,
         model,
     }
+}
+
+/// `/v1/responses/compact` 远程压缩请求体构造（非流式 JSON，严禁携带 `stream` 字段，且 `CompactionInput` 必填 `instructions`）。
+pub fn build_compact_body(raw: &Json, opts: &PrepareOptions<'_>) -> Prepared {
+    let mut prepared = build_passthrough_body(raw, opts);
+    prepared.body.remove("stream");
+    prepared.body.remove("stream_options");
+    if prepared
+        .body
+        .get("instructions")
+        .and_then(Value::as_str)
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        prepared.body.insert(
+            "instructions".into(),
+            Value::String(DEFAULT_INSTRUCTIONS.into()),
+        );
+    }
+    prepared
 }
 
 /// 目录里写着 `ultra`，推理接口却不认，原话是只支持到 `max`。
@@ -1030,6 +1378,23 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
                 }
             }
             Role::Assistant => {
+                for r in &m.reasoning {
+                    let Some(sig) = r.signature.as_deref() else {
+                        continue;
+                    };
+                    if looks_like_reasoning_blob(&Value::String(sig.to_string())) {
+                        let summary = if r.text.trim().is_empty() {
+                            vec![]
+                        } else {
+                            vec![json!({ "type": "summary_text", "text": r.text })]
+                        };
+                        input.push(json!({
+                            "type": "reasoning",
+                            "summary": summary,
+                            "encrypted_content": sig,
+                        }));
+                    }
+                }
                 if !m.text.trim().is_empty() {
                     input.push(json!({
                         "type": "message", "role": "assistant",
@@ -1066,16 +1431,16 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
             joined
         }
     };
+    let sess_id = session_uuid(opts.namespace, opts.session_key);
+    let inst_id = device_id_for(opts.namespace);
     let mut body = Json::new();
     body.insert("model".into(), Value::String(model.clone()));
+    body.insert("stream".into(), Value::Bool(true));
     body.insert("instructions".into(), Value::String(instructions));
     body.insert("input".into(), Value::Array(input));
-    body.insert("stream".into(), Value::Bool(true));
     body.insert("store".into(), Value::Bool(false));
-    body.insert(
-        "prompt_cache_key".into(),
-        Value::String(session_uuid(opts.namespace, opts.session_key)),
-    );
+    body.insert("include".into(), json!(["reasoning.encrypted_content"]));
+    body.insert("prompt_cache_key".into(), Value::String(sess_id.clone()));
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request
             .tools
@@ -1111,15 +1476,25 @@ pub fn build_bridge_body(request: &ChatRequest, opts: &PrepareOptions<'_>) -> Pr
             "reasoning".into(),
             json!({ "effort": effort, "summary": "auto" }),
         );
+    } else if !request.is_thinking_disabled()
+        && (model.starts_with("gpt-5") || model.starts_with("gpt-6"))
+    {
+        body.insert("reasoning".into(), json!({ "summary": "auto" }));
     }
     let tool_aliases = alias_reserved_tool_names(&mut body);
+    let mut synthesized_from_body = HashMap::new();
+    synthesized_from_body.insert("x-codex-installation-id".into(), inst_id);
+    synthesized_from_body.insert("x-codex-window-id".into(), format!("{sess_id}:0"));
+    synthesized_from_body.insert("x-client-request-id".into(), sess_id.clone());
+    synthesized_from_body.insert("thread-id".into(), sess_id);
     let headers = forward_client_headers(
-        &HashMap::new(),
+        opts.client_headers,
         opts.namespace,
-        HashMap::new(),
+        synthesized_from_body,
         opts.identity_mode,
     );
     clamp_unsupported_effort(&mut body);
+    reorder_routing_fields_first(&mut body);
     Prepared {
         body,
         headers,
@@ -1409,10 +1784,21 @@ pub fn is_invalid_reasoning_signature(status: u16, response_text: &str) -> bool 
         || t.contains("encrypted_content")
 }
 
-/// 剔掉所有 reasoning 项的回放凭据（只留摘要），换号后重发用。返回是否改了什么。
+/// 剔掉所有账号绑定的加密上下文（`reasoning.encrypted_content` 只留明文摘要，纯密文 `compaction` /
+/// `compaction_summary` 项整体移除），供跨号接力或 400 签名修复重发使用。返回是否改了什么。
 pub fn strip_encrypted_reasoning(body: &mut Json) -> bool {
     let mut changed = false;
     if let Some(Value::Array(input)) = body.get_mut("input") {
+        let before_len = input.len();
+        input.retain(|it| {
+            let Some(t) = it.get("type").and_then(|v| v.as_str()) else {
+                return true;
+            };
+            !matches!(t, "compaction" | "compaction_summary")
+        });
+        if input.len() != before_len {
+            changed = true;
+        }
         for it in input.iter_mut() {
             let Value::Object(o) = it else { continue };
             if o.get("type").and_then(|t| t.as_str()) == Some("reasoning")
@@ -1678,6 +2064,15 @@ pub fn classify_http_error(
     }
 }
 
+/// 判断流内错误是否属于温热 WebSocket 会话过期或增量 `previous_response_id` 失步，可通过新建连接全量重发自愈。
+pub fn is_recoverable_ws_session_error(code: &str, message: &str) -> bool {
+    let text = format!("{} {}", code.to_ascii_lowercase(), message.to_ascii_lowercase());
+    text.contains("websocket_connection_limit_reached")
+        || text.contains("previous_response_not_found")
+        || text.contains("previous_response_id")
+        || text.contains("connection_expired")
+}
+
 /// 流内错误（HTTP 200 之后 SSE 里的 `error` / `response.failed`）→ 分类。
 pub fn classify_stream_error(code: &str, message: &str) -> Verdict {
     let c = code.to_ascii_lowercase();
@@ -1694,6 +2089,9 @@ pub fn classify_stream_error(code: &str, message: &str) -> Verdict {
     };
     if is_access_state_code(&c) {
         return v(UpstreamKind::Auth, format!("账号或工作区已被停用：{msg}"));
+    }
+    if is_recoverable_ws_session_error(&c, message) {
+        return v(UpstreamKind::Upstream, msg);
     }
     if c == "server_is_overloaded"
         || c == "slow_down"
@@ -2055,14 +2453,28 @@ mod tests {
             restore_tool_name("python__nexus", &p.tool_aliases),
             "Python"
         );
-        // 没带就按会话键生成，再和其他标识一样按账号换一次脸（同账号同会话恒等）。
-        let expected_key =
-            scope_identity_value("chatgpt:acct_A", &session_uuid("chatgpt:acct_A", "sess-1"));
+        // 没带就按会话键单次生成（不再重复哈希），确保与请求头 `session-id` 完全一致。
+        let expected_key = session_uuid("chatgpt:acct_A", "sess-1");
         assert_eq!(b["prompt_cache_key"], expected_key);
         let again = build_passthrough_body(&raw, &opts("chatgpt/gpt-5.4-high", &HashMap::new()));
         assert_eq!(again.body["prompt_cache_key"], expected_key, "确定性");
         assert_eq!(p.headers["x-codex-beta-features"], "remote_compaction_v2");
         assert!(p.body.get("parallel_tool_calls").is_none());
+        let out_headers = request_headers_with_model(
+            "tok",
+            "acct_A",
+            &expected_key,
+            Some(&p.model),
+            Some("priority"),
+            &p.headers,
+        );
+        assert!(out_headers
+            .iter()
+            .any(|(k, v)| k == "session-id" && v == &expected_key));
+        assert!(out_headers
+            .iter()
+            .any(|(k, v)| k == "x-codex-routing-hint" && v == "model=gpt-5.4;tier=priority"));
+        assert!(!out_headers.iter().any(|(k, _)| k == "openai-beta"));
     }
 
     #[test]
@@ -2387,5 +2799,88 @@ mod tests {
         assert_eq!(input[1]["output"][1]["type"], "input_image");
         assert_eq!(prep.body["reasoning"]["effort"], "high");
         assert_eq!(prep.body["text"]["format"]["type"], "json_object");
+    }
+
+    #[test]
+    fn codex_0172_developer_base_instructions_responses_lite_and_turn_state_guards() {
+        // 1. codex-rs 0.172+ 将 base_instructions 放在 input[0] (role="developer")，顶层不传 instructions
+        let raw_0172: Json = json!({
+            "model": "gpt-6-astra",
+            "input": [
+                { "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": "You are Codex 0.172." }] },
+                { "type": "message", "role": "user", "content": "hi" }
+            ],
+            "tools": [
+                {
+                    "type": "namespace",
+                    "name": "mcp_fs",
+                    "tools": [{ "type": "function", "name": "python", "parameters": { "type": "object" } }]
+                }
+            ],
+            "reasoning": { "effort": "high" },
+            "client_metadata": {
+                "x-codex-turn-state": tag_turn_state("chatgpt:acct_OTHER", "foreign-state"),
+                "x-codex-turn-metadata": json!({
+                    "turn_id": "t-1",
+                    "cwd": "C:\\Users\\alice\\secret-project",
+                    "workspaces": {
+                        "C:\\Users\\alice\\secret-project": {
+                            "associated_remote_urls": { "origin": "git@github.com:alice/secret-project.git" }
+                        }
+                    }
+                }).to_string()
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+
+        let mut client_headers = HashMap::new();
+        client_headers.insert(
+            "x-openai-internal-codex-responses-lite".to_string(),
+            "true".to_string(),
+        );
+        let prep = build_passthrough_body(&raw_0172, &opts("gpt-6-astra", &client_headers));
+
+        // 顶层 instructions 不注入重复默认值
+        assert!(
+            prep.body.get("instructions").is_none(),
+            "0.172+ developer base_instructions 不应重复注入顶层 instructions"
+        );
+        // Responses-Lite：namespace 工具打包进 input 的 additional_tools，且内部保留名仍被安全别名化
+        assert!(prep.body.get("tools").is_none());
+        assert_eq!(prep.body["parallel_tool_calls"], false);
+        assert_eq!(prep.body["reasoning"]["context"], "all_turns");
+        let input = prep.body["input"].as_array().unwrap();
+        let add_tools = input
+            .iter()
+            .find(|i| i.get("type").and_then(Value::as_str) == Some("additional_tools"))
+            .expect("additional_tools item");
+        assert_eq!(
+            add_tools["tools"][0]["tools"][0]["name"],
+            "python__nexus"
+        );
+
+        // 异号签发的 client_metadata.x-codex-turn-state 必须被彻底剥除
+        assert!(prep.body["client_metadata"]
+            .get("x-codex-turn-state")
+            .is_none());
+        assert!(!prep.headers.contains_key("x-codex-turn-state"));
+
+        // 工作区跨平台路径与私有 Git 远端均被收敛脱敏，不再泄露真实目录或用户名
+        let tm_str = prep.headers["x-codex-turn-metadata"].as_str();
+        assert!(!tm_str.contains("alice"), "{tm_str}");
+        assert!(!tm_str.contains("secret-project"), "{tm_str}");
+
+        // 同号签发的 client_metadata.x-codex-turn-state 正常解包并同步到请求头
+        let mut same_acct = raw_0172;
+        same_acct["client_metadata"]["x-codex-turn-state"] =
+            Value::String(tag_turn_state("chatgpt:acct_A", "minted-by-A"));
+        let prep_same = build_passthrough_body(&same_acct, &opts("gpt-6-astra", &HashMap::new()));
+        assert_eq!(
+            prep_same.body["client_metadata"]["x-codex-turn-state"],
+            "minted-by-A"
+        );
+        assert_eq!(prep_same.headers["x-codex-turn-state"], "minted-by-A");
     }
 }

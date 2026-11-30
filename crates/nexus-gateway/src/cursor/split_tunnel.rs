@@ -21,6 +21,28 @@ fn tunnel_client() -> reqwest::Client {
     crate::outbound::h2_prior_client()
 }
 
+fn is_hop_or_proxy_leak_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host"
+            | "content-length"
+            | "connection"
+            | "keep-alive"
+            | "proxy-authorization"
+            | "proxy-authenticate"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "forwarded"
+            | "via"
+            | "x-real-ip"
+            | "cf-connecting-ip"
+            | "true-client-ip"
+    ) || lower.starts_with("x-forwarded-")
+        || lower.starts_with("cf-")
+}
+
 /// 透明代理分流转发给官方 Cursor 后端。
 pub async fn transparent_proxy_to_cursor(
     headers: HeaderMap,
@@ -40,10 +62,10 @@ pub async fn transparent_proxy_to_cursor(
 
     let mut out_req = client.post(&target_url);
 
-    // 搬运请求头（保留 connect-protocol-version, content-type, authorization 以及 x-cursor-*）
+    // 搬运请求头（保留 connect-protocol-version, content-type, authorization 以及 x-cursor-*，剥离代理转发头防 IP 泄漏）
     for (name, val) in &headers {
         let key = name.as_str().to_ascii_lowercase();
-        if key == "host" || key == "content-length" {
+        if is_hop_or_proxy_leak_header(&key) {
             continue;
         }
         if let Ok(k) = HeaderName::from_bytes(key.as_bytes()) {
@@ -84,5 +106,22 @@ pub async fn transparent_proxy_to_cursor(
             tracing::warn!(error = %err, target = %target_url, "Cursor 辅助 RPC 分流透传失败");
             StatusCode::BAD_GATEWAY.into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strips_proxy_forwarding_and_cloudflare_headers() {
+        assert!(is_hop_or_proxy_leak_header("x-forwarded-for"));
+        assert!(is_hop_or_proxy_leak_header("x-forwarded-proto"));
+        assert!(is_hop_or_proxy_leak_header("x-real-ip"));
+        assert!(is_hop_or_proxy_leak_header("cf-connecting-ip"));
+        assert!(is_hop_or_proxy_leak_header("forwarded"));
+        assert!(!is_hop_or_proxy_leak_header("x-cursor-client-version"));
+        assert!(!is_hop_or_proxy_leak_header("connect-protocol-version"));
+        assert!(!is_hop_or_proxy_leak_header("authorization"));
     }
 }

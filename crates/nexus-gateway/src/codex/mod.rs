@@ -18,6 +18,7 @@
 pub mod protocol;
 #[cfg(test)]
 mod tests;
+pub mod ws;
 
 use crate::error::{UpstreamError, UpstreamKind};
 use crate::inference::{DEFAULT_IDLE_TIMEOUT, DEFAULT_MAX_TURN};
@@ -25,17 +26,22 @@ use crate::lane::{BoxFuture, Credential};
 use crate::normalized::{
     ChatRequest, Completion, Delta, FinishReason, InputBasis, ToolCall, Usage,
 };
+use crate::outbound;
 use crate::sse::{SseDecoder, SseEvent};
-use crate::upstream::{DeltaSink, Upstream};
+use crate::upstream::{CompactResponse, DeltaSink, Upstream};
 use nexus_chatgpt::{ChatGptService, CodexUsage, DEFAULT_BACKEND_URL};
 use protocol::{IdentityMode, Prepared, Verdict};
 use serde_json::Value;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// 同一个号上最多修几次再发（上游 400 指着字段不认 / 别的号签的 reasoning 凭据）。
 const MAX_REPAIRS: usize = 3;
+
+/// HTTP 回退路径触发 Zstd Level 3 请求体压缩的最小字节数（对齐 `codex-rs`）。
+const ZSTD_MIN_BYTES: usize = 256;
 
 #[derive(Debug, Clone)]
 pub struct CodexConfig {
@@ -44,6 +50,11 @@ pub struct CodexConfig {
     pub identity_mode: IdentityMode,
     pub idle_timeout: Duration,
     pub max_turn: Duration,
+    /// 是否强制开启 WebSocket v2（默认对官方 `https://chatgpt.com` 或 `ws(s)://` 启用，
+    /// 对本地明文 `http://` 假服务关闭以兼容纯 HTTP 模拟桩）。
+    pub force_websockets: bool,
+    /// 是否强制在 HTTP `/responses` 上启用 Zstd Level 3 压缩（默认对官方域名启用）。
+    pub compress_http_requests: bool,
 }
 
 impl Default for CodexConfig {
@@ -53,31 +64,87 @@ impl Default for CodexConfig {
             identity_mode: IdentityMode::Scope,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             max_turn: DEFAULT_MAX_TURN,
+            force_websockets: false,
+            compress_http_requests: false,
         }
     }
 }
 
 pub struct CodexUpstream {
-    client: reqwest::Client,
     cfg: CodexConfig,
     /// 额度与凭证状态写回账号。`None` = 不回写（测试、examples）。
     accounts: Option<Arc<ChatGptService>>,
+    /// 当上游 WS 握手明确返回 426 / 405 时自动熔断置 `true`，免去后续每轮白走一次握手。
+    ws_disabled: AtomicBool,
+    /// 按 `(namespace, session_id)` 隔离的跨轮 WebSocket 会话池与 `previous_response_id` 增量状态。
+    ws_pool: ws::WsSessionPool,
 }
 
 impl CodexUpstream {
     pub fn new(cfg: CodexConfig, accounts: Option<Arc<ChatGptService>>) -> Self {
         Self {
-            client: crate::inference::http_client(),
             cfg,
             accounts,
+            ws_disabled: AtomicBool::new(false),
+            ws_pool: ws::WsSessionPool::default(),
         }
     }
 
+    fn is_official_chatgpt_https(&self) -> bool {
+        let lower = self.cfg.backend_url.trim().to_ascii_lowercase();
+        lower.starts_with("https://chatgpt.com") || lower.starts_with("https://gov.chatgpt.com")
+    }
+
+    fn should_try_websocket(&self) -> bool {
+        if self.ws_disabled.load(Ordering::Relaxed) {
+            return false;
+        }
+        if self.cfg.force_websockets {
+            return true;
+        }
+        let lower = self.cfg.backend_url.trim().to_ascii_lowercase();
+        lower.starts_with("ws://") || lower.starts_with("wss://") || self.is_official_chatgpt_https()
+    }
+
+    fn should_compress_http(&self) -> bool {
+        self.cfg.compress_http_requests || self.is_official_chatgpt_https()
+    }
+
+    fn client_for(&self, namespace: &str) -> reqwest::Client {
+        outbound::http_client_for_account(namespace)
+    }
+
     fn responses_url(&self) -> String {
-        format!(
-            "{}/codex/responses",
-            self.cfg.backend_url.trim_end_matches('/')
-        )
+        let base = self
+            .cfg
+            .backend_url
+            .trim()
+            .trim_end_matches('/')
+            .replacen("wss://", "https://", 1)
+            .replacen("ws://", "http://", 1);
+        format!("{base}/codex/responses")
+    }
+
+    fn compact_url(&self) -> String {
+        let base = self
+            .cfg
+            .backend_url
+            .trim()
+            .trim_end_matches('/')
+            .replacen("wss://", "https://", 1)
+            .replacen("ws://", "http://", 1);
+        format!("{base}/codex/responses/compact")
+    }
+
+    fn absorb_http_cookies(&self, namespace: &str, headers: &reqwest::header::HeaderMap) {
+        let cookies: Vec<&str> = headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        if !cookies.is_empty() {
+            outbound::absorb_infra_set_cookies(namespace, cookies);
+        }
     }
 
     fn account_id_of(&self, account_ref: &str) -> Option<nexus_core::ChatGptAccountId> {
@@ -122,11 +189,14 @@ impl CodexUpstream {
         &self,
         credential: &Credential,
         account_ref: &str,
+        namespace: &str,
         headers: &[(String, String)],
         mut body: serde_json::Map<String, Value>,
     ) -> Result<(reqwest::Response, Vec<String>), UpstreamError> {
         let mut repairs: Vec<String> = Vec::new();
         let mut seen_bodies: Vec<String> = Vec::new();
+        let mut allow_zstd = self.should_compress_http();
+        let client = self.client_for(namespace);
         loop {
             let payload = serde_json::to_vec(&Value::Object(body.clone())).map_err(|e| {
                 UpstreamError::new(
@@ -135,13 +205,26 @@ impl CodexUpstream {
                     format!("请求体无法序列化：{e}"),
                 )
             })?;
-            let mut req = self
-                .client
+            let (wire_bytes, compressed) = if allow_zstd && payload.len() >= ZSTD_MIN_BYTES {
+                match zstd::stream::encode_all(std::io::Cursor::new(&payload), 3) {
+                    Ok(z) => (z, true),
+                    Err(_) => (payload, false),
+                }
+            } else {
+                (payload, false)
+            };
+            let mut req = client
                 .post(self.responses_url())
                 .timeout(self.cfg.max_turn)
-                .body(payload);
+                .body(wire_bytes);
             for (k, v) in headers {
                 req = req.header(k.as_str(), v.as_str());
+            }
+            if compressed {
+                req = req.header("content-encoding", "zstd");
+            }
+            if let Some(cookie) = outbound::infra_cookie_header(namespace) {
+                req = req.header("cookie", cookie);
             }
             let res = match req.send().await {
                 Ok(r) => r,
@@ -160,12 +243,18 @@ impl CodexUpstream {
                     ));
                 }
             };
+            self.absorb_http_cookies(namespace, res.headers());
             let status = res.status().as_u16();
             if (200..300).contains(&status) {
                 return Ok((res, repairs));
             }
             let res_headers = res.headers().clone();
             let text = res.text().await.unwrap_or_default();
+            if compressed && matches!(status, 400 | 415) {
+                allow_zstd = false;
+                tracing::debug!("上游不接受 Content-Encoding: zstd，回退明文 JSON 重发");
+                continue;
+            }
             if repairs.len() < MAX_REPAIRS {
                 if protocol::is_invalid_reasoning_signature(status, &text) {
                     let mut next = body.clone();
@@ -243,14 +332,18 @@ impl CodexUpstream {
             HashMap::new(),
             self.cfg.identity_mode,
         );
-        let headers = protocol::request_headers(
+        let headers = protocol::request_headers_with_model(
             &credential.access_token,
             &account_ref,
             &session_id,
+            Some(protocol::IMAGE_MAIN_MODEL),
+            None,
             &client_headers,
         );
 
-        let (res, _repairs) = self.send(credential, &account_ref, &headers, body).await?;
+        let (res, _repairs) = self
+            .send(credential, &account_ref, &namespace, &headers, body)
+            .await?;
         self.note_usage(&account_ref, res.headers());
         let outcome = ImageCollector::default()
             .read(res, self.cfg.idle_timeout)
@@ -316,16 +409,248 @@ impl CodexUpstream {
             .and_then(|v| v.as_str())
             .unwrap_or(&session_key)
             .to_string();
-        let headers = protocol::request_headers(
+        let service_tier = body
+            .get("service_tier")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let headers = protocol::request_headers_with_model(
             &credential.access_token,
             &account_ref,
             &session_id,
+            Some(&upstream_model),
+            service_tier.as_deref(),
             &client_headers,
         );
         let started = Instant::now();
 
-        let (res, repairs) = self.send(credential, &account_ref, &headers, body).await?;
+        // 优先尝试官方主通道 WebSocket v2（先尝试温热连接池与增量续传，失步或断连自动回退新建全量 WS / HTTP SSE）。
+        if self.should_try_websocket() {
+            if let Some(ws_url) = ws::responses_ws_url(&self.cfg.backend_url) {
+                let params_fp = ws::ws_turn_params_fingerprint(&body);
+
+                // 1. 尝试复用池内温热 WebSocket 会话（满足前缀一致时仅发送增量 input + previous_response_id）
+                if let Some(mut pooled) = self.ws_pool.checkout(&namespace, &session_id).await {
+                    let (turn_body, used_incremental) =
+                        match ws::build_incremental_turn_body(&body, &pooled) {
+                            Some(inc) => (inc, true),
+                            None => (body.clone(), false),
+                        };
+                    if let Ok(warm_frame) = ws::build_response_create_frame(&turn_body) {
+                        if warm_frame.len() < ws::MAX_WS_PAYLOAD_BYTES
+                            && pooled.session.send_text(&warm_frame).await.is_ok()
+                        {
+                            let mut pending_headers = Some(if passthrough {
+                                protocol::relay_response_headers(
+                                    &pooled.session.upgrade_headers,
+                                    &namespace,
+                                )
+                            } else {
+                                Vec::new()
+                            });
+                            let mut emitted_to_client = false;
+                            let mut reader = StreamReader::new(
+                                passthrough,
+                                tool_aliases.clone(),
+                                upstream_model.clone(),
+                                started,
+                            );
+                            let outcome = {
+                                let mut sink = |d: Delta| {
+                                    if !matches!(d, Delta::Headers(_)) {
+                                        if let Some(h) = pending_headers.take() {
+                                            on_delta(Delta::Headers(h));
+                                        }
+                                        emitted_to_client = true;
+                                    }
+                                    on_delta(d);
+                                };
+                                reader
+                                    .read_ws(
+                                        &mut pooled.session,
+                                        &account_ref,
+                                        &namespace,
+                                        self.accounts.as_deref(),
+                                        self.cfg.idle_timeout,
+                                        Instant::now() + self.cfg.max_turn,
+                                        &mut sink,
+                                    )
+                                    .await
+                            };
+                            match outcome {
+                                Ok(done) => {
+                                    if let Some(h) = pending_headers.take() {
+                                        on_delta(Delta::Headers(h));
+                                    }
+                                    if let Some((resp_id, committed)) = ws::compute_committed_items(
+                                        body.get("input"),
+                                        reader.last_raw_response(),
+                                    ) {
+                                        pooled.last_response_id = resp_id;
+                                        pooled.committed_items = committed;
+                                        pooled.params_fingerprint = params_fp;
+                                    } else {
+                                        pooled.last_response_id.clear();
+                                        pooled.committed_items.clear();
+                                    }
+                                    self.ws_pool.checkin(&namespace, &session_id, pooled);
+                                    return Ok(done);
+                                }
+                                Err(err) => {
+                                    if err.kind == UpstreamKind::Auth {
+                                        self.note_verdict(
+                                            &account_ref,
+                                            &Verdict {
+                                                kind: err.kind,
+                                                message: err.message.clone(),
+                                                reset_at_ms: None,
+                                            },
+                                        );
+                                    }
+                                    let can_retry_fresh = !emitted_to_client
+                                        && (err.kind == UpstreamKind::Upstream
+                                            || (used_incremental
+                                                && err.kind == UpstreamKind::BadRequest));
+                                    if !can_retry_fresh {
+                                        return Err(err);
+                                    }
+                                    tracing::debug!(
+                                        %err,
+                                        used_incremental,
+                                        "温热 Codex WS 连接中断或增量基线失效，透明新建连接重发全量请求"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. 新建 WebSocket v2 连接发送全量请求，完成后写入温热池供后续轮次增量续传
+                if let Ok(ws_frame) = ws::build_response_create_frame(&body) {
+                    if ws_frame.len() < ws::MAX_WS_PAYLOAD_BYTES {
+                        match ws::connect_responses_ws(&ws_url, &namespace, &headers).await {
+                            ws::WsConnectOutcome::Connected(mut ws_sess) => {
+                                let conn_created = Instant::now();
+                                self.note_usage(&account_ref, &ws_sess.upgrade_headers);
+                                if let Err(send_err) = ws_sess.send_text(&ws_frame).await {
+                                    tracing::warn!(%send_err, "Codex WS 发送首帧失败，回退 HTTP SSE");
+                                } else {
+                                    let relay = if passthrough {
+                                        protocol::relay_response_headers(
+                                            &ws_sess.upgrade_headers,
+                                            &namespace,
+                                        )
+                                    } else {
+                                        Vec::new()
+                                    };
+                                    on_delta(Delta::Headers(relay));
+                                    let mut reader = StreamReader::new(
+                                        passthrough,
+                                        tool_aliases.clone(),
+                                        upstream_model.clone(),
+                                        started,
+                                    );
+                                    if let Some(hdr_model) = ws_sess
+                                        .upgrade_headers
+                                        .get("openai-model")
+                                        .and_then(|v| v.to_str().ok())
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        reader.note_server_model(&credential.label, hdr_model);
+                                    }
+                                    let outcome = reader
+                                        .read_ws(
+                                            &mut ws_sess,
+                                            &account_ref,
+                                            &namespace,
+                                            self.accounts.as_deref(),
+                                            self.cfg.idle_timeout,
+                                            Instant::now() + self.cfg.max_turn,
+                                            on_delta,
+                                        )
+                                        .await;
+                                    match &outcome {
+                                        Ok(_) => {
+                                            let (last_response_id, committed_items) =
+                                                ws::compute_committed_items(
+                                                    body.get("input"),
+                                                    reader.last_raw_response(),
+                                                )
+                                                .unwrap_or_default();
+                                            self.ws_pool.checkin(
+                                                &namespace,
+                                                &session_id,
+                                                ws::PooledWsSession {
+                                                    session: ws_sess,
+                                                    created_at: conn_created,
+                                                    last_used: Instant::now(),
+                                                    last_response_id,
+                                                    committed_items,
+                                                    params_fingerprint: params_fp,
+                                                },
+                                            );
+                                        }
+                                        Err(e) if e.kind == UpstreamKind::Auth => {
+                                            self.note_verdict(
+                                                &account_ref,
+                                                &Verdict {
+                                                    kind: e.kind,
+                                                    message: e.message.clone(),
+                                                    reset_at_ms: None,
+                                                },
+                                            );
+                                        }
+                                        Err(_) => {}
+                                    }
+                                    return outcome;
+                                }
+                            }
+                            ws::WsConnectOutcome::FallbackToHttp { reason } => {
+                                if reason.contains("426") || reason.contains("405") {
+                                    self.ws_disabled.store(true, Ordering::Relaxed);
+                                }
+                                tracing::debug!(%reason, "Codex WS 不可用，无缝回退 HTTP SSE");
+                            }
+                            ws::WsConnectOutcome::HttpRejected {
+                                status,
+                                headers: rej_headers,
+                                body: rej_body,
+                            } => {
+                                let verdict = protocol::classify_http_error(
+                                    status,
+                                    &rej_body,
+                                    &rej_headers,
+                                    now_ms(),
+                                );
+                                // 若前置网关对 WS 返回了网页质询页，再给 HTTP 一次机会；凭证/额度错误直接裁决。
+                                if verdict.kind != UpstreamKind::Upstream {
+                                    self.note_usage(&account_ref, &rej_headers);
+                                    self.note_verdict(&account_ref, &verdict);
+                                    let mut err =
+                                        UpstreamError::new(verdict.kind, status, verdict.message);
+                                    if let Some(reset) = verdict.reset_at_ms {
+                                        err = err.with_reset_at_ms(reset);
+                                    }
+                                    return Err(err);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let (res, repairs) = self
+            .send(credential, &account_ref, &namespace, &headers, body)
+            .await?;
         self.note_usage(&account_ref, res.headers());
+        let server_model_hdr = res
+            .headers()
+            .get("openai-model")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         // 上游的头到了就立刻告诉 server（哪怕没什么可转的）：客户端那一侧的响应头等的就是这一刻，
         // 不能等到流结束。只有透传客户端认得这些头，桥接的给空。
         let relay = if passthrough {
@@ -335,6 +660,9 @@ impl CodexUpstream {
         };
         on_delta(Delta::Headers(relay));
         let mut reader = StreamReader::new(passthrough, tool_aliases, upstream_model, started);
+        if let Some(hdr_model) = server_model_hdr {
+            reader.note_server_model(&credential.label, &hdr_model);
+        }
         let outcome = reader.read(res, self.cfg.idle_timeout, on_delta).await;
         if let Err(e) = &outcome {
             if e.kind == UpstreamKind::Auth {
@@ -352,6 +680,113 @@ impl CodexUpstream {
             tracing::debug!(repairs = %repairs.join("; "), "本次请求经过修正");
         }
         outcome
+    }
+
+    /// `/v1/responses/compact`：透传给上游 `POST /codex/responses/compact`（非流式 JSON）。
+    async fn run_compact(
+        &self,
+        credential: &Credential,
+        raw_body: &Value,
+        client_headers: &HashMap<String, String>,
+    ) -> Result<(Value, Vec<(String, String)>), UpstreamError> {
+        let account_ref = account_ref_from_token(&credential.access_token).ok_or_else(|| {
+            UpstreamError::new(
+                UpstreamKind::Auth,
+                401,
+                format!(
+                    "{}：access token 里没有 chatgpt_account_id，不是 ChatGPT 订阅账号",
+                    credential.label
+                ),
+            )
+        })?;
+        let namespace = protocol::identity_namespace(&account_ref);
+        let raw_obj = raw_body.as_object().ok_or_else(|| {
+            UpstreamError::new(UpstreamKind::BadRequest, 400, "compact 请求体必须是 JSON 对象")
+        })?;
+        let model = raw_obj
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(protocol::DEFAULT_CHAT_MODEL);
+        let session_key = client_headers
+            .get("session-id")
+            .or_else(|| client_headers.get("session_id"))
+            .cloned()
+            .unwrap_or_else(|| credential.label.clone());
+        let opts = protocol::PrepareOptions {
+            model,
+            session_key: &session_key,
+            namespace: &namespace,
+            client_headers,
+            identity_mode: self.cfg.identity_mode,
+        };
+        let Prepared {
+            body,
+            headers: scoped_client,
+            model: upstream_model,
+            ..
+        } = protocol::build_compact_body(raw_obj, &opts);
+        let session_id = body
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .unwrap_or(&session_key)
+            .to_string();
+        let mut headers = protocol::request_headers_with_model(
+            &credential.access_token,
+            &account_ref,
+            &session_id,
+            Some(&upstream_model),
+            None,
+            &scoped_client,
+        );
+        for (k, v) in &mut headers {
+            if k == "accept" {
+                *v = "application/json".to_string();
+            }
+        }
+        let payload = serde_json::to_vec(&Value::Object(body)).map_err(|e| {
+            UpstreamError::new(UpstreamKind::BadRequest, 400, format!("序列化失败：{e}"))
+        })?;
+        let client = self.client_for(&namespace);
+        let mut req = client
+            .post(self.compact_url())
+            .timeout(self.cfg.max_turn)
+            .body(payload);
+        for (k, v) in &headers {
+            req = req.header(k.as_str(), v.as_str());
+        }
+        if let Some(cookie) = outbound::infra_cookie_header(&namespace) {
+            req = req.header("cookie", cookie);
+        }
+        let res = req.send().await.map_err(|e| {
+            UpstreamError::new(
+                if e.is_timeout() {
+                    UpstreamKind::Timeout
+                } else {
+                    UpstreamKind::Upstream
+                },
+                if e.is_timeout() { 504 } else { 502 },
+                format!("远程压缩请求失败：{e}"),
+            )
+        })?;
+        self.absorb_http_cookies(&namespace, res.headers());
+        let status = res.status().as_u16();
+        let res_headers = res.headers().clone();
+        let text = res.text().await.unwrap_or_default();
+        self.note_usage(&account_ref, &res_headers);
+        if !(200..300).contains(&status) {
+            let verdict = protocol::classify_http_error(status, &text, &res_headers, now_ms());
+            self.note_verdict(&account_ref, &verdict);
+            let mut err = UpstreamError::new(verdict.kind, status, verdict.message);
+            if let Some(reset) = verdict.reset_at_ms {
+                err = err.with_reset_at_ms(reset);
+            }
+            return Err(err);
+        }
+        let parsed: Value = serde_json::from_str(&text).map_err(|_| {
+            UpstreamError::new(UpstreamKind::Upstream, 502, "compact 返回了非 JSON 响应")
+        })?;
+        let relayed = protocol::relay_response_headers(&res_headers, &namespace);
+        Ok((parsed, relayed))
     }
 }
 
@@ -371,6 +806,15 @@ impl Upstream for CodexUpstream {
         request: &'a crate::images::ImageRequest,
     ) -> BoxFuture<'a, Result<crate::images::GeneratedImage, UpstreamError>> {
         Box::pin(self.run_image(credential, request))
+    }
+
+    fn compact_responses<'a>(
+        &'a self,
+        credential: &'a Credential,
+        raw_body: &'a Value,
+        client_headers: &'a HashMap<String, String>,
+    ) -> BoxFuture<'a, Result<CompactResponse, UpstreamError>> {
+        Box::pin(self.run_compact(credential, raw_body, client_headers))
     }
 }
 
@@ -701,6 +1145,98 @@ impl StreamReader {
         }
     }
 
+    fn last_raw_response(&self) -> Option<&Value> {
+        self.raw_response.as_ref()
+    }
+
+    /// 检测并告警上游静默降智（例如请求 `gpt-6-astra` 却在 `openai-model` 或事件中返回 `gpt-5.5`）。
+    fn note_server_model(&mut self, account_label: &str, model: &str) {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let req_base = self.upstream_model.to_ascii_lowercase();
+        let got_base = trimmed.to_ascii_lowercase();
+        if got_base != req_base && !got_base.starts_with(&format!("{req_base}-")) {
+            tracing::warn!(
+                account = %account_label,
+                requested = %self.upstream_model,
+                actual = %trimmed,
+                "检测到 Codex 上游模型偏离（可能触发安全缓冲或静默降级）"
+            );
+        }
+        self.routed_model = Some(trimmed.to_string());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn read_ws(
+        &mut self,
+        ws_sess: &mut ws::CodexWsSession,
+        account_ref: &str,
+        namespace: &str,
+        accounts: Option<&ChatGptService>,
+        idle_timeout: Duration,
+        overall_deadline: Instant,
+        on_delta: DeltaSink<'_>,
+    ) -> Result<Completion, UpstreamError> {
+        while let Some(ev) = ws_sess
+            .next_text_event(idle_timeout, overall_deadline)
+            .await?
+        {
+            if let Ok(parsed) = serde_json::from_str::<Value>(&ev.data) {
+                let kind = parsed
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or(ev.event.as_str());
+                match kind {
+                    // WS 专有控制帧：实时额度快照与动态响应头，消化后不裸透给只认 SSE 的下游。
+                    "codex.rate_limits" => {
+                        if let (Some(svc), Some(usage)) = (
+                            accounts,
+                            ws::usage_from_ws_rate_limits(
+                                &parsed,
+                                time::OffsetDateTime::now_utc(),
+                            ),
+                        ) {
+                            if let Some(id) = svc.repo.by_ref(account_ref).ok().flatten().map(|a| a.id)
+                            {
+                                let _ = svc.record_usage(&id, &usage);
+                            }
+                        }
+                        continue;
+                    }
+                    "codex.response.metadata" => {
+                        if let Some(Value::Object(hdrs)) = parsed.get("headers") {
+                            if let Some(m) = hdrs.get("openai-model").and_then(Value::as_str) {
+                                self.note_server_model(account_ref, m);
+                            }
+                            if self.passthrough && !self.forwarded {
+                                if let Some(ts) =
+                                    hdrs.get(protocol::TURN_STATE_HEADER).and_then(Value::as_str)
+                                {
+                                    if !ts.trim().is_empty() {
+                                        on_delta(Delta::Headers(vec![(
+                                            protocol::TURN_STATE_HEADER.to_string(),
+                                            protocol::tag_turn_state(namespace, ts.trim()),
+                                        )]));
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    "responsesapi.websocket_timing" => continue,
+                    _ => {}
+                }
+            }
+            self.handle(ev, &mut *on_delta)?;
+            if self.completed {
+                break;
+            }
+        }
+        self.finish_completion()
+    }
+
     fn restore_item_names(&self, item: &mut Value) {
         let Some(o) = item.as_object_mut() else {
             return;
@@ -964,6 +1500,11 @@ impl StreamReader {
                 ));
             }
         }
+        let raw_response = if self.passthrough {
+            self.raw_response.clone()
+        } else {
+            None
+        };
         Ok(Completion {
             text: std::mem::take(&mut self.text),
             thinking: std::mem::take(&mut self.thinking),
@@ -977,11 +1518,7 @@ impl StreamReader {
                 .or_else(|| Some(self.upstream_model.clone())),
             ttft_ms: self.ttft_ms,
             turn_ms: self.started.elapsed().as_millis() as u64,
-            raw_response: if self.passthrough {
-                self.raw_response.take()
-            } else {
-                None
-            },
+            raw_response,
             thinking_signature: None,
             redacted_thinking: None,
         })

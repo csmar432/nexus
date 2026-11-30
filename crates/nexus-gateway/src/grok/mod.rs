@@ -145,10 +145,7 @@ impl GrokUpstream {
         let passthrough = request.raw_responses.is_some();
         let (name, _) = split_route_prefix(&request.model);
         let model = name.trim().to_string();
-        let session = request
-            .conversation_id
-            .clone()
-            .unwrap_or_else(|| credential.label.clone());
+        let session = scoped_grok_session(&credential.label, request.conversation_id.as_deref());
         let body = match &request.raw_responses {
             Some(raw) => match raw.as_object() {
                 Some(o) => prepare_passthrough(o, &model, &session),
@@ -163,9 +160,16 @@ impl GrokUpstream {
                 format!("请求体无法序列化：{e}"),
             )
         })?;
-        let mut req = self
-            .client
-            .post(self.chat_url(credential))
+        let url = self.chat_url(credential);
+        let scoped = url.starts_with("https://").then(|| {
+            crate::outbound::http_client_for_account(&format!(
+                "grok:{}",
+                credential.label.trim().to_ascii_lowercase()
+            ))
+        });
+        let http = scoped.as_ref().unwrap_or(&self.client);
+        let mut req = http
+            .post(url)
             .timeout(self.max_turn)
             .body(payload);
         let headers = if Self::is_api_key(credential) {
@@ -959,12 +963,38 @@ async fn fetch_as_b64(
     ))
 }
 
+/// 按（账号标签, 客户端会话标识）派生隔离的 UUID 会话号，防止跨账号接力时暴露同一 `x-grok-conv-id`。
+fn scoped_grok_session(label: &str, conv_id: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    let acct = label.trim().to_ascii_lowercase();
+    let raw = conv_id.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(&acct);
+    let d = Sha256::digest(format!("nexus:grok:session:{acct}:{raw}").as_bytes());
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3], d[4], d[5], (d[6] & 0x0f) | 0x50, d[7], (d[8] & 0x3f) | 0x80, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15]
+    )
+}
+
+fn is_content_refusal(lower: &str) -> bool {
+    lower.contains("content policy")
+        || lower.contains("safety")
+        || lower.contains("i'm sorry")
+        || lower.contains("can't help with")
+        || lower.contains("cannot assist")
+        || lower.contains("violates our")
+        || lower.contains("guidelines")
+}
+
 fn map_status(status: u16, text: &str) -> UpstreamError {
     let head: String = text.chars().take(240).collect();
     let lower = text.to_ascii_lowercase();
     let kind = match status {
         401 => UpstreamKind::Auth,
         402 => UpstreamKind::Quota,
+        // Grok 对敏感提示词常回 HTTP 403 + 内容安全拒答（sub2api #9068）：
+        // 归为 BadRequest，绝不把好号罚进 Exhausted 或跨号重放毒化整个号池。
+        403 if is_content_refusal(&lower) => UpstreamKind::BadRequest,
         403 => UpstreamKind::Forbidden,
         429 => UpstreamKind::RateLimit,
         400 => UpstreamKind::BadRequest,
@@ -979,7 +1009,12 @@ fn map_status(status: u16, text: &str) -> UpstreamError {
         }
         _ => UpstreamKind::Upstream,
     };
-    let mut err = UpstreamError::new(kind, status, format!("Grok {status}：{head}"));
+    let mapped_code = if kind == UpstreamKind::BadRequest && status == 403 {
+        400
+    } else {
+        status
+    };
+    let mut err = UpstreamError::new(kind, mapped_code, format!("Grok {status}：{head}"));
     if let Some(secs) = retry_after_in(text) {
         err = err.with_reset_at_ms(crate::media::now_ms() + secs * 1000);
     }
@@ -1470,6 +1505,13 @@ mod tests {
         assert_eq!(
             map_media_status(413, "too large").kind,
             UpstreamKind::BadRequest
+        );
+        let refusal = map_status(403, "I'm sorry, I can't help with that due to content policy.");
+        assert_eq!(refusal.kind, UpstreamKind::BadRequest);
+        assert!(!refusal.kind.blames_account());
+        assert_ne!(
+            scoped_grok_session("acct-a", Some("conv-1")),
+            scoped_grok_session("acct-b", Some("conv-1"))
         );
     }
 

@@ -907,26 +907,100 @@ impl GatewayService {
 
         let lane = Arc::new(lane);
 
-        // 注册 Mesh 全双工原生 RPC 钩子（出借方开启了 `cursor` 共享时，远端借用方的 Cursor IDE
-        // 会经端到端加密的 `SealedStream` 发来 Connect-RPC 流，由本机 Cursor 号池归一化指纹后出站）。
+        // 注册 Mesh 全双工原生 RPC 钩子（支持 `cursor` 原生 Connect-RPC 以及 `chatgpt` 原生 Codex Responses / Compact）。
+        type FallbackChatGptPair = (Arc<dyn Lane>, Arc<dyn crate::upstream::Upstream>);
         let cursor_lane_for_bidi: Arc<dyn Lane> = lane.clone();
+        let channels_for_bidi = channels.clone();
+        let chatgpt_for_bidi = chatgpt.clone();
+        let fallback_chatgpt_bidi: Arc<OnceLock<FallbackChatGptPair>> = Arc::new(OnceLock::new());
         let ledger_for_bidi = ledger.clone();
         let mesh_bidi_hook: nexus_mesh::tunnel::MeshBidiHook =
-            Arc::new(move |channel_id, _model, path, headers, req_rx| {
+            Arc::new(move |channel_id, model, path, headers, req_rx| {
                 let cursor_lane = cursor_lane_for_bidi.clone();
+                let channels = channels_for_bidi.clone();
+                let chatgpt = chatgpt_for_bidi.clone();
+                let fallback_chatgpt = fallback_chatgpt_bidi.clone();
                 let ledger = ledger_for_bidi.clone();
                 Box::pin(async move {
-                    if !channel_id.eq_ignore_ascii_case(channel::CURSOR) {
-                        return Err(format!("通道 [{channel_id}] 不支持原生二进制全双工 RPC"));
+                    if channel_id.eq_ignore_ascii_case(channel::CURSOR) {
+                        return crate::cursor::native_relay::serve_lender_cursor_bidi(
+                            cursor_lane,
+                            ledger,
+                            path,
+                            headers,
+                            req_rx,
+                        )
+                        .await;
                     }
-                    crate::cursor::native_relay::serve_lender_cursor_bidi(
-                        cursor_lane,
-                        ledger,
-                        path,
-                        headers,
-                        req_rx,
-                    )
-                    .await
+
+                    let cid = channel_id.trim().to_ascii_lowercase();
+                    let effective_model = match model.split_once('/') {
+                        Some((head, rest)) if head.eq_ignore_ascii_case(&cid) => rest.to_string(),
+                        _ => model.clone(),
+                    };
+
+                    if let Some(reg) = channels.get().map(Channels::load) {
+                        if let Some(ch) = reg.get(&cid).filter(|ch| ch.platform == channel::CHATGPT)
+                        {
+                            if ch.gate.unavailable_reason().is_none() {
+                                return crate::mesh::codex_bidi::serve_lender_codex_bidi(
+                                    ch.id.to_string(),
+                                    effective_model,
+                                    ch.lane.clone(),
+                                    ch.upstream.clone(),
+                                    Some(ledger),
+                                    path,
+                                    headers,
+                                    req_rx,
+                                )
+                                .await;
+                            }
+                        }
+                        if cid == channel::CHATGPT {
+                            if let Some(ch) = reg.extras().find(|ch| {
+                                ch.platform == channel::CHATGPT
+                                    && ch.gate.unavailable_reason().is_none()
+                            }) {
+                                return crate::mesh::codex_bidi::serve_lender_codex_bidi(
+                                    ch.id.to_string(),
+                                    effective_model,
+                                    ch.lane.clone(),
+                                    ch.upstream.clone(),
+                                    Some(ledger),
+                                    path,
+                                    headers,
+                                    req_rx,
+                                )
+                                .await;
+                            }
+                        }
+                    }
+
+                    if cid == channel::CHATGPT {
+                        let (cg_lane, cg_up) = fallback_chatgpt.get_or_init(|| {
+                            let l: Arc<dyn Lane> =
+                                Arc::new(subscriptions::subscription_lane(chatgpt.clone()));
+                            let u: Arc<dyn crate::upstream::Upstream> =
+                                Arc::new(crate::codex::CodexUpstream::new(
+                                    crate::codex::CodexConfig::default(),
+                                    Some(chatgpt.clone()),
+                                ));
+                            (l, u)
+                        });
+                        return crate::mesh::codex_bidi::serve_lender_codex_bidi(
+                            channel::CHATGPT.to_string(),
+                            effective_model,
+                            cg_lane.clone(),
+                            cg_up.clone(),
+                            Some(ledger),
+                            path,
+                            headers,
+                            req_rx,
+                        )
+                        .await;
+                    }
+
+                    Err(format!("通道 [{channel_id}] 不支持原生二进制全双工 RPC"))
                 })
             });
 
@@ -965,6 +1039,7 @@ impl GatewayService {
             cursor_cfg: RwLock::new(StreamConfig::default()),
         };
         svc.propagate_proxy(settings.proxy_url);
+        let _ = svc.slot();
         svc
     }
 
