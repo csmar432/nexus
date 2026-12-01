@@ -43,6 +43,7 @@ import { AccountsToolbar, FilterRow, type MenuItem, type StatusPillItem } from "
 import { ChannelChips, ChannelPickRow, initialChannelPick, type ChannelPick } from "./ChannelChips";
 import { loadAutoPlace, placeAndToast, saveAutoPlace } from "./channelPlacement";
 import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
+import { exportAccountsJson } from "./jsonExport";
 import { accountsChanged } from "./platformCounts";
 import {
   chatgptAttentionDot,
@@ -287,6 +288,25 @@ export function ChatGptAccounts(_props: { tabs: ReactNode }) {
       icon: "layers",
       disabled: !anyUsable || pulling,
       onSelect: () => void pullModels(),
+    },
+    {
+      label: "导出全部 JSON",
+      hint: "导出 Codex / ChatGPT 账号为标准 JSON 文件",
+      icon: "export",
+      disabled: list.length === 0,
+      onSelect: () => void exportAccountsJson({ platform: "chatgpt", format: "nexus" }),
+    },
+    {
+      label: "导出 CLIProxyAPI JSON",
+      hint: "导出为 CLIProxyAPI 兼容的 codex JSON",
+      icon: "export",
+      disabled: list.length === 0,
+      onSelect: () =>
+        void exportAccountsJson({
+          platform: "chatgpt",
+          format: "cliproxy",
+          filenamePrefix: "codex-cliproxy",
+        }),
     },
     {
       label: "重置接力状态",

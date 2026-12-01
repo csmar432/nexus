@@ -32,6 +32,7 @@ import { eachLimit, SkeletonCards } from "./ChatGptProviderParts";
 import type { DeviceDrawerBase } from "./DeviceDrawer";
 import { GatewayCard, type GatewayEmptyState, type GatewayQuotaRow } from "./GatewayCard";
 import { accountsChanged } from "./platformCounts";
+import { exportAccountsJson } from "./jsonExport";
 import "./acct-device.css";
 
 // ── 号的状态 ─────────────────────────────────────────────────────────────
@@ -555,9 +556,33 @@ export function DeviceList({
   const showBar = !loaded || page.all.length > 0;
   const more: MenuItem[] = [
     {
+      label: "导出全部 JSON",
+      hint: `导出当前 ${page.title} 账号为标准 JSON 文件`,
+      icon: "export",
+      disabled: page.all.length === 0,
+      onSelect: () => void exportAccountsJson({ platform: page.platform, format: "nexus" }),
+    },
+    ...(page.platform === "antigravity"
+      ? [
+          {
+            label: "导出 CLIProxyAPI JSON",
+            hint: "导出为 CLIProxyAPI 兼容的 antigravity JSON",
+            icon: "export" as const,
+            disabled: page.all.length === 0,
+            onSelect: () =>
+              void exportAccountsJson({
+                platform: "antigravity",
+                format: "cliproxy",
+                filenamePrefix: "antigravity-cliproxy",
+              }),
+          },
+        ]
+      : []),
+    {
       label: "重置接力状态",
       hint: "清掉耗尽 / 冷却记录，号会重新参与接力",
       icon: "undo",
+      sep: true,
       onSelect: () => void page.resetLane(),
     },
   ];

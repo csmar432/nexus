@@ -1972,7 +1972,7 @@ export interface MeshStatus {
 
 /* ── 统一 JSON 凭证包（导入 / 导出） ───────────────────────────────────────── */
 
-export type BundleFormat = "nexus" | "sub2api";
+export type BundleFormat = "nexus" | "sub2api" | "cliproxy" | "codex_auth";
 
 export interface BundleExportOptions {
   format?: BundleFormat;
