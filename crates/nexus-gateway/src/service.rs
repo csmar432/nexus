@@ -415,6 +415,85 @@ impl GatewayService {
         self.accounts.set_proxy(proxy.clone());
         self.claude.set_proxy(proxy.clone());
         nexus_gemini_web::set_outbound_proxy(proxy);
+        self.sync_account_proxies();
+    }
+
+    /// 将持久化在 `nexus_store::proxy_nodes` 里的「账号 → 代理节点」映射同步到出站客户端池。
+    /// 除了按 `account.id` 索引外，同时把各平台账号的 `label` / `email` / `account_ref` 别名写入查找表，
+    /// 以精确命中 `codex` / `antigravity` / `grok` 等通道传入 `http_client_for_account` 的 `scope_key`。
+    pub fn sync_account_proxies(&self) {
+        let mut map = nexus_store::proxy_nodes::resolved_proxy_map(&self.db);
+        let mut add_alias = |platform: &str, id: &str, alias: &str| {
+            let key = format!("{platform}:{id}");
+            let Some(url) = map.get(&key).cloned() else {
+                return;
+            };
+            let a = alias.trim().to_ascii_lowercase();
+            if a.is_empty() {
+                return;
+            }
+            map.insert(format!("{platform}:{a}"), url.clone());
+            if platform == "chatgpt" {
+                map.insert(format!("codex:{a}"), url.clone());
+            }
+            map.entry(a).or_insert(url);
+        };
+        if let Ok(list) = self.chatgpt.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("chatgpt", &id, &a.account_ref);
+                if let Some(ref em) = a.email {
+                    add_alias("chatgpt", &id, em);
+                }
+            }
+        }
+        if let Ok(list) = self.antigravity.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("antigravity", &id, &a.label);
+                add_alias("antigravity", &id, &a.account_ref);
+                if let Some(ref em) = a.email {
+                    add_alias("antigravity", &id, em);
+                }
+            }
+        }
+        if let Ok(list) = self.grok.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("grok", &id, &a.label());
+                add_alias("grok", &id, &a.account_ref);
+                if let Some(ref em) = a.email {
+                    add_alias("grok", &id, em);
+                }
+            }
+        }
+        if let Ok(list) = self.claude.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("claude", &id, &a.label);
+                add_alias("claude", &id, &a.account_ref);
+                if let Some(ref em) = a.email {
+                    add_alias("claude", &id, em);
+                }
+            }
+        }
+        if let Ok(list) = self.kiro.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("kiro", &id, &a.label);
+                add_alias("kiro", &id, &a.account_ref);
+                if let Some(ref em) = a.email {
+                    add_alias("kiro", &id, em);
+                }
+            }
+        }
+        if let Ok(list) = self.accounts.repo.list() {
+            for a in list {
+                let id = a.id.to_string();
+                add_alias("cursor", &id, &a.email);
+            }
+        }
+        crate::outbound::set_account_proxy_map(map);
     }
 
     /// 当前的通道表。见 `channels` 字段。
@@ -2188,6 +2267,125 @@ impl GatewayService {
         crate::outbound::test_outbound_proxy(proxy_url)
             .await
             .map_err(AppError::invalid)
+    }
+
+    pub fn list_proxy_nodes(&self) -> Vec<nexus_store::proxy_nodes::ProxyNode> {
+        nexus_store::proxy_nodes::list_nodes(&self.db)
+    }
+
+    pub fn upsert_proxy_node(
+        &self,
+        mut input: nexus_store::proxy_nodes::ProxyNodeInput,
+    ) -> Result<nexus_store::proxy_nodes::ProxyNode> {
+        let normalized = crate::outbound::normalize_proxy_url(Some(&input.url))
+            .map_err(AppError::invalid)?
+            .ok_or_else(|| AppError::invalid("代理地址不能为空。"))?;
+        input.url = normalized;
+        let saved = nexus_store::proxy_nodes::upsert_node(&self.db, input)?;
+        self.sync_account_proxies();
+        Ok(saved)
+    }
+
+    pub fn delete_proxy_node(&self, node_id: &str) -> Result<bool> {
+        let removed = nexus_store::proxy_nodes::delete_node(&self.db, node_id)?;
+        if removed {
+            self.sync_account_proxies();
+        }
+        Ok(removed)
+    }
+
+    pub fn list_account_proxy_bindings(
+        &self,
+    ) -> Vec<nexus_store::proxy_nodes::AccountProxyBinding> {
+        nexus_store::proxy_nodes::list_bindings(&self.db)
+    }
+
+    pub fn bind_account_proxy(
+        &self,
+        platform: &str,
+        account_id: &str,
+        node_id: Option<&str>,
+    ) -> Result<Vec<nexus_store::proxy_nodes::AccountProxyBinding>> {
+        let bindings =
+            nexus_store::proxy_nodes::bind_account(&self.db, platform, account_id, node_id)?;
+        self.sync_account_proxies();
+        Ok(bindings)
+    }
+
+    /// 按平台收集现有账号 ID 并均衡分配到启用中的代理节点。
+    pub fn auto_assign_account_proxies(
+        &self,
+        platform: &str,
+        mode: nexus_store::proxy_nodes::AutoAssignMode,
+    ) -> Result<nexus_store::proxy_nodes::AutoAssignOutcome> {
+        let plat = platform.trim().to_ascii_lowercase();
+        let ids: Vec<String> = match plat.as_str() {
+            "chatgpt" | "codex" => self
+                .chatgpt
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "claude" => self
+                .claude
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "antigravity" => self
+                .antigravity
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "kiro" => self
+                .kiro
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "grok" => self
+                .grok
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "qoder" => self
+                .qoder
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "zcode" => self
+                .zcode
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "gemini-web" => self
+                .gemini_web
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            "cursor" => self
+                .accounts
+                .repo
+                .list()?
+                .into_iter()
+                .map(|a| a.id.to_string())
+                .collect(),
+            other => {
+                return Err(AppError::invalid(format!(
+                    "不支持按平台自动分配代理节点：{other}"
+                )))
+            }
+        };
+        let canonical = if plat == "codex" { "chatgpt" } else { &plat };
+        let outcome =
+            nexus_store::proxy_nodes::auto_assign_accounts(&self.db, canonical, &ids, mode)?;
+        self.sync_account_proxies();
+        Ok(outcome)
     }
 
     pub fn status(&self) -> Result<GatewayStatus> {

@@ -444,6 +444,12 @@ pub fn run() {
             commands::gateway::gateway_local_ips,
             commands::gateway::bundle_import,
             commands::gateway::bundle_export,
+            commands::gateway::gateway_proxy_nodes_list,
+            commands::gateway::gateway_proxy_node_upsert,
+            commands::gateway::gateway_proxy_node_delete,
+            commands::gateway::gateway_account_proxy_bindings_list,
+            commands::gateway::gateway_account_proxy_bind,
+            commands::gateway::gateway_account_proxy_auto_assign,
             // 订阅通道的账号（ChatGPT / Grok / Kiro）：号在各自的表，接力队在网关里按通道分
             commands::chatgpt::chatgpt_list,
             commands::chatgpt::chatgpt_models,

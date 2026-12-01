@@ -16,6 +16,7 @@ pub mod backup;
 pub mod db;
 pub mod key_providers;
 pub mod keys;
+pub mod proxy_nodes;
 pub mod secrets;
 pub mod settings;
 
