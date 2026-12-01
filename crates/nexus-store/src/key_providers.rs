@@ -27,6 +27,8 @@ pub enum ApiFormat {
     OpenaiChat,
     /// OpenAI Responses。
     OpenaiResponses,
+    /// 字节跳动豆包（Doubao）网页端「工作模式」原生协议（Cookie + `/chat/completion`）。
+    Doubao,
 }
 
 impl ApiFormat {
@@ -35,6 +37,7 @@ impl ApiFormat {
             ApiFormat::Anthropic => "anthropic",
             ApiFormat::OpenaiChat => "openai_chat",
             ApiFormat::OpenaiResponses => "openai_responses",
+            ApiFormat::Doubao => "doubao",
         }
     }
 
@@ -43,6 +46,7 @@ impl ApiFormat {
             "anthropic" => Ok(ApiFormat::Anthropic),
             "openai_chat" => Ok(ApiFormat::OpenaiChat),
             "openai_responses" => Ok(ApiFormat::OpenaiResponses),
+            "doubao" => Ok(ApiFormat::Doubao),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -183,6 +187,10 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
                 _ => format!("{base}/chat/completions"),
             }
         }
+        ApiFormat::Doubao => match kind {
+            Endpoint::Chat => format!("{root}/chat/completion"),
+            Endpoint::Models => format!("{root}/v1/models"),
+        },
     }
 }
 

@@ -1332,6 +1332,7 @@ impl GatewayService {
                 let api_format = match fmt_raw.to_ascii_lowercase().as_str() {
                     "anthropic" => ApiFormat::Anthropic,
                     "openai_responses" | "responses" => ApiFormat::OpenaiResponses,
+                    "doubao" => ApiFormat::Doubao,
                     _ => ApiFormat::OpenaiChat,
                 };
                 let auth_raw =

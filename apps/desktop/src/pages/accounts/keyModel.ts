@@ -16,11 +16,18 @@ export function formatLabel(format: ApiFormat): string {
       return "OpenAI Chat";
     case "openai_responses":
       return "Responses";
+    case "doubao":
+      return "豆包";
   }
 }
 
 /** 筛子和下拉里的顺序。 */
-export const FORMAT_ORDER: ApiFormat[] = ["anthropic", "openai_chat", "openai_responses"];
+export const FORMAT_ORDER: ApiFormat[] = [
+  "anthropic",
+  "openai_chat",
+  "openai_responses",
+  "doubao",
+];
 
 /** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
 export function formatPath(format: ApiFormat): string {
@@ -31,11 +38,14 @@ export function formatPath(format: ApiFormat): string {
       return "/chat/completions";
     case "openai_responses":
       return "/responses";
+    case "doubao":
+      return "/chat/completion";
   }
 }
 
 /** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
 export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
+  if (format === "doubao") return "Cookie";
   return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
 }
 
@@ -96,9 +106,13 @@ export function providerMatches(p: Pick<KeyProvider, "name" | "baseUrl" | "model
 
 /** 地址框下面那句提示：各格式填什么形状的地址。 */
 export function baseUrlHint(format: ApiFormat): string {
-  return format === "anthropic"
-    ? "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。"
-    : "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
+  if (format === "anthropic") {
+    return "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。";
+  }
+  if (format === "doubao") {
+    return "豆包网页端根地址（默认 https://www.doubao.com）；凭证填浏览器登录态 Cookie。";
+  }
+  return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
 }
 
 /** 模型清单去空白、去 `[1m]`、去重（大小写不敏感），保留顺序。与 Rust `clean_models` 同一条规则。 */
@@ -143,4 +157,5 @@ export const PRESETS: Preset[] = [
   { id: "dashscope", label: "通义千问", website: "https://dashscope.aliyun.com", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "openai_chat", auth: "auth_token" },
   { id: "anthropic", label: "Anthropic", website: "https://docs.anthropic.com", baseUrl: "https://api.anthropic.com", format: "anthropic", auth: "api_key" },
   { id: "openai", label: "OpenAI", website: "https://platform.openai.com", baseUrl: "https://api.openai.com/v1", format: "openai_responses", auth: "auth_token" },
+  { id: "doubao", label: "豆包 (Doubao)", website: "https://www.doubao.com", baseUrl: "https://www.doubao.com", format: "doubao", auth: "auth_token" },
 ];

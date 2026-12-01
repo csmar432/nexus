@@ -228,7 +228,7 @@ async fn send(
         ApiFormat::Anthropic => req
             .header("authorization", format!("Bearer {key}"))
             .header("anthropic-version", "2023-06-01"),
-        ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses => {
+        ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses | ApiFormat::Doubao => {
             req.header("authorization", format!("Bearer {key}"))
         }
     };
@@ -327,7 +327,7 @@ fn ping_body(format: ApiFormat, model: &str) -> Value {
             "max_tokens": 32,
             "messages": [{ "role": "user", "content": prompt }],
         }),
-        ApiFormat::OpenaiChat => serde_json::json!({
+        ApiFormat::OpenaiChat | ApiFormat::Doubao => serde_json::json!({
             "model": model,
             "max_tokens": 32,
             "messages": [{ "role": "user", "content": prompt }],
@@ -347,7 +347,9 @@ fn extract_text(format: ApiFormat, body: &str) -> Option<String> {
             arr.iter()
                 .find_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
         }),
-        ApiFormat::OpenaiChat => v.pointer("/choices/0/message/content").and_then(value_text),
+        ApiFormat::OpenaiChat | ApiFormat::Doubao => {
+            v.pointer("/choices/0/message/content").and_then(value_text)
+        }
         ApiFormat::OpenaiResponses => v
             .get("output_text")
             .and_then(Value::as_str)
