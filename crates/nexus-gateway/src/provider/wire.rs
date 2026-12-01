@@ -64,7 +64,7 @@ impl std::fmt::Debug for Target {
 pub fn dialect_of(format: ApiFormat) -> Dialect {
     match format {
         ApiFormat::Anthropic => Dialect::AnthropicMessages,
-        ApiFormat::OpenaiChat => Dialect::OpenAiChat,
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => Dialect::OpenAiChat,
         ApiFormat::OpenaiResponses => Dialect::OpenAiResponses,
     }
 }
@@ -664,11 +664,42 @@ async fn send_shared(
     body: &Value,
     headers: &[(String, String)],
 ) -> Result<UpResp, UpstreamError> {
-    let mut req = client().post(url).json(body);
-    for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
-    }
-    req = apply_auth_reqwest(req, target);
+    let mut req = match target.format {
+        ApiFormat::Workbuddy => {
+            let mut r = client().post(url).json(body);
+            for (k, v) in headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in super::workbuddy::build_headers(&target.base_url, &target.api_key) {
+                r = r.header(k, v);
+            }
+            r
+        }
+        ApiFormat::Codearts => {
+            let bytes = serde_json::to_vec(body).map_err(|e| {
+                UpstreamError::new(UpstreamKind::Upstream, 502, format!("请求体编码失败：{e}"))
+            })?;
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let signed =
+                super::codearts::build_chat_headers(url, &target.api_key, model, headers, &bytes);
+            let mut r = client().post(url).body(bytes);
+            for (k, v) in signed {
+                r = r.header(k, v);
+            }
+            r
+        }
+        _ => {
+            let mut r = client().post(url).json(body);
+            for (k, v) in headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            apply_auth_reqwest(r, target)
+        }
+    };
+    let _ = &mut req;
     let resp = req
         .send()
         .await
@@ -688,7 +719,13 @@ async fn send_claude(
             headers.push(("x-api-key".into(), target.api_key.clone()));
         }
         (ApiFormat::Anthropic, AuthField::AuthToken)
-        | (ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses, _) => {
+        | (
+            ApiFormat::OpenaiChat
+            | ApiFormat::OpenaiResponses
+            | ApiFormat::Workbuddy
+            | ApiFormat::Codearts,
+            _,
+        ) => {
             headers.push(("authorization".into(), format!("Bearer {}", target.api_key)));
         }
     }
@@ -722,7 +759,13 @@ fn apply_auth_reqwest(req: reqwest::RequestBuilder, target: &Target) -> reqwest:
     match (target.format, target.auth) {
         (ApiFormat::Anthropic, AuthField::ApiKey) => req.header("x-api-key", &target.api_key),
         (ApiFormat::Anthropic, AuthField::AuthToken) => req.bearer_auth(&target.api_key),
-        (ApiFormat::OpenaiChat | ApiFormat::OpenaiResponses, _) => req.bearer_auth(&target.api_key),
+        (
+            ApiFormat::OpenaiChat
+            | ApiFormat::OpenaiResponses
+            | ApiFormat::Workbuddy
+            | ApiFormat::Codearts,
+            _,
+        ) => req.bearer_auth(&target.api_key),
     }
 }
 
@@ -930,7 +973,9 @@ fn client() -> reqwest::Client {
 
 fn encode(target: &Target, request: &ChatRequest) -> Value {
     match target.format {
-        ApiFormat::OpenaiChat => encode_chat(target, request),
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => {
+            encode_chat(target, request)
+        }
         ApiFormat::Anthropic => encode_anthropic(target, request),
         ApiFormat::OpenaiResponses => encode_responses(target, request),
     }
@@ -1674,7 +1719,9 @@ fn apply_piece(
     on_delta: &mut dyn FnMut(Delta),
 ) {
     match format {
-        ApiFormat::OpenaiChat => apply_chat(v, acc, on_delta),
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => {
+            apply_chat(v, acc, on_delta)
+        }
         ApiFormat::Anthropic => apply_anthropic(event, v, acc, on_delta),
         ApiFormat::OpenaiResponses => apply_responses(event, v, acc, on_delta),
     }

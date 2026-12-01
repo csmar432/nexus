@@ -27,6 +27,10 @@ pub enum ApiFormat {
     OpenaiChat,
     /// OpenAI Responses。
     OpenaiResponses,
+    /// 腾讯 WorkBuddy / CodeBuddy 原生协议（兼容国际版与国内版）。
+    Workbuddy,
+    /// 华为云 CodeArts（盘古助手 / 码道）原生协议（SDK-HMAC-SHA256）。
+    Codearts,
 }
 
 impl ApiFormat {
@@ -35,6 +39,8 @@ impl ApiFormat {
             ApiFormat::Anthropic => "anthropic",
             ApiFormat::OpenaiChat => "openai_chat",
             ApiFormat::OpenaiResponses => "openai_responses",
+            ApiFormat::Workbuddy => "workbuddy",
+            ApiFormat::Codearts => "codearts",
         }
     }
 
@@ -43,6 +49,8 @@ impl ApiFormat {
             "anthropic" => Ok(ApiFormat::Anthropic),
             "openai_chat" => Ok(ApiFormat::OpenaiChat),
             "openai_responses" => Ok(ApiFormat::OpenaiResponses),
+            "workbuddy" => Ok(ApiFormat::Workbuddy),
+            "codearts" => Ok(ApiFormat::Codearts),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -183,6 +191,27 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
                 _ => format!("{base}/chat/completions"),
             }
         }
+        ApiFormat::Workbuddy => {
+            let base = if has_version_segment(root) {
+                root.to_string()
+            } else {
+                format!("{root}/v2")
+            };
+            match kind {
+                Endpoint::Models => format!("{base}/models"),
+                Endpoint::Chat => format!("{base}/chat/completions"),
+            }
+        }
+        ApiFormat::Codearts => match kind {
+            Endpoint::Models => format!("{root}/snap-manager/v1/model/builtin"),
+            Endpoint::Chat => {
+                if has_version_segment(root) {
+                    format!("{root}/chat/completions")
+                } else {
+                    format!("{root}/api/v2/chat/completions")
+                }
+            }
+        },
     }
 }
 

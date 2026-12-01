@@ -1702,7 +1702,7 @@ export interface ConnectApplied {
   files: AppliedFile[];
 }
 
-export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses";
+export type ApiFormat = "anthropic" | "openai_chat" | "openai_responses" | "workbuddy" | "codearts";
 export type AuthField = "auth_token" | "api_key";
 
 /** 一家 API Key 供应商——网关 `provider/` 通道里的一个「号」。与 Rust `key_providers::KeyProvider` 对齐。 */
