@@ -186,6 +186,42 @@ try {
   assert.notEqual(missingBase.status, 0);
   assert.match(missingBase.stderr, /--base-url/);
 
+  // write-release-config.mjs：无 Apple 证书时关闭 hardenedRuntime（避免 ad-hoc + hardened runtime
+  // 在 macOS Sequoia/Apple Silicon 触发 AMFI/Gatekeeper 误报）；有证书时开启以满足公证要求。
+  const adhocConfigPath = path.join(temporaryRoot, "tauri.adhoc.conf.json");
+  const adhocConfigRun = spawnSync(
+    process.execPath,
+    [path.join(scriptDirectory, "write-release-config.mjs"), adhocConfigPath],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TAURI_UPDATER_PUBLIC_KEY: "test-pubkey",
+        APPLE_CERTIFICATE: "",
+      },
+    },
+  );
+  assert.equal(adhocConfigRun.status, 0, adhocConfigRun.stderr || adhocConfigRun.stdout);
+  const adhocConfig = JSON.parse(await fs.readFile(adhocConfigPath, "utf8"));
+  assert.equal(adhocConfig.bundle.macOS.hardenedRuntime, false);
+
+  const signedConfigPath = path.join(temporaryRoot, "tauri.signed.conf.json");
+  const signedConfigRun = spawnSync(
+    process.execPath,
+    [path.join(scriptDirectory, "write-release-config.mjs"), signedConfigPath],
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TAURI_UPDATER_PUBLIC_KEY: "test-pubkey",
+        APPLE_CERTIFICATE: "fake-base64-cert",
+      },
+    },
+  );
+  assert.equal(signedConfigRun.status, 0, signedConfigRun.stderr || signedConfigRun.stdout);
+  const signedConfig = JSON.parse(await fs.readFile(signedConfigPath, "utf8"));
+  assert.equal(signedConfig.bundle.macOS.hardenedRuntime, true);
+
   console.log("release packaging regression passed");
 } finally {
   await fs.rm(temporaryRoot, { recursive: true, force: true });

@@ -220,8 +220,14 @@ nexus/
 ### 4. 如何把家里电脑闲置的订阅额度分享给公司电脑或团队伙伴？
 既可以在同一局域网/公网用 `nexusd` 签发受配额和 RPM 限制的 `nx-...` 子密钥，也可以在零公网 IP 环境下开启 **Nexus Mesh** 生成一次性 16 位配对码发给对方设备，随时在通道页调整权限或一键撤销设备授权。
 
-### 5. macOS 首次打开提示“无法验证开发者”怎么办？
-当前开源社区版 macOS 安装包采用 ad-hoc 签名（以保证系统权限记忆稳定）但未做 Apple 商业公证；首次打开若遇 Gatekeeper 拦截，在「系统设置 → 隐私与安全性」中点击「仍要打开」即可，后续支持应用内 Tauri 签名校验更新。
+### 5. macOS 首次打开提示“无法验证开发者”或“已损坏，无法打开”怎么办？
+当前开源社区版 macOS 安装包采用 ad-hoc 签名（未做 Apple 商业公证）。从浏览器下载后 macOS 会附加 `com.apple.quarantine` 隔离属性，在 macOS 13–15 / Apple Silicon 上可能直接提示 **「“Nexus”已损坏，无法打开」**（此时仅点「仍要打开」可能不生效）。将 `Nexus.app` 拖入「应用程序」后，在终端执行一行命令移除隔离属性即可：
+
+```bash
+xattr -cr /Applications/Nexus.app
+```
+
+也可以运行仓库自带脚本校验并修复签名：`bash scripts/macos-fix-quarantine.sh`。后续版本更新会通过 Tauri 内置 minisign 公钥验签。
 
 </details>
 
