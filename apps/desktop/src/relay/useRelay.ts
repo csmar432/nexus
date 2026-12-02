@@ -3,10 +3,11 @@
  * 模型广场、接入、概览三页都从这里取，各自决定要哪几样 —— 三页各拉各的，
  * 同一份数据就会在三处长成三个样子。
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { gateway as gatewayApi } from "../ipc/api";
 import { models, type LocalModel } from "../ipc/models";
 import type { GatewayStatus } from "../ipc/types";
+import { pollWhileVisible } from "../ui/pollWhileVisible";
 import { onGatewayChanged } from "./gatewayBus";
 
 export interface RelayState {
@@ -20,9 +21,9 @@ export interface RelayState {
 }
 
 export interface UseRelayOptions {
-  /** 拉模型目录（模型广场、接入要；概览不要）。 */
+  /** 拉模型目录（模型广场、接入和概览要）。 */
   catalogs?: boolean;
-  /** 网关开着时每隔这么久刷一次状态（接力 / 冷却会随请求变）。0 = 不刷。 */
+  /** 窗口可见时更新。停机也要发现其他客户端开启了网关；0 表示只随操作和切回窗口刷新。 */
   pollMs?: number;
 }
 
@@ -35,35 +36,39 @@ export function useRelay(opts: UseRelayOptions = {}): RelayState {
   const [local, setLocal] = useState<LocalModel[] | null>(() => cachedLocal);
   const [loading, setLoading] = useState(() => !cachedGateway);
 
-  const reloadLocal = useCallback(async () => {
-    const [g, l] = await Promise.allSettled([gatewayApi.status(), catalogs ? models.local() : Promise.resolve(null)]);
-    if (g.status === "fulfilled" && g.value) {
-      cachedGateway = g.value;
-      setGateway(g.value);
+  const latest = useRef(0);
+  const refresh = useCallback(async (confirmed?: GatewayStatus) => {
+    const version = ++latest.current;
+    function updateStatus(status: GatewayStatus) {
+      if (version !== latest.current) return;
+      cachedGateway = status;
+      setGateway(status);
     }
-    if (catalogs && l.status === "fulfilled" && l.value) {
-      cachedLocal = l.value;
-      setLocal(l.value);
-    }
+
+    // 开关命令本身返回完整状态，可以立刻同步所有开关。
+    if (confirmed) updateStatus(confirmed);
+    const statusRead = confirmed ? undefined : gatewayApi.status().then(updateStatus);
+    const catalogRead = catalogs ? models.local().then((entries) => {
+      if (version !== latest.current) return;
+      cachedLocal = entries;
+      setLocal(entries);
+    }) : undefined;
+    await Promise.allSettled([statusRead, catalogRead]);
+    if (version === latest.current) setLoading(false);
   }, [catalogs]);
-
-  const reload = useCallback(async () => {
-    await reloadLocal();
-    setLoading(false);
-  }, [reloadLocal]);
+  const reload = useCallback(() => refresh(), [refresh]);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
-
-  // 别处开关了网关（侧栏底座、试一下、接入页），这里立刻重读，不等下一轮轮询。
-  useEffect(() => onGatewayChanged(() => void reloadLocal()), [reloadLocal]);
-
-  useEffect(() => {
-    if (!pollMs || !gateway?.running) return;
-    const t = window.setInterval(() => void reloadLocal(), pollMs);
-    return () => window.clearInterval(t);
-  }, [pollMs, gateway?.running, reloadLocal]);
+    const stop = pollWhileVisible(reload, pollMs);
+    const unsubscribe = onGatewayChanged((status) => {
+      if (!document.hidden) void refresh(status);
+    });
+    return () => {
+      latest.current++;
+      stop();
+      unsubscribe();
+    };
+  }, [refresh, reload, pollMs]);
 
   return useMemo<RelayState>(
     () => {

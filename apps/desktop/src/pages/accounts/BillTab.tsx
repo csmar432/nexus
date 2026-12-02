@@ -39,6 +39,7 @@ import {
   moneyShort,
   onDemandText,
   pctText,
+  planRegime,
   shortDate,
   shortDateTime,
   spendPace,
@@ -80,6 +81,7 @@ function SubscriptionBill({ account, onReload }: { account: Account; onReload: (
   const tried = useRef(false);
   const b = account.billing;
   const can = canUseDashboard(account);
+  const isXSub = planRegime(account.usage) === "x";
 
   async function check(auto: boolean) {
     setBusy(true);
@@ -98,7 +100,8 @@ function SubscriptionBill({ account, onReload }: { account: Account; onReload: (
   }
 
   useEffect(() => {
-    if (tried.current || b || !can) return;
+    // X 订阅新号的账单与预充值已迁至 grok.com/dashboard/billing，不自动打旧版 Cursor Stripe 门户制造报错；仍保留下方手动按钮查历史发票。
+    if (tried.current || b || !can || isXSub) return;
     tried.current = true;
     void check(true);
     // 只在第一次打开、还没有快照时自动查。失败后交给按钮，避免抽屉一开就连打门户。
@@ -119,9 +122,9 @@ function SubscriptionBill({ account, onReload }: { account: Account; onReload: (
   );
 
   if (!b) {
-    const waiting = !autoError && (busy || (can && !tried.current));
+    const waiting = !autoError && (busy || (can && !isXSub && !tried.current));
     return (
-      <DrawerSection title="订阅账单">
+      <DrawerSection title="订阅账单" aside={isXSub ? "The X Subscription" : undefined}>
         {waiting ? (
           <p className="cdr-wait">
             <Spinner />
@@ -130,16 +133,18 @@ function SubscriptionBill({ account, onReload }: { account: Account; onReload: (
         ) : (
           <>
             <p className="cgp-none">
-              {can
-                ? "还没查过订阅实付。查一次会打开 Cursor 的 Stripe 门户，读套餐标价、优惠券和历史发票；门户密钥不会留下。"
-                : "现在查不了订阅账单：要一把 refresh_token，或一把还活着的 session token。"}
+              {isXSub
+                ? "The X Subscription 的订阅账单、席位与预充值积分已迁至 grok.com/dashboard/billing 统一管理；若该账号由旧版 Cursor 迁来且留有历史 Stripe 发票，仍可手动读取。"
+                : can
+                  ? "还没查过订阅实付。查一次会打开 Cursor 的 Stripe 门户，读套餐标价、优惠券和历史发票；门户密钥不会留下。"
+                  : "现在查不了订阅账单：要一把 refresh_token，或一把还活着的 session token。"}
             </p>
             <ErrorNote error={autoError} />
             {can ? (
               <div className="cdr-acts">
                 <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void check(false)}>
                   {busy ? <Spinner /> : <Icon name="refresh" size={13} />}
-                  检查订阅账单
+                  {isXSub ? "尝试读取旧版 Stripe 发票" : "检查订阅账单"}
                 </button>
               </div>
             ) : null}

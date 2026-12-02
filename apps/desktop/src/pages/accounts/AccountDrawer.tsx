@@ -63,6 +63,8 @@ import {
   onDemandText,
   pctText,
   planLabel,
+  planRegime,
+  planRegimeHint,
   planSpend,
   planTone,
   resetInShort,
@@ -150,7 +152,11 @@ export function AccountDrawer({
         <CopyButton value={account.email} icon label="复制邮箱" />
       </div>
       <div className="dr-badges">
-        {u?.plan ? <span className={`plan ${planTone(u)}`}>{planLabel(u)}</span> : null}
+        {u?.plan ? (
+          <span className={`plan ${planTone(u)}`} title={planRegimeHint(u)}>
+            {planLabel(u)}
+          </span>
+        ) : null}
         <span className="dr-meta">
           {problem ? <Health tone={problem.tone}>{problem.label}</Health> : null}
           {/* 仅会话的号：此刻能用，但到期就掉——把到期时刻摆在最前，这是它最要紧的一件事。 */}
@@ -808,6 +814,8 @@ function UsageTab({
   const spend = planSpend(u);
   const bonus = bonusSpend(u);
   const bot = u.bot;
+  const isXSub = planRegime(u) === "x";
+  const hasSplitBuckets = u.autoPercentUsed != null || u.apiPercentUsed != null;
 
   return (
     <div className="cdr-pane">
@@ -820,18 +828,22 @@ function UsageTab({
             label="总额度"
             percent={u.totalPercentUsed ?? null}
             detail={u.cycleEnd ? resetInShort(u.cycleEnd, now) : null}
-            hint="月账期总额度已用比例"
+            hint={isXSub ? "X 订阅共享周额度已用比例（Grok / Composer 等模型）" : "月账期总额度已用比例"}
           />
-          <MeterRow
-            label="Auto 模型"
-            percent={u.autoPercentUsed ?? null}
-            hint="Composer 等由 Cursor 调度的模型"
-          />
-          <MeterRow
-            label="API 模型"
-            percent={u.apiPercentUsed ?? null}
-            hint="Claude、GPT 等指定调用的模型"
-          />
+          {!isXSub || hasSplitBuckets ? (
+            <>
+              <MeterRow
+                label="Auto 模型"
+                percent={u.autoPercentUsed ?? null}
+                hint="Composer 等由 Cursor 调度的模型"
+              />
+              <MeterRow
+                label="API 模型"
+                percent={u.apiPercentUsed ?? null}
+                hint="Claude、GPT 等指定调用的模型"
+              />
+            </>
+          ) : null}
           {bot ? (
             <MeterRow
               label="Grok Bot 周额"
@@ -848,6 +860,9 @@ function UsageTab({
             />
           ) : null}
         </div>
+        {isXSub && !hasSplitBuckets ? (
+          <p className="cgp-none">X 订阅合并为按周刷新的单一池；Claude / Gemini 等第三方模型按量扣预充值积分。</p>
+        ) : null}
       </DrawerSection>
 
       <DrawerSection title="账期与消费">
@@ -957,8 +972,9 @@ function GrantSection({ usage: u }: { usage: AccountUsage }) {
   const grants = u.creditGrants ?? [];
   const expiries = grants.map((g) => g.expiresAt).filter((t): t is number => t != null && Number.isFinite(t));
   const soonest = expiries.length ? Math.min(...expiries) : null;
+  const isXSub = planRegime(u) === "x";
   return (
-    <DrawerSection title="赠送积分" aside="1 积分 = $1">
+    <DrawerSection title={isXSub ? "积分余额" : "赠送积分"} aside="1 积分 = $1">
       <div className="kv">
         <KvRow label="剩余" value={creditPoints(remaining)} mono />
         <KvRow
@@ -1052,6 +1068,7 @@ function OnDemandEditor({ account, onReload }: { account: Account; onReload: () 
   const storedLimit = u?.onDemandLimitCents ?? null;
   const od = onDemandText(u);
   const can = canUseDashboard(account);
+  const isXSub = planRegime(u) === "x";
 
   const [on, setOn] = useState(enabled);
   const [limitText, setLimitText] = useState(dollarsField(enabled ? storedLimit : null));
@@ -1061,6 +1078,20 @@ function OnDemandEditor({ account, onReload }: { account: Account; onReload: () 
     setOn(enabled);
     setLimitText(dollarsField(enabled ? storedLimit : null));
   }, [account.id, enabled, storedLimit]);
+
+  if (isXSub && !enabled) {
+    return (
+      <DrawerSection title="按需与第三方计费" aside="预充值积分">
+        <p className="cgp-none">
+          X 订阅无旧版月度后付费按需开关；调用 Claude / Gemini / GPT 等第三方模型及超出周额的部分，需在
+          {" "}
+          <span className="mono">grok.com/dashboard/billing</span>
+          {" "}
+          预充值积分。
+        </p>
+      </DrawerSection>
+    );
+  }
 
   const parsed = parseLimitCents(limitText);
   const currentLimit = enabled ? storedLimit : null;
@@ -1477,7 +1508,10 @@ function SessionCookieRow({
   const split = type === "session" && bare != null && bare !== value;
   return (
     <div className="kv-row">
-      <span className="kv-k is-token" title="user_xxx::<access jwt>，网站 cookie。FlyCursor 的 access token 框不收这一整段。">
+      <span
+        className="kv-k is-token"
+        title="user_xxx::<access jwt> 或 <uuid>::<access jwt>，网站 cookie。FlyCursor 的 access token 框不收这一整段。"
+      >
         WorkosCursorSessionToken
       </span>
       <span className="kv-v">

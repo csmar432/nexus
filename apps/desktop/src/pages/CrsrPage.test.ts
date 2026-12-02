@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { crsrOutcomeText, STEP_LABEL } from "./CrsrPage";
-import { patchRunTitle } from "./SandPage";
+import { isGrokBuildRewrittenAgentsVersion, patchRunTitle } from "./SandPage";
 import type { CrsrOutcome, CrsrStatus } from "../ipc/types";
 
 const outcome = (over: Partial<CrsrOutcome> = {}): CrsrOutcome => ({
@@ -39,5 +39,14 @@ describe("crsrOutcomeText", () => {
     expect(crsrOutcomeText(outcome(), true)).toContain("用作 CRSR 通道");
     expect(crsrOutcomeText(outcome(), false)).toContain("已重启 Cursor");
     expect(crsrOutcomeText(outcome({ cursorRelaunched: false }), false)).toContain("下次启动");
+  });
+
+  it("identifies Grok Build 3.32+ versions with rewritten Agents Window", () => {
+    expect(isGrokBuildRewrittenAgentsVersion("3.31.9")).toBe(false);
+    expect(isGrokBuildRewrittenAgentsVersion("3.27.22")).toBe(false);
+    expect(isGrokBuildRewrittenAgentsVersion("3.32.10")).toBe(true);
+    expect(isGrokBuildRewrittenAgentsVersion("3.32.24")).toBe(true);
+    expect(isGrokBuildRewrittenAgentsVersion("4.0.0")).toBe(true);
+    expect(isGrokBuildRewrittenAgentsVersion(null)).toBe(false);
   });
 });

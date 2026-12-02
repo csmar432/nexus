@@ -15,7 +15,7 @@ use nexus_gateway::sub_keys::{
 use nexus_gateway::{
     local_lan_ipv4s, BundleExportOptions, BundleExportResult, BundleImportOptions,
     BundleImportResult, ChannelInput, ChannelPatch, GatewaySettings, GatewayStatus, MediaJob,
-    PlatformAccountView, ProxyTestOutcome, SettingsPatch, UsageSummary,
+    PlatformAccountView, ProxyTestOutcome, RecentRequest, SettingsPatch, UsageSummary,
 };
 use nexus_playground::Endpoint;
 use nexus_store::activity;
@@ -51,6 +51,14 @@ pub fn gateway_usage(
     tz_offset_min: i32,
 ) -> Result<UsageSummary> {
     state.gateway.usage(days, tz_offset_min)
+}
+
+#[tauri::command(async)]
+pub fn gateway_recent_usage(
+    state: State<'_, AppState>,
+    limit: usize,
+) -> Result<Vec<RecentRequest>> {
+    state.gateway.recent_usage(limit)
 }
 
 /// 模型广场的「本地」一列：每条通道各自报 `{通道}/{模型}`，带系列 / 档位 / 别名。

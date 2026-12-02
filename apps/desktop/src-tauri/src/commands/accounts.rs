@@ -493,11 +493,13 @@ pub async fn accounts_convert_web_to_session(
 #[serde(rename_all = "camelCase")]
 pub struct OauthStarted {
     pub uuid: String,
-    /// 已经在隐私窗口打开了；这里回一份，方便用户手动复制。
+    /// 已经在浏览器打开了；这里回一份，方便用户手动复制。
     pub login_url: String,
+    /// 是否成功拉起独立隐私 / 无痕窗口；回落到默认浏览器时为 `false`，前端据此提醒防串号。
+    pub opened_private: bool,
 }
 
-/// 开一次 OAuth：生成 PKCE、用隐私窗口打开登录页、后台开始轮询。
+/// 开一次 OAuth：生成 PKCE、优先用隐私窗口打开登录页、后台开始轮询。
 ///
 /// **弹窗关掉不影响收 token** —— 轮询是后台任务，跟窗口没关系（§2.3）。
 #[tauri::command]
@@ -509,7 +511,7 @@ pub async fn accounts_start_oauth(
     let session = Arc::new(OauthSession::start());
     let handle = session.handle();
 
-    open_in_browser(&app, &handle.login_url)?;
+    let opened_private = open_in_browser(&app, &handle.login_url)?;
     state
         .oauth
         .lock()
@@ -586,6 +588,7 @@ pub async fn accounts_start_oauth(
     Ok(OauthStarted {
         uuid: handle.uuid,
         login_url: handle.login_url,
+        opened_private,
     })
 }
 
@@ -851,21 +854,24 @@ pub async fn accounts_add_to_switch_book(
     state.switcher.adopt(&bundle, account.note.as_deref())
 }
 
-/// 用系统浏览器打开。优先隐私 / 无痕窗口，避免默认配置文件里已登录的 Cursor 账号串号。
+/// 用系统浏览器打开。优先隐私 / 无痕窗口，避免默认配置文件里已登录的 Cursor / X（SpaceXSI）账号自动串号。
 ///
-/// **不在应用内 WebView 打开任何远程页面**（§4.4）。找不到 Chrome/Edge 时回落到默认浏览器。
-pub(crate) fn open_in_browser(app: &AppHandle, url: &str) -> Result<()> {
+/// **不在应用内 WebView 打开任何远程页面**（§4.4）。找不到支持无痕参数的浏览器时回落到默认浏览器，并返回 `Ok(false)`。
+pub(crate) fn open_in_browser(app: &AppHandle, url: &str) -> Result<bool> {
     if open_in_private_browser(url).is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     use tauri_plugin_opener::OpenerExt;
-    app.opener().open_url(url, None::<&str>).map_err(|err| {
-        AppError::internal(format!("打不开系统浏览器：{err}"))
-            .with_hint("手动复制链接到浏览器里打开也可以。")
-    })
+    app.opener()
+        .open_url(url, None::<&str>)
+        .map(|()| false)
+        .map_err(|err| {
+            AppError::internal(format!("打不开系统浏览器：{err}"))
+                .with_hint("手动复制链接到浏览器里打开也可以。")
+        })
 }
 
-/// 尽量开一个干净的隐私窗口。Chrome / Edge / Chromium；Safari 的私人浏览没法可靠地从外部拉起。
+/// 尽量开一个干净的隐私窗口。Chrome / Brave / Edge / Chromium；Safari 的私人浏览没法可靠地从外部拉起。
 fn open_in_private_browser(url: &str) -> std::io::Result<()> {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -885,38 +891,35 @@ fn open_in_private_browser(url: &str) -> std::io::Result<()> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_default();
-        let chrome_apps = [
-            PathBuf::from("/Applications/Google Chrome.app"),
-            home.join("Applications/Google Chrome.app"),
+        let candidates = [
+            ("Google Chrome.app", "Google Chrome", "--incognito"),
+            ("Brave Browser.app", "Brave Browser", "--incognito"),
+            ("Microsoft Edge.app", "Microsoft Edge", "--inprivate"),
+            ("Chromium.app", "Chromium", "--incognito"),
         ];
-        for app in &chrome_apps {
-            let bin = app.join("Contents/MacOS/Google Chrome");
-            if exists(&bin) {
-                // 直接起二进制，Chrome 已在跑时 `--incognito` 才会生效。
-                return spawn(&bin, &["--incognito", "--new-window", url]);
-            }
-            if exists(app) {
-                return Command::new("open")
-                    .args([
-                        "-na",
-                        app.to_str().unwrap_or(""),
-                        "--args",
-                        "--incognito",
-                        "--new-window",
-                        url,
-                    ])
-                    .spawn()
-                    .map(|_| ());
-            }
-        }
-        let edge_apps = [
-            PathBuf::from("/Applications/Microsoft Edge.app"),
-            home.join("Applications/Microsoft Edge.app"),
-        ];
-        for app in &edge_apps {
-            let bin = app.join("Contents/MacOS/Microsoft Edge");
-            if exists(&bin) {
-                return spawn(&bin, &["--inprivate", "--new-window", url]);
+        for (bundle, exe, private_flag) in candidates {
+            for app in [
+                PathBuf::from("/Applications").join(bundle),
+                home.join("Applications").join(bundle),
+            ] {
+                let bin = app.join("Contents/MacOS").join(exe);
+                if exists(&bin) {
+                    // 直接起二进制，浏览器已在跑时隐私窗口参数才会生效。
+                    return spawn(&bin, &[private_flag, "--new-window", url]);
+                }
+                if exists(&app) {
+                    return Command::new("open")
+                        .args([
+                            "-na",
+                            app.to_str().unwrap_or(""),
+                            "--args",
+                            private_flag,
+                            "--new-window",
+                            url,
+                        ])
+                        .spawn()
+                        .map(|_| ());
+                }
             }
         }
         Err(std::io::Error::new(
@@ -937,17 +940,21 @@ fn open_in_private_browser(url: &str) -> std::io::Result<()> {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
 
-        let chrome = [
+        let incognito_bins = [
             local.join(r"Google\Chrome\Application\chrome.exe"),
             program.join(r"Google\Chrome\Application\chrome.exe"),
             program_x86.join(r"Google\Chrome\Application\chrome.exe"),
+            local.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            program.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
+            program_x86.join(r"BraveSoftware\Brave-Browser\Application\brave.exe"),
         ];
-        for bin in &chrome {
+        for bin in &incognito_bins {
             if exists(bin) {
                 return spawn(bin, &["--incognito", "--new-window", url]);
             }
         }
         let edge = [
+            local.join(r"Microsoft\Edge\Application\msedge.exe"),
             program_x86.join(r"Microsoft\Edge\Application\msedge.exe"),
             program.join(r"Microsoft\Edge\Application\msedge.exe"),
         ];
@@ -964,9 +971,23 @@ fn open_in_private_browser(url: &str) -> std::io::Result<()> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        fn which_bin(name: &str) -> std::io::Result<PathBuf> {
+            let out = Command::new("which").arg(name).output()?;
+            if !out.status.success() {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, name));
+            }
+            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if p.is_empty() {
+                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, name));
+            }
+            Ok(PathBuf::from(p))
+        }
+
         let bins = [
             "google-chrome",
             "google-chrome-stable",
+            "brave-browser",
+            "brave",
             "chromium",
             "chromium-browser",
             "microsoft-edge",
@@ -982,22 +1003,10 @@ fn open_in_private_browser(url: &str) -> std::io::Result<()> {
                 return spawn(&path, &[private, "--new-window", url]);
             }
         }
-        return Err(std::io::Error::new(
+        Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "no private-capable browser",
-        ));
-
-        fn which_bin(name: &str) -> std::io::Result<PathBuf> {
-            let out = Command::new("which").arg(name).output()?;
-            if !out.status.success() {
-                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, name));
-            }
-            let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if p.is_empty() {
-                return Err(std::io::Error::new(std::io::ErrorKind::NotFound, name));
-            }
-            Ok(PathBuf::from(p))
-        }
+        ))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", unix)))]

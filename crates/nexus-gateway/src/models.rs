@@ -25,6 +25,7 @@ pub const CURSOR_MODELS: &[&str] = &[
     "grok-4.6",
     "grok-4.5",
     "grok-4.7",
+    "grok-4.7-build-fast",
     "gemini-3.7-flash",
 ];
 
@@ -83,6 +84,7 @@ const ALIASES: &[(&str, &str)] = &[
     // ── xAI ──
     ("grok-3", "grok-4.6"),
     ("grok-2", "grok-4.6"),
+    ("grok-4-7-build-fast", "grok-4.7-build-fast"),
     ("grok-4-7", "grok-4.7"),
     ("cursor-grok-4.7", "grok-4.7"),
 ];
@@ -546,6 +548,10 @@ mod tests {
         assert!(by_id("auto").note.is_none(), "介绍性的备注不进目录");
         assert_eq!(by_id("grok-4.6").vendor, "xai");
         assert_eq!(by_id("grok-4.7").vendor, "xai");
+        let build_fast = by_id("grok-4.7-build-fast");
+        assert_eq!(build_fast.vendor, "xai");
+        assert_eq!(build_fast.series, "grok-4.7");
+        assert_eq!(build_fast.variant, "build-fast");
         assert_eq!(by_id("gemini-3.7-flash").vendor, "google");
         assert_eq!(by_id("gemini-3.7-flash").modality, "chat");
     }

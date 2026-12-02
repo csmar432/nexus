@@ -94,6 +94,7 @@ import type {
   TunnelStatus,
   SwitchProgress,
   UsageEventsReport,
+  UsageRecent,
   UsageSummary,
   ZcodeClientProbe,
   ZcodeImportReport,
@@ -404,6 +405,7 @@ export const gateway = {
    */
   usage: (days: number) =>
     call<UsageSummary>("gateway_usage", { days, tzOffsetMin: -new Date().getTimezoneOffset() }),
+  recentUsage: (limit: number) => call<UsageRecent[]>("gateway_recent_usage", { limit }),
   start: () => call<GatewayStatus>("gateway_start"),
   stop: () => call<GatewayStatus>("gateway_stop"),
   updateSettings: (patch: {

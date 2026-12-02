@@ -14,7 +14,7 @@ use crate::lane::{
     ChannelMembers, CursorLoginSource, Lane, LaneSnapshot, LoginReader, Member, PlatformAccount,
     RelayLane, Roster, Source, StoredAccountsSource, SubscriptionAccounts,
 };
-use crate::ledger::{Ledger, UsageSummary};
+use crate::ledger::{Ledger, RecentRequest, UsageSummary};
 use crate::media::{MediaJob, MediaJobs};
 use crate::platform::{self, PLATFORMS};
 use crate::provider::{self, ProviderLane};
@@ -1777,6 +1777,10 @@ impl GatewayService {
     /// 最近的媒体任务。
     pub fn media_jobs(&self, limit: usize) -> Vec<MediaJob> {
         self.media_jobs.recent(limit)
+    }
+
+    pub fn recent_usage(&self, limit: usize) -> Result<Vec<RecentRequest>> {
+        self.ledger.recent(limit)
     }
 
     /// 最近 `days` 天的本地用量。`tz_offset_min` 见 [`Ledger::summary`]。

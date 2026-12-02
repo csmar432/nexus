@@ -5,8 +5,8 @@
  * 最近的请求。只摆真实的数：每一格点了就去管它的那一页，算不出来的写「—」，不编一个凑数。
  */
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { accounts, app, meshGetStatus, switcher } from "../ipc/api";
-import type { Account, ActivityEntry, AppStatus, MeshStatus, Overview, UsageSummary } from "../ipc/types";
+import { accounts, meshGetStatus } from "../ipc/api";
+import type { Account, MeshStatus, UsageSummary } from "../ipc/types";
 import { setGatewayRunning } from "../relay/gatewayBus";
 import { useRelay } from "../relay/useRelay";
 import { localChannels } from "../gateway/channels";
@@ -21,19 +21,14 @@ import { GatewayInspectorModal } from "../shell/GatewayPod";
 import "./overview/overview.css";
 
 interface Snapshot {
-  app: AppStatus | null;
-  overview: Overview | null;
-  accounts: Account[];
-  activity: ActivityEntry[];
+  accounts: Account[] | null;
   mesh: MeshStatus | null;
 }
-
-const RECENT_ROWS = 8;
 
 let cachedOverviewSnap: Snapshot | null = null;
 let cachedOverviewUsage: UsageSummary | null = null;
 
-export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
+export function OverviewPage({ onGo, cursorMissing }: { onGo: (r: Route) => void; cursorMissing: boolean }) {
   const [snap, setSnap] = useState<Snapshot | null>(() => cachedOverviewSnap);
   const [busy, setBusy] = useState(false);
   const [gatewayModalOpen, setGatewayModalOpen] = useState(false);
@@ -42,34 +37,29 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
   const [usageData, setUsageData] = useState<UsageSummary | null>(() => cachedOverviewUsage);
   const relay = useRelay({ catalogs: true, pollMs: 8000 });
 
-  const reload = useCallback(async () => {
-    const [a, o, l, act, m] = await Promise.allSettled([
-      app.status(),
-      switcher.overview(),
-      accounts.list(),
-      app.activity(RECENT_ROWS),
-      meshGetStatus(),
-    ]);
-    const next: Snapshot = {
-      app: a.status === "fulfilled" ? a.value : null,
-      overview: o.status === "fulfilled" ? o.value : null,
-      accounts: l.status === "fulfilled" ? l.value : [],
-      activity: act.status === "fulfilled" ? act.value : [],
-      mesh: m.status === "fulfilled" ? m.value : null,
-    };
-    cachedOverviewSnap = next;
-    setSnap(next);
+  const onUsageLoaded = useCallback((usage: UsageSummary) => {
+    cachedOverviewUsage = usage;
+    setUsageData(usage);
   }, []);
 
   useEffect(() => {
-    void reload();
-  }, [reload]);
+    let active = true;
+    void Promise.allSettled([accounts.list(), meshGetStatus()]).then(([list, mesh]) => {
+      if (!active) return;
+      const next = {
+        accounts: list.status === "fulfilled" ? list.value : cachedOverviewSnap?.accounts ?? null,
+        mesh: mesh.status === "fulfilled" ? mesh.value : cachedOverviewSnap?.mesh ?? null,
+      };
+      cachedOverviewSnap = next;
+      setSnap(next);
+    });
+    return () => { active = false; };
+  }, []);
 
   const live = useMemo(() => (snap?.accounts ?? []).filter((a) => !a.archivedAt), [snap?.accounts]);
   const summary = useMemo(() => summarize(live), [live]);
   const needsLogin = live.filter((a) => a.status === "needs_login").length;
   const usable = (summary.by.long_lived ?? 0) + (summary.by.session ?? 0);
-  const cursorMissing = snap?.app != null && !snap.app.cursor.dbPresent;
 
   // 走 gatewayBus：开关完广播一声，侧栏底座和别的页立刻同步，本页的 useRelay 也跟着重读。
   // 失败说出来（端口被占、权限不够），不吞 —— 以前开关拨回去了却一声不吭，用户只当没点上。
@@ -153,7 +143,7 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
                 端口 <span className="num">{g.settings?.port ?? 8787}</span>
               </span>
             )}
-            <button type="button" className="ti-key is-sm is-icon is-quiet ovw-cell-gear" onClick={() => setGatewayModalOpen(true)} aria-label="网关设置" data-tip="网关设置">
+            <button type="button" className="ti-key is-sm is-icon is-quiet ovw-cell-gear" onClick={() => setGatewayModalOpen(true)} disabled={!g} aria-label="网关设置" data-tip="网关设置">
               <Icon name="settings" size={13} />
             </button>
           </div>
@@ -163,11 +153,13 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
         <CellLink label="可用通道" value={g ? String(localReady + remote) : "—"} sub={g ? `本地 ${localReady} · 远端 ${remote}` : "读取中…"} onClick={() => onGo(go("channels"))} />
 
         <CellLink
-          label="账号"
-          value={snap ? String(summary.total) : "—"}
+          label="Cursor 账号"
+          value={snap?.accounts ? String(summary.total) : "—"}
           sub={
             !snap ? (
               "读取中…"
+            ) : !snap.accounts ? (
+              "暂时读不到账号"
             ) : summary.total === 0 ? (
               "还没有账号"
             ) : (
@@ -192,10 +184,7 @@ export function OverviewPage({ onGo }: { onGo: (r: Route) => void }) {
         startingGateway={busy}
         onStartGateway={() => void toggleGateway(true)}
         onGo={onGo}
-        onDataLoaded={(u) => {
-          cachedOverviewUsage = u;
-          setUsageData(u);
-        }}
+        onDataLoaded={onUsageLoaded}
       />
 
       <RequestStreamTable requests={usageData?.recent ?? []} channelLabel={channelLabel} />

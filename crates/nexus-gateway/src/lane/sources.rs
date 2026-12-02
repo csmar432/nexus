@@ -40,6 +40,11 @@ pub enum CandidateKind {
 pub struct QuotaHint {
     pub percent_used: Option<f64>,
     pub exhausted: bool,
+    /// 套餐内是否仍含免费可用的第三方模型额度（Claude / Gemini / GPT 等）：
+    /// - `Some(true)`：旧版 Cursor 付费套餐且 API 桶未满；
+    /// - `Some(false)`：Grok Build 的 X 订阅（第三方模型按原价扣预充值积分），或旧版套餐 API 桶已满；
+    /// - `None`：未知或非 Cursor 混合计费通道。
+    pub third_party_included: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -98,11 +103,13 @@ pub fn quota_hint(usage: Option<&AccountUsage>, client_type: &str) -> QuotaHint 
             percent_used: bot.percent_used,
             exhausted: bot.has_available == Some(false)
                 || bot.percent_used.is_some_and(|p| p >= QUOTA_LINE),
+            third_party_included: None,
         };
     }
     QuotaHint {
         percent_used: u.total_percent_used,
         exhausted: u.total_percent_used.is_some_and(|p| p >= QUOTA_LINE),
+        third_party_included: u.includes_third_party_models(QUOTA_LINE),
     }
 }
 
@@ -428,6 +435,7 @@ pub fn chatgpt_quota_hint(usage: Option<&nexus_chatgpt::CodexUsage>) -> QuotaHin
     QuotaHint {
         percent_used: u.percent_used(),
         exhausted,
+        third_party_included: None,
     }
 }
 

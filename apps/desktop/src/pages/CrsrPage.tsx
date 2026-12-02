@@ -13,6 +13,7 @@ import { confirm } from "../ui/confirm";
 import { toast } from "../ui/toast";
 import { timeAgo, timeUntil } from "../ui/format";
 import {
+  isGrokBuildRewrittenAgentsVersion,
   localPatchWarning,
   PATCH_OP_VERB,
   PatchProgressModal,
@@ -181,8 +182,12 @@ export function CrsrPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
             <div style={{ marginTop: 12 }}>
               <Banner
                 tone="warn"
-                title={`当前 Cursor ${status.cursorVersion ?? "未知"}，补丁只适配 ${status.supportedVersion}。`}
-                hint="等待适配即可，Cursor 不会被改动。版本与 Sand 通道绑在同一份 Cursor 发行上。"
+                title={`当前 ${isGrokBuildRewrittenAgentsVersion(status.cursorVersion) ? "Grok Build" : "Cursor"} ${status.cursorVersion ?? "未知"}，补丁只适配 ${status.supportedVersion}。`}
+                hint={
+                  isGrokBuildRewrittenAgentsVersion(status.cursorVersion)
+                    ? "3.32 起官方重写了独立 Agents Window，补丁锚点需重新核验，当前应用不会被改动；如需零补丁走本机网关，可直接使用网关的直连接管（--test-backend-url）。"
+                    : "等待适配即可，Cursor 不会被改动。版本与 Sand 通道绑在同一份 Cursor 发行上。"
+                }
               />
             </div>
           ) : null}

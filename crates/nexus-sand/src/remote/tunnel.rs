@@ -566,7 +566,7 @@ pub fn relay_launcher(remote_port: u16) -> String {
     format!(
         r#"port={remote_port}
 node=""
-for cand in "$HOME"/.cursor-server/bin/linux-x64/*/node "$HOME"/.cursor-server/bin/*/node "$HOME"/.cursor-server/bin/*/*/node; do
+for cand in "$HOME"/.cursor-server/bin/linux-x64/*/node "$HOME"/.cursor-server/bin/*/node "$HOME"/.cursor-server/bin/*/*/node "$HOME"/.grok-build-server/bin/linux-x64/*/node "$HOME"/.grok-build-server/bin/*/node "$HOME"/.grok-build-server/bin/*/*/node; do
   if [ -x "$cand" ]; then node="$cand"; break; fi
 done
 [ -n "$node" ] || node=$(command -v node 2>/dev/null || true)
@@ -614,7 +614,7 @@ fn describe_relay_error(rest: &str) -> String {
     match code {
         "EADDRINUSE" => "远程端口被别的程序占着（中继起不来）。给这台主机换一个远程端口。".into(),
         "EACCES" => "远程不允许监听这个端口（权限）。换一个 1024 以上的端口。".into(),
-        "ENONODE" => "远程上没有 node：cursor-server 没装，或不在 ~/.cursor-server 下。先用 Cursor 连一次这台机器。".into(),
+        "ENONODE" => "远程上没有 node：cursor-server / grok-build-server 没装，或不在默认目录。先用 Cursor / Grok Build 连一次这台机器。".into(),
         _ => format!("远程中继起不来：{code} {msg}").trim().to_string(),
     }
 }

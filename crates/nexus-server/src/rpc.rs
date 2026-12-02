@@ -187,6 +187,10 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let tz_offset_min: i32 = opt_arg(&args, "tzOffsetMin")?.unwrap_or(0);
             ok(state.gateway.usage(days, tz_offset_min)?)
         }
+        "gateway_recent_usage" => {
+            let limit: usize = arg(&args, "limit")?;
+            ok(state.gateway.recent_usage(limit)?)
+        }
         "gateway_models" => ok(state.gateway.catalog()),
         "gateway_local_ips" => ok(nexus_gateway::local_lan_ipv4s()),
         "bundle_import" => {
@@ -828,6 +832,7 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             Ok(json!({
                 "uuid": handle.uuid,
                 "loginUrl": handle.login_url,
+                "openedPrivate": false,
             }))
         }
         "accounts_cancel_oauth" => {

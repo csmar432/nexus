@@ -591,11 +591,12 @@ fn query_recent(c: &rusqlite::Connection, limit: i64) -> rusqlite::Result<Vec<Re
         "SELECT at_ms, account, model, routed, ok, status, kind,
                 input_tokens, output_tokens, ttft_ms, duration_ms, channel, dialect,
                 cache_read, cache_write, sub_key_id, sub_key_label, client,
-                base_cost_micros, billed_micros
-         FROM gateway_requests WHERE 1 = 1 ORDER BY id DESC LIMIT ?1",
+                base_cost_micros, billed_micros, id
+         FROM gateway_requests ORDER BY id DESC LIMIT ?1",
     )?;
     let rows = stmt.query_map([limit], |r| {
         Ok(RecentRequest {
+            id: r.get(20)?,
             at: nexus_core::clock::iso_from_millis(r.get::<_, i64>(0)?).unwrap_or_default(),
             account: r.get(1)?,
             model: r.get(2)?,
@@ -787,6 +788,7 @@ pub type ModelTokens = NamedUsage;
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RecentRequest {
+    pub id: i64,
     pub at: String,
     pub account: String,
     pub model: String,
@@ -1045,6 +1047,18 @@ mod tests {
         assert_eq!(empty.window.calls, 0);
         assert!(empty.since.is_none());
         assert_eq!(empty.days.len(), 1);
+    }
+
+    #[test]
+    fn recent_rows_keep_their_identity_when_more_arrive() {
+        let l = ledger();
+        l.record_at(NOW, ok_record("a@x.com", "m", 1, 1));
+        let first = l.recent(1).unwrap().remove(0);
+        l.record_at(NOW, ok_record("a@x.com", "m", 1, 1));
+        let rows = l.recent(2).unwrap();
+        assert_eq!(rows[1], first);
+        assert_ne!(rows[0].id, first.id);
+        assert_eq!(rows[..1], l.recent(1).unwrap());
     }
 
     #[test]

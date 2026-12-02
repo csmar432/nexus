@@ -1,7 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { errorText, gateway as gatewayApi } from "../ipc/api";
 import type { GatewayStatus, UsageSummary } from "../ipc/types";
-import { gatewayChanged, onGatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
+import { gatewayChanged, setGatewayRunning } from "../relay/gatewayBus";
+import { useRelay } from "../relay/useRelay";
+import { pollWhileVisible } from "../ui/pollWhileVisible";
 import { confirm } from "../ui/confirm";
 import { compactNumber } from "../ui/traffic";
 import { Banner, Icon, Modal, Opt, Spinner, Switch } from "../ui/primitives";
@@ -24,32 +26,19 @@ export function GatewayPod({
   onGo?: (r: Route) => void;
   onOpenActivity: () => void;
 }) {
-  const [status, setStatus] = useState<GatewayStatus | null>(null);
+  const { gateway: status, reload, loading } = useRelay({ pollMs: 5000 });
   const [todayTokens, setTodayTokens] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
-  const load = useCallback(async () => {
+  useEffect(() => pollWhileVisible(async (current) => {
     try {
-      setStatus(await gatewayApi.status());
+      const { today } = await gatewayApi.usage(1);
+      if (current()) setTodayTokens(today.inputTokens + today.outputTokens + today.cacheReadTokens);
     } catch {
-      // 读不到就保持上一次的样子；用户动手时的失败才值得打断他。
+      if (current()) setTodayTokens(null);
     }
-    try {
-      const u = await gatewayApi.usage(1);
-      setTodayTokens(u.today ? u.today.inputTokens + u.today.outputTokens + u.today.cacheReadTokens : 0);
-    } catch {
-      setTodayTokens(null);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    const t = window.setInterval(() => void load(), 5000);
-    return () => window.clearInterval(t);
-  }, [load]);
-
-  useEffect(() => onGatewayChanged(() => void load()), [load]);
+  }, 30_000), []);
 
   const running = Boolean(status?.running);
   const port = status?.running ? status.running.addr.split(":").pop() : status?.settings.port;
@@ -57,12 +46,11 @@ export function GatewayPod({
   async function toggle(next: boolean) {
     setBusy(true);
     try {
-      setStatus(await setGatewayRunning(next));
+      await setGatewayRunning(next);
     } catch (e) {
       toast.error(next ? "网关没能开启" : "网关没能停止", { detail: e });
     } finally {
       setBusy(false);
-      void load();
     }
   }
 
@@ -86,7 +74,7 @@ export function GatewayPod({
               <Icon name="chevron" size={11} className="gpod-more" />
             </span>
             <span className="gpod-addr truncate">
-              {!status ? "读取中…" : running ? status.running?.addr : `${T.gatewayStopped} · :${port}`}
+              {!status ? (loading ? "读取中…" : "状态暂不可用") : running ? status.running?.addr : `${T.gatewayStopped} · :${port}`}
             </span>
           </button>
           <Switch checked={running} disabled={busy || !status} onChange={(v) => void toggle(v)} label={running ? T.gatewayStop : T.gatewayStart} />
@@ -98,7 +86,7 @@ export function GatewayPod({
           <span className="gpod-metric">今日 {todayTokens == null ? "—" : `${compactNumber(todayTokens)} tok`}</span>
         </button>
       </div>
-      {settingsOpen ? <GatewayInspectorModal status={status} onClose={() => setSettingsOpen(false)} onReload={load} /> : null}
+      {settingsOpen ? <GatewayInspectorModal status={status} onClose={() => setSettingsOpen(false)} onReload={reload} /> : null}
     </div>
   );
 }
@@ -152,7 +140,7 @@ export function GatewayInspectorModal({
 
   const running = Boolean(status?.running);
   const addr = status?.running ? status.running.addr : `${savedHost}:${savedPort}`;
-  const port = Number.parseInt(portInput.trim(), 10);
+  const port = /^\d+$/.test(portInput.trim()) ? Number(portInput.trim()) : NaN;
   const portValid = Number.isInteger(port) && port >= 1024 && port <= 65535;
   const portChanged = portValid && port !== savedPort;
   const cleanHost = hostInput.trim() || "127.0.0.1";

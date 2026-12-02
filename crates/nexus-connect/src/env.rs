@@ -86,10 +86,24 @@ fn rules(tool: Tool) -> &'static [Rule] {
                 "OpenCode 会去读这个目录里的配置，接入写的那份可能不生效。",
             ),
         ],
-        Tool::Grok => &[Rule::Exact(
-            "GROK_HOME",
-            "Grok CLI 会去读这个目录里的 config.toml，接入写的那份不生效。",
-        )],
+        Tool::Grok => &[
+            Rule::Exact(
+                "GROK_HOME",
+                "Grok CLI / Grok Build 终端会去读这个目录里的 config.toml，接入写的那份不生效。",
+            ),
+            Rule::Exact(
+                "XAI_API_KEY",
+                "Grok Build 终端在环境变量模式下可能优先拿这把密钥认证，覆盖 config.toml 里的网关口令。",
+            ),
+            Rule::Exact(
+                "GROK_CODE_XAI_API_KEY",
+                "Grok Build 终端会识别这把专用环境变量密钥，可能覆盖 config.toml 里的网关口令。",
+            ),
+            Rule::Exact(
+                "GROK_OIDC_ISSUER",
+                "Grok Build 终端会按这个企业 OIDC 地址发起认证。",
+            ),
+        ],
         Tool::Pi => &[Rule::Exact(
             "PI_CODING_AGENT_DIR",
             "Pi 会去读这个目录里的 models.json / settings.json，接入写的那份不生效。",
@@ -188,7 +202,11 @@ fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -
     let rules = rules(tool);
     let effect_of = |name: &str| rules.iter().find_map(|r| r.matches(name));
     let mut out: Vec<EnvConflict> = Vec::new();
+    let mut grok_home_env: Option<String> = None;
     for (name, value) in vars {
+        if name == "GROK_HOME" && !value.trim().is_empty() {
+            grok_home_env = Some(value.trim().to_string());
+        }
         if let Some(effect) = effect_of(&name) {
             out.push(EnvConflict {
                 value: mask(&name, &value),
@@ -234,6 +252,78 @@ fn scan(tool: Tool, home: &Path, vars: impl Iterator<Item = (String, String)>) -
                         effect: "Claude Code 会优先调用这个脚本获取密钥，覆盖接入写入的认证口令。"
                             .into(),
                     });
+                }
+            }
+        }
+    }
+    if tool == Tool::Grok {
+        let default_dir = home.join(".grok");
+        let mut dirs: Vec<(std::path::PathBuf, &'static str)> = Vec::new();
+        if let Some(custom) = grok_home_env.as_deref() {
+            let expanded = if let Some(rest) = custom.strip_prefix("~/") {
+                home.join(rest)
+            } else if let Some(rest) = custom.strip_prefix("$HOME/") {
+                home.join(rest)
+            } else {
+                std::path::PathBuf::from(custom)
+            };
+            if expanded != default_dir {
+                dirs.push((expanded, "$GROK_HOME"));
+            }
+        }
+        dirs.push((default_dir, "~/.grok"));
+
+        for (grok_dir, prefix) in dirs {
+            // Grok Build TUI（`grok login`）把交互会话落在 auth.json；存在有效令牌时会高优走官方订阅会话
+            // 而非 config.toml 里的网关配置。只报状态词，绝不把令牌字节写进 value。
+            let auth_file = grok_dir.join("auth.json");
+            if let Ok(text) = std::fs::read_to_string(&auth_file) {
+                if let Ok(serde_json::Value::Object(root)) = serde_json::from_str(&text) {
+                    let has_session = [
+                        "access_token",
+                        "refresh_token",
+                        "id_token",
+                        "accessToken",
+                        "refreshToken",
+                    ]
+                    .iter()
+                    .any(|k| {
+                        root.get(*k)
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::trim)
+                            .is_some_and(|s| !s.is_empty())
+                    });
+                    if has_session {
+                        out.push(EnvConflict {
+                            name: "auth.json".into(),
+                            value: "已登录会话".into(),
+                            source: format!("{prefix}/auth.json"),
+                            effect: "检测到 grok login 留下的官方会话，Grok Build 终端会优先走订阅登录而非中转配置；若未走网关可执行 grok logout。"
+                                .into(),
+                        });
+                    }
+                }
+            }
+
+            // Grok Build 2.0 支持在 config.toml 顶层配 [endpoints].models_base_url 全局覆盖推理地址。
+            let cfg_file = grok_dir.join("config.toml");
+            if let Ok(text) = std::fs::read_to_string(&cfg_file) {
+                if let Ok(doc) = text.parse::<toml_edit::DocumentMut>() {
+                    if let Some(global_url) = doc
+                        .get("endpoints")
+                        .and_then(|e| e.get("models_base_url"))
+                        .and_then(toml_edit::Item::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(EnvConflict {
+                            name: "endpoints.models_base_url".into(),
+                            value: mask("models_base_url", global_url),
+                            source: format!("{prefix}/config.toml"),
+                            effect: "config.toml 顶层设了全局推理地址，可能与单模型 base_url 冲突；若请求未走网关可检查 [endpoints] 段。"
+                                .into(),
+                        });
+                    }
                 }
             }
         }
@@ -320,5 +410,68 @@ mod tests {
         assert_eq!(found[0].value, "/usr/local/bin/get-claude-key.sh");
         assert_eq!(found[0].source, "~/.claude/settings.json");
         assert!(found[0].effect.contains("密钥"));
+    }
+
+    #[test]
+    fn grok_reports_xai_api_key_and_auth_json_without_leaking_tokens() {
+        let home = tempfile::tempdir().unwrap();
+        let grok_dir = home.path().join(".grok");
+        std::fs::create_dir_all(&grok_dir).unwrap();
+        // 空文件或已登出对象不应误报冲突。
+        std::fs::write(grok_dir.join("auth.json"), r#"{"access_token": ""}"#).unwrap();
+        assert!(scan(Tool::Grok, home.path(), std::iter::empty()).is_empty());
+
+        std::fs::write(
+            grok_dir.join("auth.json"),
+            r#"{"access_token": "dummy-grok-tok-xyz", "refresh_token": "dummy-ref"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            grok_dir.join("config.toml"),
+            "[endpoints]\nmodels_base_url = \"https://api.x.ai/v1\"\n",
+        )
+        .unwrap();
+
+        let custom_home = home.path().join("custom-grok");
+        std::fs::create_dir_all(&custom_home).unwrap();
+        std::fs::write(
+            custom_home.join("auth.json"),
+            r#"{"id_token": "dummy-id-tok"}"#,
+        )
+        .unwrap();
+
+        let vars = vec![
+            (
+                "GROK_HOME".to_string(),
+                custom_home.to_string_lossy().to_string(),
+            ),
+            ("XAI_API_KEY".to_string(), "xai-abcdefgh".to_string()),
+            (
+                "GROK_CODE_XAI_API_KEY".to_string(),
+                "xai-code-9999".to_string(),
+            ),
+            (
+                "GROK_OIDC_ISSUER".to_string(),
+                "https://accounts.spacexsi.com".to_string(),
+            ),
+        ];
+        let found = scan(Tool::Grok, home.path(), vars.into_iter());
+        assert_eq!(found.len(), 7, "{found:?}");
+        assert_eq!(found[0].name, "GROK_HOME");
+        assert_eq!(found[1].name, "XAI_API_KEY");
+        assert_eq!(found[1].value, "xai-ab…");
+        assert_eq!(found[2].name, "GROK_CODE_XAI_API_KEY");
+        assert_eq!(found[2].value, "xai-co…");
+        assert_eq!(found[3].name, "GROK_OIDC_ISSUER");
+        assert_eq!(found[3].value, "https://accounts.spacexsi.com");
+        assert_eq!(found[4].name, "auth.json");
+        assert_eq!(found[4].source, "$GROK_HOME/auth.json");
+        assert_eq!(found[5].name, "auth.json");
+        assert_eq!(found[5].value, "已登录会话");
+        assert_eq!(found[5].source, "~/.grok/auth.json");
+        assert!(!found[5].value.contains("dummy"));
+        assert_eq!(found[6].name, "endpoints.models_base_url");
+        assert_eq!(found[6].value, "https://api.x.ai/v1");
+        assert_eq!(found[6].source, "~/.grok/config.toml");
     }
 }

@@ -53,15 +53,14 @@ function useRoute(): [Route, (r: Route) => void] {
 function Shell() {
   const [route, navigate] = useRoute();
   const [status, setStatus] = useState<AppStatus | null>(() => getCachedAppStatus());
-  const [viewportWidth, setViewportWidth] = useState(() =>
-    typeof window !== "undefined" ? window.innerWidth : 1200,
-  );
+  const [isMobile, setIsMobile] = useState(() => window.matchMedia("(max-width: 768px)").matches);
   useEffect(() => {
-    const onResize = () => setViewportWidth(window.innerWidth);
-    window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
+    const media = window.matchMedia("(max-width: 768px)");
+    const sync = () => setIsMobile(media.matches);
+    media.addEventListener("change", sync);
+    sync();
+    return () => media.removeEventListener("change", sync);
   }, []);
-  const isMobile = viewportWidth <= 768;
   const [activityOpen, setActivityOpen] = useState(() => {
     return typeof window !== "undefined" && new URLSearchParams(window.location.search).get("drawer") === "activity";
   });
@@ -70,13 +69,16 @@ function Shell() {
   });
 
   useEffect(() => {
-    void app
-      .status()
-      .then((s) => {
+    let active = true;
+    void app.status().then((s) => {
+      if (active) {
         setCachedAppStatus(s);
         setStatus(s);
-      })
-      .catch(() => setStatus(null));
+      }
+    }).catch(() => {
+      // 短暂读取失败时沿用上次确认的状态。
+    });
+    return () => { active = false; };
   }, [route.section]);
 
   // 页签、状态胶囊、分段控件：← / → 在组内走。
@@ -105,107 +107,101 @@ function Shell() {
 
       {isMobile ? (
         <header className="mobile-header">
-          <div className="mobile-header-brand" onClick={() => navigate(go("overview"))}>
+          <button type="button" className="mobile-header-brand" aria-label="返回概览" onClick={() => navigate(go("overview"))}>
             <Mark size={19} />
             <span className="mobile-header-title">Nexus</span>
-          </div>
-          <div className="mobile-header-nav">
-            {(
-              [
-                ["overview", "概览"],
-                ["accounts", "账号"],
-                ["channels", "通道"],
-                ["connect", "接入"],
-                ["playground", "体验"],
-                ["settings", "设置"],
-              ] as const
-            ).map(([sec, label]) => (
-              <button
-                key={sec}
-                type="button"
-                className={`mobile-nav-btn${route.section === sec ? " is-active" : ""}`}
-                onClick={() => navigate(go(sec))}
-              >
-                {label}
-              </button>
-            ))}
+          </button>
+          <nav className="mobile-header-nav" aria-label="主导航">
+            {[...NAV_GROUPS.flatMap((group) => group.items), settings.id].map((id) => {
+              const current = navOwns(id, route.section);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-current={current ? "page" : undefined}
+                  className={`mobile-nav-btn${current ? " is-active" : ""}`}
+                  onClick={() => navigate(go(id))}
+                >
+                  {sectionMeta(id).label}
+                </button>
+              );
+            })}
             <button
               type="button"
-              className="ti-key is-sm is-icon is-quiet"
+              className="mobile-nav-btn mobile-search"
               aria-label="快速导航"
               onClick={() => setCmdOpen(true)}
             >
-              <Icon name="search" size={13} />
+              <Icon name="search" size={16} />
             </button>
-          </div>
+          </nav>
         </header>
-      ) : null}
+      ) : (
+        <nav className="sidebar" aria-label="主导航" data-tauri-drag-region>
+          {/* 顶部自适应呼吸与拖拽带（macOS 留出红绿灯位，全屏/Win 自动收敛） */}
+          <div className="sidebar-head" data-tauri-drag-region />
 
-      {/* 侧栏 */}
-      <nav className="sidebar" data-tauri-drag-region>
-        {/* 顶部自适应呼吸与拖拽带（macOS 留出红绿灯位，全屏/Win 自动收敛） */}
-        <div className="sidebar-head" data-tauri-drag-region />
+          <button
+            type="button"
+            className="sidebar-search"
+            onClick={() => setCmdOpen(true)}
+            aria-label="搜索页面、通道或模型 (⌘K)"
+          >
+            <Icon name="search" size={13} />
+            <span className="sidebar-search-label">搜索或跳转…</span>
+            <Kbd keys={["mod", "K"]} />
+          </button>
 
-        <button
-          type="button"
-          className="sidebar-search"
-          onClick={() => setCmdOpen(true)}
-          aria-label="搜索页面、通道或模型 (⌘K)"
-        >
-          <Icon name="search" size={13} />
-          <span className="sidebar-search-label">搜索或跳转…</span>
-          <Kbd keys={["mod", "K"]} />
-        </button>
+          <div className="nav-scroll">
+            {NAV_GROUPS.map((g) => (
+              <div key={g.id} className="nav-group">
+                {g.label ? <div className="nav-label">{g.label}</div> : null}
+                {g.items.map((id) => {
+                  const s = sectionMeta(id);
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      className="nav-item"
+                      aria-current={navOwns(id, route.section) ? "page" : undefined}
+                      onClick={() => navigate(go(id))}
+                    >
+                      <ShellIcon name={s.icon} className="nav-icon" />
+                      <span>{s.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            ))}
+          </div>
 
-        <div className="nav-scroll">
-          {NAV_GROUPS.map((g) => (
-            <div key={g.id} className="nav-group">
-              {g.label ? <div className="nav-label">{g.label}</div> : null}
-              {g.items.map((id) => {
-                const s = sectionMeta(id);
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    className="nav-item"
-                    aria-current={navOwns(id, route.section) ? "page" : undefined}
-                    onClick={() => navigate(go(id))}
-                  >
-                    <ShellIcon name={s.icon} className="nav-icon" />
-                    <span>{s.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ))}
-        </div>
+          <div className="nav-spacer" />
 
-        <div className="nav-spacer" />
+          {/* 全局常驻：本地网关（开关、设置）+ 实时请求流入口 */}
+          <GatewayPod onGo={navigate} onOpenActivity={() => setActivityOpen(true)} />
 
-        {/* 全局常驻：本地网关（开关、设置）+ 实时请求流入口 */}
-        <GatewayPod onGo={navigate} onOpenActivity={() => setActivityOpen(true)} />
-
-        <button
-          type="button"
-          className="nav-item"
-          aria-current={route.section === "settings" ? "page" : undefined}
-          onClick={() => navigate(go("settings"))}
-        >
-          <Icon name={settings.icon} className="nav-icon" />
-          <span>{settings.label}</span>
-          {broken ? <span className="nav-badge" title="有需要处理的问题" /> : null}
-        </button>
-      </nav>
+          <button
+            type="button"
+            className="nav-item"
+            aria-current={route.section === "settings" ? "page" : undefined}
+            onClick={() => navigate(go("settings"))}
+          >
+            <Icon name={settings.icon} className="nav-icon" />
+            <span>{settings.label}</span>
+            {broken ? <span className="nav-badge" title="有需要处理的问题" /> : null}
+          </button>
+        </nav>
+      )}
 
       {/* 主视图画布（直接拉满到顶） */}
       <div className="workspace-container">
         <main className={`main${route.section === "playground" ? " main-flush" : ""}`}>
-          {route.section === "overview" ? <OverviewPage onGo={navigate} /> : null}
+          {route.section === "overview" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
           {route.section === "channels" ? <ChannelsPage route={route} onGo={navigate} /> : null}
           {route.section === "models" ? <ModelsPage route={route} onGo={navigate} /> : null}
           {route.section === "playground" ? <PlaygroundPage route={route} onGo={navigate} /> : null}
           {route.section === "connect" ? <ConnectPage route={route} onGo={navigate} /> : null}
-          {route.section === "gateway" ? <OverviewPage onGo={navigate} /> : null}
+          {route.section === "gateway" ? <OverviewPage onGo={navigate} cursorMissing={broken} /> : null}
           {route.section === "accounts" ? <AccountsPage route={route} onGo={navigate} /> : null}
           {route.section === "switcher" ? <SwitcherPage route={route} onGo={navigate} /> : null}
           {route.section === "panel" ? <CursorPanelPage route={route} onGo={navigate} /> : null}

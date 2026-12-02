@@ -9,11 +9,12 @@
  * 账本里一条都还没有（`since == null`）时，整张卡换成四步引导（`SetupGuide`）：
  * 这时候摆一张空图没有用，告诉用户还差哪一步才有用。
  */
-import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { gateway } from "../../ipc/api";
 import type { UsageNamed, UsageSummary, UsageTotals } from "../../ipc/types";
 import type { Route } from "../../shell/nav";
 import { formatModelName } from "../../ui/models";
+import { pollWhileVisible } from "../../ui/pollWhileVisible";
 import { Icon, useEscapeLayer } from "../../ui/primitives";
 import { compactNumber, errorRate, errorTone, fmtMs, isUnused, niceMax, trafficPoints, type TrafficPoint, type UsageRange } from "../../ui/traffic";
 import { SetupGuide } from "./SetupGuide";
@@ -52,34 +53,24 @@ export function UsagePanel({
   reloadKey: number;
   onDataLoaded?: (data: UsageSummary) => void;
 }) {
-  const [data, setData] = useState<UsageSummary | null>(() => usageCache.get(range) ?? null);
-  const [failed, setFailed] = useState(false);
+  const [snapshot, setSnapshot] = useState(() => ({ range, data: usageCache.get(range), failed: false }));
+  const [retry, setRetry] = useState(0);
   const [selectedModel, setSelectedModel] = useState<string | null>(null);
+  const data = (snapshot.range === range ? snapshot.data : usageCache.get(range)) ?? null;
+  const failed = snapshot.range === range && snapshot.failed;
+  const model = data?.byModel.some((m) => m.name === selectedModel) ? selectedModel : null;
 
-  const load = useCallback(async () => {
+  useEffect(() => pollWhileVisible(async (current) => {
     try {
-      const res = await gateway.usage(range);
-      usageCache.set(range, res);
-      setData(res);
-      setFailed(false);
-      onDataLoaded?.(res);
+      const result = await gateway.usage(range);
+      if (!current()) return;
+      usageCache.set(range, result);
+      setSnapshot({ range, data: result, failed: false });
+      onDataLoaded?.(result);
     } catch {
-      setFailed(true);
+      if (current()) setSnapshot({ range, data: usageCache.get(range), failed: true });
     }
-  }, [range, onDataLoaded]);
-
-  useEffect(() => {
-    const cached = usageCache.get(range);
-    if (cached) setData(cached);
-    void load();
-  }, [range, load, reloadKey]);
-
-  // 网关开启时每 15 秒更新一次
-  useEffect(() => {
-    if (!gatewayRunning) return;
-    const t = window.setInterval(() => void load(), 15_000);
-    return () => window.clearInterval(t);
-  }, [gatewayRunning, load]);
+  }, gatewayRunning ? 15_000 : 0), [range, gatewayRunning, reloadKey, onDataLoaded, retry]);
 
   const activeTotals: UsageTotals = useMemo(() => {
     if (!data) return { calls: 0, errors: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, ttftP50Ms: null, durationP50Ms: null };
@@ -88,7 +79,7 @@ export function UsagePanel({
 
   // 账本里一条都没有：换范围也还是空的，整张卡换成四步引导。网关开着时上面的轮询照跑，
   // 第一条请求一进账本，这里自己变回用量走势。
-  if (isUnused(data)) {
+  if (!failed && isUnused(data)) {
     return <SetupGuide facts={setup} startingGateway={startingGateway} onStartGateway={onStartGateway} onGo={onGo} />;
   }
 
@@ -97,7 +88,7 @@ export function UsagePanel({
       <header className="ovw-card-head">
         <h2 className="ovw-card-title">用量</h2>
         <span className="grow" />
-        {data && data.byModel.length > 0 ? <ModelSelect models={data.byModel} selectedModel={selectedModel} onSelect={setSelectedModel} /> : null}
+        {data && data.byModel.length > 0 ? <ModelSelect models={data.byModel} selectedModel={model} onSelect={setSelectedModel} /> : null}
         <div className="ti-tabs is-sm" role="tablist" aria-label="统计范围">
           {RANGES.map((r) => (
             <button
@@ -115,20 +106,24 @@ export function UsagePanel({
       </header>
 
       {failed ? (
-        <div className="ovw-blank">
-          <p className="ovw-blank-title">读不到用量记录</p>
-          <button type="button" className="ti-key is-sm" onClick={() => void load()}>
+        <div className="ovw-blank" role="status">
+          <p className="ovw-blank-title">{data ? "刷新失败，当前显示上次的用量" : "读不到用量记录"}</p>
+          <button type="button" className="ti-key is-sm" onClick={() => {
+            setSnapshot({ range, data: usageCache.get(range), failed: false });
+            setRetry((n) => n + 1);
+          }}>
             重试
           </button>
         </div>
-      ) : !data ? (
-        <div className="ovw-usage-body">
+      ) : null}
+      {data ? (
+        <Body data={data} range={range} activeTotals={activeTotals} selectedModel={model} />
+      ) : !failed ? (
+        <div className="ovw-usage-body" aria-busy="true" aria-label="正在读取用量">
           <div className="skeleton" style={{ height: 196 }} />
           <div className="skeleton" style={{ height: 196 }} />
         </div>
-      ) : (
-        <Body data={data} range={range} activeTotals={activeTotals} selectedModel={selectedModel} />
-      )}
+      ) : null}
     </section>
   );
 }

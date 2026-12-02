@@ -119,7 +119,11 @@ export function SettingsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         <div className="set-banner">
           <Banner
             tone="warn"
-            title={status.cursor.dbPresent ? "Cursor 的登录态格式与预期不符，切号已降级为只读" : "没找到 Cursor，切号已降级为只读"}
+            title={
+              status.cursor.dbPresent
+                ? "Cursor / Grok Build 的登录态格式与预期不符，切号已降级为只读"
+                : "没找到 Cursor 或 Grok Build，切号已降级为只读"
+            }
             hint={status.cursor.blockedReason ?? undefined}
             action={
               activeTab !== "advanced" ? (
@@ -392,8 +396,8 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
           <div className="opts">
             <PathOpt
               icon="folder"
-              title="Cursor 数据目录"
-              desc="登录态所在，切号读写它"
+              title="Cursor / Grok Build 数据目录"
+              desc="登录态所在（兼容新版 Grok Build），切号读写它"
               saved={status.cursorUserDir}
               busy={busy}
               folder
@@ -408,8 +412,8 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
             />
             <PathOpt
               icon="box"
-              title="Cursor 安装目录"
-              desc="程序本体，启动 Cursor 与 Sand 补丁要它"
+              title="Cursor / Grok Build 安装目录"
+              desc="程序本体（自动识别 Grok Build 与旧版 Cursor），启动与补丁要它"
               saved={status.cursorAppDirSetting || status.cursorAppDir || ""}
               placeholder="留空则自动探测"
               busy={busy}
@@ -418,7 +422,7 @@ function AdvancedTab({ status, busy, isServer, onSave }: { status: AppStatus; bu
                 status.cursorAppDir ? (
                   <Health tone="ok">{status.cursorVersion ? `已找到 · ${status.cursorVersion}` : "已找到"}</Health>
                 ) : status.cursorAppDirSetting.trim() ? (
-                  <Health tone="warn">这个目录里没有 Cursor</Health>
+                  <Health tone="warn">这个目录里没有 Cursor / Grok Build</Health>
                 ) : (
                   <Health tone="warn">未检测到</Health>
                 )

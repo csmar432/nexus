@@ -322,15 +322,52 @@ impl RelayLane {
             }
         }
 
+        // 新老套餐混池保护（Grok Build X 订阅 vs 旧版 Cursor 套餐）：
+        // 点名调用第三方模型（Claude / Gemini / GPT 等）时，若可用池里既有包含免费第三方月额度的旧版套餐号，
+        // 也有按原价扣预充值积分的 X 订阅号（或 API 桶已满的旧号），优先把这类请求派给含免费额度的账号；
+        // 若池里全都是 X 订阅号或未知，则不拦截、照常放行。
+        let wants_included_3p = is_third_party_api_model(model);
+        let preferred_available: Vec<usize> = if wants_included_3p {
+            let with_included: Vec<usize> = available
+                .iter()
+                .copied()
+                .filter(|&i| cands[i].1.quota.third_party_included == Some(true))
+                .collect();
+            if with_included.is_empty() {
+                available.clone()
+            } else {
+                with_included
+            }
+        } else {
+            available.clone()
+        };
+        let has_better_3p_pool = wants_included_3p
+            && preferred_available
+                .iter()
+                .any(|&i| cands[i].1.quota.third_party_included == Some(true));
+
         let least_loaded = |st: &State| -> usize {
-            *available
+            *preferred_available
                 .iter()
                 .min_by_key(|&&idx| st.inflight_count(&cands[idx].1.label))
-                .expect("available is non-empty")
+                .expect("preferred_available is non-empty")
         };
 
         if let Some(cur) = st.current.clone() {
             if let Some(&cur_idx) = available.iter().find(|&&i| cands[i].1.label == cur) {
+                if has_better_3p_pool && cands[cur_idx].1.quota.third_party_included == Some(false)
+                {
+                    let best_idx = least_loaded(&st);
+                    let alt = cands[best_idx].clone();
+                    tracing::info!(
+                        current = %cur,
+                        detour = %alt.1.label,
+                        model,
+                        "当前号无包含的第三方模型包月额度，本次绕行至含免费 API 额度的旧版套餐账号"
+                    );
+                    st.push_inflight(&alt.1.label, now);
+                    return Ok(PickOutcome::Picked(alt));
+                }
                 let cur_load = st.inflight_count(&cur);
                 if cur_load > 0 {
                     let best_idx = least_loaded(&st);
@@ -463,6 +500,37 @@ impl RelayLane {
             available,
         }
     }
+}
+
+fn is_third_party_api_model(model: &str) -> bool {
+    let bare = model
+        .trim()
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or(model)
+        .trim()
+        .to_ascii_lowercase();
+    if bare.is_empty()
+        || matches!(bare.as_str(), "default" | "auto" | "fast" | "small")
+        || bare.starts_with("grok")
+        || bare.starts_with("composer")
+        || bare.starts_with("cursor")
+        || bare.starts_with("xai")
+    {
+        return false;
+    }
+    bare.starts_with("claude")
+        || bare.starts_with("sonnet")
+        || bare.starts_with("opus")
+        || bare.starts_with("haiku")
+        || bare.starts_with("gemini")
+        || bare.starts_with("gpt")
+        || bare.starts_with("o1")
+        || bare.starts_with("o3")
+        || bare.starts_with("o4")
+        || bare.starts_with("deepseek")
+        || bare.starts_with("kimi")
+        || bare.starts_with("qwen")
 }
 
 fn no_account_error(
@@ -1304,6 +1372,7 @@ mod tests {
         src.candidates.lock().unwrap()[0].quota = QuotaHint {
             percent_used: Some(100.0),
             exhausted: true,
+            third_party_included: None,
         };
         let lane = lane_of(vec![src]);
         assert_eq!(lane.acquire("m").await.unwrap().label, "b@x.com");
@@ -1321,6 +1390,7 @@ mod tests {
         stored.candidates.lock().unwrap()[0].quota = QuotaHint {
             percent_used: Some(40.0),
             exhausted: false,
+            third_party_included: Some(true),
         };
         let lane = lane_of(vec![login.clone(), stored.clone()]);
         let snap = lane.snapshot();
@@ -1547,5 +1617,43 @@ mod tests {
         assert!(err.retry_after_secs().is_some());
 
         lane.report(&c1, "m", Outcome::Ok(&usage()));
+    }
+
+    #[tokio::test]
+    async fn mixed_pool_detours_third_party_models_to_legacy_included_quota_without_blocking_x_only(
+    ) {
+        // 混合池：x_sub@x.com 是当前粘性号（X 订阅，第三方模型扣预充值），legacy@x.com 是旧版 Pro（含免费 API 桶）
+        let src = FakeSource::new("stored", &["x_sub@x.com", "legacy@x.com"]);
+        {
+            let mut cands = src.candidates.lock().unwrap();
+            cands[0].quota = QuotaHint {
+                percent_used: Some(15.0),
+                exhausted: false,
+                third_party_included: Some(false),
+            };
+            cands[1].quota = QuotaHint {
+                percent_used: Some(30.0),
+                exhausted: false,
+                third_party_included: Some(true),
+            };
+        }
+        let lane = lane_of(vec![src.clone()]);
+
+        // 1) Grok / Composer 第一方模型走当前粘性号 x_sub@x.com
+        let g = lane.acquire("grok-4.7").await.unwrap();
+        assert_eq!(g.label, "x_sub@x.com");
+        lane.report(&g, "grok-4.7", Outcome::Ok(&usage()));
+
+        // 2) Claude / Gemini 第三方模型自动绕行到含免费 API 额度的 legacy@x.com，且不篡改粘性号
+        let c = lane.acquire("claude-4.5-sonnet").await.unwrap();
+        assert_eq!(c.label, "legacy@x.com");
+        lane.report(&c, "claude-4.5-sonnet", Outcome::Ok(&usage()));
+        assert_eq!(lane.snapshot().current.as_deref(), Some("x_sub@x.com"));
+
+        // 3) 若池内所有旧版号 API 桶都已打满（全是 Some(false)），不阻断请求，回退由 X 订阅号正常承接
+        src.candidates.lock().unwrap()[1].quota.third_party_included = Some(false);
+        let fallback = lane.acquire("claude-4.5-sonnet").await.unwrap();
+        assert_eq!(fallback.label, "x_sub@x.com");
+        lane.report(&fallback, "claude-4.5-sonnet", Outcome::Ok(&usage()));
     }
 }

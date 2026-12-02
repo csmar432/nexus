@@ -243,6 +243,22 @@ mod tests {
         assert_eq!(usage_res["data"]["window"]["inputTokens"], 12);
         assert_eq!(usage_res["data"]["window"]["outputTokens"], 5);
 
+        // 停机后仍能从请求流查看同一笔持久记录。
+        state.gateway.stop().await.unwrap();
+        let recent: Value = http
+            .post(format!("{admin_base}/api/rpc/gateway_recent_usage"))
+            .bearer_auth(&admin_token)
+            .json(&json!({ "limit": 1 }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(recent["ok"], true);
+        assert!(recent["data"][0]["id"].as_u64().is_some());
+        assert_eq!(recent["data"], usage_res["data"]["recent"]);
+
         // 6. 轮换 Admin Token 后，旧 Cookie 立即失效（401）
         state.rotate_admin_token().unwrap();
         let expired_cookie = http
@@ -255,7 +271,6 @@ mod tests {
             .unwrap();
         assert_eq!(expired_cookie.status(), StatusCode::UNAUTHORIZED);
 
-        state.gateway.stop().await.unwrap();
         let _ = stop_tx.send(());
     }
 }

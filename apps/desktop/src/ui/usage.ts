@@ -76,6 +76,7 @@ export function planLabel(p: PlanLike): string {
  * plus 又含 pro，plus 必须先判；`free_trial` 落在 free。
  */
 export type PlanGroup = "ultra" | "super" | "premium" | "proplus" | "pro" | "plus" | "team" | "free" | "unknown";
+export type PlanRegime = "legacy" | "x" | "unknown";
 
 export function planGroup(p: PlanLike): PlanGroup {
   const raw = planOf(p).plan.toLowerCase().trim();
@@ -93,6 +94,59 @@ export function planGroup(p: PlanLike): PlanGroup {
     return "free";
   }
   return "unknown";
+}
+
+/**
+ * 识别订阅制式：旧版 Cursor 月度双桶（Auto + API + 按需后付费）还是新版 The X Subscription
+ * （按周刷新的共享池 + 第三方模型扣预充值积分）。口径对齐 Rust `AccountUsage::plan_regime`。
+ */
+export function planRegime(usage?: AccountUsage | null): PlanRegime {
+  if (!usage || usage.via === "apiKey") return "unknown";
+  if (usage.autoPercentUsed != null || usage.apiPercentUsed != null) return "legacy";
+  const raw = (usage.plan ?? "").trim().toLowerCase();
+  if (
+    raw === "pro" ||
+    raw === "pro_plus" ||
+    raw === "pro-plus" ||
+    raw === "proplus" ||
+    raw === "hobby" ||
+    raw === "start" ||
+    raw === "free_trial"
+  ) {
+    return "legacy";
+  }
+  if (
+    raw === "plus" ||
+    raw === "premium" ||
+    raw === "super" ||
+    raw.startsWith("x_") ||
+    raw.startsWith("grok_")
+  ) {
+    return "x";
+  }
+  if (
+    usage.totalPercentUsed != null &&
+    usage.cycleStart != null &&
+    usage.cycleEnd != null &&
+    usage.cycleEnd > usage.cycleStart
+  ) {
+    const span = usage.cycleEnd - usage.cycleStart;
+    if (span <= 10 * DAY_MS) return "x";
+    if (span >= 20 * DAY_MS) return "legacy";
+  }
+  return "unknown";
+}
+
+/** 档位徽章悬停提示：点破两代订阅在额度池与第三方模型计费上的差异。 */
+export function planRegimeHint(usage?: AccountUsage | null): string | undefined {
+  const regime = planRegime(usage);
+  if (regime === "x") {
+    return "The X Subscription：Grok / Composer 走按周刷新的共享池，Claude / Gemini 等第三方模型扣预充值积分（grok.com/dashboard/billing）";
+  }
+  if (regime === "legacy") {
+    return "旧版 Cursor 订阅：含 Auto / API 月度双池与按需后付费；网页端一旦迁入 X 订阅不可逆";
+  }
+  return undefined;
 }
 
 /**
@@ -430,7 +484,12 @@ export function daysText(days: number): string {
  * 已用金额同理：上游没给这个数就写「—」，不拿 `$0.00` 充数 —— 那会被读成「一分没扣」。
  */
 export function onDemandText(usage?: AccountUsage | null): { value: string; sub: string } {
-  if (!usage?.onDemandEnabled) return { value: money(usage?.onDemandUsedCents), sub: "未开启" };
+  if (!usage?.onDemandEnabled) {
+    if (planRegime(usage) === "x") {
+      return { value: "预充值计费", sub: "X 订阅无月度按需" };
+    }
+    return { value: money(usage?.onDemandUsedCents), sub: "未开启" };
+  }
   const used = money(usage.onDemandUsedCents);
   if (usage.onDemandLimitCents == null) return { value: used, sub: "不封顶" };
   return { value: used, sub: `上限 ${money(usage.onDemandLimitCents)}` };
@@ -446,7 +505,10 @@ export function onDemandText(usage?: AccountUsage | null): { value: string; sub:
  * 这行整句一个灰度的话，两行就不押韵了。
  */
 export function onDemandParts(usage?: AccountUsage | null): { k: string; v?: string; sub?: string } {
-  if (!usage?.onDemandEnabled) return { k: "按需未开启" };
+  if (!usage?.onDemandEnabled) {
+    if (planRegime(usage) === "x") return { k: "X 订阅预充计费" };
+    return { k: "按需未开启" };
+  }
   // 开着却没给已用金额：写「—」，不写 $0.00（同 `onDemandText`）。
   const used = money(usage.onDemandUsedCents);
   if (usage.onDemandLimitCents == null) return { k: "按需", v: used, sub: "不封顶" };

@@ -216,6 +216,99 @@ pub struct AccountUsage {
     pub via: Option<String>,
 }
 
+/// 账号所属的计费代际：
+/// - `Legacy`：旧版 Cursor 月度订阅（Pro $20 / Pro+ $60 / 旧 Ultra / Hobby 等，带月度 Auto / API 分桶及按需后付费）；
+/// - `XSubscription`：Grok Build 统一后的 **The X Subscription**（Plus $8 / Premium $30 / Super $100 / 新 Ultra，
+///   第一方模型共享周池，Claude / Gemini / GPT 等第三方模型不进周池、改扣预充值积分）；
+/// - `Unknown`：还没拉过完整用量或字段不足以判断。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanRegime {
+    Legacy,
+    XSubscription,
+    Unknown,
+}
+
+impl AccountUsage {
+    /// 判断该账号属于旧版月度套餐还是 The X Subscription 统一周池套餐。
+    pub fn plan_regime(&self) -> PlanRegime {
+        if self.via.as_deref() == Some("apiKey") {
+            return PlanRegime::Unknown;
+        }
+        let raw = self
+            .plan
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+
+        // Auto / API 双桶是旧版月度套餐独有的账期结构；有其一即可确定为 Legacy。
+        let has_legacy_split = self.auto_percent_used.is_some() || self.api_percent_used.is_some();
+        if has_legacy_split {
+            return PlanRegime::Legacy;
+        }
+
+        // Pro / Pro+ / Hobby / Start / Free Trial 只存在于旧版套餐命名中。
+        if matches!(
+            raw.as_str(),
+            "pro" | "pro_plus" | "pro-plus" | "proplus" | "hobby" | "start" | "free_trial"
+        ) {
+            return PlanRegime::Legacy;
+        }
+
+        // Plus ($8) / Premium ($30) / Super ($100) 只存在于 The X Subscription 命名中。
+        if matches!(raw.as_str(), "plus" | "premium" | "super")
+            || raw.starts_with("x_")
+            || raw.starts_with("grok_")
+        {
+            return PlanRegime::XSubscription;
+        }
+
+        // 共用名字（如 `ultra`、`enterprise`、`team`）：若无 Auto/API 分桶且账期长度在 10 天以内（周池），归为 X 订阅。
+        if !raw.is_empty() && self.total_percent_used.is_some() {
+            if let (Some(start), Some(end)) = (self.cycle_start, self.cycle_end) {
+                let span = end.saturating_sub(start);
+                if span > 0 && span <= 10 * DAY_MS {
+                    return PlanRegime::XSubscription;
+                }
+                if span >= 20 * DAY_MS {
+                    return PlanRegime::Legacy;
+                }
+            }
+        }
+
+        PlanRegime::Unknown
+    }
+
+    /// 套餐池内是否包含免费可用的第三方模型额度（Claude / Gemini / GPT 等，`api_line` 为耗尽阈值如 `99.5`）：
+    /// - `Some(true)`：旧版付费套餐且 API 桶未满（或尚未拆分但属旧版付费档且总额未满）；
+    /// - `Some(false)`：The X Subscription（第三方模型走预充值按原价扣费），或免费档，或旧版套餐 API 桶已打满；
+    /// - `None`：尚未拉过用量，无法判断。
+    pub fn includes_third_party_models(&self, api_line: f64) -> Option<bool> {
+        let raw = self
+            .plan
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if matches!(raw.as_str(), "free" | "hobby") || raw.starts_with("credit-grant") {
+            return Some(false);
+        }
+        match self.plan_regime() {
+            PlanRegime::XSubscription => Some(false),
+            PlanRegime::Legacy => {
+                if let Some(api_pct) = self.api_percent_used {
+                    return Some(api_pct < api_line);
+                }
+                if let Some(total_pct) = self.total_percent_used {
+                    return Some(total_pct < api_line);
+                }
+                Some(true)
+            }
+            PlanRegime::Unknown => None,
+        }
+    }
+}
+
 /// 拉一个号的完整账况。
 ///
 /// 六个接口并发；任意一个挂掉都不影响其余字段落地——只有 `usage-summary` 拿不到才算
@@ -227,7 +320,7 @@ pub async fn fetch(
     day_start_ms: Option<i64>,
 ) -> Result<AccountUsage> {
     let token = session_token.trim();
-    if !token.starts_with("user_") || !token.contains("::") {
+    if !crate::token::has_session_cookie_shape(token) {
         return Err(AppError::unauthorized(
             "session token 格式不对，应为 user_xxx::<jwt>。",
         ));
@@ -1974,5 +2067,58 @@ mod tests {
         let v = serde_json::to_value(&u).unwrap();
         assert!(v.get("bot").is_none(), "缺席的字段不该以 null 出现在前端");
         assert!(v.get("fetchedAt").is_some());
+    }
+
+    #[test]
+    fn plan_regime_distinguishes_legacy_cursor_and_x_subscription() {
+        let legacy_pro = AccountUsage {
+            plan: Some("pro".into()),
+            auto_percent_used: Some(25.0),
+            api_percent_used: Some(40.0),
+            ..Default::default()
+        };
+        assert_eq!(legacy_pro.plan_regime(), PlanRegime::Legacy);
+        assert_eq!(legacy_pro.includes_third_party_models(99.5), Some(true));
+
+        let legacy_api_full = AccountUsage {
+            plan: Some("pro".into()),
+            auto_percent_used: Some(25.0),
+            api_percent_used: Some(100.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            legacy_api_full.includes_third_party_models(99.5),
+            Some(false)
+        );
+
+        let x_premium = AccountUsage {
+            plan: Some("premium".into()),
+            total_percent_used: Some(12.0),
+            ..Default::default()
+        };
+        assert_eq!(x_premium.plan_regime(), PlanRegime::XSubscription);
+        assert_eq!(x_premium.includes_third_party_models(99.5), Some(false));
+
+        // 新版 Ultra（7 天周账期，无 auto/api 双桶）→ XSubscription
+        let x_ultra = AccountUsage {
+            plan: Some("ultra".into()),
+            total_percent_used: Some(8.0),
+            cycle_start: Some(1_700_000_000_000),
+            cycle_end: Some(1_700_000_000_000 + 7 * DAY_MS),
+            ..Default::default()
+        };
+        assert_eq!(x_ultra.plan_regime(), PlanRegime::XSubscription);
+        assert_eq!(x_ultra.includes_third_party_models(99.5), Some(false));
+
+        // 旧版 Ultra（30 天月账期或带 auto/api 分桶）→ Legacy
+        let legacy_ultra = AccountUsage {
+            plan: Some("ultra".into()),
+            total_percent_used: Some(8.0),
+            cycle_start: Some(1_700_000_000_000),
+            cycle_end: Some(1_700_000_000_000 + 30 * DAY_MS),
+            ..Default::default()
+        };
+        assert_eq!(legacy_ultra.plan_regime(), PlanRegime::Legacy);
+        assert_eq!(legacy_ultra.includes_third_party_models(99.5), Some(true));
     }
 }

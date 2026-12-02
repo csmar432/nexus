@@ -9,7 +9,7 @@
 import { gateway as gatewayApi } from "../ipc/api";
 import type { GatewayStatus } from "../ipc/types";
 
-type Listener = () => void;
+type Listener = (status?: GatewayStatus) => void;
 const listeners = new Set<Listener>();
 
 export function onGatewayChanged(fn: Listener): () => void {
@@ -20,14 +20,16 @@ export function onGatewayChanged(fn: Listener): () => void {
 }
 
 /** 网关状态、口令、端口、路由有变时调一下（开关、保存设置、换口令之后）。 */
-export function gatewayChanged() {
-  for (const fn of [...listeners]) fn();
+export function gatewayChanged(status?: GatewayStatus) {
+  for (const fn of [...listeners]) fn(status);
 }
 
 export async function setGatewayRunning(next: boolean): Promise<GatewayStatus> {
+  let status: GatewayStatus | undefined;
   try {
-    return await (next ? gatewayApi.start() : gatewayApi.stop());
+    status = await (next ? gatewayApi.start() : gatewayApi.stop());
+    return status;
   } finally {
-    gatewayChanged();
+    gatewayChanged(status);
   }
 }

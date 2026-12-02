@@ -43,7 +43,39 @@ pub struct DirectTakeoverStatus {
     pub shim_path: Option<String>,
 }
 
-/// 检测本机正在运行的 Cursor 进程命令行里是否带了 `--test-backend-url=...`。
+/// 从一行进程命令行提取 `--test-backend-url`（纯函数，兼顾 Cursor 与 Grok Build）。
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
+fn extract_backend_url_from_ps_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.contains("--type=") {
+        return None;
+    }
+    let is_editor_main = trimmed.contains("Cursor.app/Contents/MacOS/")
+        || trimmed.contains("Grok Build.app/Contents/MacOS/")
+        || trimmed.ends_with("/cursor")
+        || trimmed.contains("/cursor ")
+        || trimmed.ends_with("/Cursor")
+        || trimmed.contains("/Cursor ")
+        || trimmed.ends_with("/grok-build")
+        || trimmed.contains("/grok-build ")
+        || trimmed.ends_with("/Grok Build")
+        || trimmed.contains("/Grok Build ")
+        || trimmed.contains("/Grok Build\" ");
+    if !is_editor_main {
+        return None;
+    }
+    let rest = trimmed.split("--test-backend-url=").nth(1)?;
+    let url = rest
+        .trim_start_matches('"')
+        .trim_start_matches('\'')
+        .split(['"', '\'', ' '])
+        .next()
+        .unwrap_or("")
+        .trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
+/// 检测本机正在运行的 Cursor / Grok Build 进程命令行里是否带了 `--test-backend-url=...`。
 pub fn detect_running_backend_url() -> Option<String> {
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -55,27 +87,7 @@ pub fn detect_running_backend_url() -> Option<String> {
             return None;
         }
         let text = String::from_utf8_lossy(&out.stdout);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if !(trimmed.contains("Cursor.app/Contents/MacOS/Cursor")
-                || trimmed.ends_with("/cursor")
-                || trimmed.contains("/cursor ")
-                || trimmed.ends_with("/Cursor")
-                || trimmed.contains("/Cursor "))
-            {
-                continue;
-            }
-            if trimmed.contains("--type=") {
-                continue;
-            }
-            if let Some(rest) = trimmed.split("--test-backend-url=").nth(1) {
-                let url = rest.split_whitespace().next().unwrap_or("").trim();
-                if !url.is_empty() {
-                    return Some(url.to_string());
-                }
-            }
-        }
-        None
+        text.lines().find_map(extract_backend_url_from_ps_line)
     }
     #[cfg(target_os = "windows")]
     {
@@ -87,7 +99,7 @@ pub fn detect_running_backend_url() -> Option<String> {
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe'\" | Select-Object -ExpandProperty CommandLine",
+                "Get-CimInstance Win32_Process -Filter \"Name='Cursor.exe' OR Name='Grok Build.exe' OR Name='grok-build.exe' OR Name='GrokBuild.exe'\" | Select-Object -ExpandProperty CommandLine",
             ])
             .output()
             .ok()?;
@@ -299,9 +311,10 @@ fn spawn_cursor_with_backend_url(app_dir: Option<&Path>, backend_url: &str) -> R
     if cfg!(target_os = "macos") {
         let app_bundle = app_dir
             .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app)
             .unwrap_or_else(|| PathBuf::from("/Applications/Cursor.app"));
-        // 用 `open -n -a Cursor.app --args --test-backend-url=...` 或直接调可执行文件；
-        // Cursor 已退出时 `open -a <bundle> --args ...` 会交由 LaunchServices 正常拉起单实例并传递命令行参数。
+        // 用 `open -a <bundle> --args --test-backend-url=...`：
+        // 已退出时交由 LaunchServices 正常拉起单实例并传递命令行参数（兼容 Cursor.app 与 Grok Build.app）。
         let status = Command::new("open")
             .arg("-a")
             .arg(&app_bundle)
@@ -309,20 +322,28 @@ fn spawn_cursor_with_backend_url(app_dir: Option<&Path>, backend_url: &str) -> R
             .arg(&arg)
             .status()
             .map_err(|e| {
-                AppError::new(ErrorCode::CursorControl, format!("启动 Cursor 失败：{e}"))
+                AppError::new(
+                    ErrorCode::CursorControl,
+                    format!("启动 Cursor / Grok Build 失败：{e}"),
+                )
             })?;
         if !status.success() {
             return Err(AppError::new(
                 ErrorCode::CursorControl,
-                format!("启动 Cursor 返回非零状态：{status}"),
+                format!("启动 Cursor / Grok Build 返回非零状态：{status}"),
             ));
         }
         Ok(())
     } else if cfg!(target_os = "windows") {
-        let exe = app_dir
-            .map(|d| d.join("Cursor.exe"))
+        let resolved_dir = app_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app);
+        let exe = resolved_dir
+            .as_deref()
+            .and_then(crate::locate::windows_exe_in)
+            .or_else(|| app_dir.map(|d| d.join("Cursor.exe")))
             .unwrap_or_else(|| PathBuf::from("Cursor.exe"));
-        let mut cmd = Command::new(exe);
+        let mut cmd = Command::new(&exe);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -332,16 +353,24 @@ fn spawn_cursor_with_backend_url(app_dir: Option<&Path>, backend_url: &str) -> R
         cmd.arg(&arg).spawn().map_err(|e| {
             AppError::new(
                 ErrorCode::CursorControl,
-                format!("启动 Cursor.exe 失败：{e}"),
+                format!("启动 {} 失败：{e}", exe.display()),
             )
         })?;
         Ok(())
     } else {
-        let bin = app_dir
-            .map(|d| d.join("cursor"))
+        let resolved_dir = app_dir
+            .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app);
+        let bin = resolved_dir
+            .as_deref()
+            .and_then(crate::locate::linux_bin_in)
+            .or_else(|| app_dir.map(|d| d.join("cursor")))
             .unwrap_or_else(|| PathBuf::from("cursor"));
-        Command::new(bin).arg(&arg).spawn().map_err(|e| {
-            AppError::new(ErrorCode::CursorControl, format!("启动 cursor 失败：{e}"))
+        Command::new(&bin).arg(&arg).spawn().map_err(|e| {
+            AppError::new(
+                ErrorCode::CursorControl,
+                format!("启动 {} 失败：{e}", bin.display()),
+            )
         })?;
         Ok(())
     }
@@ -614,27 +643,41 @@ fn posix_quote(s: &str) -> String {
 }
 
 fn build_posix_macos_shim_script(app_bundle: &Path, backend_url: &str) -> String {
+    let grok_cli = app_bundle.join("Contents/Resources/app/bin/grok-build");
     let cli_bin = app_bundle.join("Contents/Resources/app/bin/cursor");
+    let grok_macos_bin = app_bundle.join("Contents/MacOS/Grok Build");
     let macos_bin = app_bundle.join("Contents/MacOS/Cursor");
     format!(
         "#!/bin/sh\n\
 # Generated by Nexus Direct Takeover — cold-start wrapper preserving --test-backend-url.\n\
 BACKEND_URL={url}\n\
-if [ -x {cli} ]; then\n\
+if [ -x {gcli} ]; then\n\
+  exec {gcli} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+elif [ -x {cli} ]; then\n\
   exec {cli} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+elif [ -x {gbin} ]; then\n\
+  exec {gbin} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
 elif [ -x {bin} ]; then\n\
   exec {bin} \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
 else\n\
   exec open -a {bundle} --args \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
 fi\n",
         url = posix_quote(backend_url),
+        gcli = posix_quote(&grok_cli.to_string_lossy()),
         cli = posix_quote(&cli_bin.to_string_lossy()),
+        gbin = posix_quote(&grok_macos_bin.to_string_lossy()),
         bin = posix_quote(&macos_bin.to_string_lossy()),
         bundle = posix_quote(&app_bundle.to_string_lossy()),
     )
 }
 
 fn build_posix_linux_shim_script(app_dir: Option<&Path>, backend_url: &str) -> String {
+    let configured_grok_cli = app_dir
+        .map(|d| d.join("bin/grok-build").to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let configured_grok_bin = app_dir
+        .map(|d| d.join("grok-build").to_string_lossy().into_owned())
+        .unwrap_or_default();
     let configured_cli = app_dir
         .map(|d| d.join("bin/cursor").to_string_lossy().into_owned())
         .unwrap_or_default();
@@ -649,7 +692,7 @@ fn build_posix_linux_shim_script(app_dir: Option<&Path>, backend_url: &str) -> S
 # Generated by Nexus Direct Takeover — cold-start wrapper preserving --test-backend-url.\n\
 BACKEND_URL={url}\n\
 SELF_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n\
-for candidate in {c_cli} {c_bin} {c_up} '/usr/share/cursor/bin/cursor' '/usr/share/cursor/cursor' '/opt/cursor/cursor' '/opt/Cursor/cursor'; do\n\
+for candidate in {g_cli} {g_bin} {c_cli} {c_bin} {c_up} '/usr/share/grok-build/bin/grok-build' '/usr/share/grok-build/grok-build' '/opt/grok-build/grok-build' '/usr/share/cursor/bin/cursor' '/usr/share/cursor/cursor' '/opt/cursor/cursor' '/opt/Cursor/cursor'; do\n\
   if [ -n \"$candidate\" ] && [ -x \"$candidate\" ]; then\n\
     exec \"$candidate\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
   fi\n\
@@ -658,20 +701,20 @@ OLD_IFS=$IFS\n\
 IFS=:\n\
 for dir in $PATH; do\n\
   if [ \"$dir\" != \"$SELF_DIR\" ]; then\n\
-    if [ -x \"$dir/cursor\" ]; then\n\
-      IFS=$OLD_IFS\n\
-      exec \"$dir/cursor\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
-    fi\n\
-    if [ -x \"$dir/Cursor\" ]; then\n\
-      IFS=$OLD_IFS\n\
-      exec \"$dir/Cursor\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
-    fi\n\
+    for bin_name in grok-build cursor Cursor; do\n\
+      if [ -x \"$dir/$bin_name\" ]; then\n\
+        IFS=$OLD_IFS\n\
+        exec \"$dir/$bin_name\" \"--test-backend-url=$BACKEND_URL\" \"$@\"\n\
+      fi\n\
+    done\n\
   fi\n\
 done\n\
 IFS=$OLD_IFS\n\
-echo \"Nexus cursor shim: could not locate Cursor executable\" >&2\n\
+echo \"Nexus cursor shim: could not locate Cursor / Grok Build executable\" >&2\n\
 exit 127\n",
         url = posix_quote(backend_url),
+        g_cli = posix_quote(&configured_grok_cli),
+        g_bin = posix_quote(&configured_grok_bin),
         c_cli = posix_quote(&configured_cli),
         c_bin = posix_quote(&configured_bin),
         c_up = posix_quote(&configured_upper),
@@ -685,26 +728,44 @@ fn build_windows_cmd_shim_script(app_dir: Option<&Path>, backend_url: &str) -> S
         format!("set \"BACKEND_URL={backend_url}\""),
     ];
     if let Some(dir) = app_dir {
-        let cli_cmd = dir.join("bin").join("cursor.cmd");
-        let exe = dir.join("Cursor.exe");
+        for cmd_rel in ["bin\\grok-build.cmd", "bin\\cursor.cmd"] {
+            let cli_cmd = dir.join(cmd_rel);
+            lines.push(format!(
+                "if exist \"{}\" (\r\n  call \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)",
+                cli_cmd.display(),
+                cli_cmd.display()
+            ));
+        }
+        for exe_name in crate::locate::WINDOWS_EXE_NAMES {
+            let exe = dir.join(exe_name);
+            lines.push(format!(
+                "if exist \"{}\" (\r\n  start \"\" \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)",
+                exe.display(),
+                exe.display()
+            ));
+        }
+    }
+    for cmd_fallback in [
+        r"%LOCALAPPDATA%\Programs\Grok Build\bin\grok-build.cmd",
+        r"%LOCALAPPDATA%\Programs\grok-build\bin\grok-build.cmd",
+        r"%LOCALAPPDATA%\Programs\cursor\bin\cursor.cmd",
+    ] {
         lines.push(format!(
-            "if exist \"{}\" (\r\n  call \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)",
-            cli_cmd.display(),
-            cli_cmd.display()
+            "if exist \"{cmd_fallback}\" (\r\n  call \"{cmd_fallback}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)"
         ));
+    }
+    for exe_fallback in [
+        r"%LOCALAPPDATA%\Programs\Grok Build\Grok Build.exe",
+        r"%LOCALAPPDATA%\Programs\grok-build\Grok Build.exe",
+        r"%LOCALAPPDATA%\Programs\cursor\Cursor.exe",
+    ] {
         lines.push(format!(
-            "if exist \"{}\" (\r\n  start \"\" \"{}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)",
-            exe.display(),
-            exe.display()
+            "if exist \"{exe_fallback}\" (\r\n  start \"\" \"{exe_fallback}\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)"
         ));
     }
     lines.push(
-        "if exist \"%LOCALAPPDATA%\\Programs\\cursor\\bin\\cursor.cmd\" (\r\n  call \"%LOCALAPPDATA%\\Programs\\cursor\\bin\\cursor.cmd\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b %ERRORLEVEL%\r\n)".to_string(),
+        "echo Nexus cursor shim: could not locate Cursor / Grok Build executable 1>&2".to_string(),
     );
-    lines.push(
-        "if exist \"%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe\" (\r\n  start \"\" \"%LOCALAPPDATA%\\Programs\\cursor\\Cursor.exe\" \"--test-backend-url=%BACKEND_URL%\" %*\r\n  exit /b 0\r\n)".to_string(),
-    );
-    lines.push("echo Nexus cursor shim: could not locate Cursor.exe 1>&2".to_string());
     lines.push("exit /b 1".to_string());
     lines.join("\r\n") + "\r\n"
 }
@@ -771,32 +832,50 @@ fn install_launcher_shim_in(
     backend_url: &str,
 ) -> Result<PathBuf> {
     let shim_path = launcher_shim_path_in(nexus_dir);
+    let grok_shim_path = if cfg!(target_os = "windows") {
+        nexus_dir.join("bin").join("grok-build.cmd")
+    } else {
+        nexus_dir.join("bin").join("grok-build")
+    };
     if let Some(parent) = shim_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
     if cfg!(target_os = "windows") {
         let script = build_windows_cmd_shim_script(app_dir, backend_url);
-        std::fs::write(&shim_path, script)?;
+        std::fs::write(&shim_path, &script)?;
+        let _ = std::fs::write(&grok_shim_path, script);
     } else if cfg!(target_os = "macos") {
         let app_bundle = app_dir
             .map(Path::to_path_buf)
+            .or_else(crate::locate::find_app)
             .unwrap_or_else(|| PathBuf::from("/Applications/Cursor.app"));
         let script = build_posix_macos_shim_script(&app_bundle, backend_url);
-        std::fs::write(&shim_path, script)?;
+        std::fs::write(&shim_path, &script)?;
         set_executable_mode(&shim_path)?;
+        if std::fs::write(&grok_shim_path, script).is_ok() {
+            let _ = set_executable_mode(&grok_shim_path);
+        }
         let _ = write_macos_launcher_app_in(nexus_dir, &app_bundle, backend_url);
     } else {
         let script = build_posix_linux_shim_script(app_dir, backend_url);
-        std::fs::write(&shim_path, script)?;
+        std::fs::write(&shim_path, &script)?;
         set_executable_mode(&shim_path)?;
+        if std::fs::write(&grok_shim_path, script).is_ok() {
+            let _ = set_executable_mode(&grok_shim_path);
+        }
     }
 
     Ok(shim_path)
 }
 
 fn uninstall_launcher_shim_in(nexus_dir: &Path) -> Result<()> {
-    for rel in ["bin/cursor", "bin/cursor.cmd"] {
+    for rel in [
+        "bin/cursor",
+        "bin/cursor.cmd",
+        "bin/grok-build",
+        "bin/grok-build.cmd",
+    ] {
         let p = nexus_dir.join(rel);
         if p.exists() {
             let _ = std::fs::remove_file(&p);
@@ -852,7 +931,34 @@ fn extensions_root() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)?;
-    Some(home.join(".cursor/extensions"))
+    let grok_ext = home.join(".grok-build/extensions");
+    let cursor_ext = home.join(".cursor/extensions");
+    if grok_ext.is_dir() && !cursor_ext.is_dir() {
+        Some(grok_ext)
+    } else {
+        Some(cursor_ext)
+    }
+}
+
+/// 所有应该同步远程守护扩展的目录：默认 `~/.cursor/extensions`，若用户机器上已有
+/// `~/.grok-build` 目录则一并同步，不凭空给老机器造多余目录。
+fn active_extensions_roots() -> Vec<PathBuf> {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
+        return Vec::new();
+    };
+    let mut roots = Vec::new();
+    let cursor_dot = home.join(".cursor");
+    let grok_dot = home.join(".grok-build");
+    if cursor_dot.is_dir() || !grok_dot.is_dir() {
+        roots.push(cursor_dot.join("extensions"));
+    }
+    if grok_dot.is_dir() {
+        roots.push(grok_dot.join("extensions"));
+    }
+    roots
 }
 
 const REMOTE_EXT_PACKAGE_JSON: &str = r#"{
@@ -904,23 +1010,30 @@ module.exports = { activate, deactivate };
 "#;
 
 pub fn install_remote_route_extension() -> Result<()> {
-    let Some(root) = extensions_root() else {
-        return Ok(());
-    };
-    let dir = root.join(REMOTE_EXT_FOLDER);
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("package.json"), REMOTE_EXT_PACKAGE_JSON)?;
-    std::fs::write(dir.join("extension.js"), REMOTE_EXT_MAIN_JS)?;
+    for root in active_extensions_roots() {
+        let dir = root.join(REMOTE_EXT_FOLDER);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join("package.json"), REMOTE_EXT_PACKAGE_JSON)?;
+        std::fs::write(dir.join("extension.js"), REMOTE_EXT_MAIN_JS)?;
+    }
     Ok(())
 }
 
 pub fn uninstall_remote_route_extension() -> Result<()> {
-    let Some(root) = extensions_root() else {
+    let Some(home) = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+    else {
         return Ok(());
     };
-    let dir = root.join(REMOTE_EXT_FOLDER);
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
+    for root in [
+        home.join(".cursor/extensions"),
+        home.join(".grok-build/extensions"),
+    ] {
+        let dir = root.join(REMOTE_EXT_FOLDER);
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
     Ok(())
 }
@@ -1050,6 +1163,30 @@ mod tests {
 
         uninstall_launcher_shim_in(&nexus_dir).unwrap();
         assert!(!shim.exists());
+        assert!(!nexus_dir.join("bin/grok-build").exists());
         assert!(!nexus_dir.join(MACOS_LAUNCHER_APP_NAME).exists());
+    }
+
+    #[test]
+    fn ps_line_backend_url_parser_handles_cursor_and_grok_build_with_spaces() {
+        assert_eq!(
+            extract_backend_url_from_ps_line(
+                "/Applications/Grok Build.app/Contents/MacOS/Grok Build --test-backend-url=http://localhost:8787"
+            )
+            .as_deref(),
+            Some("http://localhost:8787")
+        );
+        assert_eq!(
+            extract_backend_url_from_ps_line(
+                "/Applications/Cursor.app/Contents/MacOS/Cursor --test-backend-url=https://pool.example.com --folder-uri file:///tmp"
+            )
+            .as_deref(),
+            Some("https://pool.example.com")
+        );
+        // 渲染子进程必须跳过
+        assert!(extract_backend_url_from_ps_line(
+            "/Applications/Grok Build.app/Contents/Frameworks/Grok Build Helper.app/Contents/MacOS/Grok Build Helper --type=renderer --test-backend-url=http://localhost:8787"
+        )
+        .is_none());
     }
 }

@@ -29,7 +29,7 @@ export const PROVISION_STEPS: Array<{
   {
     id: "onDemand",
     label: "按需开到不封顶",
-    hint: "Spending 页那个开关。Apple 内购的号开不了，团队号只有管理员能改",
+    hint: "Spending 页那个开关。X 订阅（走预充值积分）会自动跳过；Apple 内购开不了，团队号只有管理员能改",
   },
   {
     id: "dataRetention",

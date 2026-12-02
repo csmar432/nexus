@@ -1120,10 +1120,10 @@ function usageSummary(days: number): UsageSummary {
     recent: EMPTY
       ? []
       : [
-          { at: iso(3 * 60_000), account: "arvid.pfeffer@outlook.com", model: "claude-sonnet-5", routed: "claude-sonnet-5", ok: true, status: 200, kind: null, inputTokens: 4120, outputTokens: 860, ttftMs: 880, durationMs: 7400, channel: "cursor" },
-          { at: iso(9 * 60_000), account: "arvid.pfeffer@outlook.com", model: "gpt-5.6-sol-max-fast", routed: "gpt-5.6-sol-max-fast", ok: true, status: 200, kind: null, inputTokens: 2210, outputTokens: 310, ttftMs: 620, durationMs: 2900, channel: "cursor" },
-          { at: iso(31 * 60_000), account: "mara.quill@outlook.com", model: "claude-opus-5", routed: null, ok: false, status: 402, kind: "quota", inputTokens: 0, outputTokens: 0, ttftMs: null, durationMs: 340, channel: "cursor" },
-          { at: iso(44 * 60_000), account: "arvid.pfeffer@outlook.com", model: "auto", routed: "composer-2.5-fast", ok: true, status: 200, kind: null, inputTokens: 980, outputTokens: 220, ttftMs: 410, durationMs: 1800, channel: "cursor" },
+          { id: 4, at: iso(3 * 60_000), account: "arvid.pfeffer@outlook.com", model: "claude-sonnet-5", routed: "claude-sonnet-5", ok: true, status: 200, kind: null, inputTokens: 4120, outputTokens: 860, ttftMs: 880, durationMs: 7400, channel: "cursor" },
+          { id: 3, at: iso(9 * 60_000), account: "arvid.pfeffer@outlook.com", model: "gpt-5.6-sol-max-fast", routed: "gpt-5.6-sol-max-fast", ok: true, status: 200, kind: null, inputTokens: 2210, outputTokens: 310, ttftMs: 620, durationMs: 2900, channel: "cursor" },
+          { id: 2, at: iso(31 * 60_000), account: "mara.quill@outlook.com", model: "claude-opus-5", routed: null, ok: false, status: 402, kind: "quota", inputTokens: 0, outputTokens: 0, ttftMs: null, durationMs: 340, channel: "cursor" },
+          { id: 1, at: iso(44 * 60_000), account: "arvid.pfeffer@outlook.com", model: "auto", routed: "composer-2.5-fast", ok: true, status: 200, kind: null, inputTokens: 980, outputTokens: 220, ttftMs: 410, durationMs: 1800, channel: "cursor" },
         ],
     since: EMPTY ? null : iso(41 * D),
   };
@@ -1776,6 +1776,8 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
     case "gateway_stop":
       GATEWAY.running = null;
       return delay(gatewayStatus() as T, 300);
+    case "gateway_recent_usage":
+      return v(usageSummary(1).recent.slice(0, Number(args?.limit)));
     case "gateway_usage":
       return delay(usageSummary(Number(args?.days ?? 7)) as T, 260);
     case "gateway_enroll":

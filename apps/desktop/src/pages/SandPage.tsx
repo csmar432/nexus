@@ -88,6 +88,16 @@ export function localPatchWarning(relaunch: boolean): string {
     : "会退出 Cursor，改动前自动备份；完成后不自动重启。";
 }
 
+/** 3.32 起（Grok Build 品牌更名节点）官方从零重写了独立 Agents Window，补丁锚点需重新核验。 */
+export function isGrokBuildRewrittenAgentsVersion(version?: string | null): boolean {
+  if (!version) return false;
+  const m = /^(\d+)\.(\d+)/.exec(version.trim());
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 3 || (major === 3 && minor >= 32);
+}
+
 /** 结束时那条 toast 的标题。`scope` 是「CRSR 补丁」「Sand 补丁」「devbox 」这种前缀。 */
 export function patchToastTitle(scope: string, op: PatchOp, wrote: boolean): string {
   if (op === "restore") return wrote ? "已写回这份备份" : "文件已经是备份里的样子";
@@ -351,11 +361,13 @@ export function SandPage({ onGo, embedded = false }: { onGo: (r: Route) => void;
             <div style={{ marginTop: 12 }}>
               <Banner
                 tone="warn"
-                title={`当前 Cursor ${status.cursorVersion ?? "未知"}，补丁只适配 ${status.supportedVersion}。`}
+                title={`当前 ${isGrokBuildRewrittenAgentsVersion(status.cursorVersion) ? "Grok Build" : "Cursor"} ${status.cursorVersion ?? "未知"}，补丁只适配 ${status.supportedVersion}。`}
                 hint={
-                  release?.version === status.supportedVersion
-                    ? `可用右上角的链接安装 ${status.supportedVersion}，或等待适配。Cursor 不会被改动。`
-                    : "等待适配即可，Cursor 不会被改动。"
+                  isGrokBuildRewrittenAgentsVersion(status.cursorVersion)
+                    ? "3.32 起官方重写了独立 Agents Window，字节码锚点需重新核验，当前应用不会被改动；如需零补丁走本机网关，可直接使用网关的直连接管（--test-backend-url）。"
+                    : release?.version === status.supportedVersion
+                      ? `可用右上角的链接安装 ${status.supportedVersion}，或等待适配。Cursor 不会被改动。`
+                      : "等待适配即可，Cursor 不会被改动。"
                 }
               />
             </div>

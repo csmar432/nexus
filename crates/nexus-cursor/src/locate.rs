@@ -1,4 +1,8 @@
-//! 找到这台机器上的 Cursor：用户目录、状态库、机器码文件、应用本体、版本。
+//! 找到这台机器上的 Cursor / Grok Build：用户目录、状态库、机器码文件、应用本体、版本。
+//!
+//! 2026-11-30 起 Cursor 桌面端正式更名为 **Grok Build**（Build 3.32+）：
+//! - 原地升级的用户通常仍沿用旧版 `Cursor` 数据目录与 `Cursor.app`（或升级为 `Grok Build.app`）；
+//! - 全新安装的用户则会落到 `Grok Build.app` / `Grok Build.exe` 与 `Grok Build` 数据目录。
 //!
 //! 全部路径集中在这一个结构里，别处不许再拼路径。理由很实际：测试要能把整套指到
 //! 临时目录，用户探测失败时要能手工指定一个目录，两件事都只需要换一次 `CursorPaths`。
@@ -6,11 +10,24 @@
 use nexus_core::{AppError, ErrorCode, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-/// Cursor 在本机的一整套路径。
+/// Windows 可执行文件名候选（新品牌优先，旧品牌兜底）。
+pub const WINDOWS_EXE_NAMES: [&str; 4] = [
+    "Grok Build.exe",
+    "grok-build.exe",
+    "GrokBuild.exe",
+    "Cursor.exe",
+];
+
+/// Linux 可执行文件名候选。
+pub const LINUX_BIN_NAMES: [&str; 5] =
+    ["grok-build", "Grok Build", "grokbuild", "cursor", "Cursor"];
+
+/// Cursor / Grok Build 在本机的一整套路径。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CursorPaths {
-    /// `~/Library/Application Support/Cursor`（macOS）。下面几项都由它派生。
+    /// `~/Library/Application Support/Cursor` 或 `Grok Build`（macOS）。下面几项都由它派生。
     pub user_dir: PathBuf,
     /// 登录态库。
     pub state_db: PathBuf,
@@ -19,22 +36,31 @@ pub struct CursorPaths {
     /// `<user_dir>/machineid`，单独一个文件，内容是 UUID。
     pub machine_id_file: PathBuf,
     /// 应用本体（macOS 是 .app 目录）。找不到时为 `None`——不影响读写登录态，
-    /// 只影响「启动 Cursor」。
+    /// 只影响「启动编辑器」。
     pub app: Option<PathBuf>,
 }
 
 impl CursorPaths {
     /// 按平台默认位置探测。`CURSOR_USER_DIR` 环境变量可覆盖（测试与排障用）。
     pub fn detect() -> Result<Self> {
+        let app = find_app();
         let user_dir = match std::env::var_os("CURSOR_USER_DIR") {
             Some(dir) => PathBuf::from(dir),
-            None => default_user_dir()?,
+            None => default_user_dir(app.as_deref())?,
         };
-        Ok(Self::from_user_dir(user_dir))
+        let mut paths = Self::from_user_dir_with_app(user_dir, app);
+        if std::env::var_os("CURSOR_USER_DIR").is_some() {
+            paths.user_dir = normalize_user_dir(&paths.user_dir);
+        }
+        Ok(paths)
     }
 
     /// 用户手工指定目录时走这条。
     pub fn from_user_dir(user_dir: impl Into<PathBuf>) -> Self {
+        Self::from_user_dir_with_app(user_dir, find_app())
+    }
+
+    fn from_user_dir_with_app(user_dir: impl Into<PathBuf>, app: Option<PathBuf>) -> Self {
         let user_dir = normalize_user_dir(user_dir.into());
         let state_db = match std::env::var_os("CURSOR_STATE_DB") {
             Some(p) => PathBuf::from(p),
@@ -45,19 +71,19 @@ impl CursorPaths {
             machine_id_file: user_dir.join("machineid"),
             state_db,
             user_dir,
-            app: find_app(),
+            app,
         }
     }
 
     /// 用用户在设置里指定的安装目录覆盖自动探测的结果。
     ///
-    /// 数据目录和安装目录是两件事：Windows 上前者恒在 `%APPDATA%\Cursor`，后者却可能
-    /// 被装到任意盘符。探不到安装目录只影响「启动 Cursor」和 Sand，不影响读写登录态，
+    /// 数据目录和安装目录是两件事：Windows 上前者恒在 `%APPDATA%\Cursor`（或 `Grok Build`），
+    /// 后者却可能被装到任意盘符。探不到安装目录只影响「启动」和 Sand，不影响读写登录态，
     /// 所以这里是可选覆盖而不是必填项。空字符串 = 回到自动探测。
     ///
     /// **填错了不算填了。** 以前这里照单全收，于是随手写个盘符也能让界面上那枚
-    /// 「未检测到」熄灭 —— 用户以为指对了，启动 Cursor 和 Sand 到用的时候才失败，
-    /// 而且失败的地方离设置页很远。现在只认里面真有 Cursor 的目录，
+    /// 「未检测到」熄灭 —— 用户以为指对了，启动和 Sand 到用的时候才失败，
+    /// 而且失败的地方离设置页很远。现在只认里面真有 Cursor / Grok Build 的目录，
     /// 填错就退回自动探测的结果（通常是 `None`），界面照旧说没找到。
     pub fn with_app_override(mut self, app: Option<&str>) -> Self {
         let explicit = app.map(str::trim).filter(|s| !s.is_empty());
@@ -70,7 +96,7 @@ impl CursorPaths {
         self
     }
 
-    /// 状态库在不在。不在 = Cursor 没装或从没登录过。
+    /// 状态库在不在。不在 = Cursor / Grok Build 没装或从没登录过。
     pub fn state_db_exists(&self) -> bool {
         self.state_db.is_file()
     }
@@ -81,22 +107,32 @@ impl CursorPaths {
         } else {
             Err(AppError::new(
                 ErrorCode::CursorNotFound,
-                format!("没找到 Cursor 状态库：{}", self.state_db.display()),
+                format!(
+                    "没找到 Cursor / Grok Build 状态库：{}",
+                    self.state_db.display()
+                ),
             )
-            .with_hint("确认 Cursor 已安装并至少登录过一次，或在设置里手动指定 Cursor 数据目录。"))
+            .with_hint(
+                "确认 Cursor（或 Grok Build）已安装并至少登录过一次，或在设置里手动指定数据目录。",
+            ))
         }
     }
 
     /// 从 `product.json` 读版本号。读不到返回 `None`——版本只用于「未在此版本验证过」
     /// 这类提示，缺了不该挡住任何操作。
     pub fn version(&self) -> Option<String> {
-        let product = self.product_json()?;
-        let raw = std::fs::read_to_string(product).ok()?;
-        let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
-        json.get("version")?.as_str().map(str::to_string)
+        version_in(self.app.as_deref()?)
     }
 
-    /// bundle 里的 `product.json`。读版本用它；权限预检也拿它当「能不能改 Cursor 本体」的探针——
+    /// 从 `product.json` 读注册的自定义深链协议名（如 `"cursor"` 或 `"grok-build"`）。
+    ///
+    /// 热切发 `://cursorAuth?route=login` 用它：新装 Grok Build 的 `urlProtocol` 可能已改为
+    /// `grok-build`，硬写 `cursor://` 会打不开或落进旧残留客户端。
+    pub fn url_protocol(&self) -> Option<String> {
+        url_protocol_in(self.app.as_deref()?)
+    }
+
+    /// bundle 里的 `product.json`。读版本用它；权限预检也拿它当「能不能改本体」的探针——
     /// 每个版本都有、又不是被 Sand 改写的那几个文件。
     pub fn product_json(&self) -> Option<PathBuf> {
         product_json_in(self.app.as_ref()?)
@@ -104,7 +140,7 @@ impl CursorPaths {
 }
 
 /// `product.json` 在这个安装目录里的位置。macOS 是 bundle 布局，Windows / Linux 是安装目录布局。
-fn product_json_in(app: &Path) -> Option<PathBuf> {
+pub(crate) fn product_json_in(app: &Path) -> Option<PathBuf> {
     [
         app.join("Contents/Resources/app/product.json"), // macOS bundle
         app.join("resources/app/product.json"),          // Windows / Linux 安装目录
@@ -113,24 +149,69 @@ fn product_json_in(app: &Path) -> Option<PathBuf> {
     .find(|p| p.is_file())
 }
 
-/// 这个目录里是不是一个 Cursor 安装。
+pub(crate) fn version_in(app: &Path) -> Option<String> {
+    let product = product_json_in(app)?;
+    let raw = std::fs::read_to_string(product).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    json.get("version")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 从指定安装目录的 `product.json` 读取并校验 RFC 3986 URL scheme。
+pub(crate) fn url_protocol_in(app: &Path) -> Option<String> {
+    let product = product_json_in(app)?;
+    let raw = std::fs::read_to_string(product).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let proto = json.get("urlProtocol")?.as_str()?.trim();
+    is_valid_url_scheme(proto).then(|| proto.to_string())
+}
+
+pub(crate) fn is_valid_url_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// 在安装目录里定位 Windows 可执行文件。
+pub(crate) fn windows_exe_in(dir: &Path) -> Option<PathBuf> {
+    WINDOWS_EXE_NAMES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// 在安装目录里定位 Linux 可执行文件。
+pub(crate) fn linux_bin_in(dir: &Path) -> Option<PathBuf> {
+    LINUX_BIN_NAMES
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|p| p.is_file())
+}
+
+/// 这个目录里是不是一个 Cursor / Grok Build 安装。
 ///
 /// 两个标志物任一命中就算：`product.json`（版本号和 Sand 补丁读它）或平台的可执行本体
-/// （Windows 的 `Cursor.exe`、macOS bundle 里的 `Contents/MacOS`）。两个都找是因为
-/// 它们各自对应一件事 —— 打补丁要前者，启动要后者，便携版少一个也还有用。
+/// （Windows 的 `Grok Build.exe` / `Cursor.exe`、macOS bundle 里的 `Contents/MacOS`）。
+/// 两个都找是因为它们各自对应一件事 —— 打补丁要前者，启动要后者，便携版少一个也还有用。
 ///
 /// **不能只看目录存不存在。** 卸载后 `%LOCALAPPDATA%\Programs\cursor` 常留一个空壳，
-/// 那时「探到了」比「没探到」更坏：界面说一切正常，启动 Cursor 却静静地失败。
+/// 那时「探到了」比「没探到」更坏：界面说一切正常，启动却静静地失败。
 pub fn is_cursor_install(dir: &Path) -> bool {
     product_json_in(dir).is_some()
-        || dir.join("Cursor.exe").is_file()
+        || windows_exe_in(dir).is_some()
         || dir.join("Contents/MacOS").is_dir()
 }
 
 /// 把用户填的安装路径收成真正的安装目录。
 ///
-/// Windows 上常见两种填法：指到 `Cursor.exe` 本身，或指到它底下某一层（`resources`、
-/// `D:\cursor\_`）。这两种目录本身都过不了 [`is_cursor_install`]，但往上走一两级就是。
+/// Windows 上常见两种填法：指到 `Cursor.exe` / `Grok Build.exe` 本身，或指到它底下某一层
+/// （`resources`、`D:\cursor\_`）。这两种目录本身都过不了 [`is_cursor_install`]，但往上走一两级就是。
 /// 收进来再判，比让人自己猜该填哪一层完整。
 pub fn normalize_app_dir(raw: impl AsRef<Path>) -> PathBuf {
     let p = raw.as_ref().to_path_buf();
@@ -152,7 +233,7 @@ pub fn normalize_app_dir(raw: impl AsRef<Path>) -> PathBuf {
     start
 }
 
-/// 把用户填的数据目录收成 Cursor 用户目录（里面有 `User/globalStorage/state.vscdb` 的那一层）。
+/// 把用户填的数据目录收成用户根目录（里面有 `User/globalStorage/state.vscdb` 的那一层）。
 ///
 /// 设置页的文件夹选择器很容易点进 `User` 或 `globalStorage`。那两层都有文件，看起来像对的，
 /// 但切号读写的是再往上一层。能认出就收上去，认不出原样留下——假路径（测试）不能被「纠正」。
@@ -188,25 +269,104 @@ fn home_dir() -> Result<PathBuf> {
         })
 }
 
-fn default_user_dir() -> Result<PathBuf> {
-    if cfg!(target_os = "macos") {
-        Ok(home_dir()?.join("Library/Application Support/Cursor"))
+/// 状态库最近活跃时间：同时看 `state.vscdb` 与 `state.vscdb-wal` 的 mtime。
+///
+/// SQLite WAL 模式下日常写入先落 `-wal`，主库文件的 mtime 可能停在上次 checkpoint；
+/// 只看主库会把正在活跃使用的那个目录判成旧的。
+fn state_db_activity_time(user_dir: &Path) -> Option<SystemTime> {
+    let db = user_dir.join("User/globalStorage/state.vscdb");
+    if !db.is_file() {
+        return None;
+    }
+    let db_mtime = std::fs::metadata(&db).and_then(|m| m.modified()).ok();
+    let wal = user_dir.join("User/globalStorage/state.vscdb-wal");
+    let wal_mtime = std::fs::metadata(&wal).and_then(|m| m.modified()).ok();
+    match (db_mtime, wal_mtime) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => Some(SystemTime::UNIX_EPOCH),
+    }
+}
+
+/// 在多个候选数据目录中挑出当前真正生效的那一个。
+///
+/// 规则：
+/// 1. 有 `state.vscdb` 的目录优先；若新旧目录都有状态库（例如旧版残留 + 新装 Grok Build），
+///    选最近写入（含 `-wal`）的那一份；
+/// 2. 都没有状态库（刚装好还没登录过）：若已探到的安装本体是 Grok Build，或磁盘上已建好
+///    `Grok Build` 目录而没有 `Cursor` 目录，选 `Grok Build`；其余兜底回 `Cursor`。
+fn select_best_user_dir(candidates: &[PathBuf], detected_app: Option<&Path>) -> PathBuf {
+    let best_with_db = candidates
+        .iter()
+        .filter_map(|dir| state_db_activity_time(dir).map(|t| (t, dir)))
+        .max_by(|(ta, _), (tb, _)| ta.cmp(tb))
+        .map(|(_, dir)| dir.clone());
+
+    if let Some(active) = best_with_db {
+        return active;
+    }
+
+    let app_is_grok_build = detected_app
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.to_ascii_lowercase().contains("grok"));
+
+    if app_is_grok_build {
+        if let Some(grok_dir) = candidates.iter().find(|d| {
+            d.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().contains("grok"))
+        }) {
+            return grok_dir.clone();
+        }
+    }
+
+    if let Some(existing_dir) = candidates.iter().find(|d| d.is_dir()) {
+        return existing_dir.clone();
+    }
+
+    candidates
+        .first()
+        .cloned()
+        .unwrap_or_else(|| PathBuf::from("Cursor"))
+}
+
+fn default_user_dir(detected_app: Option<&Path>) -> Result<PathBuf> {
+    let candidates = if cfg!(target_os = "macos") {
+        let base = home_dir()?.join("Library/Application Support");
+        vec![base.join("Cursor"), base.join("Grok Build")]
     } else if cfg!(target_os = "windows") {
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or(home_dir()?.join("AppData/Roaming"));
-        Ok(appdata.join("Cursor"))
+        vec![appdata.join("Cursor"), appdata.join("Grok Build")]
     } else {
-        Ok(home_dir()?.join(".config/Cursor"))
-    }
+        let cfg = home_dir()?.join(".config");
+        vec![
+            cfg.join("Cursor"),
+            cfg.join("Grok Build"),
+            cfg.join("grok-build"),
+        ]
+    };
+    Ok(select_best_user_dir(&candidates, detected_app))
 }
 
-/// 找应用本体。顺序是「用户安装 → 系统安装」。
+fn parse_version_tuple(raw: &str) -> (u32, u32, u32) {
+    let core = raw.split('-').next().unwrap_or(raw);
+    let mut parts = core.split('.').map(|s| s.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// 找应用本体。兼顾 `Grok Build` 与 `Cursor` 两种包名。
 ///
-/// Windows 上这个顺序和 macOS 相反，是照着两边的实际习惯来的：Cursor 的 Windows 安装器
-/// 默认装到 `%LOCALAPPDATA%\Programs\cursor`（per-user，不需要管理员），机器级安装是
-/// 少数派；而 macOS 上 `/Applications` 才是常态。先命中常见的那个，少走一次 stat。
-fn find_app() -> Option<PathBuf> {
+/// 若机器上同时残留旧版 `Cursor.app` 与新版 `Grok Build.app`，按 `product.json` 的版本号选更新的；
+/// 版本相同或读不到版本时，候选列表里排在前面的 `Grok Build` 优先。
+pub(crate) fn find_app() -> Option<PathBuf> {
     // 排障用的后门，照单全收（只要路径在）：设置页那一格要挡住填错的，这里不挡 ——
     // 会去设这个环境变量的人正是想强行指一个不合常规布局的目录。
     if let Some(explicit) = std::env::var_os("CURSOR_APP_PATH") {
@@ -216,8 +376,10 @@ fn find_app() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut candidates: Vec<PathBuf> = Vec::new();
     if cfg!(target_os = "macos") {
+        candidates.push(PathBuf::from("/Applications/Grok Build.app"));
         candidates.push(PathBuf::from("/Applications/Cursor.app"));
         if let Some(h) = &home {
+            candidates.push(h.join("Applications/Grok Build.app"));
             candidates.push(h.join("Applications/Cursor.app"));
         }
     } else if cfg!(target_os = "windows") {
@@ -225,24 +387,58 @@ fn find_app() -> Option<PathBuf> {
         // 必须问环境变量：中文系统、非 C 盘安装、32/64 位两个 Program Files 都存在，
         // 写死 `C:\Program Files` 会漏掉一大片。
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local).join("Programs/cursor"));
+            let local = PathBuf::from(local);
+            candidates.push(local.join("Programs/Grok Build"));
+            candidates.push(local.join("Programs/grok-build"));
+            candidates.push(local.join("Programs/cursor"));
         }
         for key in ["ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(dir) = std::env::var_os(key) {
-                candidates.push(PathBuf::from(dir).join("cursor"));
+                let dir = PathBuf::from(dir);
+                candidates.push(dir.join("Grok Build"));
+                candidates.push(dir.join("grok-build"));
+                candidates.push(dir.join("cursor"));
             }
         }
         // Scoop / 便携版的常见落点。探不到也不报错，用户还能在设置里手填。
         if let Some(profile) = std::env::var_os("USERPROFILE") {
             let profile = PathBuf::from(profile);
+            candidates.push(profile.join("scoop/apps/grok-build/current"));
             candidates.push(profile.join("scoop/apps/cursor/current"));
+            candidates.push(profile.join("AppData/Local/Grok Build"));
+            candidates.push(profile.join("AppData/Local/grok-build"));
             candidates.push(profile.join("AppData/Local/cursor"));
         }
     } else {
+        candidates.push(PathBuf::from("/usr/share/grok-build"));
+        candidates.push(PathBuf::from("/opt/grok-build"));
+        candidates.push(PathBuf::from("/opt/Grok Build"));
         candidates.push(PathBuf::from("/usr/share/cursor"));
         candidates.push(PathBuf::from("/opt/cursor"));
     }
-    candidates.into_iter().find(|p| is_cursor_install(p))
+
+    pick_best_app_install(candidates)
+}
+
+fn pick_best_app_install(candidates: Vec<PathBuf>) -> Option<PathBuf> {
+    let valid: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|p| is_cursor_install(p))
+        .collect();
+    if valid.len() <= 1 {
+        return valid.into_iter().next();
+    }
+    // 多个安装同时存在时，选 product.json 版本号最高的；版本相同时保留候选先后次序（Grok Build 在前）。
+    let mut best_idx = 0usize;
+    let mut best_ver = version_in(&valid[0]).map(|v| parse_version_tuple(&v));
+    for (idx, path) in valid.iter().enumerate().skip(1) {
+        let ver = version_in(path).map(|v| parse_version_tuple(&v));
+        if ver > best_ver {
+            best_idx = idx;
+            best_ver = ver;
+        }
+    }
+    valid.into_iter().nth(best_idx)
 }
 
 #[cfg(test)]
@@ -396,5 +592,97 @@ mod tests {
         assert_eq!(normalize_user_dir(root.join("User")), root);
         assert_eq!(normalize_user_dir(root.join("User/globalStorage")), root);
         assert_eq!(CursorPaths::from_user_dir(root.join("User")).user_dir, root);
+    }
+
+    #[test]
+    fn grok_build_executables_and_url_protocol_are_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let gb_win = dir.path().join("Grok Build");
+        let res = gb_win.join("resources/app");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(
+            res.join("product.json"),
+            r#"{"version":"3.32.0","urlProtocol":"grok-build"}"#,
+        )
+        .unwrap();
+        std::fs::write(gb_win.join("Grok Build.exe"), b"MZ").unwrap();
+
+        assert!(is_cursor_install(&gb_win));
+        assert_eq!(normalize_app_dir(gb_win.join("Grok Build.exe")), gb_win);
+
+        let mut p = CursorPaths::from_user_dir(dir.path());
+        p.app = Some(gb_win.clone());
+        assert_eq!(p.version().as_deref(), Some("3.32.0"));
+        assert_eq!(p.url_protocol().as_deref(), Some("grok-build"));
+
+        // 非法 scheme 字符一律拒收，防止命令注入或坏深链。
+        std::fs::write(
+            res.join("product.json"),
+            r#"{"version":"3.32.0","urlProtocol":"grok build;rm"}"#,
+        )
+        .unwrap();
+        assert!(p.url_protocol().is_none());
+    }
+
+    #[test]
+    fn pick_best_app_install_prefers_newer_grok_build_over_stale_cursor() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_cursor = windows_install(dir.path(), "3.27.22");
+        let new_grok = dir.path().join("Grok Build");
+        let res = new_grok.join("resources/app");
+        std::fs::create_dir_all(&res).unwrap();
+        std::fs::write(res.join("product.json"), r#"{"version":"3.32.1"}"#).unwrap();
+        std::fs::write(new_grok.join("Grok Build.exe"), b"MZ").unwrap();
+
+        assert_eq!(
+            pick_best_app_install(vec![old_cursor.clone(), new_grok.clone()]),
+            Some(new_grok.clone())
+        );
+        assert_eq!(
+            pick_best_app_install(vec![new_grok.clone(), old_cursor]),
+            Some(new_grok)
+        );
+    }
+
+    #[test]
+    fn select_best_user_dir_prefers_most_recently_updated_state_db_or_wal() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_user = dir.path().join("Cursor");
+        let grok_user = dir.path().join("Grok Build");
+
+        // 只有 Grok Build 安装且两边都没登录过时，优先选 Grok Build 数据目录
+        let fake_grok_app = PathBuf::from("/Applications/Grok Build.app");
+        assert_eq!(
+            select_best_user_dir(
+                &[cursor_user.clone(), grok_user.clone()],
+                Some(&fake_grok_app)
+            ),
+            grok_user
+        );
+
+        // 原地升级：Cursor 目录里有 state.vscdb，Grok Build 目录为空 → 必须保住旧状态库
+        let cursor_db = cursor_user.join("User/globalStorage/state.vscdb");
+        std::fs::create_dir_all(cursor_db.parent().unwrap()).unwrap();
+        std::fs::write(&cursor_db, b"sqlite").unwrap();
+        std::fs::create_dir_all(&grok_user).unwrap();
+        assert_eq!(
+            select_best_user_dir(
+                &[cursor_user.clone(), grok_user.clone()],
+                Some(&fake_grok_app)
+            ),
+            cursor_user
+        );
+
+        // 两边都有 state.vscdb，且 Grok Build 的 -wal 更新 → 选更活跃的那边
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let grok_db = grok_user.join("User/globalStorage/state.vscdb");
+        let grok_wal = grok_user.join("User/globalStorage/state.vscdb-wal");
+        std::fs::create_dir_all(grok_db.parent().unwrap()).unwrap();
+        std::fs::write(&grok_db, b"sqlite").unwrap();
+        std::fs::write(&grok_wal, b"wal").unwrap();
+        assert_eq!(
+            select_best_user_dir(&[cursor_user, grok_user.clone()], Some(&fake_grok_app)),
+            grok_user
+        );
     }
 }

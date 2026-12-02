@@ -21,14 +21,27 @@ pub const SAND_CLIENT_OS: &str = "linux";
 pub const SAND_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Sand/0.65.0 Safari/537.36";
 pub const SAND_BOX_NAMESPACE: &str = "prod";
-/// 以 IDE 身份出面时报的版本。
+/// 以 IDE 身份出面时报的版本（支持环境变量 `NEXUS_CURSOR_IDE_VERSION` 热覆盖）。
 ///
-/// **必须跟得上真机在装的 Cursor**：api2 对过旧的 IDE 版本直接拒服务，回的是
+/// **必须跟得上真机在装的 Cursor / Grok Build**：api2 对过旧的 IDE 版本直接拒服务，回的是
 /// `ERROR_GPT_4_VISION_PREVIEW_RATE_LIMIT` + "Update Required: Your version of Cursor is
 /// no longer supported"——错误码和真实原因毫无关系，照着它排障会一路跑偏。停在 2.6.22 时
 /// `ide` 这条通道整条是死的，且和账号、模型、请求内容都无关。
-pub const IDE_CLIENT_VERSION: &str = "3.27.22";
+pub const IDE_CLIENT_VERSION: &str = "3.32.24";
 pub const CONNECT_USER_AGENT: &str = "connect-es/1.6.1";
+
+fn resolve_ide_client_version(override_val: Option<&str>) -> String {
+    override_val
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| IDE_CLIENT_VERSION.to_string())
+}
+
+/// 当前生效的桌面 IDE 客户端版本号。
+pub fn effective_ide_client_version() -> String {
+    resolve_ide_client_version(std::env::var("NEXUS_CURSOR_IDE_VERSION").ok().as_deref())
+}
 
 /// 一次请求要带的全部头。用 Vec 而不是 map，是为了迭代顺序可预测（日志、测试都省心）。
 pub type HeaderList = Vec<(&'static str, String)>;
@@ -55,11 +68,11 @@ impl RequestNonce {
 }
 
 /// 版本号跟 client-type 配套：报 ide 就要配 IDE 版本，否则形态对不上。
-pub fn client_version_for(client_type: &str) -> &'static str {
+pub fn client_version_for(client_type: &str) -> String {
     match client_type {
-        "ide" => IDE_CLIENT_VERSION,
-        "sand" => SAND_CLIENT_VERSION,
-        _ => CLI_CLIENT_VERSION,
+        "ide" => effective_ide_client_version(),
+        "sand" => SAND_CLIENT_VERSION.to_string(),
+        _ => CLI_CLIENT_VERSION.to_string(),
     }
 }
 
@@ -98,10 +111,7 @@ pub fn ai_headers(
         ("x-amzn-trace-id", format!("Root={req_id}")),
         ("x-client-key", identity.client_key()),
         ("x-cursor-checksum", identity.checksum(nonce.now_ms)),
-        (
-            "x-cursor-client-version",
-            client_version_for(client_type).into(),
-        ),
+        ("x-cursor-client-version", client_version_for(client_type)),
         ("x-cursor-client-type", client_type.into()),
         ("x-cursor-client-os", "darwin".into()),
         ("x-cursor-client-arch", "arm64".into()),
@@ -236,5 +246,12 @@ mod tests {
         let n = RequestNonce::now();
         assert!(n.now_ms > 1_700_000_000_000);
         assert!(!n.request_id.is_nil());
+    }
+
+    #[test]
+    fn resolve_ide_version_supports_env_override_and_ignores_blank() {
+        assert_eq!(resolve_ide_client_version(None), IDE_CLIENT_VERSION);
+        assert_eq!(resolve_ide_client_version(Some("   ")), IDE_CLIENT_VERSION);
+        assert_eq!(resolve_ide_client_version(Some(" 3.33.0 ")), "3.33.0");
     }
 }

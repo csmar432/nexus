@@ -247,10 +247,11 @@ pub fn build_normalized_outbound_request(
             .iter()
             .any(|(k, _)| k.eq_ignore_ascii_case("x-cursor-client-version"))
         {
-            out_req = out_req.header(
-                HeaderName::from_static("x-cursor-client-version"),
-                ReqHeaderValue::from_static(crate::headers::IDE_CLIENT_VERSION),
-            );
+            let ver = crate::headers::effective_ide_client_version();
+            let val = ReqHeaderValue::from_str(&ver).unwrap_or_else(|_| {
+                ReqHeaderValue::from_static(crate::headers::IDE_CLIENT_VERSION)
+            });
+            out_req = out_req.header(HeaderName::from_static("x-cursor-client-version"), val);
         }
         if !inbound_headers
             .iter()

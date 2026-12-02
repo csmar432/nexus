@@ -171,7 +171,7 @@ pub struct AccountBilling {
 /// 拉一个号的订阅账单。门户密钥出了这个函数就不存在。
 pub async fn fetch(http: &reqwest::Client, session_token: &str) -> Result<AccountBilling> {
     let token = session_token.trim();
-    if !token.starts_with("user_") || !token.contains("::") {
+    if !crate::token::has_session_cookie_shape(token) {
         return Err(AppError::unauthorized(
             "session token 格式不对，应为 user_xxx::<jwt>。",
         ));

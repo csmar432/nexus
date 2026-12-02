@@ -58,22 +58,115 @@ impl SystemCursor {
 const SETTLE: Duration = Duration::from_millis(1200);
 const POLL: Duration = Duration::from_millis(400);
 
-const LINUX_PROCESS_NAMES: [&str; 2] = ["Cursor", "cursor"];
+const MACOS_PROCESS_NAMES: [&str; 3] = ["Grok Build", "Cursor", "grok-build"];
+const WINDOWS_PROCESS_IMAGES_LOWER: [&str; 4] = [
+    "grok build.exe",
+    "grok-build.exe",
+    "grokbuild.exe",
+    "cursor.exe",
+];
 
 fn pgrep_exact(name: &str) -> Result<bool> {
     let out = command("pgrep").args(["-x", name]).output()?;
     Ok(out.status.success() && !out.stdout.is_empty())
 }
 
+/// 在 macOS `.app/Contents/MacOS` 下找到主进程可执行文件名（排除隐藏文件）。
+fn macos_bundle_exec_name(app: &std::path::Path) -> Option<String> {
+    let dir = app.join("Contents/MacOS");
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let s = name.to_str()?;
+        if !s.starts_with('.') && entry.path().is_file() {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// 扫描 `ps -axo comm=`，识别正在跑的 macOS 应用名（`"Grok Build"` / `"Cursor"` 等），
+/// 严格只认 `.app/Contents/MacOS/` 主进程，忽略 `Contents/Frameworks/.../Helpers/` 渲染器。
+fn running_macos_apps(configured_app: Option<&std::path::Path>) -> Result<Vec<String>> {
+    let mut found: Vec<String> = Vec::new();
+    let mut push_unique = |name: &str| {
+        if !found.iter().any(|x| x == name) {
+            found.push(name.to_string());
+        }
+    };
+
+    for &candidate in &["Grok Build", "Cursor"] {
+        if pgrep_exact(candidate)? {
+            push_unique(candidate);
+        }
+    }
+    if let Some(app) = configured_app {
+        if let Some(exec_name) = macos_bundle_exec_name(app) {
+            if pgrep_exact(&exec_name)? {
+                if let Some(stem) = app.file_stem().and_then(|s| s.to_str()) {
+                    push_unique(stem);
+                } else {
+                    push_unique(&exec_name);
+                }
+            }
+        }
+    }
+
+    if let Ok(out) = command("ps").args(["-axo", "comm="]).output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for app_name in macos_apps_from_ps(&stdout, configured_app) {
+                push_unique(&app_name);
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// 从 `ps -axo comm=` 输出提取正在运行的 `.app` 名称（纯函数，便于测试）。
+fn macos_apps_from_ps(stdout: &str, configured_app: Option<&std::path::Path>) -> Vec<String> {
+    let custom_prefix = configured_app.map(|p| format!("{}/Contents/MacOS/", p.display()));
+    let custom_stem = configured_app
+        .and_then(|p| p.file_stem())
+        .and_then(|s| s.to_str())
+        .map(str::to_string);
+
+    let mut out = Vec::new();
+    let mut push = |s: &str| {
+        if !out.iter().any(|x| x == s) {
+            out.push(s.to_string());
+        }
+    };
+
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("/Contents/Frameworks/") || trimmed.contains("Helper.app/") {
+            continue;
+        }
+        if trimmed.contains("/Grok Build.app/Contents/MacOS/") {
+            push("Grok Build");
+        } else if trimmed.contains("/Cursor.app/Contents/MacOS/") {
+            push("Cursor");
+        } else if let (Some(prefix), Some(stem)) = (&custom_prefix, &custom_stem) {
+            if trimmed.starts_with(prefix.as_str()) {
+                push(stem);
+            }
+        }
+    }
+    out
+}
+
 impl CursorControl for SystemCursor {
     fn is_running(&self) -> Result<bool> {
         if cfg!(target_os = "macos") {
-            // 用 pgrep 而不是 osascript：快一个数量级，且不会触发 macOS 的
-            // 「Nexus 想要控制 Cursor」自动化授权弹窗——那个弹窗只在真要 quit 时才该出现。
-            pgrep_exact("Cursor")
+            // 用 pgrep / ps 而不是 osascript：快一个数量级，且不会触发 macOS 的
+            // 「Nexus 想要控制 Cursor / Grok Build」自动化授权弹窗——那个弹窗只在真要 quit 时才该出现。
+            if !running_macos_apps(self.app.as_deref())?.is_empty() {
+                return Ok(true);
+            }
+            pgrep_exact("grok-build")
         } else if cfg!(target_os = "linux") {
-            // Linux 发行版安装包 / AppImage 进程名可能是 "Cursor" 或小写 "cursor"，两者都查。
-            for name in LINUX_PROCESS_NAMES {
+            for name in crate::locate::LINUX_BIN_NAMES {
                 if pgrep_exact(name)? {
                     return Ok(true);
                 }
@@ -81,21 +174,38 @@ impl CursorControl for SystemCursor {
             Ok(false)
         } else if cfg!(target_os = "windows") {
             // 不用 `/NH` 的纯文本：中文系统的表头和换行位置都会变。`/FO CSV` 是
-            // 稳定的机器格式，判断依据也从「输出里有没有这个词」收紧成「第一列是不是它」。
-            let out = command("tasklist")
-                .args(["/FI", "IMAGENAME eq Cursor.exe", "/FO", "CSV", "/NH"])
-                .output()?;
-            Ok(csv_lists_process(
-                &String::from_utf8_lossy(&out.stdout),
-                "cursor.exe",
-            ))
+            // 稳定的机器格式，一次调用同时覆盖 Cursor.exe 与 Grok Build.exe。
+            let out = command("tasklist").args(["/FO", "CSV", "/NH"]).output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let mut images: Vec<String> = WINDOWS_PROCESS_IMAGES_LOWER
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect();
+            if let Some(custom) = self
+                .app
+                .as_deref()
+                .and_then(crate::locate::windows_exe_in)
+                .and_then(|p| {
+                    p.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                })
+            {
+                if !images.contains(&custom) {
+                    images.push(custom);
+                }
+            }
+            let refs: Vec<&str> = images.iter().map(String::as_str).collect();
+            Ok(csv_lists_any_process(&stdout, &refs))
         } else {
-            Err(AppError::unsupported_platform("检测 Cursor 是否在运行"))
+            Err(AppError::unsupported_platform(
+                "检测 Cursor / Grok Build 是否在运行",
+            ))
         }
     }
 
     fn inject_login(&self, access_token: &str, refresh_token: &str) -> Result<()> {
-        open_cursor_auth_login(access_token, refresh_token)
+        let scheme = self.resolve_url_protocol();
+        open_cursor_auth_login(scheme.as_deref(), access_token, refresh_token)
     }
 
     fn quit(&self, timeout: Duration) -> Result<QuitOutcome> {
@@ -105,7 +215,7 @@ impl CursorControl for SystemCursor {
                 forced: false,
             });
         }
-        request_quit()?;
+        request_quit(self.app.as_deref())?;
 
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
@@ -119,14 +229,15 @@ impl CursorControl for SystemCursor {
             std::thread::sleep(POLL);
         }
 
-        tracing::warn!("Cursor 没在限时内退出，强制结束");
-        force_quit()?;
+        tracing::warn!("Cursor / Grok Build 没在限时内退出，强制结束");
+        force_quit(self.app.as_deref())?;
         std::thread::sleep(SETTLE);
         if self.is_running()? {
-            return Err(
-                AppError::new(ErrorCode::CursorControl, "Cursor 无法结束，切号已中止。")
-                    .with_hint("手动退出 Cursor 后重试。你的登录态没有被改动。"),
-            );
+            return Err(AppError::new(
+                ErrorCode::CursorControl,
+                "Cursor / Grok Build 无法结束，切号已中止。",
+            )
+            .with_hint("手动退出编辑器后重试。你的登录态没有被改动。"));
         }
         Ok(QuitOutcome {
             was_running: true,
@@ -136,36 +247,95 @@ impl CursorControl for SystemCursor {
 
     fn launch(&self) -> Result<()> {
         let status = if cfg!(target_os = "macos") {
-            match &self.app {
+            match self.app.clone().or_else(crate::locate::find_app) {
                 Some(app) => command("open").arg("-a").arg(app).status(),
-                None => command("open").args(["-a", "Cursor"]).status(),
+                None => {
+                    let first = command("open").args(["-a", "Grok Build"]).status();
+                    match first {
+                        Ok(st) if st.success() => Ok(st),
+                        _ => command("open").args(["-a", "Cursor"]).status(),
+                    }
+                }
             }
         } else if cfg!(target_os = "windows") {
             // 直接 spawn 那个 exe，不经 `cmd /C start`：后者对路径里的空格和引号
-            // 极其敏感（`C:\Program Files\...` 会被 `start` 当成窗口标题），
+            // 极其敏感（`C:\Program Files\...` 或 `Grok Build.exe` 会被 `start` 当成窗口标题），
             // 而且会闪一个控制台窗口。
-            let exe = self
-                .app
-                .as_ref()
-                .map(|dir| dir.join("Cursor.exe"))
-                .unwrap_or_else(|| PathBuf::from("Cursor.exe"));
-            command(&exe).spawn().map(|_| Default::default())
+            let resolved_dir = self.app.clone().or_else(crate::locate::find_app);
+            if let Some(exe) = resolved_dir
+                .as_deref()
+                .and_then(crate::locate::windows_exe_in)
+            {
+                command(&exe).spawn().map(|_| Default::default())
+            } else {
+                let mut last_err = None;
+                let mut launched = false;
+                for name in crate::locate::WINDOWS_EXE_NAMES {
+                    match command(name).spawn() {
+                        Ok(_) => {
+                            launched = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if launched {
+                    Ok(Default::default())
+                } else {
+                    Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no editor executable")
+                    }))
+                }
+            }
         } else {
-            let bin = self
-                .app
-                .as_ref()
-                .map(|dir| dir.join("cursor"))
-                .unwrap_or_else(|| PathBuf::from("cursor"));
-            command(&bin).spawn().map(|_| Default::default())
+            let resolved_dir = self.app.clone().or_else(crate::locate::find_app);
+            if let Some(bin) = resolved_dir
+                .as_deref()
+                .and_then(crate::locate::linux_bin_in)
+            {
+                command(&bin).spawn().map(|_| Default::default())
+            } else {
+                let mut last_err = None;
+                let mut launched = false;
+                for name in crate::locate::LINUX_BIN_NAMES {
+                    match command(name).spawn() {
+                        Ok(_) => {
+                            launched = true;
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if launched {
+                    Ok(Default::default())
+                } else {
+                    Err(last_err.unwrap_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::NotFound, "no editor binary")
+                    }))
+                }
+            }
         }?;
         if status.success() {
             Ok(())
         } else {
             Err(
-                AppError::new(ErrorCode::CursorControl, "启动 Cursor 失败。")
-                    .with_hint("登录态已经切好了，手动打开 Cursor 即可，不需要重新切换。"),
+                AppError::new(ErrorCode::CursorControl, "启动 Cursor / Grok Build 失败。")
+                    .with_hint("登录态已经切好了，手动打开编辑器即可，不需要重新切换。"),
             )
         }
+    }
+}
+
+impl SystemCursor {
+    fn resolve_url_protocol(&self) -> Option<String> {
+        if let Some(app) = &self.app {
+            if let Some(proto) = crate::locate::url_protocol_in(app) {
+                return Some(proto);
+            }
+        }
+        crate::locate::find_app()
+            .as_deref()
+            .and_then(crate::locate::url_protocol_in)
     }
 }
 
@@ -185,80 +355,132 @@ fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     cmd
 }
 
-/// `tasklist /FO CSV /NH` 的输出里，第一列（映像名）是不是这个进程。
+/// `tasklist /FO CSV /NH` 的输出里，第一列（映像名）是否命中任一给定进程。
 ///
 /// 过滤器没匹配到任何进程时 tasklist 会打一句「信息: 没有运行的任务…」而**不是**空输出，
 /// 所以不能只判断非空；按 CSV 第一列比对才不会把那句提示当成命中。
-fn csv_lists_process(stdout: &str, image_lower: &str) -> bool {
+fn csv_lists_any_process(stdout: &str, images_lower: &[&str]) -> bool {
     stdout.lines().any(|line| {
         line.trim_start()
             .strip_prefix('"')
             .and_then(|rest| rest.split('"').next())
-            .is_some_and(|name| name.eq_ignore_ascii_case(image_lower))
+            .is_some_and(|name| {
+                images_lower
+                    .iter()
+                    .any(|wanted| name.eq_ignore_ascii_case(wanted))
+            })
     })
 }
 
-/// 优雅退出：让 Cursor 自己走保存和清理流程。
-fn request_quit() -> Result<()> {
+#[cfg(test)]
+fn csv_lists_process(stdout: &str, image_lower: &str) -> bool {
+    csv_lists_any_process(stdout, &[image_lower])
+}
+
+/// 优雅退出：只对当前真在运行的客户端发退出通知，避免 macOS 误拉起未运行的另一个客户端或弹多余授权。
+fn request_quit(configured_app: Option<&std::path::Path>) -> Result<()> {
     if cfg!(target_os = "macos") {
-        // 失败不算错：可能它刚好自己退了，也可能用户拒了自动化授权——
-        // 两种情况都由后面的「等 + 强制」兜住。
-        let _ = command("osascript")
-            .args(["-e", r#"tell application "Cursor" to quit"#])
-            .output();
+        let running = running_macos_apps(configured_app).unwrap_or_default();
+        for app_name in running {
+            let safe_name = app_name.replace('\\', "\\\\").replace('"', "\\\"");
+            let _ = command("osascript")
+                .args(["-e", &format!(r#"tell application "{safe_name}" to quit"#)])
+                .output();
+        }
         Ok(())
     } else if cfg!(target_os = "windows") {
-        // `/T` 连子进程一起收：Cursor 是 Electron，渲染进程和 extension host 都是
+        // `/T` 连子进程一起收：客户端是 Electron，渲染进程和 extension host / agent-host 都是
         // 独立进程，只关主进程的话它们还攥着 state.vscdb 的文件锁，随后写库就会撞上
         // SQLITE_BUSY，或者写完又被它们的收尾覆盖掉。
-        let _ = command("taskkill")
-            .args(["/IM", "Cursor.exe", "/T"])
-            .output();
+        for exe in crate::locate::WINDOWS_EXE_NAMES {
+            let _ = command("taskkill").args(["/IM", exe, "/T"]).output();
+        }
+        if let Some(custom) = configured_app
+            .and_then(crate::locate::windows_exe_in)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        {
+            if !crate::locate::WINDOWS_EXE_NAMES.contains(&custom.as_str()) {
+                let _ = command("taskkill").args(["/IM", &custom, "/T"]).output();
+            }
+        }
         Ok(())
     } else if cfg!(target_os = "linux") {
-        for name in LINUX_PROCESS_NAMES {
+        for name in crate::locate::LINUX_BIN_NAMES {
             let _ = command("pkill").args(["-x", name]).output();
         }
         Ok(())
     } else {
-        Err(AppError::unsupported_platform("退出 Cursor"))
+        Err(AppError::unsupported_platform("退出 Cursor / Grok Build"))
     }
 }
 
-fn force_quit() -> Result<()> {
+fn force_quit(configured_app: Option<&std::path::Path>) -> Result<()> {
     if cfg!(target_os = "windows") {
-        let _ = command("taskkill")
-            .args(["/F", "/T", "/IM", "Cursor.exe"])
-            .output();
+        for exe in crate::locate::WINDOWS_EXE_NAMES {
+            let _ = command("taskkill").args(["/F", "/T", "/IM", exe]).output();
+        }
+        if let Some(custom) = configured_app
+            .and_then(crate::locate::windows_exe_in)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        {
+            if !crate::locate::WINDOWS_EXE_NAMES.contains(&custom.as_str()) {
+                let _ = command("taskkill")
+                    .args(["/F", "/T", "/IM", &custom])
+                    .output();
+            }
+        }
     } else if cfg!(target_os = "linux") {
-        for name in LINUX_PROCESS_NAMES {
+        for name in crate::locate::LINUX_BIN_NAMES {
             let _ = command("pkill").args(["-9", "-x", name]).output();
         }
     } else {
-        let _ = command("pkill").args(["-9", "-x", "Cursor"]).output();
+        for name in MACOS_PROCESS_NAMES {
+            let _ = command("pkill").args(["-9", "-x", name]).output();
+        }
+        if let Some(exec_name) = configured_app.and_then(macos_bundle_exec_name) {
+            if !MACOS_PROCESS_NAMES.contains(&exec_name.as_str()) {
+                let _ = command("pkill").args(["-9", "-x", &exec_name]).output();
+            }
+        }
     }
     Ok(())
 }
 
-/// 拼 Cursor 官方登录 deep link，并交给 OS 打开。
+/// 拼官方登录 deep link：优先用客户端 `product.json` 里的 `urlProtocol`（如 `grok-build` 或 `cursor`）。
 ///
-/// 形状来自本机 `workbench.desktop.main.js`（3.18.25）实测：
+/// 形状来自 `workbench.desktop.main.js` 实测：
 /// `urlService` 在 `scheme ∈ {control, cursor, urlProtocol}` 且
 /// `authority === "cursorAuth"` 时把 query 交给 `handleAuth`；
 /// `route=login` 且带齐 access/refresh 时走 `storeAccessRefreshToken`。
 /// **没有额外签名校验**——token 本身就是凭证。
-fn open_cursor_auth_login(access_token: &str, refresh_token: &str) -> Result<()> {
+fn build_auth_login_url(
+    scheme: Option<&str>,
+    access_token: &str,
+    refresh_token: &str,
+) -> Result<String> {
     if access_token.is_empty() || refresh_token.is_empty() {
         return Err(AppError::new(
             ErrorCode::ProfileIncomplete,
             "热登录需要 accessToken 和 refreshToken。",
         ));
     }
-    let url = format!(
-        "cursor://cursorAuth?route=login&accessToken={}&refreshToken={}",
+    let proto = scheme
+        .map(str::trim)
+        .filter(|s| crate::locate::is_valid_url_scheme(s))
+        .unwrap_or("cursor");
+    Ok(format!(
+        "{proto}://cursorAuth?route=login&accessToken={}&refreshToken={}",
         percent_encode(access_token),
         percent_encode(refresh_token)
-    );
+    ))
+}
+
+fn open_cursor_auth_login(
+    scheme: Option<&str>,
+    access_token: &str,
+    refresh_token: &str,
+) -> Result<()> {
+    let url = build_auth_login_url(scheme, access_token, refresh_token)?;
     open_url_scheme(&url)
 }
 
@@ -518,10 +740,14 @@ mod tests {
 
     #[test]
     fn tasklist_csv_is_read_by_column_not_by_substring() {
-        // 真实命中。
+        // 真实命中（Cursor 与 Grok Build 皆识别）。
         assert!(csv_lists_process(
             "\"Cursor.exe\",\"12345\",\"Console\",\"1\",\"420,000 K\"\r\n",
             "cursor.exe"
+        ));
+        assert!(csv_lists_any_process(
+            "\"Grok Build.exe\",\"23456\",\"Console\",\"1\",\"380,000 K\"\r\n",
+            &WINDOWS_PROCESS_IMAGES_LOWER
         ));
         // 没匹配到时 tasklist 打的是这句话，不是空输出 —— 它里面也含 "Cursor.exe"，
         // 用 `contains` 判断就会把「没在跑」读成「在跑」。
@@ -535,6 +761,35 @@ mod tests {
             "\"other.exe\",\"1\",\"Console\",\"1\",\"Cursor.exe\"\r\n",
             "cursor.exe"
         ));
+    }
+
+    #[test]
+    fn macos_ps_detects_both_cursor_and_grok_build_while_ignoring_helpers() {
+        let ps = "\
+/Applications/Grok Build.app/Contents/Frameworks/Grok Build Helper (Renderer).app/Contents/MacOS/Grok Build Helper (Renderer)\n\
+/Applications/Grok Build.app/Contents/MacOS/Grok Build\n\
+/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper\n";
+        assert_eq!(macos_apps_from_ps(ps, None), vec!["Grok Build"]);
+
+        let helper_only = "/Applications/Cursor.app/Contents/Frameworks/Cursor Helper.app/Contents/MacOS/Cursor Helper\n";
+        assert!(macos_apps_from_ps(helper_only, None).is_empty());
+    }
+
+    #[test]
+    fn auth_login_deep_link_honors_custom_url_protocol_and_falls_back_to_cursor() {
+        let grok = build_auth_login_url(Some("grok-build"), "at+1", "rt/2=").unwrap();
+        assert_eq!(
+            grok,
+            "grok-build://cursorAuth?route=login&accessToken=at%2B1&refreshToken=rt%2F2%3D"
+        );
+
+        let fallback = build_auth_login_url(None, "at", "rt").unwrap();
+        assert!(fallback.starts_with("cursor://cursorAuth?route=login&"));
+
+        let unsafe_scheme = build_auth_login_url(Some("bad scheme!"), "at", "rt").unwrap();
+        assert!(unsafe_scheme.starts_with("cursor://cursorAuth?route=login&"));
+
+        assert!(build_auth_login_url(Some("grok-build"), "", "rt").is_err());
     }
 
     #[test]

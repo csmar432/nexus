@@ -68,7 +68,7 @@ export function AuthorizeModal({ account, onClose }: { account: Account; onClose
       className="cur-modal"
       title={account.hasRefresh ? "重新授权" : "授权登录"}
       // 邮箱就在下面「登录时会用到」的第一行，标题区不再重复一遍。
-      subtitle="在隐私窗口里登录。收到 token 之前，这个窗口随时能关。"
+      subtitle="优先在隐私窗口登录（现跳转 accounts.spacexsi.com 统一认证）。收到 token 前随时能关。"
       onClose={onClose}
       footer={
         <>
@@ -163,6 +163,17 @@ export function AuthorizeModal({ account, onClose }: { account: Account; onClose
               </button>
             }
           />
+        ) : started.openedPrivate === false ? (
+          <Banner
+            tone="warn"
+            title={
+              state?.state === "waiting"
+                ? `已在默认浏览器打开登录页，已等 ${state.elapsedSecs} 秒`
+                : "未找到无痕模式浏览器，已在默认浏览器打开"
+            }
+            hint="登录会经过 SpaceXSI / X 统一认证，谨防默认浏览器中已登录的个人 X / Grok 账号自动串号；建议点右侧复制链接，手动用隐私窗口打开。"
+            action={<CopyButton value={started.loginUrl} label="复制链接" />}
+          />
         ) : (
           <Banner
             title={
@@ -170,7 +181,7 @@ export function AuthorizeModal({ account, onClose }: { account: Account; onClose
                 ? `等隐私窗口里完成登录，已等 ${state.elapsedSecs} 秒`
                 : "已打开隐私窗口，等你登录"
             }
-            hint="没弹出来的话，复制链接自己用无痕窗口打开。"
+            hint="登录会跳转 accounts.spacexsi.com；没弹出来的话，复制链接自己用无痕窗口打开。"
             action={<CopyButton value={started.loginUrl} label="复制链接" />}
           />
         )}

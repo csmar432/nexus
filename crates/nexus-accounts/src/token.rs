@@ -128,21 +128,52 @@ pub fn reuse_session(
     })
 }
 
-/// 用户手上的「session token」长什么样都认：`user_xxx::<jwt>`、URL 编码过的 `user_xxx%3A%3A<jwt>`、
-/// 或者一枚裸 access JWT。统一拆成 `(user_id, 裸 jwt)`；user_id 优先取前缀，没有前缀就从 JWT 的
-/// `sub` 里读。库里只存裸 JWT——前缀是可以从 JWT 算回来的，存两份只会在某天对不上。
+/// 判断一个前缀或 `sub` 片段是不是合法的会话身份 id：
+/// - 传统 WorkOS / Auth0 形态：`user_xxx`（非空后缀）；
+/// - SpaceXSI / xAI 统一 OIDC 形态：标准 UUID（`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`）。
+///
+/// 保持收紧而不是放开成「任意非空字符串」，避免把乱填的测试字符串或错误消息误认成合法身份。
+pub fn is_valid_session_user_id(id: &str) -> bool {
+    let s = id.trim();
+    if let Some(rest) = s.strip_prefix("user_") {
+        return !rest.is_empty()
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+    uuid::Uuid::parse_str(s).is_ok()
+}
+
+/// 判断一串 `session_token` 是否具备合法的 `<user_id>::<jwt>`（或 URL 编码的 `%3A%3A`）形状。
+pub fn has_session_cookie_shape(session_token: &str) -> bool {
+    let raw = session_token
+        .trim()
+        .replace("%3A%3A", "::")
+        .replace("%3a%3a", "::");
+    let Some((prefix, jwt)) = raw.split_once("::") else {
+        return false;
+    };
+    is_valid_session_user_id(prefix) && !jwt.trim().is_empty()
+}
+
+/// 用户手上的「session token」长什么样都认：`user_xxx::<jwt>`、UUID 前缀 `uuid::<jwt>`、
+/// URL 编码过的 `%3A%3A`、或者一枚裸 access JWT。统一拆成 `(user_id, 裸 jwt)`；
+/// user_id 优先取前缀，没有前缀就从 JWT 的 `sub` / `userId` 里读。
+/// 库里只存裸 JWT——前缀是可以从 JWT 算回来的，存两份只会在某天对不上。
 ///
 /// 认不出是 JWT 的一律拒收：一串随便什么字符存进 Access 那一格，之后每次拼 cookie 都会失败，
 /// 而失败的原因用户看不见。
 pub fn normalize_access(raw: &str) -> Result<(Option<String>, String)> {
-    let s = raw.trim().replace("%3A%3A", "::");
+    let s = raw.trim().replace("%3A%3A", "::").replace("%3a%3a", "::");
     let (prefix, jwt) = match s.split_once("::") {
-        Some((p, j)) if p.starts_with("user_") => (Some(p.to_string()), j.trim().to_string()),
+        Some((p, j)) if is_valid_session_user_id(p) => {
+            (Some(p.trim().to_string()), j.trim().to_string())
+        }
         Some(_) | None => (None, s.clone()),
     };
     if jwt.split('.').count() != 3 || decode_payload(&jwt).is_none() {
         return Err(
-            AppError::invalid("这不是 Cursor 的 session / access token。")
+            AppError::invalid("这不是 Cursor / Grok Build 的 session / access token。")
                 .with_hint("形如 user_xxx::eyJ… 或者一枚 eyJ… 开头的 JWT。"),
         );
     }
@@ -157,11 +188,22 @@ fn pick(json: &serde_json::Value, keys: &[&str]) -> Option<String> {
     })
 }
 
-/// Cursor 的 JWT 里 `sub` 形如 `auth0|user_xxx`；取 `user_` 那一段。
+/// 从 JWT 提取用户身份 id：
+/// 1. 优先识别显式携带的 `workosUserId` / `workos_user_id` / `userId`（`user_xxx`）；
+/// 2. 再解析 `sub`（兼容 `auth0|user_xxx`、`spacexsi|user_xxx`、裸 `user_xxx` 以及 SpaceXSI / xAI 原生 UUID）。
 pub fn extract_user_id(jwt: &str) -> Option<String> {
-    let sub = decode_payload(jwt)?.get("sub")?.as_str()?.to_string();
-    let id = sub.rsplit('|').next().unwrap_or(&sub).to_string();
-    id.starts_with("user_").then_some(id)
+    let payload = decode_payload(jwt)?;
+    for key in ["workosUserId", "workos_user_id", "userId", "user_id"] {
+        if let Some(explicit) = payload.get(key).and_then(Value::as_str) {
+            let clean = explicit.rsplit('|').next().unwrap_or(explicit).trim();
+            if is_valid_session_user_id(clean) {
+                return Some(clean.to_string());
+            }
+        }
+    }
+    let sub = payload.get("sub")?.as_str()?.trim();
+    let id = sub.rsplit('|').next().unwrap_or(sub).trim();
+    is_valid_session_user_id(id).then(|| id.to_string())
 }
 
 /// access JWT 里的 WorkOS 会话 id。`ListActiveSessions` 返回的 `sessionId` 就对它。
@@ -413,10 +455,34 @@ mod tests {
     #[test]
     fn rejects_subjects_that_are_not_workos_users() {
         assert!(extract_user_id(&jwt(serde_json::json!({ "sub": "auth0|abc" }))).is_none());
+        assert!(extract_user_id(&jwt(serde_json::json!({ "sub": "user_" }))).is_none());
         assert!(extract_user_id(&jwt(serde_json::json!({ "nope": 1 }))).is_none());
         assert!(extract_user_id("not-a-jwt").is_none());
         assert!(extract_user_id("").is_none());
         assert!(extract_user_id("a.!!!not-base64!!!.c").is_none());
+    }
+
+    #[test]
+    fn accepts_spacexsi_uuid_subjects_and_explicit_workos_claims() {
+        let uuid_sub = "b1a00492-073a-47ea-816f-4c329264a828";
+        let t_uuid = jwt(serde_json::json!({ "sub": format!("spacexsi|{uuid_sub}"), "exp": 1i64 }));
+        assert_eq!(extract_user_id(&t_uuid).as_deref(), Some(uuid_sub));
+        assert!(has_session_cookie_shape(&format!("{uuid_sub}::{t_uuid}")));
+        assert!(has_session_cookie_shape(&format!(
+            "{uuid_sub}%3A%3A{t_uuid}"
+        )));
+        assert!(!has_session_cookie_shape(&format!("abc::{t_uuid}")));
+
+        let (uid, bare) = normalize_access(&format!("{uuid_sub}::{t_uuid}")).unwrap();
+        assert_eq!(uid.as_deref(), Some(uuid_sub));
+        assert_eq!(bare, t_uuid);
+
+        // 桥接 JWT：sub 是外部 OIDC UUID，但同时带了显式 workosUserId 时优先用 user_xxx。
+        let bridged = jwt(serde_json::json!({
+            "sub": uuid_sub,
+            "workosUserId": "user_01BRIDGED"
+        }));
+        assert_eq!(extract_user_id(&bridged).as_deref(), Some("user_01BRIDGED"));
     }
 
     #[test]

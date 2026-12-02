@@ -491,9 +491,11 @@ impl RemoteSand {
         self.select(&servers).ok_or_else(|| {
             AppError::new(
                 ErrorCode::CursorNotFound,
-                format!("{host} 上没找到 Cursor server（~/.cursor-server/bin/*/*/product.json）。"),
+                format!(
+                    "{host} 上没找到 Cursor / Grok Build server（~/.cursor-server 或 ~/.grok-build-server）。"
+                ),
             )
-            .with_hint("先用 Cursor 的 Remote-SSH 连一次这台机器，让它把 server 装上。")
+            .with_hint("先用 Cursor / Grok Build 的 Remote-SSH 连一次这台机器，让它把 server 装上。")
         })
     }
 
@@ -653,7 +655,7 @@ ver() {
   fi
   grep -o '"version"[[:space:]]*:[[:space:]]*"[^"]*"' "$1/product.json" | tail -1 | sed 's/.*"\([^"]*\)"$/\1/'
 }
-for d in "$HOME"/.cursor-server/bin/*/*/; do
+for d in "$HOME"/.cursor-server/bin/*/*/ "$HOME"/.grok-build-server/bin/*/*/; do
   [ -f "$d/product.json" ] || continue
   d="${d%/}"
   c=$(basename "$d")
@@ -677,10 +679,10 @@ done
 /// 顺序是先子进程再主进程：反过来的话，客户端重新拉起的新 server 刚 fork 出的扩展宿主可能被
 /// 第二条 pkill 误杀。不动 sshd，我们自己这条 ssh 会话不受影响。
 const RESTART_SCRIPT: &str = r#"
-pkill -f '\.cursor-server/bin/.*/bootstrap-fork' >/dev/null 2>&1
+pkill -f '\.(cursor|grok-build)-server/bin/.*/bootstrap-fork' >/dev/null 2>&1
 main=0
-pkill -f '\.cursor-server/bin/.*--start-server' && main=1
-pkill -f '\.cursor-server/bin/multiplex-server/' >/dev/null 2>&1
+pkill -f '\.(cursor|grok-build)-server/bin/.*--start-server' && main=1
+pkill -f '\.(cursor|grok-build)-server/bin/multiplex-server/' >/dev/null 2>&1
 [ "$main" -eq 1 ] && echo killed
 exit 0
 "#;
@@ -1145,10 +1147,11 @@ mod tests {
     #[test]
     fn restart_script_matches_both_server_launch_shapes_and_verifies() {
         let s = RESTART_SCRIPT;
-        let re = regex::Regex::new(r"\.cursor-server/bin/.*--start-server").unwrap();
+        let re = regex::Regex::new(r"\.(cursor|grok-build)-server/bin/.*--start-server").unwrap();
         for cmdline in [
             "/home/u/.cursor-server/bin/linux-x64/90de/node /home/u/.cursor-server/bin/linux-x64/90de/out/server-main.js --start-server --host 127.0.0.1 --port 0",
             "sh /home/u/.cursor-server/bin/linux-x64/280e/bin/cursor-server --start-server --host=127.0.0.1",
+            "/home/u/.grok-build-server/bin/linux-x64/abcd/node /home/u/.grok-build-server/bin/linux-x64/abcd/out/server-main.js --start-server --host 127.0.0.1",
         ] {
             assert!(re.is_match(cmdline), "该匹配：{cmdline}");
         }

@@ -286,6 +286,7 @@ pub fn grok_quota_hint(usage: Option<&nexus_grok::GrokQuota>) -> QuotaHint {
     QuotaHint {
         percent_used: u.credit_usage_percent,
         exhausted: u.is_exhausted_now(),
+        third_party_included: None,
     }
 }
 
@@ -387,6 +388,7 @@ impl SubscriptionAccounts for KiroService {
                     quota: QuotaHint {
                         percent_used,
                         exhausted,
+                        third_party_included: None,
                     },
                     id: a.id.as_str().to_string(),
                 }
@@ -707,6 +709,7 @@ impl SubscriptionAccounts for ClaudeService {
                 let quota = a.usage.as_ref().map(|u| crate::lane::QuotaHint {
                     percent_used: u.credit_usage_percent,
                     exhausted: u.credit_usage_percent.is_some_and(|p| p >= 100.0),
+                    third_party_included: None,
                 });
                 SubscriptionCandidate {
                     label: a.label.clone(),
@@ -838,6 +841,7 @@ impl SubscriptionAccounts for AntigravityService {
                     quota: QuotaHint {
                         percent_used,
                         exhausted,
+                        third_party_included: None,
                     },
                     id: a.id.as_str().to_string(),
                 }

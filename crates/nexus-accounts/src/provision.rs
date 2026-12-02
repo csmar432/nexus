@@ -248,12 +248,20 @@ pub fn decide(step: ProvisionStep, account: &Account) -> std::result::Result<(),
         }
 
         // 按需是写操作，得有能打 dashboard 的会话（`crsr_` 兑出来的 api_key_token 不行）。
-        // 不根据快照跳过「已经不封顶」：旧实现省略 hardLimit 会被上游写成 Fixed $0，
-        // 同时又把 0 读成不封顶写进库。那份快照会让重跑跳过，坏状态就留下。
-        // 不封顶的写入是幂等的（hardLimit=i32::MAX），多写一次便宜。
+        // 若已知该账号属于 Grok Build 统一后的 The X Subscription（Plus / Premium / Super 等周池），
+        // 第三方模型走预充值积分（Prepaid Credits），不再存在旧版月度后付费 SetHardLimit 开关，直接跳过并说清原因。
+        // 对旧版或未知套餐不根据快照跳过「已经不封顶」：旧实现省略 hardLimit 会被上游写成 Fixed $0，
+        // 同时又把 0 读成不封顶写进库。不封顶的写入是幂等的（hardLimit=i32::MAX），多写一次便宜。
         ProvisionStep::OnDemand => {
             if !(account.has_refresh || account.has_live_access()) {
                 return Err("此刻拿不出会话，改不了".into());
+            }
+            if account
+                .usage
+                .as_ref()
+                .is_some_and(|u| u.plan_regime() == crate::usage::PlanRegime::XSubscription)
+            {
+                return Err("X 订阅走预充值积分，无月度按需开关".into());
             }
             Ok(())
         }
@@ -388,6 +396,16 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(decide(ProvisionStep::OnDemand, &a), Ok(()));
+
+        // 已确认为 Grok Build 的 X 订阅（Plus / Premium / Super 等周池）：第三方模型改扣预充值积分，跳过旧按需开关。
+        a.usage = Some(AccountUsage {
+            plan: Some("premium".into()),
+            total_percent_used: Some(10.0),
+            ..Default::default()
+        });
+        assert!(decide(ProvisionStep::OnDemand, &a)
+            .unwrap_err()
+            .contains("预充值积分"));
     }
 
     #[test]

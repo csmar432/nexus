@@ -26,7 +26,7 @@ export function bareAccessJwt(raw: string): string | null {
  */
 export function flycursorHint(type: string | null | undefined): string | null {
   if (type === "session") {
-    return "给 FlyCursor 的 access token 框贴 eyJ 开头的裸 JWT：显示上面这一行，点「复制 access token」。整段 user_xxx::… 是网站 cookie，贴进那个框，或再点它的「获取 accessToken」，都会失败。";
+    return "给 FlyCursor 的 access token 框贴 eyJ 开头的裸 JWT：显示上面这一行，点「复制 access token」。整段 user_xxx::…（或 SpaceXSI 的 uuid::…）是网站 cookie，贴进那个框，或再点它的「获取 accessToken」，都会失败。";
   }
   if (type === "web") {
     return "这把是 type=web 的网站会话。FlyCursor 的两个框都只看外壳、不改 JWT 里的 type：拿去换桌面 token 会 404（登录批准没完成）或 401（会话已被吊销，哪怕 exp 还没到）。先换成桌面 session，再复制裸 JWT。写进 Cursor 会掉登录。";

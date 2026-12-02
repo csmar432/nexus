@@ -525,6 +525,7 @@ export type OauthState =
 export interface OauthStarted {
   uuid: string;
   loginUrl: string;
+  openedPrivate?: boolean;
 }
 
 /** Cursor 侧一条活跃会话（IDE / 网页 / …）。 */
@@ -1819,6 +1820,7 @@ export interface UsageNamed {
 export type ModelTokens = UsageNamed;
 
 export interface UsageRecent {
+  id: number;
   at: string;
   account: string;
   model: string;

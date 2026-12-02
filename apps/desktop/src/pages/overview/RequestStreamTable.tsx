@@ -16,11 +16,6 @@ import { T } from "../../ui/terms";
 import { compactNumber, fmtMs } from "../../ui/traffic";
 import { Drawer, Icon } from "../../ui/primitives";
 
-/** 刷新后列表里是新对象：按时刻 + 模型 + 账号认出抽屉里开着的是哪一行。 */
-function sameRequest(a: UsageRecent, b: UsageRecent): boolean {
-  return a === b || (a.at === b.at && a.model === b.model && a.account === b.account && a.status === b.status);
-}
-
 export function RequestStreamTable({ requests, channelLabel }: { requests: UsageRecent[]; channelLabel: (id: string) => string }) {
   const [statusFilter, setStatusFilter] = useState<"all" | "ok" | "err">("all");
   const [search, setSearch] = useState("");
@@ -129,16 +124,16 @@ export function RequestStreamTable({ requests, channelLabel }: { requests: Usage
             <span aria-hidden />
           </div>
 
-          {filtered.map((r, idx) => {
+          {filtered.map((r) => {
             const tone = requestTone(r);
             const routed = requestRouted(r);
             const meta = [r.channel ? channelLabel(r.channel) : "", requestReason(r) ?? ""].filter(Boolean).join(" · ");
             const tokens = r.inputTokens + r.outputTokens;
             const account = shownEmail(r.account, masked);
-            const on = inspecting != null && sameRequest(inspecting, r);
+            const on = inspecting?.id === r.id;
             return (
               <button
-                key={`${r.at}-${idx}`}
+                key={r.id}
                 type="button"
                 className={`ovw-tr${on ? " is-on" : ""}`}
                 aria-current={on ? "true" : undefined}

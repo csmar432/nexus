@@ -252,6 +252,8 @@ fn curated_cards() -> Vec<PriceCard> {
         token_card("gemini-1.5-pro", 1.25, 5.0, 0.3125, 1.25, true),
         token_card("gemini-1.5-flash", 0.075, 0.3, 0.01875, 0.075, false),
         // ── xAI Grok ──
+        token_card("grok-4.7-build-fast", 1.0, 5.0, 0.25, 1.0, true),
+        token_card("grok-4.7-fast", 1.0, 5.0, 0.25, 1.0, true),
         token_card("grok-4.7", 3.0, 15.0, 0.75, 3.0, true),
         token_card("grok-4.6", 3.0, 15.0, 0.75, 3.0, true),
         token_card("grok-4.5", 3.0, 15.0, 0.75, 3.0, true),
@@ -671,6 +673,16 @@ mod tests {
         assert_eq!(
             chat_cost_micros("provider/deepseek-v4-pro", 1_000, 1_000, 0, 0),
             5_280
+        );
+
+        // grok-4.7-build-fast uses fast rate ($1/$5) before grok-4.7 flagship ($3/$15)
+        assert_eq!(
+            chat_cost_micros("grok/grok-4.7-build-fast", 1_000, 1_000, 0, 0),
+            6_000
+        );
+        assert_eq!(
+            chat_cost_micros("grok/grok-4.7", 1_000, 1_000, 0, 0),
+            18_000
         );
     }
 

@@ -3,6 +3,7 @@ import { localChannels } from "../gateway/channels";
 import { gateway as gatewayApi } from "../ipc/api";
 import type { UsageRecent } from "../ipc/types";
 import { useRelay } from "../relay/useRelay";
+import { pollWhileVisible } from "../ui/pollWhileVisible";
 import { formatModelName } from "../ui/models";
 import { Drawer } from "../ui/primitives";
 import { shownEmail, useEmailMask } from "../ui/privacy";
@@ -10,11 +11,16 @@ import { requestCode, requestReason, requestRouted, requestTone } from "../ui/re
 import { Segmented } from "../ui/Segmented";
 import { compactNumber, fmtMs } from "../ui/traffic";
 
+const LIMIT = 100;
+const clockTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const calendarDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" });
+const fullDate = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
 type Filter = "all" | "ok" | "err";
 
 /**
  * 实时请求流：从侧栏底座「实时请求流」呼出的右侧抽屉，在任何页面都能盯着请求。
- * 每 3 秒刷新一次今天的最近请求；点一行就地展开全部字段，不再叠一个弹窗。
+ * 每 3 秒刷新最近入账的请求；点一行就地展开全部字段，不再叠一个弹窗。
  */
 export function LiveActivityDrawer({ open, onClose }: { open: boolean; onClose: () => void }) {
   if (!open) return null;
@@ -25,32 +31,30 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
   const [items, setItems] = useState<UsageRecent[] | null>(null);
   const [failed, setFailed] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
-  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [openKey, setOpenKey] = useState<number | null>(null);
+  const [retry, setRetry] = useState(0);
   const relay = useRelay({ pollMs: 8000 });
   const [masked] = useEmailMask();
   const running = Boolean(relay.gateway?.running);
   const labels = useMemo(() => new Map(localChannels(relay.gateway).map((c) => [String(c.id), c.label])), [relay.gateway]);
 
   useEffect(() => {
-    let alive = true;
-    const pull = async () => {
+    return pollWhileVisible(async (current) => {
       try {
-        const u = await gatewayApi.usage(1);
-        if (!alive) return;
-        setItems(u.recent ?? []);
+        const rows = await gatewayApi.recentUsage(LIMIT);
+        if (!current()) return;
+        setItems((prev) => {
+          const unchanged = prev?.length === rows.length && rows.every((row, i) => row.id === prev[i]?.id);
+          return unchanged ? prev : rows;
+        });
         setFailed(false);
       } catch {
-        if (alive) setFailed(true);
+        if (current()) setFailed(true);
       }
-    };
-    void pull();
-    const t = window.setInterval(() => void pull(), 3000);
-    return () => {
-      alive = false;
-      window.clearInterval(t);
-    };
-  }, []);
+    }, 3000);
+  }, [retry]);
 
+  const today = new Date().toDateString();
   const list = items ?? [];
   const okCount = list.filter((r) => r.ok).length;
   const shown = list.filter((r) => filter === "all" || (filter === "ok" ? r.ok : !r.ok));
@@ -61,7 +65,7 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
         <span className={`gpod-dot${running ? " is-live" : ""}`} aria-hidden />
         实时请求流
       </h2>
-      <p className="act-sub">{running ? "今天经本地网关的请求，每 3 秒刷新" : "网关已停止，下面是今天的记录"}</p>
+      <p className="act-sub">最近入账的 {LIMIT} 条请求 · 每 3 秒刷新</p>
     </div>
   );
 
@@ -81,18 +85,29 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
         />
       </div>
 
+      {failed ? (
+        <div role="status" className="act-sub">
+          {items === null ? "暂时读不到请求记录。" : "刷新失败，仍显示上次读取的记录。"}稍后自动重试。
+          <button type="button" className="btn btn-sm btn-quiet" onClick={() => { setFailed(false); setRetry((n) => n + 1); }}>
+            立即重试
+          </button>
+        </div>
+      ) : null}
       {items === null ? (
-        <div className="skeleton" style={{ height: 120 }} />
+        failed ? null : <div className="skeleton" style={{ height: 120 }} aria-label="正在读取请求记录" />
       ) : shown.length === 0 ? (
         <div className="act-empty">
-          <b>{list.length ? "没有这类请求" : "今天还没有请求"}</b>
+          <b>{list.length ? "没有这类请求" : "还没有请求记录"}</b>
           {list.length ? null : "客户端或「体验」页经本地网关发出请求后，会在这里出现。"}
         </div>
       ) : (
         <div className="act-list">
-          {shown.map((r, i) => {
-            const key = `${r.at}-${i}`;
-            const isOpen = openKey === key;
+          {shown.map((r) => {
+            const at = new Date(r.at);
+            const valid = Number.isFinite(at.getTime());
+            const stamp = valid ? fullDate.format(at) : "—";
+            const timeFormat = at.toDateString() === today ? clockTime : calendarDate;
+            const isOpen = openKey === r.id;
             const tone = requestTone(r);
             const routed = requestRouted(r);
             const reason = requestReason(r);
@@ -100,10 +115,10 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
             const tokens = r.inputTokens + r.outputTokens;
             const meta = [channel, reason, shownEmail(r.account, masked)].filter(Boolean).join(" · ");
             return (
-              <div key={key} className={`act-item${isOpen ? " is-open" : ""}`}>
-                <button type="button" className="act-row" aria-expanded={isOpen} onClick={() => setOpenKey(isOpen ? null : key)}>
-                  <span className="act-time" title={new Date(r.at).toLocaleString()}>
-                    {new Date(r.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+              <div key={r.id} className={`act-item${isOpen ? " is-open" : ""}`}>
+                <button type="button" className="act-row" aria-expanded={isOpen} onClick={() => setOpenKey(isOpen ? null : r.id)}>
+                  <span className="act-time" title={stamp}>
+                    {valid ? timeFormat.format(at) : "—"}
                   </span>
                   <span className={`act-status is-${tone}`}>
                     <i aria-hidden />
@@ -120,6 +135,8 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
                 </button>
                 {isOpen ? (
                   <dl className="act-detail">
+                    <dt>完成时间</dt>
+                    <dd>{stamp}</dd>
                     <dt>结果</dt>
                     <dd>{r.ok ? "成功" : (reason ?? "失败")}</dd>
                     <dt>请求模型</dt>
@@ -154,7 +171,6 @@ function ActivityDrawer({ onClose }: { onClose: () => void }) {
           })}
         </div>
       )}
-      {failed ? <p className="act-sub">读不到请求记录，稍后会自动重试。</p> : null}
     </Drawer>
   );
 }

@@ -6,6 +6,7 @@ const JWT = "eyJhbGciOiJIUzI1NiJ9.eyJ0eXBlIjoic2Vzc2lvbiJ9.sig";
 describe("bareAccessJwt", () => {
   it("cookie 形状只留下裸 JWT", () => {
     expect(bareAccessJwt(`user_01ABC::${JWT}`)).toBe(JWT);
+    expect(bareAccessJwt(`550e8400-e29b-41d4-a716-446655440000::${JWT}`)).toBe(JWT);
   });
 
   it("本来就是裸 JWT 时原样返回", () => {

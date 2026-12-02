@@ -8,6 +8,31 @@
 
 ## [未发布]
 
+## [0.10.2] — 2026-12-02
+
+### 新增
+
+- **Cursor → Grok Build 双品牌桌面与终端全链路无缝适配。**
+  - **跨平台安装与状态库择优**：macOS / Windows / Linux 自动同时探测 `Grok Build` 与 `Cursor` 安装路径（两套并存时按 `product.json` 版本号择新，防止残留旧包遮蔽新装版本），并按 `state.vscdb` 及其 `-wal` 最新写入时间智能择优用户数据目录。
+  - **动态协议热切与零改包接管**：进程识别过滤 `Helper` 子进程且仅向运行中的客户端发退出信号；热切动态读取 `urlProtocol`（兼容 `grok-build://` 与 `cursor://`），`--test-backend-url` 零补丁接管同步生成 `cursor` / `grok-build` 双命令垫片并覆盖 `~/.grok-build/extensions`，Remote-SSH 探针与隧道兼容远端 `~/.grok-build-server`。
+- **The X Subscription 与旧版套餐双制式识别及混合号池防误扣分流。**
+  - 自动区分新制式 **The X Subscription**（按周共享池 + 第三方模型扣预充值积分）与旧版 Cursor 月度双桶（Auto + API + 按需后付费）；网关混合号池在请求 `claude*` / `gemini*` / `gpt*` 等第三方 API 模型时，优先软亲和路由至仍有包月包含 API 额度的旧版账号（避免无谓消耗 X 订阅预充值余额，且纯 X 号池绝不阻断）。
+  - 自动配置在识别到 X 订阅时自动跳过无效的月度按需开关，账号抽屉与账单页同步对齐 `grok.com/dashboard/billing` 预充值计费说明。
+- **Grok Build 2.0 终端冲突体检与 `grok-4.7-build-fast` 模型支持。**
+  - 「接入」页针对 Grok Build TUI 新增 `XAI_API_KEY`、`GROK_CODE_XAI_API_KEY`、`GROK_OIDC_ISSUER`、`~/.grok/auth.json`（及 `$GROK_HOME/auth.json`）交互登录态与 `config.toml` 顶层 `endpoints.models_base_url` 冲突检测。
+  - 网关与 Grok 通道目录及计价表收录低延迟主力编码模型 `grok-4.7-build-fast`（及轻量档费率）。
+
+### 变更
+
+- **SpaceXSI 认证对齐、隐私窗口扩展与协议标头跟进。**
+  - 兼容 SpaceXSI / xAI OIDC 签发的 UUID 主体与 `<uuid>::<jwt>` 会话形态，静默换票遇到 SpaceXSI SSO 重定向时立即短路并给出明确诊断；OAuth 登录拉起扩展支持 Brave / Chromium 无痕窗口，回落默认浏览器时醒目提醒防范已登录 X / Grok 账号自动串号。
+  - Grok CLI 伪装版本升级至 `2.0.5`，桌面 IDE 伪装版本升级至 `3.32.24`（新增 `NEXUS_CURSOR_IDE_VERSION` 环境变量免发版热覆盖）；Sand / CRSR 页对 `3.32+` 重写版独立 `Agents Window` 给出明确提示与直连引导。
+- **实时请求流轻量轮询与停机回看。** 新增 `gateway_recent_usage` 接口并为请求流赋予稳定行 `id`，窗口不可见时自动暂停轮询、切回即刷，网关停机后仍可查阅最近持久化的请求流水。
+
+### 修复
+
+- **会话转换错误精准归因。** 改进 `loginDeepCallbackControl` 对 `FRESH_SIGN_IN_REQUIRED` 与 CSRF 校验失败的分类提示，不再笼统报上游未知错误。
+
 ## [0.10.1] — 2026-11-30
 
 ### 新增

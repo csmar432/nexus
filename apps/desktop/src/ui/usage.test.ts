@@ -24,6 +24,8 @@ import {
   planSpend,
   planGroup,
   planLabel,
+  planRegime,
+  planRegimeHint,
   planTone,
   shortDate,
   spendPace,
@@ -365,6 +367,59 @@ describe("money and on-demand", () => {
     expect(onDemandParts(usage())).toEqual({ k: "按需未开启" });
     // 开着却没给已用金额：不拿 $0.00 充数。
     expect(onDemandParts(usage({ onDemandEnabled: true, onDemandLimitCents: 5000 }))).toEqual({ k: "按需", v: "— / $50" });
+
+    // X 订阅无月度后付费开关，未开启时明确标预充值计费，不误报「按需未开启」。
+    const xSub = usage({ plan: "premium", totalPercentUsed: 25 });
+    expect(onDemandText(xSub)).toEqual({ value: "预充值计费", sub: "X 订阅无月度按需" });
+    expect(onDemandParts(xSub)).toEqual({ k: "X 订阅预充计费" });
+  });
+});
+
+describe("planRegime", () => {
+  it("distinguishes legacy Cursor monthly split plans from X Subscription shared pools", () => {
+    expect(planRegime(usage({ plan: "pro", totalPercentUsed: 20 }))).toBe("legacy");
+    expect(planRegime(usage({ plan: "pro_plus" }))).toBe("legacy");
+    expect(planRegime(usage({ plan: "hobby" }))).toBe("legacy");
+    expect(planRegime(usage({ plan: "plus" }))).toBe("x");
+    expect(planRegime(usage({ plan: "premium" }))).toBe("x");
+    expect(planRegime(usage({ plan: "super" }))).toBe("x");
+
+    // 同名档（Ultra / Team）按分桶或账期跨度区分新旧制式。
+    expect(
+      planRegime(
+        usage({
+          plan: "ultra",
+          totalPercentUsed: 30,
+          autoPercentUsed: 10,
+          apiPercentUsed: 40,
+        }),
+      ),
+    ).toBe("legacy");
+    expect(
+      planRegime(
+        usage({
+          plan: "ultra",
+          totalPercentUsed: 30,
+          cycleStart: NOW,
+          cycleEnd: NOW + 7 * DAY,
+        }),
+      ),
+    ).toBe("x");
+    expect(
+      planRegime(
+        usage({
+          plan: "ultra",
+          totalPercentUsed: 30,
+          cycleStart: NOW,
+          cycleEnd: NOW + 30 * DAY,
+        }),
+      ),
+    ).toBe("legacy");
+
+    expect(planRegime(usage({ via: "apiKey", plan: "premium" }))).toBe("unknown");
+    expect(planRegime(null)).toBe("unknown");
+    expect(planRegimeHint(usage({ plan: "premium" }))).toContain("预充值积分");
+    expect(planRegimeHint(usage({ plan: "pro" }))).toContain("不可逆");
   });
 });
 
