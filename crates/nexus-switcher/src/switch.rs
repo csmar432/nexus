@@ -42,8 +42,8 @@ impl Drop for RunGuard<'_> {
 /// 等 Cursor 退出的上限。超过就强制结束。
 const QUIT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// 热切后等 Cursor 把新 token 写进磁盘的上限。
-const HOT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(12);
+/// 热切后等 Cursor / Grok Build 把新 token 写进磁盘的上限（超时后自动降级冷切）。
+const HOT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(4);
 const HOT_CONFIRM_POLL: Duration = Duration::from_millis(250);
 
 /// 进度回调。`nexus-switcher` 不认识 Tauri，事件怎么发是上层的事。
@@ -259,14 +259,30 @@ impl Switcher {
         let hot = options.use_hot(running);
 
         let outcome = if hot {
-            self.switch_hot(
+            match self.switch_hot(
                 &profile.email,
                 id,
                 &target,
                 progress,
                 &mut backup_id,
                 &mut wrote_auth,
-            )
+            ) {
+                Ok(done) => Ok(done),
+                Err(err) if !wrote_auth && matches!(step_of(&err), "hot-login" | "hot-confirm") => {
+                    tracing::warn!(%err, "热切未被客户端接受（例如 Grok Build v3.32+ 拦截 token 深链），自动降级为冷切换");
+                    self.switch_cold(
+                        &profile.email,
+                        id,
+                        &target,
+                        &profile.machine_ids,
+                        options,
+                        progress,
+                        &mut backup_id,
+                        &mut wrote_auth,
+                    )
+                }
+                Err(err) => Err(err),
+            }
         } else {
             self.switch_cold(
                 &profile.email,
@@ -414,20 +430,22 @@ impl Switcher {
             self.ensure_original_saved()?;
         }
 
-        // 1) 备份当前登录态。
-        let current = self.cur().state.read_auth()?;
-        match self
-            .backups
-            .create(&current, BackupReason::PreSwitch, self.keep())?
-        {
-            Some(b) => {
-                *backup_id = Some(b.id.clone());
-                progress(SwitchProgress::BackedUp {
-                    backup_id: b.id,
-                    email: b.email,
-                });
+        // 1) 备份当前登录态（若热切降级前已备份则复用）。
+        if backup_id.is_none() {
+            let current = self.cur().state.read_auth()?;
+            match self
+                .backups
+                .create(&current, BackupReason::PreSwitch, self.keep())?
+            {
+                Some(b) => {
+                    *backup_id = Some(b.id.clone());
+                    progress(SwitchProgress::BackedUp {
+                        backup_id: b.id,
+                        email: b.email,
+                    });
+                }
+                None => progress(SwitchProgress::BackupSkipped),
             }
-            None => progress(SwitchProgress::BackupSkipped),
         }
 
         // 2) 退出 Cursor，等进程真的消失。
@@ -917,6 +935,33 @@ mod tests {
         )
         .read();
         assert_eq!(ids.machine_id, "real-machine");
+    }
+
+    /// Grok Build v3.32+ 会拦截带 token 的登录深链（`carries-tokens`），热切失败时必须自动降级为冷切，
+    /// 且复用热切前已创建的备份（不重复备份），完成退出 → 写库 → 重启。
+    #[test]
+    fn hot_switch_falls_back_to_cold_when_deep_link_fails() {
+        let h = Harness::new();
+        h.login_as("a@example.com");
+        h.switcher.capture_current(None).unwrap();
+        h.state().write_auth(&auth("b@example.com"), true).unwrap();
+        let to = h.switcher.capture_current(None).unwrap();
+        h.login_as("a@example.com");
+        h.fake.fail_inject();
+
+        let out = h
+            .switcher
+            .switch_to(&to.id, SwitchOptions::default(), &ignore_progress)
+            .unwrap();
+
+        assert!(!out.hot, "热切被拒后应自动降级为冷切");
+        assert!(out.cursor_relaunched);
+        assert_eq!(h.fake.inject_count(), 0);
+        assert_eq!(h.fake.quit_count(), 1);
+        assert_eq!(h.fake.launch_count(), 1);
+        let after = h.state().read_auth().unwrap();
+        assert_eq!(after.access_token(), Some("at-b@example.com"));
+        assert_eq!(after.email().as_deref(), Some("b@example.com"));
     }
 
     /// 复现线上现象：深链换了 token，但 Cursor 菜单里的名字还是上一个号。

@@ -253,7 +253,10 @@ fn cursor_automation(state: &AppState, probe: bool) -> PermItem {
         .unwrap_or(false);
     if probe && running {
         let out = std::process::Command::new("osascript")
-            .args(["-e", r#"tell application "Cursor" to get name"#])
+            .args([
+                "-e",
+                r#"tell application id "com.todesktop.230313mzl4w4u92" to get name"#,
+            ])
             .output();
         let (status, detail) = match out {
             Ok(o) if o.status.success() => (PermStatus::Ok, None),
