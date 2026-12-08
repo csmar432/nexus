@@ -14,6 +14,7 @@ const updaterEndpoint = String(
 const windowsCertificateThumbprint = String(
   process.env.WINDOWS_CERTIFICATE_THUMBPRINT || "",
 ).replace(/\s/g, "");
+const hasAppleCertificate = Boolean(String(process.env.APPLE_CERTIFICATE || "").trim());
 
 if (!outputPath) {
   console.error("用法：node scripts/write-release-config.mjs <output.json>");
@@ -31,6 +32,12 @@ if (!updaterEndpoint.startsWith("https://")) {
 const releaseConfig = {
   bundle: {
     createUpdaterArtifacts: true,
+    // Tauri v2 默认开启 hardenedRuntime：有正式 Apple Developer ID 证书时公证要求必须开启；
+    // 但无证书走 ad-hoc 签名（APPLE_SIGNING_IDENTITY="-"）时，ad-hoc + hardened runtime 会在
+    // macOS Sequoia / Apple Silicon 上触发更严格的 AMFI 拦截，因此仅在有证书时开启。
+    macOS: {
+      hardenedRuntime: hasAppleCertificate,
+    },
     ...(windowsCertificateThumbprint
       ? {
           windows: {

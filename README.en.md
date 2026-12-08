@@ -220,8 +220,14 @@ All credentials, tokens, and request logs live strictly inside a local SQLite da
 ### 4. How can I share idle subscription quota across my desktop, laptop, or trusted teammates?
 You can either mint scoped `nx-...` **Sub-Keys** with USD spending limits and RPM caps on `nexusd`, or enable **Nexus Mesh** (no public IP required) to generate a one-time 16-character pairing code with per-channel concurrency limits and instant revocation.
 
-### 5. Why does macOS show an "unverified developer" prompt on first launch?
-Open-source community builds use ad-hoc code signing (so macOS remembers local permissions across restarts) without paid Apple Developer ID notarization. On first launch, allow it via **System Settings → Privacy & Security → Open Anyway**; subsequent updates verify signatures via Tauri's minisign updater key.
+### 5. Why does macOS show "unverified developer" or "Nexus is damaged and can't be opened"?
+Open-source community builds use ad-hoc code signing without paid Apple Developer ID notarization. On macOS 13–15 / Apple Silicon, browser downloads carry the `com.apple.quarantine` attribute, which causes Gatekeeper to show **"Nexus is damaged and can't be opened"**. After dragging `Nexus.app` into `/Applications`, run:
+
+```bash
+xattr -cr /Applications/Nexus.app
+```
+
+You can also run `bash scripts/macos-fix-quarantine.sh` to clear quarantine and verify the code signature. Subsequent in-app updates verify signatures via Tauri's minisign updater key.
 
 </details>
 
