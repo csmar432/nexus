@@ -48,6 +48,8 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   anthropic: "Anthropic Messages",
   openai_chat: "OpenAI Chat",
   openai_responses: "OpenAI Responses",
+  workbuddy: "WorkBuddy 原生",
+  codearts: "华为云 CodeArts",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({

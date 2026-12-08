@@ -12,7 +12,9 @@
 //! 裸名：写进客户端的模型名常常不带前缀（上一版就是这么写的）。供应商清单里的名字是用户
 //! 亲手声明的，所以裸名恰好对上某一家时走这里，其余照旧走默认通道。
 
+pub mod codearts;
 pub mod wire;
+pub mod workbuddy;
 
 use crate::channel::{Capability, Channel, ChannelGate, PROVIDER};
 use crate::error::{UpstreamError, UpstreamKind};

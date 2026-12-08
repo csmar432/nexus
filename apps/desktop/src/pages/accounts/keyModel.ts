@@ -16,11 +16,21 @@ export function formatLabel(format: ApiFormat): string {
       return "OpenAI Chat";
     case "openai_responses":
       return "Responses";
+    case "workbuddy":
+      return "WorkBuddy";
+    case "codearts":
+      return "CodeArts";
   }
 }
 
 /** 筛子和下拉里的顺序。 */
-export const FORMAT_ORDER: ApiFormat[] = ["anthropic", "openai_chat", "openai_responses"];
+export const FORMAT_ORDER: ApiFormat[] = [
+  "anthropic",
+  "openai_chat",
+  "openai_responses",
+  "workbuddy",
+  "codearts",
+];
 
 /** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
 export function formatPath(format: ApiFormat): string {
@@ -31,11 +41,16 @@ export function formatPath(format: ApiFormat): string {
       return "/chat/completions";
     case "openai_responses":
       return "/responses";
+    case "workbuddy":
+      return "/v2/chat/completions";
+    case "codearts":
+      return "/api/v2/chat/completions";
   }
 }
 
 /** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
 export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
+  if (format === "codearts") return "SDK-HMAC-SHA256 / x-auth-token";
   return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
 }
 
@@ -96,9 +111,16 @@ export function providerMatches(p: Pick<KeyProvider, "name" | "baseUrl" | "model
 
 /** 地址框下面那句提示：各格式填什么形状的地址。 */
 export function baseUrlHint(format: ApiFormat): string {
-  return format === "anthropic"
-    ? "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。"
-    : "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
+  if (format === "anthropic") {
+    return "根地址，后面会接 /v1/messages。填成 …/v1 也行，会自动去掉。";
+  }
+  if (format === "workbuddy") {
+    return "WorkBuddy 根地址（国际版 https://www.workbuddy.ai，国内版 https://copilot.tencent.com）；凭证填 accessToken 或 token::userId。";
+  }
+  if (format === "codearts") {
+    return "华为云 CodeArts 地址（默认 https://snap-access.cn-north-4.myhuaweicloud.com）；凭证填 ak:sk[:security_token[:auth_token]] 或 JSON。";
+  }
+  return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
 }
 
 /** 模型清单去空白、去 `[1m]`、去重（大小写不敏感），保留顺序。与 Rust `clean_models` 同一条规则。 */
@@ -143,4 +165,7 @@ export const PRESETS: Preset[] = [
   { id: "dashscope", label: "通义千问", website: "https://dashscope.aliyun.com", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", format: "openai_chat", auth: "auth_token" },
   { id: "anthropic", label: "Anthropic", website: "https://docs.anthropic.com", baseUrl: "https://api.anthropic.com", format: "anthropic", auth: "api_key" },
   { id: "openai", label: "OpenAI", website: "https://platform.openai.com", baseUrl: "https://api.openai.com/v1", format: "openai_responses", auth: "auth_token" },
+  { id: "workbuddy-intl", label: "WorkBuddy (国际版)", website: "https://www.workbuddy.ai", baseUrl: "https://www.workbuddy.ai", format: "workbuddy", auth: "auth_token" },
+  { id: "workbuddy-cn", label: "WorkBuddy (国内版)", website: "https://www.workbuddy.cn", baseUrl: "https://copilot.tencent.com", format: "workbuddy", auth: "auth_token" },
+  { id: "codearts", label: "华为云 CodeArts", website: "https://codearts.huaweicloud.com", baseUrl: "https://snap-access.cn-north-4.myhuaweicloud.com", format: "codearts", auth: "auth_token" },
 ];
