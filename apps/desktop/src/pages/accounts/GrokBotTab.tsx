@@ -467,7 +467,7 @@ export function GrokBotTab({ account }: { account: Account }) {
                 type="button"
                 className="btn btn-sm"
                 disabled={busy !== null}
-                title="解钥匙串看客户端登着谁；首次会弹系统授权"
+                title="读取系统凭证存储（macOS 钥匙串 / Windows DPAPI）看客户端登着谁；首次可能弹系统授权"
                 onClick={() =>
                   void act(
                     "identify",

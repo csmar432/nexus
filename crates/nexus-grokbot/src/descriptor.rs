@@ -124,9 +124,8 @@ pub fn load(secrets: &GrokBotSecrets) -> Result<BoxRelayDescriptor> {
             )
             .with_hint("Grok Bot 可能刚换了账号还没连上 Box；等它连上再刷新。")
         })?;
-    let password = keychain::safe_storage_password()?;
-    let key = keychain::derive_key(&password);
-    let conn: Connection = serde_json::from_str(&keychain::decrypt(entry, &key)?)?;
+    let key = keychain::load_key()?;
+    let conn: Connection = serde_json::from_str(&keychain::decrypt_with_key(entry, &key)?)?;
     let base_url = conn
         .base_url
         .filter(|s| !s.is_empty())

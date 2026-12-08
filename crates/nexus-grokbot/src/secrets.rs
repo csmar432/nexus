@@ -87,14 +87,13 @@ pub fn load() -> Result<GrokBotSecrets> {
         .with_hint("先打开 Grok Bot 并登录一个账号。")
     })?;
     let file: SecretsFile = serde_json::from_str(&raw)?;
-    let password = keychain::safe_storage_password()?;
-    let key = keychain::derive_key(&password);
+    let key = keychain::load_key()?;
 
     let machine_id = file
         .machine_id
         .as_deref()
         .ok_or_else(|| AppError::internal("sand-secrets.json 里没有 cursor-machine-id。"))
-        .and_then(|v| keychain::decrypt(v, &key))?;
+        .and_then(|v| keychain::decrypt_with_key(v, &key))?;
 
     let accounts_raw = file
         .accounts
@@ -120,15 +119,15 @@ pub fn load() -> Result<GrokBotSecrets> {
                 "Grok Bot 活跃账号没有 access token。",
             )
         })
-        .and_then(|v| keychain::decrypt(v, &key))?;
+        .and_then(|v| keychain::decrypt_with_key(v, &key))?;
     let refresh_token = slot
         .refresh_token
         .as_deref()
-        .and_then(|v| keychain::decrypt(v, &key).ok());
+        .and_then(|v| keychain::decrypt_with_key(v, &key).ok());
     let profile: Option<Profile> = slot
         .profile
         .as_deref()
-        .and_then(|v| keychain::decrypt(v, &key).ok())
+        .and_then(|v| keychain::decrypt_with_key(v, &key).ok())
         .and_then(|s| serde_json::from_str(&s).ok());
 
     Ok(GrokBotSecrets {
@@ -183,7 +182,7 @@ const MACHINE_FIELD: &str = "cursor-machine-id";
 /// `cursor-accounts` 必须是**字符串**里的 JSON：客户端读盘时丢掉非字符串字段。
 pub fn write_active_login(
     path: &std::path::Path,
-    key: &[u8; 16],
+    key: &keychain::SafeStorageKey,
     login: &ClientLogin,
 ) -> Result<String> {
     let raw = std::fs::read_to_string(path).map_err(|_| {
@@ -224,15 +223,15 @@ pub fn write_active_login(
             .unwrap_or_default();
         fields.insert(
             ACCESS_FIELD.into(),
-            serde_json::Value::String(keychain::encrypt(&login.access_token, key)),
+            serde_json::Value::String(keychain::encrypt_with_key(&login.access_token, key)?),
         );
         fields.insert(
             REFRESH_FIELD.into(),
-            serde_json::Value::String(keychain::encrypt(&login.refresh_token, key)),
+            serde_json::Value::String(keychain::encrypt_with_key(&login.refresh_token, key)?),
         );
         fields.insert(
             PROFILE_FIELD.into(),
-            serde_json::Value::String(keychain::encrypt(&profile, key)),
+            serde_json::Value::String(keychain::encrypt_with_key(&profile, key)?),
         );
         accounts.insert(slot.clone(), serde_json::Value::Object(fields));
     }
@@ -255,10 +254,9 @@ pub fn write_active_login(
     Ok(slot)
 }
 
-/// 写本机 Grok Bot 的 `sand-secrets.json`。要钥匙串口令。
+/// 写本机 Grok Bot 的 `sand-secrets.json`（macOS 走钥匙串，Windows 走 DPAPI + Local State 主密钥）。
 pub fn install_active_login(login: &ClientLogin) -> Result<String> {
-    let password = keychain::safe_storage_password()?;
-    let key = keychain::derive_key(&password);
+    let key = keychain::load_key()?;
     write_active_login(&secrets_path(), &key, login)
 }
 
@@ -296,7 +294,7 @@ mod tests {
     fn active_login_keeps_machine_id_and_other_slots() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("sand-secrets.json");
-        let key = keychain::derive_key("test-key");
+        let key = keychain::SafeStorageKey::MacOsAes128Cbc(keychain::derive_key("test-key"));
         let existing = serde_json::json!({
             "cursor-machine-id": "enc-machine",
             "local-exec-file-key": "enc-file",
@@ -327,13 +325,40 @@ mod tests {
         assert!(accounts["accounts"]["old"]["cursor-access-token"].is_string());
         let fields = &accounts["accounts"][&slot];
         let access =
-            keychain::decrypt(fields["cursor-access-token"].as_str().unwrap(), &key).unwrap();
+            keychain::decrypt_with_key(fields["cursor-access-token"].as_str().unwrap(), &key)
+                .unwrap();
         let refresh =
-            keychain::decrypt(fields["cursor-refresh-token"].as_str().unwrap(), &key).unwrap();
+            keychain::decrypt_with_key(fields["cursor-refresh-token"].as_str().unwrap(), &key)
+                .unwrap();
         let profile =
-            keychain::decrypt(fields["cursor-account-profile"].as_str().unwrap(), &key).unwrap();
+            keychain::decrypt_with_key(fields["cursor-account-profile"].as_str().unwrap(), &key)
+                .unwrap();
         assert_eq!(access, JWT);
         assert_eq!(refresh, JWT);
         assert!(profile.contains("a@b.c"));
+
+        // Windows AES-256-GCM 密钥也能完整写入并解密回读
+        let win_key = keychain::SafeStorageKey::WindowsAes256Gcm([0x5Au8; 32]);
+        let win_slot = write_active_login(
+            &path,
+            &win_key,
+            &ClientLogin {
+                access_token: JWT.into(),
+                refresh_token: JWT.into(),
+                email: "win@b.c".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(win_slot, account_scope(JWT));
+        let root2: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let accounts2: serde_json::Value =
+            serde_json::from_str(root2["cursor-accounts"].as_str().unwrap()).unwrap();
+        let fields2 = &accounts2["accounts"][&win_slot];
+        assert_eq!(
+            keychain::decrypt_with_key(fields2["cursor-access-token"].as_str().unwrap(), &win_key)
+                .unwrap(),
+            JWT
+        );
     }
 }

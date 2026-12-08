@@ -1,4 +1,4 @@
-//! Grok Bot 客户端本体：装在哪、登没登录、拉起。
+//! Grok Bot 客户端本体：装在哪、登没登录、拉起、优雅退出（macOS + Windows）。
 
 use nexus_core::{AppError, Result};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,12 @@ pub struct AppStatus {
 }
 
 pub fn home_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(p);
+        }
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/"))
@@ -53,6 +59,27 @@ pub fn app_bundle_path() -> Option<PathBuf> {
         ];
         return candidates.into_iter().find(|p| p.is_dir());
     }
+    #[cfg(target_os = "windows")]
+    {
+        let local_app = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"));
+        let mut candidates = vec![
+            local_app
+                .join("Programs")
+                .join(GROK_BOT_APP)
+                .join("Grok Bot.exe"),
+            local_app.join(GROK_BOT_APP).join("Grok Bot.exe"),
+            local_app.join("grok-bot").join("Grok Bot.exe"),
+        ];
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(PathBuf::from(pf).join(GROK_BOT_APP).join("Grok Bot.exe"));
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(pf86).join(GROK_BOT_APP).join("Grok Bot.exe"));
+        }
+        return candidates.into_iter().find(|p| p.is_file());
+    }
     #[allow(unreachable_code)]
     None
 }
@@ -75,7 +102,23 @@ fn pid_alive(pid: u32) -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
-    #[cfg(not(unix))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {
+                let text = String::from_utf8_lossy(&o.stdout);
+                text.contains(&format!(",\"{pid}\","))
+            }
+            _ => false,
+        }
+    }
+    #[cfg(all(not(unix), not(target_os = "windows")))]
     {
         let _ = pid;
         false
@@ -129,6 +172,39 @@ pub fn quit_if_running() -> Result<()> {
                 .with_hint("先手动退出 Grok Bot，再切一次。"),
         );
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if !status().running {
+            return Ok(());
+        }
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "Grok Bot.exe", "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        for _ in 0..25 {
+            if !status().running {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // Electron 托盘常驻时普通 WM_CLOSE 可能只隐藏窗口，兜底强制结束进程树。
+        let _ = std::process::Command::new("taskkill")
+            .args(["/F", "/IM", "Grok Bot.exe", "/T"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
+        for _ in 0..15 {
+            if !status().running {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        return Err(
+            AppError::new(nexus_core::ErrorCode::CursorNotFound, "Grok Bot 还没退出。")
+                .with_hint("先在任务管理器或系统托盘手动退出 Grok Bot，再切一次。"),
+        );
+    }
     #[allow(unreachable_code)]
     {
         let _ = status();
@@ -151,6 +227,23 @@ pub fn launch() -> Result<()> {
             "没找到 Grok Bot 应用。",
         )
         .with_hint("到 x.ai/bot 下载并登录一个有额度的账号。"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let Some(exe) = app_bundle_path() else {
+            return Err(AppError::new(
+                nexus_core::ErrorCode::CursorNotFound,
+                "没找到 Grok Bot 应用。",
+            )
+            .with_hint("到 x.ai/bot 下载安装 Windows 版 Grok Bot 并登录一个有额度的账号。"));
+        };
+        std::process::Command::new(&exe).spawn().map_err(|e| {
+            AppError::new(
+                nexus_core::ErrorCode::CursorNotFound,
+                format!("拉起 Grok Bot 失败：{e}"),
+            )
+        })?;
+        return Ok(());
     }
     #[allow(unreachable_code)]
     Err(AppError::unsupported_platform("拉起 Grok Bot"))
