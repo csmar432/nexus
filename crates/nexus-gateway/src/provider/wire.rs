@@ -64,7 +64,9 @@ impl std::fmt::Debug for Target {
 pub fn dialect_of(format: ApiFormat) -> Dialect {
     match format {
         ApiFormat::Anthropic => Dialect::AnthropicMessages,
-        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => Dialect::OpenAiChat,
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts | ApiFormat::Doubao => {
+            Dialect::OpenAiChat
+        }
         ApiFormat::OpenaiResponses => Dialect::OpenAiResponses,
     }
 }
@@ -691,6 +693,16 @@ async fn send_shared(
             }
             r
         }
+        ApiFormat::Doubao => {
+            let mut r = client().post(url).json(body);
+            for (k, v) in headers {
+                r = r.header(k.as_str(), v.as_str());
+            }
+            for (k, v) in super::doubao::build_headers(&target.api_key) {
+                r = r.header(k, v);
+            }
+            r
+        }
         _ => {
             let mut r = client().post(url).json(body);
             for (k, v) in headers {
@@ -723,7 +735,8 @@ async fn send_claude(
             ApiFormat::OpenaiChat
             | ApiFormat::OpenaiResponses
             | ApiFormat::Workbuddy
-            | ApiFormat::Codearts,
+            | ApiFormat::Codearts
+            | ApiFormat::Doubao,
             _,
         ) => {
             headers.push(("authorization".into(), format!("Bearer {}", target.api_key)));
@@ -763,7 +776,8 @@ fn apply_auth_reqwest(req: reqwest::RequestBuilder, target: &Target) -> reqwest:
             ApiFormat::OpenaiChat
             | ApiFormat::OpenaiResponses
             | ApiFormat::Workbuddy
-            | ApiFormat::Codearts,
+            | ApiFormat::Codearts
+            | ApiFormat::Doubao,
             _,
         ) => req.bearer_auth(&target.api_key),
     }
@@ -978,7 +992,39 @@ fn encode(target: &Target, request: &ChatRequest) -> Value {
         }
         ApiFormat::Anthropic => encode_anthropic(target, request),
         ApiFormat::OpenaiResponses => encode_responses(target, request),
+        ApiFormat::Doubao => encode_doubao(target, request),
     }
+}
+
+fn encode_doubao(target: &Target, request: &ChatRequest) -> Value {
+    let mut parts = Vec::new();
+    let msgs = openai_messages(request);
+    for msg in msgs {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
+        let text = match msg.get("content") {
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|p| p.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string(),
+            _ => String::new(),
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let prefix = match role {
+            "user" => "用户：",
+            "assistant" => "助手：",
+            "system" => "系统：",
+            _ => "",
+        };
+        parts.push(format!("{prefix}{text}"));
+    }
+    let prompt = parts.join("\n");
+    super::doubao::encode_chat_body(&target.upstream_model, &prompt)
 }
 
 fn encode_chat(target: &Target, request: &ChatRequest) -> Value {
@@ -1724,6 +1770,25 @@ fn apply_piece(
         }
         ApiFormat::Anthropic => apply_anthropic(event, v, acc, on_delta),
         ApiFormat::OpenaiResponses => apply_responses(event, v, acc, on_delta),
+        ApiFormat::Doubao => apply_doubao(event, v, acc, on_delta),
+    }
+}
+
+fn apply_doubao(event: &str, v: &Value, acc: &mut Acc, on_delta: &mut dyn FnMut(Delta)) {
+    let piece = super::doubao::parse_sse_event(event, v);
+    if let Some(thinking) = piece.thinking {
+        acc.push_thinking(&thinking, on_delta);
+    }
+    if let Some(text) = piece.text {
+        acc.push_text(&text, on_delta);
+    }
+    if piece.finished {
+        if acc.text.is_empty() {
+            if let Some(brief) = piece.brief {
+                acc.push_text(&brief, on_delta);
+            }
+        }
+        acc.finish = map_finish("stop");
     }
 }
 

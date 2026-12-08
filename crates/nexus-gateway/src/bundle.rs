@@ -1409,6 +1409,7 @@ impl GatewayService {
                     "openai_responses" | "responses" => ApiFormat::OpenaiResponses,
                     "workbuddy" | "codebuddy" => ApiFormat::Workbuddy,
                     "codearts" | "codeart" => ApiFormat::Codearts,
+                    "doubao" => ApiFormat::Doubao,
                     _ => ApiFormat::OpenaiChat,
                 };
                 let auth_raw =

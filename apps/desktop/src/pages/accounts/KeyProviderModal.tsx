@@ -50,6 +50,7 @@ const FORMAT_NAME: Record<ApiFormat, string> = {
   openai_responses: "OpenAI Responses",
   workbuddy: "WorkBuddy 原生",
   codearts: "华为云 CodeArts",
+  doubao: "豆包网页端原生",
 };
 
 const FORMAT_OPTIONS = FORMAT_ORDER.map((f) => ({

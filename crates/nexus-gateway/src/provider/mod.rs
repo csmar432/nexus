@@ -13,6 +13,7 @@
 //! 亲手声明的，所以裸名恰好对上某一家时走这里，其余照旧走默认通道。
 
 pub mod codearts;
+pub mod doubao;
 pub mod wire;
 pub mod workbuddy;
 

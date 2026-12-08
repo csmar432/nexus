@@ -31,6 +31,8 @@ pub enum ApiFormat {
     Workbuddy,
     /// 华为云 CodeArts（盘古助手 / 码道）原生协议（SDK-HMAC-SHA256）。
     Codearts,
+    /// 字节跳动豆包（Doubao）网页端「工作模式」原生协议（Cookie + `/chat/completion`）。
+    Doubao,
 }
 
 impl ApiFormat {
@@ -41,6 +43,7 @@ impl ApiFormat {
             ApiFormat::OpenaiResponses => "openai_responses",
             ApiFormat::Workbuddy => "workbuddy",
             ApiFormat::Codearts => "codearts",
+            ApiFormat::Doubao => "doubao",
         }
     }
 
@@ -51,6 +54,7 @@ impl ApiFormat {
             "openai_responses" => Ok(ApiFormat::OpenaiResponses),
             "workbuddy" => Ok(ApiFormat::Workbuddy),
             "codearts" => Ok(ApiFormat::Codearts),
+            "doubao" => Ok(ApiFormat::Doubao),
             other => Err(AppError::internal(format!("未知的 API 格式：{other}"))),
         }
     }
@@ -211,6 +215,10 @@ pub fn endpoint(base_url: &str, format: ApiFormat, kind: Endpoint) -> String {
                     format!("{root}/api/v2/chat/completions")
                 }
             }
+        }
+        ApiFormat::Doubao => match kind {
+            Endpoint::Chat => format!("{root}/chat/completion"),
+            Endpoint::Models => format!("{root}/v1/models"),
         },
     }
 }

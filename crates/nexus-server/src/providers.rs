@@ -125,7 +125,8 @@ async fn send(
         ApiFormat::OpenaiChat
         | ApiFormat::OpenaiResponses
         | ApiFormat::Workbuddy
-        | ApiFormat::Codearts => req.header("authorization", format!("Bearer {key}")),
+        | ApiFormat::Codearts
+        | ApiFormat::Doubao => req.header("authorization", format!("Bearer {key}")),
     };
     req.send().await.map_err(|e| {
         AppError::network(format!("连不上这个地址：{e}")).with_hint("检查请求地址和网络。")
@@ -222,11 +223,13 @@ fn ping_body(format: ApiFormat, model: &str) -> Value {
             "max_tokens": 32,
             "messages": [{ "role": "user", "content": prompt }],
         }),
-        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => serde_json::json!({
-            "model": model,
-            "max_tokens": 32,
-            "messages": [{ "role": "user", "content": prompt }],
-        }),
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts | ApiFormat::Doubao => {
+            serde_json::json!({
+                "model": model,
+                "max_tokens": 32,
+                "messages": [{ "role": "user", "content": prompt }],
+            })
+        }
         ApiFormat::OpenaiResponses => serde_json::json!({
             "model": model,
             "input": prompt,
@@ -242,7 +245,7 @@ fn extract_text(format: ApiFormat, body: &str) -> Option<String> {
             arr.iter()
                 .find_map(|part| part.get("text").and_then(Value::as_str).map(str::to_string))
         }),
-        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts => {
+        ApiFormat::OpenaiChat | ApiFormat::Workbuddy | ApiFormat::Codearts | ApiFormat::Doubao => {
             v.pointer("/choices/0/message/content").and_then(value_text)
         }
         ApiFormat::OpenaiResponses => v

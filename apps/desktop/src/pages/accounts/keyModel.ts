@@ -20,6 +20,8 @@ export function formatLabel(format: ApiFormat): string {
       return "WorkBuddy";
     case "codearts":
       return "CodeArts";
+    case "doubao":
+      return "豆包";
   }
 }
 
@@ -30,6 +32,7 @@ export const FORMAT_ORDER: ApiFormat[] = [
   "openai_responses",
   "workbuddy",
   "codearts",
+  "doubao",
 ];
 
 /** 下拉里每种格式右边那一小段：网关打的是它哪个路径。 */
@@ -45,12 +48,15 @@ export function formatPath(format: ApiFormat): string {
       return "/v2/chat/completions";
     case "codearts":
       return "/api/v2/chat/completions";
+    case "doubao":
+      return "/chat/completion";
   }
 }
 
 /** Key 放在哪个请求头里。OpenAI 兼容的两种只认 Bearer，`authField` 只对 Anthropic 有意义。 */
 export function authHeaderLabel(format: ApiFormat, auth: AuthField): string {
   if (format === "codearts") return "SDK-HMAC-SHA256 / x-auth-token";
+  if (format === "doubao") return "Cookie";
   return format === "anthropic" && auth === "api_key" ? "x-api-key" : "Authorization: Bearer";
 }
 
@@ -120,6 +126,9 @@ export function baseUrlHint(format: ApiFormat): string {
   if (format === "codearts") {
     return "华为云 CodeArts 地址（默认 https://snap-access.cn-north-4.myhuaweicloud.com）；凭证填 ak:sk[:security_token[:auth_token]] 或 JSON。";
   }
+  if (format === "doubao") {
+    return "豆包网页端根地址（默认 https://www.doubao.com）；凭证填浏览器登录态 Cookie。";
+  }
   return "OpenAI SDK 里的 base URL，一般以 /v1 结尾（智谱是 /api/paas/v4）。没写版本段时会补 /v1。";
 }
 
@@ -168,4 +177,5 @@ export const PRESETS: Preset[] = [
   { id: "workbuddy-intl", label: "WorkBuddy (国际版)", website: "https://www.workbuddy.ai", baseUrl: "https://www.workbuddy.ai", format: "workbuddy", auth: "auth_token" },
   { id: "workbuddy-cn", label: "WorkBuddy (国内版)", website: "https://www.workbuddy.cn", baseUrl: "https://copilot.tencent.com", format: "workbuddy", auth: "auth_token" },
   { id: "codearts", label: "华为云 CodeArts", website: "https://codearts.huaweicloud.com", baseUrl: "https://snap-access.cn-north-4.myhuaweicloud.com", format: "codearts", auth: "auth_token" },
+  { id: "doubao", label: "豆包 (Doubao)", website: "https://www.doubao.com", baseUrl: "https://www.doubao.com", format: "doubao", auth: "auth_token" },
 ];
