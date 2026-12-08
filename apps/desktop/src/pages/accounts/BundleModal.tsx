@@ -143,7 +143,14 @@ export function BundleModal({
   function downloadExportJson() {
     if (!exported || exported.total === 0) return;
     const stamp = new Date().toISOString().slice(0, 10);
-    const prefix = format === "sub2api" ? "sub2api-data" : "nexus-accounts";
+    const prefix =
+      format === "sub2api"
+        ? "sub2api-data"
+        : format === "cliproxy"
+          ? "cliproxy-accounts"
+          : format === "codex_auth"
+            ? "codex-auth"
+            : "nexus-accounts";
     const suffix = scope === "current" ? `-${currentPlatform}` : "";
     const filename = `${prefix}${suffix}-${stamp}.json`;
     const blob = new Blob([exported.json], { type: "application/json;charset=utf-8" });
@@ -317,6 +324,10 @@ export function BundleModal({
                   items={[
                     { value: "nexus", label: "Nexus 标准包" },
                     { value: "sub2api", label: "sub2api 兼容包" },
+                    { value: "cliproxy", label: "CLIProxyAPI" },
+                    ...(currentPlatform === "chatgpt"
+                      ? [{ value: "codex_auth" as const, label: "Codex auth.json" }]
+                      : []),
                   ]}
                   onChange={setFormat}
                 />

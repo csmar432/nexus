@@ -35,12 +35,19 @@ pub enum BundleFormat {
     #[default]
     Nexus,
     Sub2api,
+    /// `CLIProxyAPI` `auth-dir/*.json` 扁平格式（单账号直接输出 JSON 对象，多账号输出数组）。
+    #[serde(rename = "cliproxy")]
+    CliProxy,
+    /// Codex CLI 官方 `~/.codex/auth.json` 格式（仅导出 ChatGPT / Codex 账号）。
+    CodexAuth,
 }
 
 impl BundleFormat {
     pub fn parse(raw: Option<&str>) -> Self {
         match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("sub2api" | "sub2api-data" | "sub2api_data") => Self::Sub2api,
+            Some("cliproxy" | "cpa" | "cliproxyapi") => Self::CliProxy,
+            Some("codex_auth" | "codex-auth" | "auth.json" | "codex") => Self::CodexAuth,
             _ => Self::Nexus,
         }
     }
@@ -492,6 +499,14 @@ impl GatewayService {
         let mut by_platform: BTreeMap<String, usize> = BTreeMap::new();
         let mut has_single_use_refresh = false;
         let is_sub2api = opts.format == BundleFormat::Sub2api;
+        let is_cliproxy = opts.format == BundleFormat::CliProxy;
+        let is_codex_auth = opts.format == BundleFormat::CodexAuth;
+        let want_platform = |p: &str| -> bool {
+            if is_codex_auth && p != "chatgpt" {
+                return false;
+            }
+            want_platform(p)
+        };
 
         let mut push_acct = |plat: &str, entry: Value| {
             *by_platform.entry(plat.to_string()).or_insert(0) += 1;
@@ -538,7 +553,45 @@ impl GatewayService {
                 );
 
                 let name = a.email.clone().unwrap_or_else(|| a.account_ref.clone());
-                if is_sub2api {
+                if is_codex_auth {
+                    let mut tokens = Map::new();
+                    if let Some(v) = creds.get("id_token").cloned() {
+                        tokens.insert("id_token".into(), v);
+                    }
+                    if let Some(v) = creds.get("access_token").cloned() {
+                        tokens.insert("access_token".into(), v);
+                    }
+                    if let Some(v) = creds.get("refresh_token").cloned() {
+                        tokens.insert("refresh_token".into(), v);
+                    }
+                    tokens.insert("account_id".into(), Value::String(a.account_ref.clone()));
+                    push_acct(
+                        "chatgpt",
+                        json!({
+                            "auth_mode": "chatgpt",
+                            "OPENAI_API_KEY": Value::Null,
+                            "tokens": tokens,
+                            "last_refresh": now_iso(),
+                        }),
+                    );
+                } else if is_cliproxy {
+                    let mut entry = Map::new();
+                    entry.insert("type".into(), Value::String("codex".into()));
+                    if let Some(ref email) = a.email {
+                        entry.insert("email".into(), Value::String(email.clone()));
+                    }
+                    entry.insert("account_id".into(), Value::String(a.account_ref.clone()));
+                    if let Some(v) = creds.get("access_token").cloned() {
+                        entry.insert("access_token".into(), v);
+                    }
+                    if let Some(v) = creds.get("refresh_token").cloned() {
+                        entry.insert("refresh_token".into(), v);
+                    }
+                    if let Some(v) = creds.get("id_token").cloned() {
+                        entry.insert("id_token".into(), v);
+                    }
+                    push_acct("chatgpt", Value::Object(entry));
+                } else if is_sub2api {
                     push_acct(
                         "chatgpt",
                         json!({
@@ -672,7 +725,23 @@ impl GatewayService {
                 if let Some(ref em) = a.email {
                     creds.insert("email".into(), Value::String(em.clone()));
                 }
-                if is_sub2api {
+                if is_cliproxy {
+                    let mut entry = Map::new();
+                    entry.insert("type".into(), Value::String("antigravity".into()));
+                    if let Some(ref em) = a.email {
+                        entry.insert("email".into(), Value::String(em.clone()));
+                    }
+                    if let Some(ref pid) = a.project_id {
+                        entry.insert("project_id".into(), Value::String(pid.clone()));
+                    }
+                    if let Some(v) = creds.get("access_token").cloned() {
+                        entry.insert("access_token".into(), v);
+                    }
+                    if let Some(v) = creds.get("refresh_token").cloned() {
+                        entry.insert("refresh_token".into(), v);
+                    }
+                    push_acct("antigravity", Value::Object(entry));
+                } else if is_sub2api {
                     push_acct(
                         "antigravity",
                         json!({
@@ -1021,7 +1090,13 @@ impl GatewayService {
         }
 
         let total = accounts_json.len();
-        let envelope = if is_sub2api {
+        let envelope = if is_cliproxy || is_codex_auth {
+            if accounts_json.len() == 1 {
+                accounts_json.into_iter().next().unwrap()
+            } else {
+                Value::Array(accounts_json)
+            }
+        } else if is_sub2api {
             json!({
                 "type": SUB2API_BUNDLE_TYPE,
                 "version": 1,
@@ -1779,5 +1854,101 @@ mod tests {
         assert_eq!(imp.accepted, 2);
         assert_eq!(imp.by_platform["chatgpt"].accepted, 1);
         assert_eq!(imp.by_platform["claude"].accepted, 1);
+    }
+
+    #[tokio::test]
+    async fn codex_auth_and_cliproxy_export_round_trip_for_chatgpt_and_antigravity() {
+        let gw = test_gateway();
+        let cg_jwt = make_fake_jwt(json!({
+            "exp": 1999999999i64,
+            "https://api.openai.com/profile": { "email": "codex-export@openai.test" },
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct_codex_exp_01",
+                "chatgpt_plan_type": "pro"
+            }
+        }));
+        let seed = json!([
+            {
+                "type": "codex",
+                "access_token": cg_jwt,
+                "refresh_token": "rt_codex_export_token_00001"
+            },
+            {
+                "type": "antigravity",
+                "email": "ag-export@google.test",
+                "project_id": "gcp-proj-export-01",
+                "access_token": "ya29.fake_ag_export",
+                "refresh_token": "1//fake_ag_refresh_01"
+            }
+        ]);
+        let imp = gw
+            .import_bundle(BundleImportOptions {
+                text: seed.to_string(),
+                platform: None,
+                note: None,
+                auto_channel: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(imp.accepted, 2);
+
+        // 1. Codex 原生 ~/.codex/auth.json 导出并可原样导入回新库
+        let codex_auth = gw
+            .export_bundle(BundleExportOptions {
+                format: BundleFormat::CodexAuth,
+                platforms: vec![],
+                ids: vec![],
+            })
+            .unwrap();
+        assert_eq!(codex_auth.total, 1);
+        assert_eq!(codex_auth.by_platform.get("chatgpt"), Some(&1));
+        let parsed_auth: Value = serde_json::from_str(&codex_auth.json).unwrap();
+        assert_eq!(parsed_auth["auth_mode"], "chatgpt");
+        assert_eq!(parsed_auth["tokens"]["account_id"], "acct_codex_exp_01");
+        assert_eq!(
+            parsed_auth["tokens"]["refresh_token"],
+            "rt_codex_export_token_00001"
+        );
+
+        // 2. Antigravity CLIProxyAPI 扁平格式导出并可原样导入回新库
+        let ag_cpa = gw
+            .export_bundle(BundleExportOptions {
+                format: BundleFormat::CliProxy,
+                platforms: vec!["antigravity".into()],
+                ids: vec![],
+            })
+            .unwrap();
+        assert_eq!(ag_cpa.total, 1);
+        let parsed_ag: Value = serde_json::from_str(&ag_cpa.json).unwrap();
+        assert_eq!(parsed_ag["type"], "antigravity");
+        assert_eq!(parsed_ag["email"], "ag-export@google.test");
+        assert_eq!(parsed_ag["project_id"], "gcp-proj-export-01");
+        assert_eq!(parsed_ag["refresh_token"], "1//fake_ag_refresh_01");
+
+        // 3. 两个导出文件都能原样导入到一个全新网关
+        let gw2 = test_gateway();
+        let imp_codex = gw2
+            .import_bundle(BundleImportOptions {
+                text: codex_auth.json,
+                platform: None,
+                note: None,
+                auto_channel: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(imp_codex.accepted, 1);
+        assert_eq!(imp_codex.by_platform["chatgpt"].accepted, 1);
+
+        let imp_ag = gw2
+            .import_bundle(BundleImportOptions {
+                text: ag_cpa.json,
+                platform: None,
+                note: None,
+                auto_channel: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(imp_ag.accepted, 1);
+        assert_eq!(imp_ag.by_platform["antigravity"].accepted, 1);
     }
 }

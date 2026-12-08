@@ -11,7 +11,9 @@
 import { antigravity } from "../../ipc/api";
 import type { AntigravityUsage } from "../../ipc/types";
 import { VendorLogo } from "../../relay/VendorLogo";
+import { Icon } from "../../ui/primitives";
 import { DrawerSection } from "./ChatGptProviderParts";
+import { exportAccountsJson } from "./jsonExport";
 import {
   ClientSwitchKey,
   DeviceDrawer,
@@ -67,22 +69,40 @@ export function AntigravityDrawer({
       health={deviceHealth(a, worst)}
       checked={usageStamp(usage?.checkedAt)}
       reauth={{ label: deviceCanServe(a) ? "重新授权" : "授权" }}
-      actions={(ctx) =>
-        ctx.usable || clientActive ? (
-          <ClientSwitchKey
-            client="Antigravity"
-            active={clientActive}
-            shown={ctx.shown}
-            confirmMessage={SWITCH_WARNING}
-            onSwitch={async () => {
-              const out = await antigravity.switchToClient(a.id);
-              // 后端那句完成提示写的是「反重力…！」，界面上照我们的说法讲。
-              return out?.hotSwitched ? "语言服务正在重载，几秒后就是这个号。" : "已打开 Antigravity，用这个号登录。";
-            }}
-            onSwitched={onSwitchedClient}
-          />
-        ) : null
-      }
+      actions={(ctx) => (
+        <>
+          {ctx.usable || clientActive ? (
+            <ClientSwitchKey
+              client="Antigravity"
+              active={clientActive}
+              shown={ctx.shown}
+              confirmMessage={SWITCH_WARNING}
+              onSwitch={async () => {
+                const out = await antigravity.switchToClient(a.id);
+                // 后端那句完成提示写的是「反重力…！」，界面上照我们的说法讲。
+                return out?.hotSwitched ? "语言服务正在重载，几秒后就是这个号。" : "已打开 Antigravity，用这个号登录。";
+              }}
+              onSwitched={onSwitchedClient}
+            />
+          ) : null}
+          <button
+            type="button"
+            className="btn btn-sm btn-soft"
+            title="导出该 Antigravity 账号的明文 JSON 凭证"
+            onClick={() =>
+              void exportAccountsJson({
+                platform: "antigravity",
+                ids: [a.id],
+                format: "cliproxy",
+                filenamePrefix: `antigravity-${title}`,
+              })
+            }
+          >
+            <Icon name="export" size={13} />
+            导出 JSON
+          </button>
+        </>
+      )}
       overview={(ctx) => (
         <>
           <UsageSections usage={usage} ctx={ctx} />

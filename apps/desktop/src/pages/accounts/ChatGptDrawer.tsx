@@ -28,6 +28,7 @@ import { toast } from "../../ui/toast";
 import { meterColor, meterWidth, pctText, shortDateTime } from "../../ui/usage";
 import { NoteLine } from "./AccountDrawer";
 import { agoText, DrawerChannels, DrawerFoot, DrawerSection } from "./ChatGptProviderParts";
+import { exportAccountsJson } from "./jsonExport";
 import { accountsChanged } from "./platformCounts";
 import {
   chatgptActiveText,
@@ -241,6 +242,22 @@ export function ChatGptDrawer({
             <button type="button" className="btn btn-sm btn-soft" onClick={onAuthorize}>
               <Icon name="external" size={13} />
               重新授权
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-soft"
+              title="导出为 Codex CLI ~/.codex/auth.json"
+              onClick={() =>
+                void exportAccountsJson({
+                  platform: "chatgpt",
+                  ids: [account.id],
+                  format: "codex_auth",
+                  filenamePrefix: `codex-${view.label}`,
+                })
+              }
+            >
+              <Icon name="export" size={13} />
+              导出 JSON
             </button>
           </>
         ) : (
