@@ -27,6 +27,21 @@ Turn your existing ChatGPT, Claude, Cursor, Kiro, Gemini, and Grok subscriptions
 
 ---
 
+> [!NOTE]
+> **Fork & Migration Notice**  
+> This public repository ([`csmar432/nexus`](https://github.com/csmar432/nexus)) is **migrated / forked from the upstream open-source project [`roviix/nexus`](https://github.com/roviix/nexus)** (synced baseline: [`v0.10.2`](https://github.com/roviix/nexus/releases/tag/v0.10.2) / `85f3228`, fully preserving the original MIT license and copyright).  
+> It integrates our custom enhancements directly onto `main` for immediate building and daily use:
+> - **Grok Build v3.32+ Account Switching Compatibility** ([PR #25](https://github.com/roviix/nexus/pull/25)): Automatic hot-to-cold switch fallback (4s timeout) when Grok Build v3.32.25+ blocks `carries-tokens` deep links, plus Bundle ID lookup in macOS permission probes;
+> - **macOS Ad-Hoc Signing & Quarantine Fix** ([PR #18](https://github.com/roviix/nexus/pull/18)): Disables `hardenedRuntime` for unsigned builds, verifies DMG signatures, and adds quarantine-removal script/docs;
+> - **Codex & Antigravity JSON Export** ([PR #19](https://github.com/roviix/nexus/pull/19)): One-click `auth.json` and `cliproxy` JSON credential export;
+> - **Account-Level Proxy Node Pool** ([PR #20](https://github.com/roviix/nexus/pull/20)): Per-account proxy binding and balanced auto-assignment;
+> - **Windows Grok Bot Injection** ([PR #21](https://github.com/roviix/nexus/pull/21)): Native Windows DPAPI + AES-256-GCM decryption and process control;
+> - **WorkBuddy, Huawei Cloud CodeArts & Doubao Native Providers** ([PR #22](https://github.com/roviix/nexus/pull/22), [PR #23](https://github.com/roviix/nexus/pull/23)).
+>
+> See [**`FORK_CHANGES.md`**](./FORK_CHANGES.md) for the full itemized changelog and upstream sync instructions.
+
+---
+
 > **What is Roviix Nexus (`roviix/nexus`)?**  
 > **Roviix Nexus** is an open-source (MIT), local-first AI API gateway, multi-account quota relay, and end-to-end encrypted P2P mesh pool built in Rust and Tauri v2 for **macOS, Windows, and headless Linux/Docker (`nexusd`)**. It exposes standard OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/images/generations`) and Anthropic (`/v1/messages`) endpoints on localhost, connects **Claude Code, Cursor IDE, Codex CLI, OpenCode, Grok CLI, Pi, and DeepSeek Harness** in one click, and lets you share idle quota across devices via `Noise_X` E2EE tunnels without a public IP.
 

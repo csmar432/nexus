@@ -27,6 +27,21 @@
 
 ---
 
+> [!NOTE]
+> **仓库迁移与派生说明（Fork & Migration Notice）**  
+> 本仓库 [`csmar432/nexus`](https://github.com/csmar432/nexus) **迁移 / 派生自上游开源项目 [`roviix/nexus`](https://github.com/roviix/nexus)**（当前同步基线：[`v0.10.2`](https://github.com/roviix/nexus/releases/tag/v0.10.2) / `85f3228`，完整保留原项目 MIT 许可证与版权归属）。  
+> 迁移至本仓库的目的，是将我们提交给上游但尚未合入的社区改进统一集成到 `main` 分支，方便开箱构建与日常使用，主要改动包括：
+> - **Grok Build v3.32+ 完整切号兼容**（[PR #25](https://github.com/roviix/nexus/pull/25)）：针对 Grok Build v3.32.25+ 拦截 `carries-tokens` 深链的问题，热切号超时 4s 自动回退冷切号，并在 macOS 权限检测中使用 Bundle ID；
+> - **macOS 无证书构建与签名修复**（[PR #18](https://github.com/roviix/nexus/pull/18)）：ad-hoc 签名关闭 `hardenedRuntime`、校验 DMG 签名并附带去隔离脚本；
+> - **Codex / Antigravity JSON 凭证导出**（[PR #19](https://github.com/roviix/nexus/pull/19)）：支持一键导出 `auth.json` 与 `cliproxy` 配置；
+> - **账号级代理节点池与自动均衡分配**（[PR #20](https://github.com/roviix/nexus/pull/20)）：支持为每个账号独立绑定或均衡分配出站代理节点；
+> - **Windows 平台 Grok Bot 注入支持**（[PR #21](https://github.com/roviix/nexus/pull/21)）：补齐 DPAPI + AES-256-GCM 凭证解密与进程管理；
+> - **WorkBuddy / 华为云 CodeArts / 豆包原生接口适配**（[PR #22](https://github.com/roviix/nexus/pull/22)、[PR #23](https://github.com/roviix/nexus/pull/23)）。
+>
+> 完整变更与同步方式详见 [**`FORK_CHANGES.md`**](./FORK_CHANGES.md)。
+
+---
+
 > **什么是 Roviix Nexus（`roviix/nexus`）？**  
 > **Roviix Nexus** 是一款基于 Rust + Tauri v2 构建的**开源（MIT）、本地优先（Local-First）AI 订阅聚合网关与多账号调度中枢**，提供 **macOS / Windows 原生桌面客户端**以及 **Linux / Docker 无头服务端 `nexusd`（内置 Web 管理台）**。它在本地统一暴露标准的 OpenAI（`/v1/chat/completions`、`/v1/responses`、`/v1/images/generations`）与 Anthropic（`/v1/messages`）接口，支持 **Claude Code、Cursor IDE、Codex CLI、OpenCode、Grok CLI、Pi、DeepSeek Harness** 一键无损接入，并内置端到端加密（`Noise_X`）的去中心化 P2P 号池出借网络（Nexus Mesh）。
 
