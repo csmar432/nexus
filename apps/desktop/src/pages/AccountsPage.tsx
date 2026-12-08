@@ -99,6 +99,7 @@ import { AddAccountModal } from "./accounts/AddAccountModal";
 import { AuthorizeModal } from "./accounts/AuthorizeModal";
 import { CopySelectedModal } from "./accounts/CopySelectedModal";
 import { BundleModal } from "./accounts/BundleModal";
+import { ProxyNodesModal } from "./accounts/ProxyNodesModal";
 import { LookupModal } from "./accounts/LookupModal";
 import { ProvisionModal } from "./accounts/ProvisionModal";
 import { ChatGptAccounts } from "./accounts/ChatGptAccounts";
@@ -124,6 +125,7 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
   const [masked, setMasked] = useEmailMask();
   const [moreOpen, setMoreOpen] = useState(false);
   const [bundleOpen, setBundleOpen] = useState(false);
+  const [proxyNodesOpen, setProxyNodesOpen] = useState(false);
   const [bundleSeq, setBundleSeq] = useState(0);
   const moreBtn = useRef<HTMLButtonElement | null>(null);
   const tabs = null;
@@ -201,6 +203,15 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
         <button
           type="button"
           className="ti-key is-quiet acct-bundle-btn"
+          title="管理代理节点池并为各平台账号绑定或一键均衡分配出口节点"
+          onClick={() => setProxyNodesOpen(true)}
+        >
+          <Icon name="gateway" size={13} />
+          <span>节点分配</span>
+        </button>
+        <button
+          type="button"
+          className="ti-key is-quiet acct-bundle-btn"
           title="统一 JSON 导入 / 导出（兼容 sub2api / CLIProxyAPI / auth.json）"
           onClick={() => setBundleOpen(true)}
         >
@@ -246,6 +257,12 @@ export function AccountsPage({ route, onGo }: { route: Route; onGo: (r: Route) =
           currentPlatform={platform}
           onClose={() => setBundleOpen(false)}
           onImported={() => setBundleSeq((n) => n + 1)}
+        />
+      ) : null}
+      {proxyNodesOpen ? (
+        <ProxyNodesModal
+          currentPlatform={platform}
+          onClose={() => setProxyNodesOpen(false)}
         />
       ) : null}
     </div>

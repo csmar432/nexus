@@ -2005,4 +2005,41 @@ export interface BundleImportResult {
   errors?: string[];
 }
 
+/* ── 账号级代理节点池与分配 ────────────────────────────────────────────────── */
+
+export interface ProxyNode {
+  id: string;
+  name: string;
+  url: string;
+  region?: string | null;
+  enabled: boolean;
+  note?: string | null;
+  createdAt: string;
+}
+
+export interface ProxyNodeInput {
+  id?: string | null;
+  name: string;
+  url: string;
+  region?: string | null;
+  enabled?: boolean;
+  note?: string | null;
+}
+
+export interface AccountProxyBinding {
+  platform: string;
+  accountId: string;
+  nodeId: string;
+}
+
+export type AutoAssignMode = "unbound_only" | "rebalance_all";
+
+export interface AutoAssignOutcome {
+  platform: string;
+  assigned: number;
+  totalAccounts: number;
+  enabledNodes: number;
+  bindings: AccountProxyBinding[];
+}
+
 

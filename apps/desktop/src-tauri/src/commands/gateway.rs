@@ -112,6 +112,56 @@ pub async fn gateway_test_proxy(
 }
 
 #[tauri::command(async)]
+pub fn gateway_proxy_nodes_list(
+    state: State<'_, AppState>,
+) -> Vec<nexus_store::proxy_nodes::ProxyNode> {
+    state.gateway.list_proxy_nodes()
+}
+
+#[tauri::command(async)]
+pub fn gateway_proxy_node_upsert(
+    state: State<'_, AppState>,
+    input: nexus_store::proxy_nodes::ProxyNodeInput,
+) -> Result<nexus_store::proxy_nodes::ProxyNode> {
+    state.gateway.upsert_proxy_node(input)
+}
+
+#[tauri::command(async)]
+pub fn gateway_proxy_node_delete(state: State<'_, AppState>, node_id: String) -> Result<bool> {
+    state.gateway.delete_proxy_node(&node_id)
+}
+
+#[tauri::command(async)]
+pub fn gateway_account_proxy_bindings_list(
+    state: State<'_, AppState>,
+) -> Vec<nexus_store::proxy_nodes::AccountProxyBinding> {
+    state.gateway.list_account_proxy_bindings()
+}
+
+#[tauri::command(async)]
+pub fn gateway_account_proxy_bind(
+    state: State<'_, AppState>,
+    platform: String,
+    account_id: String,
+    node_id: Option<String>,
+) -> Result<Vec<nexus_store::proxy_nodes::AccountProxyBinding>> {
+    state
+        .gateway
+        .bind_account_proxy(&platform, &account_id, node_id.as_deref())
+}
+
+#[tauri::command(async)]
+pub fn gateway_account_proxy_auto_assign(
+    state: State<'_, AppState>,
+    platform: String,
+    mode: Option<nexus_store::proxy_nodes::AutoAssignMode>,
+) -> Result<nexus_store::proxy_nodes::AutoAssignOutcome> {
+    state
+        .gateway
+        .auto_assign_account_proxies(&platform, mode.unwrap_or_default())
+}
+
+#[tauri::command(async)]
 pub fn gateway_set_route(
     state: State<'_, AppState>,
     client: String,

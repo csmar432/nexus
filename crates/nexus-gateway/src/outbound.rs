@@ -45,9 +45,8 @@ struct CachedSlot {
 
 #[derive(Default)]
 struct ScopedPool {
-    proxy_url: Option<String>,
-    order: VecDeque<String>,
-    clients: BTreeMap<String, reqwest::Client>,
+    order: VecDeque<(Option<String>, String)>,
+    clients: BTreeMap<(Option<String>, String), reqwest::Client>,
 }
 
 impl ScopedPool {
@@ -62,11 +61,8 @@ impl ScopedPool {
         key: &str,
         build: impl FnOnce(Option<&str>) -> reqwest::Client,
     ) -> reqwest::Client {
-        if self.proxy_url != wanted_proxy {
-            self.clear();
-            self.proxy_url = wanted_proxy.clone();
-        }
-        if let Some(existing) = self.clients.get(key) {
+        let composite = (wanted_proxy.clone(), key.to_string());
+        if let Some(existing) = self.clients.get(&composite) {
             return existing.clone();
         }
         let client = build(wanted_proxy.as_deref());
@@ -75,10 +71,14 @@ impl ScopedPool {
                 self.clients.remove(&oldest);
             }
         }
-        self.order.push_back(key.to_string());
-        self.clients.insert(key.to_string(), client.clone());
+        self.order.push_back(composite.clone());
+        self.clients.insert(composite, client.clone());
         client
     }
+}
+
+tokio::task_local! {
+    static ACCOUNT_PROXY_OVERRIDE: Option<String>;
 }
 
 static MAIN_SLOT: OnceLock<RwLock<CachedSlot>> = OnceLock::new();
@@ -88,6 +88,7 @@ static SCOPED_H2_POOL: OnceLock<Mutex<ScopedPool>> = OnceLock::new();
 static SCOPED_H1_POOL: OnceLock<Mutex<ScopedPool>> = OnceLock::new();
 static INFRA_COOKIES: OnceLock<Mutex<BTreeMap<String, BTreeMap<String, String>>>> = OnceLock::new();
 static CONFIGURED_PROXY: OnceLock<RwLock<Option<String>>> = OnceLock::new();
+static ACCOUNT_PROXY_MAP: OnceLock<RwLock<BTreeMap<String, String>>> = OnceLock::new();
 
 /// 校验并规整用户输入的出站代理地址。空字符串返回 `Ok(None)`（表示直连）。
 pub fn normalize_proxy_url(raw: Option<&str>) -> Result<Option<String>, String> {
@@ -134,8 +135,77 @@ pub fn normalize_proxy_url(raw: Option<&str>) -> Result<Option<String>, String> 
     Ok(Some(trimmed.to_string()))
 }
 
-/// 当前网关生效的出站代理地址（`None` = 直连）。
+/// 当前网关生效的出站代理地址（任务级账号节点覆盖优先，否则取全局出站代理，`None` = 直连）。
 pub fn current_proxy() -> Option<String> {
+    if let Ok(Some(overridden)) = ACCOUNT_PROXY_OVERRIDE.try_with(Clone::clone) {
+        return Some(overridden);
+    }
+    CONFIGURED_PROXY
+        .get()
+        .and_then(|s| s.read().expect("configured proxy").clone())
+}
+
+/// 在当前异步任务作用域内临时指定账号级代理节点。
+pub async fn with_account_proxy<F, T>(proxy_url: Option<String>, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    let normalized = proxy_url
+        .as_deref()
+        .and_then(|s| normalize_proxy_url(Some(s)).ok().flatten());
+    ACCOUNT_PROXY_OVERRIDE.scope(normalized, fut).await
+}
+
+/// 更新账号级代理节点映射表（键为 `"{platform}:{account_id}"` 或 `"{account_id}"`）。
+pub fn set_account_proxy_map(entries: BTreeMap<String, String>) {
+    let mut cleaned = BTreeMap::new();
+    for (k, v) in entries {
+        if let Ok(Some(norm)) = normalize_proxy_url(Some(&v)) {
+            let key = k.trim().to_string();
+            if !key.is_empty() {
+                cleaned.insert(key, norm);
+            }
+        }
+    }
+    let lock = ACCOUNT_PROXY_MAP.get_or_init(|| RwLock::new(BTreeMap::new()));
+    *lock.write().expect("account proxy map") = cleaned;
+    if let Some(pool) = SCOPED_H2_POOL.get() {
+        pool.lock().expect("scoped h2 pool").clear();
+    }
+    if let Some(pool) = SCOPED_H1_POOL.get() {
+        pool.lock().expect("scoped h1 pool").clear();
+    }
+}
+
+/// 解析某个 `scope_key`（如 `"chatgpt:acc_1"`、`"antigravity:acc_2"` 或 `"acc_1"`）应走的出站代理：
+/// 1. 任务级 `with_account_proxy` 覆盖；
+/// 2. 账号级绑定表 `ACCOUNT_PROXY_MAP`（先整串匹配，再按 `:` 拆段匹配账号 ID）；
+/// 3. 全局 `CONFIGURED_PROXY`。
+pub fn resolve_proxy_for_scope(scope_key: &str) -> Option<String> {
+    if let Ok(Some(overridden)) = ACCOUNT_PROXY_OVERRIDE.try_with(Clone::clone) {
+        return Some(overridden);
+    }
+    let trimmed = scope_key.trim();
+    if !trimmed.is_empty() {
+        if let Some(map_lock) = ACCOUNT_PROXY_MAP.get() {
+            let map = map_lock.read().expect("account proxy map");
+            if let Some(hit) = map.get(trimmed) {
+                return Some(hit.clone());
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            if let Some(hit) = map.get(&lower) {
+                return Some(hit.clone());
+            }
+            for seg in trimmed.split(':').rev() {
+                let s = seg.trim();
+                if !s.is_empty() {
+                    if let Some(hit) = map.get(s) {
+                        return Some(hit.clone());
+                    }
+                }
+            }
+        }
+    }
     CONFIGURED_PROXY
         .get()
         .and_then(|s| s.read().expect("configured proxy").clone())
@@ -241,7 +311,7 @@ pub fn http_client_for_account(scope_key: &str) -> reqwest::Client {
     if key.is_empty() {
         return http_client();
     }
-    let wanted = current_proxy();
+    let wanted = resolve_proxy_for_scope(key);
     let pool = SCOPED_H2_POOL.get_or_init(|| Mutex::new(ScopedPool::default()));
     pool.lock()
         .expect("scoped h2 pool")
@@ -261,7 +331,7 @@ pub fn http_client_for_account(scope_key: &str) -> reqwest::Client {
 /// 官方 `language_server` 行为；`idle_timeout` 建议 `<= 210s` 低于 Google GFE 240s 断连线）。
 pub fn http1_client_for_account(scope_key: &str, idle_timeout: Duration) -> reqwest::Client {
     let key = format!("{}:{}s", scope_key.trim(), idle_timeout.as_secs());
-    let wanted = current_proxy();
+    let wanted = resolve_proxy_for_scope(scope_key);
     let pool = SCOPED_H1_POOL.get_or_init(|| Mutex::new(ScopedPool::default()));
     pool.lock()
         .expect("scoped h1 pool")
@@ -545,5 +615,30 @@ mod tests {
         // 空值应清除该键
         absorb_infra_set_cookies("chatgpt:acct_unit_2", ["__oailb=; Max-Age=0"]);
         assert!(infra_cookie_header("chatgpt:acct_unit_2").is_none());
+    }
+
+    #[tokio::test]
+    async fn per_account_proxy_map_and_task_local_override_take_precedence() {
+        let mut map = BTreeMap::new();
+        map.insert("chatgpt:acc-jp".into(), "http://127.0.0.1:17890".into());
+        map.insert("acc-us".into(), "socks5://127.0.0.1:17891".into());
+        set_account_proxy_map(map);
+
+        assert_eq!(
+            resolve_proxy_for_scope("chatgpt:acc-jp").as_deref(),
+            Some("http://127.0.0.1:17890")
+        );
+        assert_eq!(
+            resolve_proxy_for_scope("antigravity:acc-us").as_deref(),
+            Some("socks5://127.0.0.1:17891")
+        );
+
+        let overridden = with_account_proxy(Some("http://127.0.0.1:17899".into()), async {
+            resolve_proxy_for_scope("chatgpt:acc-jp")
+        })
+        .await;
+        assert_eq!(overridden.as_deref(), Some("http://127.0.0.1:17899"));
+
+        set_account_proxy_map(BTreeMap::new());
     }
 }

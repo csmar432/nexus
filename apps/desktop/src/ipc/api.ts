@@ -18,9 +18,14 @@ import type {
   AppError,
   AppStatus,
   AuthBackup,
+  AccountProxyBinding,
+  AutoAssignMode,
+  AutoAssignOutcome,
   BundleExportOptions,
   BundleExportResult,
   BundleImportResult,
+  ProxyNode,
+  ProxyNodeInput,
   ChatGptAccount,
   ChatGptBilling,
   ChatGptImportOutcome,
@@ -484,6 +489,21 @@ export const gateway = {
     }),
   bundleExport: (options?: BundleExportOptions) =>
     call<BundleExportResult>("bundle_export", { options: options ?? {} }),
+  proxyNodesList: () => call<ProxyNode[]>("gateway_proxy_nodes_list"),
+  proxyNodeUpsert: (input: ProxyNodeInput) =>
+    call<ProxyNode>("gateway_proxy_node_upsert", { input }),
+  proxyNodeDelete: (nodeId: string) =>
+    call<boolean>("gateway_proxy_node_delete", { nodeId }),
+  accountProxyBindingsList: () =>
+    call<AccountProxyBinding[]>("gateway_account_proxy_bindings_list"),
+  accountProxyBind: (platform: string, accountId: string, nodeId: string | null) =>
+    call<AccountProxyBinding[]>("gateway_account_proxy_bind", {
+      platform,
+      accountId,
+      nodeId,
+    }),
+  accountProxyAutoAssign: (platform: string, mode: AutoAssignMode = "unbound_only") =>
+    call<AutoAssignOutcome>("gateway_account_proxy_auto_assign", { platform, mode }),
 };
 
 // ── 订阅通道的账号（ChatGPT / Grok / Kiro）──────────────────────────────────────
