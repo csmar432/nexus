@@ -244,6 +244,31 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let proxy_url: String = arg(&args, "proxyUrl")?;
             ok(state.gateway.test_proxy(&proxy_url).await?)
         }
+        "gateway_proxy_nodes_list" => ok(state.gateway.list_proxy_nodes()),
+        "gateway_proxy_node_upsert" => {
+            let input: nexus_store::proxy_nodes::ProxyNodeInput = arg(&args, "input")?;
+            ok(state.gateway.upsert_proxy_node(input)?)
+        }
+        "gateway_proxy_node_delete" => {
+            let node_id: String = arg(&args, "nodeId")?;
+            ok(state.gateway.delete_proxy_node(&node_id)?)
+        }
+        "gateway_account_proxy_bindings_list" => ok(state.gateway.list_account_proxy_bindings()),
+        "gateway_account_proxy_bind" => {
+            let platform: String = arg(&args, "platform")?;
+            let account_id: String = arg(&args, "accountId")?;
+            let node_id: Option<String> = opt_arg(&args, "nodeId")?;
+            ok(state
+                .gateway
+                .bind_account_proxy(&platform, &account_id, node_id.as_deref())?)
+        }
+        "gateway_account_proxy_auto_assign" => {
+            let platform: String = arg(&args, "platform")?;
+            let mode: Option<nexus_store::proxy_nodes::AutoAssignMode> = opt_arg(&args, "mode")?;
+            ok(state
+                .gateway
+                .auto_assign_account_proxies(&platform, mode.unwrap_or_default())?)
+        }
         "gateway_set_route" => {
             let client: String = arg(&args, "client")?;
             let route: Option<ClientRoute> = opt_arg(&args, "route")?;
