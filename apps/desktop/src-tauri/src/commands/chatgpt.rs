@@ -332,10 +332,10 @@ pub async fn chatgpt_codex_switch(
 }
 
 /// 一键还原首次切号前的原始 Codex `auth.json` 与出厂机器码。
-#[tauri::command(async)]
-pub fn chatgpt_codex_restore(state: State<'_, AppState>) -> Result<CodexSwitchStatus> {
+#[tauri::command]
+pub async fn chatgpt_codex_restore(state: State<'_, AppState>) -> Result<CodexSwitchStatus> {
     let paths = codex_paths(&state)?;
-    let st = state.chatgpt.restore_codex_original(&paths)?;
+    let st = state.chatgpt.restore_codex_original(&paths).await?;
     activity::info(&state.db, "chatgpt", None, "已还原切号前的原始 Codex 登录态与机器码");
     Ok(st)
 }

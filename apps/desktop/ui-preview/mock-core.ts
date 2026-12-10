@@ -1638,6 +1638,56 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
       a.note = typeof args?.note === "string" && args.note.trim() ? args.note : null;
       return v(a);
     }
+    case "chatgpt_codex_status":
+      return v({
+        codexHome: "/Users/me/.codex",
+        activeAccountRef: CHATGPT_ACCOUNTS[0]?.accountRef ?? null,
+        activeEmail: CHATGPT_ACCOUNTS[0]?.email ?? null,
+        currentInstallationId: "2d56f5b5-1397-4119-92c4-5d8fbd8ec925",
+        hasOriginalBackup: true,
+        backupCount: 2,
+        codexDesktopRunning: false,
+      });
+    case "chatgpt_codex_device_ids":
+      return v({
+        installationId: "2d56f5b5-1397-4119-92c4-5d8fbd8ec925",
+        executorInstallationId: "ca6b45bd-7bb7-42a3-854e-e912bb634ad0",
+        executorProfileId: "0f885ba1-bc49-4fe1-9f18-4366ff1fde8e",
+        createdAt: new Date(NOW - 2 * D).toISOString(),
+      });
+    case "chatgpt_codex_switch": {
+      const a = CHATGPT_ACCOUNTS.find((x) => x.id === args?.id) ?? CHATGPT_ACCOUNTS[0];
+      return delay(
+        {
+          accountId: a?.id ?? "cgp-1",
+          email: a?.email ?? null,
+          accountRef: a?.accountRef ?? "acct-mock",
+          refreshedToken: true,
+          deviceIds: {
+            installationId: "2d56f5b5-1397-4119-92c4-5d8fbd8ec925",
+            executorInstallationId: "ca6b45bd-7bb7-42a3-854e-e912bb634ad0",
+            executorProfileId: "0f885ba1-bc49-4fe1-9f18-4366ff1fde8e",
+            createdAt: new Date().toISOString(),
+          },
+          deviceRotated: Boolean((args?.options as { rotateDeviceId?: boolean } | undefined)?.rotateDeviceId),
+          backupPath: "/Users/me/.roviix/backups/clients/codex-switch/mock",
+          modelsCacheCleared: true,
+          codexDesktopRunning: false,
+          warning: null,
+        } as T,
+        300,
+      );
+    }
+    case "chatgpt_codex_restore":
+      return v({
+        codexHome: "/Users/me/.codex",
+        activeAccountRef: CHATGPT_ACCOUNTS[0]?.accountRef ?? null,
+        activeEmail: CHATGPT_ACCOUNTS[0]?.email ?? null,
+        currentInstallationId: "orig-cli-id",
+        hasOriginalBackup: true,
+        backupCount: 2,
+        codexDesktopRunning: false,
+      });
 
     case "accounts_refresh_all":
       return v(ACCOUNTS.length);

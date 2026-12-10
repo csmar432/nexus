@@ -105,22 +105,29 @@ export function ChatGptDrawer({
     if (actionError) toast.error("操作没成功", { detail: actionError });
   }, [actionError]);
 
-  async function loadCodexState() {
+  const activeAccountIdRef = useRef(account.id);
+  activeAccountIdRef.current = account.id;
+
+  async function loadCodexState(targetId = account.id) {
     try {
       const [st, dev] = await Promise.all([
         chatgptApi.codexStatus(),
-        chatgptApi.codexDeviceIds(account.id),
+        chatgptApi.codexDeviceIds(targetId),
       ]);
+      if (activeAccountIdRef.current !== targetId) return;
       setCodexStatus(st);
       setDeviceIds(dev);
     } catch {
-      // 无头远端或权限不足时静默降级
+      if (activeAccountIdRef.current === targetId) {
+        setDeviceIds(null);
+      }
     }
   }
 
   useEffect(() => {
-    void loadCodexState();
-  }, [account.id]);
+    setDeviceIds(null);
+    void loadCodexState(account.id);
+  }, [account.id, account.updatedAt]);
 
   const isCodexActive =
     Boolean(codexStatus?.activeAccountRef) &&
@@ -136,12 +143,13 @@ export function ChatGptDrawer({
     }
     setBusy("codex");
     try {
-      const out = await chatgptApi.codexSwitch(account.id, {
+      const targetId = account.id;
+      const out = await chatgptApi.codexSwitch(targetId, {
         forceRefresh: options?.forceRefresh ?? true,
         rotateDeviceId: options?.rotateDeviceId ?? false,
         clearModelsCache: true,
       });
-      await loadCodexState();
+      await loadCodexState(targetId);
       await onReload();
       const shortId = out.deviceIds.installationId.slice(0, 8);
       if (out.warning) {
@@ -319,11 +327,13 @@ export function ChatGptDrawer({
             <button
               type="button"
               className="btn btn-sm btn-soft"
-              disabled={busy !== null}
+              disabled={busy !== null || !account.enabled}
               title={
-                isCodexActive
-                  ? "本机 ~/.codex/auth.json 当前已是此号；点击可刷新 Token 并同步其固定机器码"
-                  : "自动刷新 Token、备份原状态、写入 ~/.codex/auth.json 并应用该号专属固定机器码"
+                !account.enabled
+                  ? "账号已暂停：先在页脚启用后再切号"
+                  : isCodexActive
+                    ? "本机 ~/.codex/auth.json 当前已是此号；点击可刷新 Token 并同步其固定机器码"
+                    : "自动刷新 Token、备份原状态、写入 ~/.codex/auth.json 并应用该号专属固定机器码"
               }
               onClick={() => void switchCodex({ forceRefresh: true })}
             >
@@ -653,12 +663,18 @@ function CredentialSections({
               mono
             />
           ) : null}
+          {codexStatus?.codexDesktopRunning ? (
+            <Row
+              label="桌面端提示"
+              value="Codex 桌面端运行中：CLI 即时生效，桌面端需重启生效"
+            />
+          ) : null}
         </div>
         <div className="dr-actions" style={{ marginTop: 10 }}>
           <button
             type="button"
             className="btn btn-sm btn-soft"
-            disabled={busy !== null || !chatgptUsable(account)}
+            disabled={busy !== null || !chatgptUsable(account) || !account.enabled}
             onClick={() => void onSwitch({ forceRefresh: true, rotateDeviceId: false })}
           >
             {busy === "codex" ? <Spinner /> : <Icon name="switch" size={13} />}
@@ -667,7 +683,7 @@ function CredentialSections({
           <button
             type="button"
             className="btn btn-sm btn-soft"
-            disabled={busy !== null || !chatgptUsable(account)}
+            disabled={busy !== null || !chatgptUsable(account) || !account.enabled}
             onClick={() => void onSwitch({ forceRefresh: true, rotateDeviceId: true })}
           >
             重置本号机器码并切号

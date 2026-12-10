@@ -1135,7 +1135,7 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let paths = nexus_chatgpt::CodexPaths::detect(
                 state.client_backups_dir.join("codex-switch"),
             )?;
-            let st = state.chatgpt.restore_codex_original(&paths)?;
+            let st = state.chatgpt.restore_codex_original(&paths).await?;
             activity::info(&state.db, "chatgpt", None, "已还原切号前的原始 Codex 登录态与机器码");
             ok(st)
         }

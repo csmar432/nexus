@@ -365,6 +365,7 @@ pub struct ChatGptService {
     backend_url: String,
     logins: Mutex<HashMap<String, LoginSession>>,
     refresh_locks: Mutex<HashMap<ChatGptAccountId, Arc<tokio::sync::Mutex<()>>>>,
+    codex_switch_lock: Arc<tokio::sync::Mutex<()>>,
     /// 上游目录的缓存（落库的那份读进内存），网关每个请求都要问「这个名字认不认」。
     models: std::sync::RwLock<Vec<ManifestModel>>,
 }
@@ -474,6 +475,7 @@ impl ChatGptService {
             backend_url: DEFAULT_BACKEND_URL.to_string(),
             logins: Mutex::new(HashMap::new()),
             refresh_locks: Mutex::new(HashMap::new()),
+            codex_switch_lock: Arc::new(tokio::sync::Mutex::new(())),
             models: std::sync::RwLock::new(models),
         }
     }
@@ -932,6 +934,14 @@ impl ChatGptService {
     // ── 凭证 ─────────────────────────────────────────────────────────────────
 
     /// 拿一份能用的 access token：离过期还远就直接给；快过期或没有就刷一把（同一个号串行）。
+    pub(crate) fn codex_switch_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        self.codex_switch_lock.clone()
+    }
+
+    pub(crate) fn fresh_access_cached(&self, id: &ChatGptAccountId) -> Result<Option<Secret>> {
+        self.fresh_access(id)
+    }
+
     pub(crate) fn repo_secret(
         &self,
         id: &ChatGptAccountId,
