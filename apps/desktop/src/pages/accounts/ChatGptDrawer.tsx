@@ -15,7 +15,7 @@ import { useEffect, useRef, useState } from "react";
 import type { ChatGptAccountView } from "../../accounts/model";
 import { channelsOfAccount, isCurrentIn } from "./channelPlacement";
 import { chatgpt as chatgptApi } from "../../ipc/api";
-import type { ChatGptAccount } from "../../ipc/types";
+import type { ChatGptAccount, CodexDeviceIds, CodexSwitchStatus } from "../../ipc/types";
 import { gatewayChanged } from "../../relay/gatewayBus";
 import { useRelay } from "../../relay/useRelay";
 import { VendorLogo } from "../../relay/VendorLogo";
@@ -82,7 +82,9 @@ export function ChatGptDrawer({
   onReload: () => Promise<void>;
 }) {
   const [tab, setTab] = useState<Tab>("usage");
-  const [busy, setBusy] = useState<"refresh" | "use" | null>(null);
+  const [busy, setBusy] = useState<"refresh" | "use" | "codex" | "restore" | null>(null);
+  const [codexStatus, setCodexStatus] = useState<CodexSwitchStatus | null>(null);
+  const [deviceIds, setDeviceIds] = useState<CodexDeviceIds | null>(null);
   const [masked] = useEmailMask();
   // 通道成员和「正在用」都看网关快照。抽屉开着时网关还在接请求，跟着轮询，别让绿点停在打开那一刻。
   const relay = useRelay({ pollMs: 5000 });
@@ -102,6 +104,77 @@ export function ChatGptDrawer({
   useEffect(() => {
     if (actionError) toast.error("操作没成功", { detail: actionError });
   }, [actionError]);
+
+  async function loadCodexState() {
+    try {
+      const [st, dev] = await Promise.all([
+        chatgptApi.codexStatus(),
+        chatgptApi.codexDeviceIds(account.id),
+      ]);
+      setCodexStatus(st);
+      setDeviceIds(dev);
+    } catch {
+      // 无头远端或权限不足时静默降级
+    }
+  }
+
+  useEffect(() => {
+    void loadCodexState();
+  }, [account.id]);
+
+  const isCodexActive =
+    Boolean(codexStatus?.activeAccountRef) &&
+    codexStatus?.activeAccountRef === account.accountRef;
+
+  async function switchCodex(options?: { forceRefresh?: boolean; rotateDeviceId?: boolean }) {
+    if (options?.rotateDeviceId) {
+      const ok = await confirm(
+        "将为该账号生成并绑定一套全新的固定机器码（CLI installation_id + Codex 桌面端执行器 ID），并自动刷新 Token 与备份当前 auth.json。",
+        { title: `重置 ${shown} 的固定机器码并切号？`, okLabel: "重置并切号" },
+      );
+      if (!ok) return;
+    }
+    setBusy("codex");
+    try {
+      const out = await chatgptApi.codexSwitch(account.id, {
+        forceRefresh: options?.forceRefresh ?? true,
+        rotateDeviceId: options?.rotateDeviceId ?? false,
+        clearModelsCache: true,
+      });
+      await loadCodexState();
+      await onReload();
+      const shortId = out.deviceIds.installationId.slice(0, 8);
+      if (out.warning) {
+        toast.info(`已切到本机 Codex（机器码 ${shortId}…）`, { detail: out.warning });
+      } else {
+        toast.ok(
+          `已切到本机 Codex：${shown}（${out.refreshedToken ? "已刷新 Token · " : ""}机器码 ${shortId}…）`,
+        );
+      }
+    } catch (err) {
+      toast.error("切到本机 Codex 失败", { detail: err });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function restoreCodex() {
+    const ok = await confirm(
+      "将恢复首次切号前保存的原始 ~/.codex/auth.json 与原始机器码（不动 config.toml 与历史会话）。",
+      { title: "还原切号前的原始 Codex 状态？", okLabel: "还原" },
+    );
+    if (!ok) return;
+    setBusy("restore");
+    try {
+      const st = await chatgptApi.codexRestore();
+      setCodexStatus(st);
+      toast.ok("已还原切号前的原始 Codex 登录态与机器码");
+    } catch (err) {
+      toast.error("还原失败", { detail: err });
+    } finally {
+      setBusy(null);
+    }
+  }
 
   async function statusChanged() {
     await relay.reload();
@@ -246,6 +319,20 @@ export function ChatGptDrawer({
             <button
               type="button"
               className="btn btn-sm btn-soft"
+              disabled={busy !== null}
+              title={
+                isCodexActive
+                  ? "本机 ~/.codex/auth.json 当前已是此号；点击可刷新 Token 并同步其固定机器码"
+                  : "自动刷新 Token、备份原状态、写入 ~/.codex/auth.json 并应用该号专属固定机器码"
+              }
+              onClick={() => void switchCodex({ forceRefresh: true })}
+            >
+              {busy === "codex" ? <Spinner /> : <Icon name="switch" size={13} />}
+              {isCodexActive ? "刷新本机 Codex" : "切到本机 Codex"}
+            </button>
+            <button
+              type="button"
+              className="btn btn-sm btn-soft"
               title="导出为 Codex CLI ~/.codex/auth.json"
               onClick={() =>
                 void exportAccountsJson({
@@ -312,7 +399,17 @@ export function ChatGptDrawer({
           </div>
         ) : (
           <div className="cgp-pane">
-            <CredentialSections account={account} label={view.label} shown={shown} />
+            <CredentialSections
+              account={account}
+              label={view.label}
+              shown={shown}
+              codexStatus={codexStatus}
+              deviceIds={deviceIds}
+              isCodexActive={isCodexActive}
+              busy={busy}
+              onSwitch={switchCodex}
+              onRestore={restoreCodex}
+            />
           </div>
         )}
       </div>
@@ -492,7 +589,27 @@ function SubscriptionSection({ account, onReload }: { account: ChatGptAccount; o
 
 /* ── 凭证与配置 ─────────────────────────────────────────────────────────── */
 
-function CredentialSections({ account, label, shown }: { account: ChatGptAccount; label: string; shown: string }) {
+function CredentialSections({
+  account,
+  label,
+  shown,
+  codexStatus,
+  deviceIds,
+  isCodexActive,
+  busy,
+  onSwitch,
+  onRestore,
+}: {
+  account: ChatGptAccount;
+  label: string;
+  shown: string;
+  codexStatus: CodexSwitchStatus | null;
+  deviceIds: CodexDeviceIds | null;
+  isCodexActive: boolean;
+  busy: "refresh" | "use" | "codex" | "restore" | null;
+  onSwitch: (opts?: { forceRefresh?: boolean; rotateDeviceId?: boolean }) => Promise<void>;
+  onRestore: () => Promise<void>;
+}) {
   const accessMs = account.accessExpiresAt ? Date.parse(account.accessExpiresAt) : null;
   const statusText =
     account.status === "dead" ? "已失效" : chatgptUsable(account) ? "正常" : "需要重新授权";
@@ -504,6 +621,68 @@ function CredentialSections({ account, label, shown }: { account: ChatGptAccount
           <Row label="工作区" value={chatgptOrgLabel(account.organizationTitle)} />
           {account.userId ? <Row label="用户 ID" value={account.userId} copy={account.userId} mono /> : null}
           <Row label="账号 ID" value={account.accountRef} copy={account.accountRef} mono />
+        </div>
+      </DrawerSection>
+      <DrawerSection
+        title="Codex 本机切号与固定机器码"
+        aside={isCodexActive ? "当前本机激活中" : codexStatus ? `已备份 ${codexStatus.backupCount} 份` : undefined}
+      >
+        <div className="kv">
+          <Row
+            label="本机 Codex 状态"
+            value={
+              isCodexActive
+                ? "当前 ~/.codex/auth.json 正是此号"
+                : codexStatus?.activeEmail
+                  ? `当前为 ${codexStatus.activeEmail}`
+                  : "未检测到激活账号"
+            }
+          />
+          <Row
+            label="本号固定机器码"
+            value={deviceIds ? deviceIds.installationId : "首次切号时自动生成并永久固定"}
+            copy={deviceIds?.installationId}
+            mono={Boolean(deviceIds)}
+            faint={!deviceIds}
+          />
+          {deviceIds ? (
+            <Row
+              label="桌面端执行器 ID"
+              value={deviceIds.executorInstallationId}
+              copy={deviceIds.executorInstallationId}
+              mono
+            />
+          ) : null}
+        </div>
+        <div className="dr-actions" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn btn-sm btn-soft"
+            disabled={busy !== null || !chatgptUsable(account)}
+            onClick={() => void onSwitch({ forceRefresh: true, rotateDeviceId: false })}
+          >
+            {busy === "codex" ? <Spinner /> : <Icon name="switch" size={13} />}
+            刷新并切到本机
+          </button>
+          <button
+            type="button"
+            className="btn btn-sm btn-soft"
+            disabled={busy !== null || !chatgptUsable(account)}
+            onClick={() => void onSwitch({ forceRefresh: true, rotateDeviceId: true })}
+          >
+            重置本号机器码并切号
+          </button>
+          {codexStatus?.hasOriginalBackup ? (
+            <button
+              type="button"
+              className="btn btn-sm btn-soft"
+              disabled={busy !== null}
+              onClick={() => void onRestore()}
+            >
+              {busy === "restore" ? <Spinner /> : null}
+              还原出厂状态
+            </button>
+          ) : null}
         </div>
       </DrawerSection>
       <DrawerSection title="凭证" aside={account.lastCheckedAt ? `${agoText(account.lastCheckedAt)}检查过` : undefined}>

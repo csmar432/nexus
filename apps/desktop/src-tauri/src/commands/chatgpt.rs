@@ -6,8 +6,9 @@
 use crate::commands::events;
 use crate::state::AppState;
 use nexus_chatgpt::{
-    ChatGptAccount, ChatGptBilling, ChatGptService, CodexUsage, ImportOutcome, LocalTraffic,
-    LoginHandle, LoginState, ManifestModel,
+    ChatGptAccount, ChatGptBilling, ChatGptService, CodexDeviceIds, CodexPaths,
+    CodexSwitchOptions, CodexSwitchOutcome, CodexSwitchStatus, CodexUsage, ImportOutcome,
+    LoginHandle, LoginState, LocalTraffic, ManifestModel,
 };
 use nexus_core::{AppError, ChatGptAccountId, ErrorCode, Result};
 use nexus_store::activity;
@@ -277,6 +278,66 @@ pub async fn chatgpt_refresh_billing(
         .chatgpt
         .refresh_billing(&ChatGptAccountId::from_raw(id))
         .await
+}
+
+fn codex_paths(state: &AppState) -> Result<CodexPaths> {
+    CodexPaths::detect(state.client_backups_dir.join("codex-switch"))
+}
+
+/// 读取本机 Codex CLI / Desktop 当前激活账号与固定机器码状态。
+#[tauri::command(async)]
+pub fn chatgpt_codex_status(state: State<'_, AppState>) -> Result<CodexSwitchStatus> {
+    let paths = codex_paths(&state)?;
+    state.chatgpt.codex_switch_status(&paths)
+}
+
+/// 查询某个 ChatGPT 账号当前绑定的固定机器码三元组。
+#[tauri::command(async)]
+pub fn chatgpt_codex_device_ids(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Option<CodexDeviceIds>> {
+    state
+        .chatgpt
+        .codex_device_ids(&ChatGptAccountId::from_raw(id))
+}
+
+/// 完备且谨慎地将本机 Codex CLI / Desktop 切换到指定 ChatGPT 账号（自动刷新 Token + 固定机器码 + 原子备份）。
+#[tauri::command]
+pub async fn chatgpt_codex_switch(
+    state: State<'_, AppState>,
+    id: String,
+    options: Option<CodexSwitchOptions>,
+) -> Result<CodexSwitchOutcome> {
+    let paths = codex_paths(&state)?;
+    let out = state
+        .chatgpt
+        .switch_codex_account(
+            &ChatGptAccountId::from_raw(id),
+            &paths,
+            options.unwrap_or_default(),
+        )
+        .await?;
+    activity::info(
+        &state.db,
+        "chatgpt",
+        out.email.as_deref(),
+        format!(
+            "已切换本机 Codex 账号（机器码 {}…{}）",
+            &out.device_ids.installation_id[..8.min(out.device_ids.installation_id.len())],
+            if out.refreshed_token { "，已刷新 Token" } else { "" }
+        ),
+    );
+    Ok(out)
+}
+
+/// 一键还原首次切号前的原始 Codex `auth.json` 与出厂机器码。
+#[tauri::command(async)]
+pub fn chatgpt_codex_restore(state: State<'_, AppState>) -> Result<CodexSwitchStatus> {
+    let paths = codex_paths(&state)?;
+    let st = state.chatgpt.restore_codex_original(&paths)?;
+    activity::info(&state.db, "chatgpt", None, "已还原切号前的原始 Codex 登录态与机器码");
+    Ok(st)
 }
 
 fn open_default_browser(app: &AppHandle, url: &str) -> Result<()> {

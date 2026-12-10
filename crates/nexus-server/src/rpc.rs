@@ -1103,6 +1103,42 @@ pub async fn dispatch(state: Arc<ServerState>, cmd: &str, args: Value) -> Result
             let id = ChatGptAccountId::from_raw(arg::<String>(&args, "id")?);
             ok(state.chatgpt.refresh_billing(&id).await?)
         }
+        "chatgpt_codex_status" => {
+            let paths = nexus_chatgpt::CodexPaths::detect(
+                state.client_backups_dir.join("codex-switch"),
+            )?;
+            ok(state.chatgpt.codex_switch_status(&paths)?)
+        }
+        "chatgpt_codex_device_ids" => {
+            let id = ChatGptAccountId::from_raw(arg::<String>(&args, "id")?);
+            ok(state.chatgpt.codex_device_ids(&id)?)
+        }
+        "chatgpt_codex_switch" => {
+            let id = ChatGptAccountId::from_raw(arg::<String>(&args, "id")?);
+            let options: Option<nexus_chatgpt::CodexSwitchOptions> = opt_arg(&args, "options")?;
+            let paths = nexus_chatgpt::CodexPaths::detect(
+                state.client_backups_dir.join("codex-switch"),
+            )?;
+            let out = state
+                .chatgpt
+                .switch_codex_account(&id, &paths, options.unwrap_or_default())
+                .await?;
+            activity::info(
+                &state.db,
+                "chatgpt",
+                out.email.as_deref(),
+                "已切换本机 Codex 账号（固定机器码已应用）",
+            );
+            ok(out)
+        }
+        "chatgpt_codex_restore" => {
+            let paths = nexus_chatgpt::CodexPaths::detect(
+                state.client_backups_dir.join("codex-switch"),
+            )?;
+            let st = state.chatgpt.restore_codex_original(&paths)?;
+            activity::info(&state.db, "chatgpt", None, "已还原切号前的原始 Codex 登录态与机器码");
+            ok(st)
+        }
 
         // ── Grok Build 账号池 ───────────────────────────────────────────────
         "grok_list" => ok(state.grok.list()?),

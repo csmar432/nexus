@@ -25,6 +25,7 @@ pub mod oauth;
 pub mod protocol;
 pub mod repo;
 pub mod service;
+pub mod switcher;
 
 pub use billing::ChatGptBilling;
 pub use model::{ChatGptAccount, ChatGptStatus, LocalTraffic};
@@ -37,4 +38,7 @@ pub use repo::{ChatGptAccounts, Upserted};
 pub use service::{
     parse_import_entries, parse_import_text, plan_tier_rank, ChatGptService, ImportOutcome,
     LoginHandle, LoginState, SETTING_MODELS,
+};
+pub use switcher::{
+    CodexDeviceIds, CodexPaths, CodexSwitchOptions, CodexSwitchOutcome, CodexSwitchStatus,
 };

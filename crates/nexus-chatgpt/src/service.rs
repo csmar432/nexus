@@ -932,6 +932,26 @@ impl ChatGptService {
     // ── 凭证 ─────────────────────────────────────────────────────────────────
 
     /// 拿一份能用的 access token：离过期还远就直接给；快过期或没有就刷一把（同一个号串行）。
+    pub(crate) fn repo_secret(
+        &self,
+        id: &ChatGptAccountId,
+        kind: ChatGptSecret,
+    ) -> Result<Option<Secret>> {
+        self.repo.secret(id, kind)
+    }
+
+    pub(crate) async fn force_refresh_token(&self, id: &ChatGptAccountId) -> Result<Secret> {
+        let lock = self
+            .refresh_locks
+            .lock()
+            .expect("refresh locks")
+            .entry(id.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        self.refresh_now(id).await
+    }
+
     pub async fn access_token(&self, id: &ChatGptAccountId) -> Result<Secret> {
         if let Some(t) = self.fresh_access(id)? {
             return Ok(t);

@@ -1324,6 +1324,42 @@ export interface ChatGptBilling {
 
 export type ChatGptStatus = "active" | "needs_login" | "dead";
 
+export interface CodexDeviceIds {
+  installationId: string;
+  executorInstallationId: string;
+  executorProfileId: string;
+  createdAt: string;
+}
+
+export interface CodexSwitchStatus {
+  codexHome: string;
+  activeAccountRef: string | null;
+  activeEmail: string | null;
+  currentInstallationId: string | null;
+  hasOriginalBackup: boolean;
+  backupCount: number;
+  codexDesktopRunning: boolean;
+}
+
+export interface CodexSwitchOptions {
+  forceRefresh?: boolean;
+  rotateDeviceId?: boolean;
+  clearModelsCache?: boolean;
+}
+
+export interface CodexSwitchOutcome {
+  accountId: string;
+  email: string | null;
+  accountRef: string;
+  refreshedToken: boolean;
+  deviceIds: CodexDeviceIds;
+  deviceRotated: boolean;
+  backupPath: string | null;
+  modelsCacheCleared: boolean;
+  codexDesktopRunning: boolean;
+  warning: string | null;
+}
+
 /** 与 Rust `nexus_chatgpt::ChatGptAccount` 对齐。**没有任何凭证字段。** */
 export interface ChatGptAccount {
   id: string;

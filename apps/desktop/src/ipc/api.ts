@@ -33,6 +33,10 @@ import type {
   ChatGptLoginState,
   ChatGptManifestModel,
   ChatGptUsage,
+  CodexDeviceIds,
+  CodexSwitchOptions,
+  CodexSwitchOutcome,
+  CodexSwitchStatus,
   ChannelInput,
   ChannelPatch,
   GatewayChannelId,
@@ -535,6 +539,11 @@ export const chatgpt = {
     call<ChatGptAccount>("chatgpt_set_note", { id, note }),
   refreshUsage: (id: string) => call<ChatGptUsage>("chatgpt_refresh_usage", { id }),
   refreshBilling: (id: string) => call<ChatGptBilling>("chatgpt_refresh_billing", { id }),
+  codexStatus: () => call<CodexSwitchStatus>("chatgpt_codex_status"),
+  codexDeviceIds: (id: string) => call<CodexDeviceIds | null>("chatgpt_codex_device_ids", { id }),
+  codexSwitch: (id: string, options?: CodexSwitchOptions) =>
+    call<CodexSwitchOutcome>("chatgpt_codex_switch", { id, options }),
+  codexRestore: () => call<CodexSwitchStatus>("chatgpt_codex_restore"),
   /** 接力队操作作用在这个平台的每条通道上（一个号可以同时在几条通道里）。 */
   setCurrent: (label: string) => gateway.platformSetCurrent("chatgpt", label),
   resetLane: () => gateway.platformResetLane("chatgpt"),
