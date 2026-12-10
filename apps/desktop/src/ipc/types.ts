@@ -1345,6 +1345,7 @@ export interface CodexSwitchOptions {
   forceRefresh?: boolean;
   rotateDeviceId?: boolean;
   clearModelsCache?: boolean;
+  autoRestartDesktop?: boolean;
 }
 
 export interface CodexSwitchOutcome {
@@ -1357,6 +1358,7 @@ export interface CodexSwitchOutcome {
   backupPath: string | null;
   modelsCacheCleared: boolean;
   codexDesktopRunning: boolean;
+  desktopRestarted: boolean;
   warning: string | null;
 }
 

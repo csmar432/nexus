@@ -23,6 +23,8 @@ use uuid::Uuid;
 const SETTING_ORIGINAL_SNAPSHOT: &str = "codex_switch/original_snapshot";
 const SETTING_DEVICE_PREFIX: &str = "codex_switch/device/";
 const MAX_BACKUPS: usize = 20;
+const CODEX_OAUTH_ISSUER: &str = "https://auth.openai.com";
+const CODEX_OAUTH_CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 
 fn default_true() -> bool {
     true
@@ -97,6 +99,9 @@ pub struct CodexSwitchOptions {
     /// 切号后清理 `~/.codex/models_cache.json`，防止 Plus / Pro 套餐模型缓存串用。
     #[serde(default = "default_true")]
     pub clear_models_cache: bool,
+    /// 冷切模式（默认开启，与 Cursor 切号一致）：切号前优雅关闭运行中的 Codex / ChatGPT 桌面端，写入完成后自动重启。
+    #[serde(default = "default_true")]
+    pub auto_restart_desktop: bool,
 }
 
 impl Default for CodexSwitchOptions {
@@ -105,6 +110,7 @@ impl Default for CodexSwitchOptions {
             force_refresh: false,
             rotate_device_id: false,
             clear_models_cache: true,
+            auto_restart_desktop: true,
         }
     }
 }
@@ -121,6 +127,7 @@ pub struct CodexSwitchOutcome {
     pub backup_path: Option<String>,
     pub models_cache_cleared: bool,
     pub codex_desktop_running: bool,
+    pub desktop_restarted: bool,
     pub warning: Option<String>,
 }
 
@@ -167,6 +174,10 @@ impl CodexPaths {
 
     fn models_cache_file(&self) -> PathBuf {
         self.codex_home.join("models_cache.json")
+    }
+
+    fn global_state_file(&self) -> PathBuf {
+        self.codex_home.join(".codex-global-state.json")
     }
 
     fn executor_id_file(&self) -> Option<PathBuf> {
@@ -407,18 +418,24 @@ fn sanitize_path_tag(raw: Option<&str>) -> String {
 fn is_codex_desktop_running() -> bool {
     #[cfg(target_os = "macos")]
     {
-        std::process::Command::new("/usr/bin/pgrep")
+        let aperitif = std::process::Command::new("/usr/bin/pgrep")
             .args(["-x", "Codex (Aperitif)"])
             .output()
             .map(|o| o.status.success())
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let chatgpt = std::process::Command::new("/usr/bin/pgrep")
+            .args(["-x", "ChatGPT"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        aperitif || chatgpt
     }
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let out = std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq Codex.exe", "/FO", "CSV", "/NH"])
+            .args(["/FO", "CSV", "/NH"])
             .creation_flags(CREATE_NO_WINDOW)
             .output();
         match out {
@@ -427,7 +444,11 @@ fn is_codex_desktop_running() -> bool {
                 .any(|line| {
                     line.split(',')
                         .next()
-                        .map(|c| c.trim().trim_matches('"').eq_ignore_ascii_case("codex.exe"))
+                        .map(|c| {
+                            let name = c.trim().trim_matches('"');
+                            name.eq_ignore_ascii_case("codex.exe")
+                                || name.eq_ignore_ascii_case("chatgpt.exe")
+                        })
                         .unwrap_or(false)
                 }),
             _ => false,
@@ -441,6 +462,151 @@ fn is_codex_desktop_running() -> bool {
             .map(|o| o.status.success())
             .unwrap_or(false)
     }
+}
+
+/// 优雅关闭运行中的 Codex / ChatGPT 桌面端（冷切前必须等进程完全落盘退出，防止覆盖新凭证）。
+async fn quit_codex_desktop_graceful() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        for bundle_id in ["com.openai.codex", "com.openai.chat"] {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args(["-e", &format!("tell application id \"{bundle_id}\" to quit")])
+                .output();
+        }
+        // 等待优雅退出（最多 8 秒）
+        for _ in 0..40 {
+            if !is_codex_desktop_running() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        // 仍未退出则发 SIGTERM
+        let _ = std::process::Command::new("/usr/bin/pkill")
+            .args(["-TERM", "-x", "ChatGPT"])
+            .output();
+        let _ = std::process::Command::new("/usr/bin/pkill")
+            .args(["-TERM", "-x", "Codex (Aperitif)"])
+            .output();
+        for _ in 0..15 {
+            if !is_codex_desktop_running() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        return Err(AppError::invalid(
+            "ChatGPT / Codex 桌面端未能优雅退出，为防止并发覆盖凭证已中止冷切。",
+        )
+        .with_hint("请先手动按 ⌘Q 退出 ChatGPT / Codex 桌面端后再重试。"));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        for exe in ["Codex.exe", "ChatGPT.exe"] {
+            let _ = std::process::Command::new("taskkill")
+                .args(["/IM", exe])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        for _ in 0..40 {
+            if !is_codex_desktop_running() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        return Err(AppError::invalid(
+            "Codex / ChatGPT 桌面端未能优雅退出，已中止冷切。",
+        )
+        .with_hint("请先手动关闭 Codex / ChatGPT 窗口后再重试。"));
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-TERM", "-x", "codex"])
+            .output();
+        for _ in 0..20 {
+            if !is_codex_desktop_running() {
+                return Ok(());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        Ok(())
+    }
+}
+
+/// 重新拉起 Codex / ChatGPT 桌面端（冷切完成后自动恢复窗口）。
+fn launch_codex_desktop() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        for bundle_id in ["com.openai.codex", "com.openai.chat"] {
+            if std::process::Command::new("/usr/bin/open")
+                .args(["-b", bundle_id])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        for app in ["/Applications/ChatGPT.app", "/Applications/Codex.app"] {
+            if Path::new(app).is_dir()
+                && std::process::Command::new("/usr/bin/open")
+                    .args(["-a", app])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false)
+            {
+                return true;
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let local = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        for cand in [
+            local.join("Programs").join("Codex").join("Codex.exe"),
+            local.join("Programs").join("ChatGPT").join("ChatGPT.exe"),
+        ] {
+            if cand.is_file() {
+                if std::process::Command::new(&cand)
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .spawn()
+                    .is_ok()
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// 更新 `.codex-global-state.json` 中的 `electron-local-remote-control-installation-id`（不动其他字段）。
+fn patch_global_state_installation_id(path: &Path, installation_id: &str) -> Result<Option<Vec<u8>>> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = fs::read_to_string(path)?;
+    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(obj) = val.as_object_mut() else {
+        return Ok(None);
+    };
+    obj.insert(
+        "electron-local-remote-control-installation-id".into(),
+        json!(installation_id),
+    );
+    Ok(Some(serde_json::to_vec(&val)?))
 }
 
 /// 若 `~/.codex/auth.json.lock` 刚在 1 秒内被 Codex CLI 触碰，短暂退让避免与 CLI 续期碰撞。
@@ -682,6 +848,15 @@ impl ChatGptService {
         let refresh_secret = self.repo_secret(id, ChatGptSecret::Refresh)?;
         let id_token_secret = self.repo_secret(id, ChatGptSecret::IdToken)?;
 
+        // 1.5 冷切核心：先确认 Token 可用后，再优雅关闭正在运行的 ChatGPT / Codex 桌面端（防止写入后被旧进程覆盖）
+        let was_desktop_running = is_codex_desktop_running();
+        if was_desktop_running && opts.auto_restart_desktop {
+            quit_codex_desktop_graceful().await?;
+            // 进程退出后再多给 300ms 让文件系统锁完全释放
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            wait_if_cli_lock_hot(&paths.auth_lock()).await;
+        }
+
         // 2. 留存出厂原始快照 + 本次切号前滚动备份（0o700 + 消毒路径 + 随机 nonce）
         self.ensure_original_snapshot(paths)?;
         let (prev_ref, _) = read_active_auth_meta(&paths.auth_json());
@@ -698,7 +873,7 @@ impl ChatGptService {
         let (device_ids, device_rotated) =
             self.ensure_account_device_ids(id, opts.rotate_device_id)?;
 
-        // 4. 构造官方 Codex CLI 兼容 auth.json（保留已有 OPENAI_API_KEY；确保 id_token 键存在）
+        // 4. 构造官方 Codex CLI / Desktop 完整 auth.json（含 oauth_provenance，保留已有 OPENAI_API_KEY）
         let now_rfc3339 = OffsetDateTime::now_utc()
             .format(&Rfc3339)
             .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into());
@@ -716,6 +891,13 @@ impl ChatGptService {
         if let Some(ref rt) = refresh_secret {
             tokens_obj.insert("refresh_token".into(), json!(rt.expose()));
         }
+        tokens_obj.insert(
+            "oauth_provenance".into(),
+            json!({
+                "issuer": CODEX_OAUTH_ISSUER,
+                "client_id": CODEX_OAUTH_CLIENT_ID,
+            }),
+        );
         tokens_obj.insert("account_id".into(), json!(account.account_ref));
 
         let auth_payload = json!({
@@ -725,8 +907,12 @@ impl ChatGptService {
             "last_refresh": last_refresh_val,
         });
         let auth_bytes = serde_json::to_vec_pretty(&auth_payload)?;
+        let patched_global_state = patch_global_state_installation_id(
+            &paths.global_state_file(),
+            &device_ids.installation_id,
+        )?;
 
-        // 5. 事务化写入 4 个文件：任一步失败立即回滚，杜绝串码/裂脑
+        // 5. 事务化写入 5 个目标：任一步失败立即回滚，杜绝串码/裂脑
         let mut tx = TransactionalWrites::new();
         let write_all_res = (|| -> Result<()> {
             tx.write(&paths.auth_json(), &auth_bytes)?;
@@ -746,10 +932,17 @@ impl ChatGptService {
                     format!("{}\n", device_ids.executor_profile_id).as_bytes(),
                 )?;
             }
+            if let Some(ref gs_bytes) = patched_global_state {
+                tx.write(&paths.global_state_file(), gs_bytes)?;
+            }
             Ok(())
         })();
         if let Err(err) = write_all_res {
             tx.rollback();
+            // 若刚刚关闭了桌面端但写入失败，尽量把桌面端拉起恢复现场
+            if was_desktop_running && opts.auto_restart_desktop {
+                let _ = launch_codex_desktop();
+            }
             return Err(err);
         }
 
@@ -762,10 +955,16 @@ impl ChatGptService {
             }
         }
 
-        let codex_desktop_running = is_codex_desktop_running();
-        if codex_desktop_running {
+        // 7. 冷切收尾：自动重新拉起 ChatGPT / Codex 桌面端
+        let mut desktop_restarted = false;
+        if was_desktop_running && opts.auto_restart_desktop {
+            desktop_restarted = launch_codex_desktop();
+            if !desktop_restarted {
+                warnings.push("已切号并关闭旧进程，但未能自动拉起桌面端，请手动打开 ChatGPT / Codex。".into());
+            }
+        } else if was_desktop_running {
             warnings.push(
-                "检测到 Codex 桌面端正在运行：Codex CLI 新会话已即时生效；若需桌面端立即切换，请重启一次 ChatGPT / Codex 桌面端。"
+                "检测到 Codex 桌面端正在运行：请按 ⌘Q 重启 ChatGPT / Codex 桌面端使新号生效。"
                     .into(),
             );
         }
@@ -779,7 +978,8 @@ impl ChatGptService {
             device_rotated,
             backup_path,
             models_cache_cleared,
-            codex_desktop_running,
+            codex_desktop_running: was_desktop_running,
+            desktop_restarted,
             warning: (!warnings.is_empty()).then(|| warnings.join("；")),
         })
     }
@@ -866,7 +1066,17 @@ impl ChatGptService {
                 None => tx.remove_if_exists(&paths.auth_json())?,
             }
             match inst_bytes {
-                Some(ref b) => tx.write(&paths.installation_id_file(), b)?,
+                Some(ref b) => {
+                    tx.write(&paths.installation_id_file(), b)?;
+                    if let Ok(orig_id) = std::str::from_utf8(b) {
+                        if let Some(gs_bytes) = patch_global_state_installation_id(
+                            &paths.global_state_file(),
+                            orig_id.trim(),
+                        )? {
+                            tx.write(&paths.global_state_file(), &gs_bytes)?;
+                        }
+                    }
+                }
                 None => tx.remove_if_exists(&paths.installation_id_file())?,
             }
             if let Some(exec_file) = paths.executor_id_file() {
@@ -987,9 +1197,14 @@ mod tests {
             .unwrap()
             .account;
 
+        let test_opts = CodexSwitchOptions {
+            auto_restart_desktop: false,
+            ..CodexSwitchOptions::default()
+        };
+
         // 1. Switch to A -> pins A's unique device IDs, preserves OPENAI_API_KEY, sanitizes "../../evil" backup path
         let out_a1 = svc
-            .switch_codex_account(&a.id, &paths, CodexSwitchOptions::default())
+            .switch_codex_account(&a.id, &paths, test_opts.clone())
             .await
             .unwrap();
         assert_eq!(out_a1.account_ref, "acct-a");
@@ -1004,11 +1219,12 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(codex_home.join("auth.json")).unwrap())
                 .unwrap();
         assert_eq!(auth_val["OPENAI_API_KEY"], "sk-keep-me");
+        assert_eq!(auth_val["tokens"]["oauth_provenance"]["issuer"], CODEX_OAUTH_ISSUER);
 
         // 2. Concurrent switches A & B -> serialized cleanly by codex_switch_lock (zero split-brain)
         let (r1, r2) = tokio::join!(
-            svc.switch_codex_account(&b.id, &paths, CodexSwitchOptions::default()),
-            svc.switch_codex_account(&a.id, &paths, CodexSwitchOptions::default()),
+            svc.switch_codex_account(&b.id, &paths, test_opts.clone()),
+            svc.switch_codex_account(&a.id, &paths, test_opts.clone()),
         );
         let out_b = r1.unwrap();
         let out_a2 = r2.unwrap();
@@ -1031,7 +1247,7 @@ mod tests {
         // 3. Disabled / Dead accounts are rejected upfront
         svc.set_enabled(&b.id, false).unwrap();
         assert!(svc
-            .switch_codex_account(&b.id, &paths, CodexSwitchOptions::default())
+            .switch_codex_account(&b.id, &paths, test_opts.clone())
             .await
             .is_err());
 
@@ -1081,9 +1297,16 @@ mod tests {
             .account;
 
         // Factory state had NO auth.json and NO installation_id
-        svc.switch_codex_account(&a.id, &paths, CodexSwitchOptions::default())
-            .await
-            .unwrap();
+        svc.switch_codex_account(
+            &a.id,
+            &paths,
+            CodexSwitchOptions {
+                auto_restart_desktop: false,
+                ..CodexSwitchOptions::default()
+            },
+        )
+        .await
+        .unwrap();
         assert!(codex_home.join("auth.json").exists());
         assert!(codex_home.join("installation_id").exists());
 

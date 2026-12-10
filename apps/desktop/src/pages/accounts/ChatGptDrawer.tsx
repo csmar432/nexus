@@ -148,15 +148,17 @@ export function ChatGptDrawer({
         forceRefresh: options?.forceRefresh ?? true,
         rotateDeviceId: options?.rotateDeviceId ?? false,
         clearModelsCache: true,
+        autoRestartDesktop: true,
       });
       await loadCodexState(targetId);
       await onReload();
       const shortId = out.deviceIds.installationId.slice(0, 8);
+      const restartedTxt = out.desktopRestarted ? " · 已冷切并重启桌面端" : "";
       if (out.warning) {
-        toast.info(`已切到本机 Codex（机器码 ${shortId}…）`, { detail: out.warning });
+        toast.info(`已冷切本机 Codex（机器码 ${shortId}…${restartedTxt}）`, { detail: out.warning });
       } else {
         toast.ok(
-          `已切到本机 Codex：${shown}（${out.refreshedToken ? "已刷新 Token · " : ""}机器码 ${shortId}…）`,
+          `已冷切本机 Codex：${shown}（${out.refreshedToken ? "已刷新 Token · " : ""}机器码 ${shortId}…${restartedTxt}）`,
         );
       }
     } catch (err) {
@@ -338,7 +340,7 @@ export function ChatGptDrawer({
               onClick={() => void switchCodex({ forceRefresh: true })}
             >
               {busy === "codex" ? <Spinner /> : <Icon name="switch" size={13} />}
-              {isCodexActive ? "刷新本机 Codex" : "切到本机 Codex"}
+              {isCodexActive ? "刷新并冷切 Codex" : "冷切本机 Codex"}
             </button>
             <button
               type="button"

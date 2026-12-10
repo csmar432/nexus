@@ -1673,6 +1673,7 @@ export async function invoke<T>(cmd: string, args?: Record<string, unknown>): Pr
           backupPath: "/Users/me/.roviix/backups/clients/codex-switch/mock",
           modelsCacheCleared: true,
           codexDesktopRunning: false,
+          desktopRestarted: false,
           warning: null,
         } as T,
         300,
